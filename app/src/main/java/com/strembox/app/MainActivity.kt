@@ -142,12 +142,6 @@ class MainActivity : AppCompatActivity() {
                     putExtra("title", title)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
-                val players = packageManager.queryIntentActivities(intent, 0)
-                    .filter { it.activityInfo.packageName != packageName }
-                if (players.isEmpty()) {
-                    Toast.makeText(this, "No external player found", Toast.LENGTH_SHORT).show()
-                    return
-                }
                 startActivity(Intent.createChooser(intent, "Open with player"))
                 return
             } catch (_: Throwable) {
