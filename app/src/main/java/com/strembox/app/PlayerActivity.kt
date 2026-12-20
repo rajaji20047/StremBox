@@ -880,13 +880,15 @@ class PlayerActivity : AppCompatActivity() {
         // Real CA bundle ships in the library, so TLS verify can stay on.
         m.setOptionString("tls-verify", "yes")
         m.setOptionString("tls-ca-file", "${filesDir.path}/cacert.pem")
-        // Cache exactly like Nuvio: 64 MiB demuxer cache both ways and
-        // nothing else. The extra deep-buffer options carried over from
-        // the old library (cache-secs/readahead 60, cache-pause, lavf
-        // reconnect flags) made this library stall and drop the stream,
-        // showing constant loading/reconnecting on device.
+        // Prebuffer one minute ahead (KING's order), measured in time
+        // not MB: cache-secs/readahead-secs cap how far ahead mpv reads.
+        // The byte cap only needs to be big enough to hold that minute
+        // even on a 20 GB remux (~22 Mbps = ~165 MB per minute).
         m.setOptionString("demuxer-lavf-o", "protocol_whitelist=[file,crypto,data,http,https,tcp,tls]")
-        m.setOptionString("demuxer-max-bytes", "64MiB")
+        m.setOptionString("cache", "yes")
+        m.setOptionString("cache-secs", "60")
+        m.setOptionString("demuxer-readahead-secs", "60")
+        m.setOptionString("demuxer-max-bytes", "256MiB")
         m.setOptionString("demuxer-max-back-bytes", "64MiB")
         m.setOptionString("sub-auto", "fuzzy")
         m.setOptionString("user-agent", DEFAULT_UA)
