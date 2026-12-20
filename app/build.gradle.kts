@@ -86,7 +86,15 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = true
-            pickFirsts += listOf("**/libc++_shared.so")
+            pickFirsts += listOf(
+                "**/libc++_shared.so",
+                // nextlib (NEXT) and LibMPV both ship FFmpeg libs.
+                "**/libavcodec.so",
+                "**/libavformat.so",
+                "**/libavutil.so",
+                "**/libswresample.so",
+                "**/libswscale.so",
+            )
         }
         resources {
             excludes += listOf("/META-INF/{AL2.0,LGPL2.1}")
