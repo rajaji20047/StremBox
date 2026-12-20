@@ -13,8 +13,8 @@ android {
         applicationId = "com.strembox.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 15
-        versionName = "1.2.0"
+        versionCode = 16
+        versionName = "1.2.1"
 
     }
 
@@ -134,7 +134,17 @@ dependencies {
 val extractMpvLibcxx by tasks.registering(Copy::class) {
     val aar = mpvAarOnly.singleFile
     from(zipTree(aar)) {
-        include("jni/arm64-v8a/libc++_shared.so", "jni/armeabi-v7a/libc++_shared.so")
+        include(
+            "jni/arm64-v8a/libc++_shared.so", "jni/armeabi-v7a/libc++_shared.so",
+            // MPV's FFmpeg libs must win over nextlib's same-named ones:
+            // nextlib's libavcodec lacks symbols libmpv needs
+            // (dlopen failed: cannot locate symbol "av_default_...").
+            "jni/arm64-v8a/libavcodec.so", "jni/armeabi-v7a/libavcodec.so",
+            "jni/arm64-v8a/libavformat.so", "jni/armeabi-v7a/libavformat.so",
+            "jni/arm64-v8a/libavutil.so", "jni/armeabi-v7a/libavutil.so",
+            "jni/arm64-v8a/libswresample.so", "jni/armeabi-v7a/libswresample.so",
+            "jni/arm64-v8a/libswscale.so", "jni/armeabi-v7a/libswscale.so",
+        )
         eachFile { path = path.removePrefix("jni/") }
         includeEmptyDirs = false
     }
