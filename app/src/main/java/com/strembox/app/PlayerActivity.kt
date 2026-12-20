@@ -1,0 +1,1291 @@
+package com.strembox.app
+
+import android.app.PictureInPictureParams
+import android.content.Context
+import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.Matrix
+import android.media.AudioManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.util.Rational
+import android.view.KeyEvent
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.TextureView
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.WindowManager
+import android.webkit.JavascriptInterface
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import androidx.activity.OnBackPressedCallback
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.WindowCompat
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
+import androidx.media3.common.VideoSize
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import dev.jdtech.mpv.MPVLib
+import org.json.JSONArray
+import org.json.JSONObject
+import org.videolan.libvlc.LibVLC
+import org.videolan.libvlc.Media
+import org.videolan.libvlc.MediaPlayer as VlcMediaPlayer
+import org.videolan.libvlc.util.VLCVideoLayout
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+@androidx.annotation.OptIn(UnstableApi::class)
+class PlayerActivity : AppCompatActivity() {
+
+    companion object {
+        const val EXTRA_KEY = "key"
+        const val EXTRA_URL = "url"
+        const val EXTRA_TITLE = "title"
+        const val EXTRA_SOURCES = "sources"
+        const val EXTRA_ENGINE = "engine"
+        const val EXTRA_IMDB = "imdb"
+
+        private const val ENGINE_EXO = "exo"
+        private const val ENGINE_MPV = "mpv"
+        private const val ENGINE_VLC = "vlc"
+    }
+
+    private lateinit var root: FrameLayout
+    private lateinit var videoContainer: FrameLayout
+    private lateinit var exoTexture: TextureView
+    private lateinit var mpvSurface: SurfaceView
+    private lateinit var vlcLayout: VLCVideoLayout
+    private lateinit var overlay: WebView
+
+    private val handler = Handler(Looper.getMainLooper())
+    private var tickRunnable: Runnable? = null
+
+    private var streamKey = ""
+    private var streamUrl = ""
+    private var streamTitle = ""
+    private var sourcesJson = "[]"
+    private var imdbId = ""
+
+    private var activeEngine = ENGINE_EXO
+    private val failedEngines = mutableSetOf<String>()
+    private var overlayReady = false
+    private var formatMode = 0
+    private var exoVideoW = 0
+    private var exoVideoH = 0
+    private var exoMuted = false
+    private var currentSpeed = 1.0f
+    private var lastPositionMs = 0L
+    private var lastDurationMs = 0L
+    private var isBuffering = true
+    private var hasReportedStart = false
+    private var pendingResumeMs = 0L
+    private var panelOpen = false
+    private lateinit var backCallback: OnBackPressedCallback
+    private var destroyed = false
+
+    private var exoPlayer: ExoPlayer? = null
+    private var mpvActive = false
+    private var mpvObserver: MPVLib.EventObserver? = null
+    private var mpvSurfaceReady = false
+    private var mpvPaused = false
+    private var mpvFileLoaded = false
+    private var mpvPendingSeekMs = 0L
+    private var mpvPendingUrl = ""
+    private var libVlc: LibVLC? = null
+    private var vlcPlayer: VlcMediaPlayer? = null
+
+    private var exoAudioChoices: List<ExoTrackChoice> = emptyList()
+    private var exoSubChoices: List<ExoTrackChoice> = emptyList()
+    private var mpvAudioTracks: List<MpvTrackChoice> = emptyList()
+    private var mpvSubTracks: List<MpvTrackChoice> = emptyList()
+    private var vlcAudioIds: List<Int> = emptyList()
+    private var vlcSubIds: List<Int> = emptyList()
+
+    private data class ExoTrackChoice(
+        val label: String,
+        val group: Tracks.Group,
+        val trackIndex: Int,
+        val selected: Boolean,
+    )
+
+    private data class MpvTrackChoice(
+        val id: Int,
+        val label: String,
+        val selected: Boolean,
+    )
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        // Must run BEFORE super.onCreate()/setContentView() so Android 11-15 & ColorOS/RealmeUI
+        // render video edge-to-edge behind the camera cutout / notification side (no black bar!).
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isStatusBarContrastEnforced = false
+            window.isNavigationBarContrastEnforced = false
+        }
+        window.addFlags(
+            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+        )
+
+        super.onCreate(savedInstanceState)
+
+        streamKey = intent.getStringExtra(EXTRA_KEY).orEmpty()
+        streamUrl = intent.getStringExtra(EXTRA_URL).orEmpty()
+        streamTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty()
+        sourcesJson = intent.getStringExtra(EXTRA_SOURCES).orEmpty().ifBlank { "[]" }
+        imdbId = intent.getStringExtra(EXTRA_IMDB).orEmpty()
+
+        if (streamUrl.isBlank()) {
+            finish()
+            return
+        }
+
+        val reqEngine = intent.getStringExtra(EXTRA_ENGINE).orEmpty()
+        val savedEngine = PlayerPrefs.getEngine(this)
+        activeEngine = when {
+            reqEngine == ENGINE_MPV -> ENGINE_MPV
+            reqEngine == ENGINE_VLC -> ENGINE_VLC
+            reqEngine == ENGINE_EXO -> ENGINE_EXO
+            savedEngine == PlayerPrefs.ENGINE_MPV -> ENGINE_MPV
+            savedEngine == PlayerPrefs.ENGINE_VLC -> ENGINE_VLC
+            else -> ENGINE_EXO
+        }
+        pendingResumeMs = PlayerPrefs.getPositionMs(this, streamKey)
+
+        buildViews()
+        applyImmersive()
+        startEngine(activeEngine, pendingResumeMs)
+        startTicker()
+
+        backCallback = object : OnBackPressedCallback(false) {
+            override fun handleOnBackPressed() {
+                if (overlayReady && panelOpen) {
+                    evalJs("UI.back&&UI.back()")
+                } else {
+                    saveProgressAndFinish()
+                }
+            }
+        }
+        onBackPressedDispatcher.addCallback(this, backCallback)
+    }
+
+    private fun buildViews() {
+        root = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            fitsSystemWindows = false
+            setOnApplyWindowInsetsListener { v, insets ->
+                v.setPadding(0, 0, 0, 0)
+                insets
+            }
+        }
+        videoContainer = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            fitsSystemWindows = false
+        }
+        exoTexture = TextureView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            visibility = View.GONE
+        }
+        mpvSurface = SurfaceView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            visibility = View.GONE
+            holder.addCallback(
+                object : SurfaceHolder.Callback {
+                    override fun surfaceCreated(holder: SurfaceHolder) {
+                        mpvSurfaceReady = true
+                        if (mpvActive) {
+                            try {
+                                MPVLib.attachSurface(holder.surface)
+                                if (width > 0 && height > 0) {
+                                    MPVLib.setPropertyString("android-surface-size", "${width}x${height}")
+                                }
+                                if (mpvPendingUrl.isNotBlank()) {
+                                    val u = mpvPendingUrl
+                                    mpvPendingUrl = ""
+                                    MPVLib.command(arrayOf("loadfile", u, "replace"))
+                                }
+                            } catch (_: Throwable) {
+                            }
+                        }
+                    }
+
+                    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                        if (mpvActive && width > 0 && height > 0) {
+                            try {
+                                MPVLib.setPropertyString("android-surface-size", "${width}x${height}")
+                            } catch (_: Throwable) {
+                            }
+                        }
+                    }
+
+                    override fun surfaceDestroyed(holder: SurfaceHolder) {
+                        mpvSurfaceReady = false
+                        if (mpvActive) {
+                            try {
+                                MPVLib.detachSurface()
+                            } catch (_: Throwable) {
+                            }
+                        }
+                    }
+                },
+            )
+        }
+        vlcLayout = VLCVideoLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            visibility = View.GONE
+        }
+        videoContainer.addView(exoTexture)
+        videoContainer.addView(mpvSurface)
+        videoContainer.addView(vlcLayout)
+        videoContainer.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            if (activeEngine == ENGINE_EXO) applyExoAspect()
+        }
+
+        overlay = WebView(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                allowFileAccess = true
+                @Suppress("DEPRECATION")
+                allowFileAccessFromFileURLs = true
+                @Suppress("DEPRECATION")
+                allowUniversalAccessFromFileURLs = true
+                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            }
+            addJavascriptInterface(DeckBridge(), "Deck")
+            webViewClient = WebViewClient()
+        }
+
+        root.addView(
+            videoContainer,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        root.addView(overlay)
+        setContentView(root)
+        overlay.loadUrl("file:///android_asset/player.html")
+    }
+
+    private fun applyImmersive() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            }
+            window.insetsController?.let { ctl ->
+                ctl.hide(WindowInsets.Type.systemBars())
+                ctl.systemBarsBehavior =
+                    WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            }
+        } else {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                window.attributes = window.attributes.apply {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+            }
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = (
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                    or View.SYSTEM_UI_FLAG_FULLSCREEN
+                    or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                )
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) applyImmersive()
+    }
+
+    // ------------------------------------------------------------------
+    // Engine Lifecycle (ExoPlayer <-> LibMPV <-> LibVLC)
+    // ------------------------------------------------------------------
+    private fun engineDisplayName(engine: String): String = when (engine) {
+        ENGINE_MPV -> "LibMPV"
+        ENGINE_VLC -> "LibVLC"
+        else -> "ExoPlayer"
+    }
+
+    private fun nextEngineName(current: String): String = when (current) {
+        ENGINE_EXO -> ENGINE_MPV
+        ENGINE_MPV -> ENGINE_VLC
+        else -> ENGINE_EXO
+    }
+
+    private fun tryAutoFallback(failed: String, resumeMs: Long): Boolean {
+        if (!PlayerPrefs.isAutoFallback(this)) return false
+        failedEngines.add(failed)
+        val candidates = listOf(ENGINE_EXO, ENGINE_MPV, ENGINE_VLC).filter { it !in failedEngines }
+        val next = candidates.firstOrNull() ?: return false
+        evalJs("window._showToast&&window._showToast('Switching to ${engineDisplayName(next)}…')")
+        handler.post { startEngine(next, resumeMs) }
+        return true
+    }
+
+    private fun startEngine(engine: String, seekToMs: Long) {
+        stopEngines()
+        activeEngine = engine
+        isBuffering = true
+        hasReportedStart = false
+        evalJs("UI.buffering(true)")
+
+        when (engine) {
+            ENGINE_MPV -> startMpv(seekToMs)
+            ENGINE_VLC -> startVlc(seekToMs)
+            else -> startExo(seekToMs)
+        }
+        sendState()
+    }
+
+    private fun stopEngines() {
+        try {
+            exoPlayer?.let { p ->
+                if (p.currentPosition > 0) lastPositionMs = p.currentPosition
+                if (p.duration > 0) lastDurationMs = p.duration
+                p.release()
+            }
+        } catch (_: Throwable) {
+        }
+        exoPlayer = null
+
+        if (mpvActive) {
+            try {
+                MPVLib.getPropertyDouble("time-pos")?.let { if (it > 0) lastPositionMs = (it * 1000.0).toLong() }
+                MPVLib.getPropertyDouble("duration")?.let { if (it > 0) lastDurationMs = (it * 1000.0).toLong() }
+                mpvObserver?.let { MPVLib.removeObserver(it) }
+                if (mpvSurfaceReady) MPVLib.detachSurface()
+                MPVLib.destroy()
+            } catch (_: Throwable) {
+            }
+        }
+        mpvActive = false
+        mpvObserver = null
+        mpvFileLoaded = false
+        mpvPendingUrl = ""
+        mpvPendingSeekMs = 0L
+
+        try {
+            vlcPlayer?.let { vp ->
+                if (vp.time > 0) lastPositionMs = vp.time
+                if (vp.length > 0) lastDurationMs = vp.length
+                vp.stop()
+                vp.detachViews()
+                vp.release()
+            }
+        } catch (_: Throwable) {
+        }
+        vlcPlayer = null
+
+        try {
+            libVlc?.release()
+        } catch (_: Throwable) {
+        }
+        libVlc = null
+
+        exoAudioChoices = emptyList()
+        exoSubChoices = emptyList()
+        mpvAudioTracks = emptyList()
+        mpvSubTracks = emptyList()
+        vlcAudioIds = emptyList()
+        vlcSubIds = emptyList()
+    }
+
+    private fun startExo(seekToMs: Long) {
+        exoTexture.visibility = View.VISIBLE
+        mpvSurface.visibility = View.GONE
+        vlcLayout.visibility = View.GONE
+
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                15_000, // minBufferMs
+                50_000, // maxBufferMs
+                1_000,  // bufferForPlaybackMs (fast start on big files)
+                2_000,  // bufferForPlaybackAfterRebufferMs
+            )
+            .setBackBuffer(15_000, true)
+            .build()
+
+        val httpFactory = DefaultHttpDataSource.Factory()
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(10_000)
+            .setReadTimeoutMs(25_000)
+            .setUserAgent("StremBox/1.0 ExoPlayer")
+
+        val dsFactory = DefaultDataSource.Factory(this, httpFactory)
+        val renderers = DefaultRenderersFactory(this).setEnableDecoderFallback(true)
+
+        val player = ExoPlayer.Builder(this, renderers)
+            .setLoadControl(loadControl)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(dsFactory))
+            .build()
+
+        exoPlayer = player
+        player.setVideoTextureView(exoTexture)
+        player.setAudioAttributes(AudioAttributes.DEFAULT, true)
+        player.setHandleAudioBecomingNoisy(true)
+        player.setPlaybackSpeed(currentSpeed)
+        player.volume = if (exoMuted) 0f else 1f
+
+        player.addListener(
+            object : Player.Listener {
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    isBuffering = playbackState == Player.STATE_BUFFERING
+                    if (playbackState == Player.STATE_READY) {
+                        hasReportedStart = true
+                        refreshExoTracks()
+                        applyExoAspect()
+                    }
+                    if (playbackState == Player.STATE_ENDED) {
+                        saveProgressAndFinish()
+                        return
+                    }
+                    evalJs("UI.buffering($isBuffering)")
+                    sendState()
+                }
+
+                override fun onVideoSizeChanged(videoSize: VideoSize) {
+                    exoVideoW = videoSize.width
+                    exoVideoH = videoSize.height
+                    applyExoAspect()
+                }
+
+                override fun onTracksChanged(tracks: Tracks) {
+                    refreshExoTracks()
+                    sendState()
+                }
+
+                override fun onPlayerError(error: PlaybackException) {
+                    val resume = max(lastPositionMs, player.currentPosition)
+                    if (!tryAutoFallback(ENGINE_EXO, resume)) {
+                        isBuffering = false
+                        evalJs("UI.buffering(false)")
+                        evalJs("window._showToast&&window._showToast('Playback error — try switching Engine or Source')")
+                    }
+                }
+            },
+        )
+
+        val item = MediaItem.Builder()
+            .setUri(Uri.parse(streamUrl))
+            .build()
+        player.setMediaItem(item, seekToMs)
+        player.prepare()
+        player.playWhenReady = true
+    }
+
+    private fun startMpv(seekToMs: Long) {
+        exoTexture.visibility = View.GONE
+        mpvSurface.visibility = View.VISIBLE
+        vlcLayout.visibility = View.GONE
+
+        mpvPaused = false
+        mpvFileLoaded = false
+        mpvPendingSeekMs = seekToMs
+
+        try {
+            MPVLib.create(this)
+            mpvActive = true
+            MPVLib.setOptionString("vo", "gpu")
+            MPVLib.setOptionString("gpu-context", "android")
+            MPVLib.setOptionString("opengl-es", "yes")
+            MPVLib.setOptionString("ao", "audiotrack")
+            MPVLib.setOptionString("hwdec", if (PlayerPrefs.isMpvHwDecode(this)) "auto-safe" else "no")
+            MPVLib.setOptionString("cache", "yes")
+            MPVLib.setOptionString("demuxer-max-bytes", "128MiB")
+            MPVLib.setOptionString("demuxer-max-back-bytes", "32MiB")
+            MPVLib.setOptionString("cache-pause", "yes")
+            MPVLib.setOptionString("cache-pause-wait", "1.5")
+            MPVLib.setOptionString("sub-auto", "fuzzy")
+            MPVLib.setOptionString("keep-open", "no")
+            MPVLib.setOptionString("user-agent", "StremBox/1.0 LibMPV")
+            MPVLib.init()
+
+            MPVLib.observeProperty("time-pos", MPVLib.MPV_FORMAT_DOUBLE)
+            MPVLib.observeProperty("duration", MPVLib.MPV_FORMAT_DOUBLE)
+            MPVLib.observeProperty("pause", MPVLib.MPV_FORMAT_FLAG)
+            MPVLib.observeProperty("paused-for-cache", MPVLib.MPV_FORMAT_FLAG)
+
+            val obs = object : MPVLib.EventObserver {
+                override fun eventProperty(property: String) {}
+                override fun eventProperty(property: String, value: Long) {}
+                override fun eventProperty(property: String, value: String) {}
+
+                override fun event(eventId: Int) {
+                    if (destroyed || !mpvActive) return
+                    when (eventId) {
+                        MPVLib.MPV_EVENT_START_FILE -> {
+                            isBuffering = true
+                            handler.post { evalJs("UI.buffering(true)") }
+                        }
+                        MPVLib.MPV_EVENT_FILE_LOADED -> {
+                            mpvFileLoaded = true
+                            isBuffering = false
+                            hasReportedStart = true
+                            handler.post {
+                                if (!mpvActive) return@post
+                                if (mpvPendingSeekMs > 1000L) {
+                                    val sec = mpvPendingSeekMs / 1000.0
+                                    mpvPendingSeekMs = 0L
+                                    try { MPVLib.command(arrayOf("seek", sec.toString(), "absolute")) } catch (_: Throwable) {}
+                                }
+                                if (currentSpeed != 1.0f) {
+                                    try { MPVLib.setPropertyDouble("speed", currentSpeed.toDouble()) } catch (_: Throwable) {}
+                                }
+                                try { MPVLib.setPropertyBoolean("mute", exoMuted) } catch (_: Throwable) {}
+                                refreshMpvTracks()
+                                applyMpvAspect()
+                                evalJs("UI.buffering(false)")
+                                sendState()
+                            }
+                        }
+                        MPVLib.MPV_EVENT_PLAYBACK_RESTART -> {
+                            isBuffering = false
+                            handler.post {
+                                if (!mpvActive) return@post
+                                refreshMpvTracks()
+                                evalJs("UI.buffering(false)")
+                                sendState()
+                            }
+                        }
+                        MPVLib.MPV_EVENT_END_FILE -> {
+                            val reachedEof = try {
+                                MPVLib.getPropertyBoolean("eof-reached") == true
+                            } catch (_: Throwable) {
+                                false
+                            }
+                            handler.post {
+                                if (!mpvActive) return@post
+                                if (reachedEof || (lastDurationMs > 0 && lastPositionMs >= lastDurationMs - 3000L)) {
+                                    saveProgressAndFinish()
+                                } else if (!hasReportedStart) {
+                                    if (!tryAutoFallback(ENGINE_MPV, lastPositionMs)) {
+                                        isBuffering = false
+                                        evalJs("UI.buffering(false)")
+                                        evalJs("window._showToast&&window._showToast('LibMPV error — try switching Engine or Source')")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                override fun eventProperty(property: String, value: Double) {
+                    if (destroyed || !mpvActive) return
+                    when (property) {
+                        "time-pos" -> if (value >= 0.0) lastPositionMs = (value * 1000.0).toLong()
+                        "duration" -> if (value > 0.0) lastDurationMs = (value * 1000.0).toLong()
+                    }
+                }
+
+                override fun eventProperty(property: String, value: Boolean) {
+                    if (destroyed || !mpvActive) return
+                    when (property) {
+                        "pause" -> mpvPaused = value
+                        "paused-for-cache" -> {
+                            isBuffering = value
+                            handler.post { evalJs("UI.buffering($value)") }
+                        }
+                    }
+                }
+            }
+            mpvObserver = obs
+            MPVLib.addObserver(obs)
+
+            if (mpvSurfaceReady && mpvSurface.holder.surface.isValid) {
+                MPVLib.attachSurface(mpvSurface.holder.surface)
+                if (mpvSurface.width > 0 && mpvSurface.height > 0) {
+                    MPVLib.setPropertyString("android-surface-size", "${mpvSurface.width}x${mpvSurface.height}")
+                }
+                mpvPendingUrl = ""
+                MPVLib.command(arrayOf("loadfile", streamUrl, "replace"))
+            } else {
+                mpvPendingUrl = streamUrl
+            }
+        } catch (_: Throwable) {
+            mpvActive = false
+            if (!tryAutoFallback(ENGINE_MPV, seekToMs)) {
+                isBuffering = false
+                evalJs("UI.buffering(false)")
+                evalJs("window._showToast&&window._showToast('LibMPV error — try switching Engine or Source')")
+            }
+        }
+    }
+
+    private fun refreshMpvTracks() {
+        if (!mpvActive) return
+        val count = try { MPVLib.getPropertyInt("track-list/count") ?: 0 } catch (_: Throwable) { 0 }
+        val audio = mutableListOf<MpvTrackChoice>()
+        val subs = mutableListOf<MpvTrackChoice>()
+        for (i in 0 until count) {
+            val type = MPVLib.getPropertyString("track-list/$i/type").orEmpty()
+            val id = MPVLib.getPropertyInt("track-list/$i/id") ?: continue
+            val selected = MPVLib.getPropertyBoolean("track-list/$i/selected") ?: false
+            val title = MPVLib.getPropertyString("track-list/$i/title").orEmpty()
+            val lang = MPVLib.getPropertyString("track-list/$i/lang").orEmpty().uppercase()
+            val label = when {
+                title.isNotBlank() && lang.isNotBlank() -> "$title ($lang)"
+                title.isNotBlank() -> title
+                lang.isNotBlank() -> lang
+                type == "audio" -> "Track $id"
+                else -> "Subtitle $id"
+            }
+            when (type) {
+                "audio" -> audio.add(MpvTrackChoice(id, label, selected))
+                "sub" -> subs.add(MpvTrackChoice(id, label, selected))
+            }
+        }
+        mpvAudioTracks = audio
+        mpvSubTracks = subs
+    }
+
+    private fun applyMpvAspect() {
+        if (!mpvActive) return
+        try {
+            when (formatMode % 5) {
+                0 -> { // Original
+                    MPVLib.setPropertyString("video-aspect-override", "-1")
+                    MPVLib.setPropertyDouble("panscan", 0.0)
+                    MPVLib.setPropertyString("keepaspect", "yes")
+                }
+                1 -> { // Fill (crop)
+                    MPVLib.setPropertyString("video-aspect-override", "-1")
+                    MPVLib.setPropertyDouble("panscan", 1.0)
+                    MPVLib.setPropertyString("keepaspect", "yes")
+                }
+                2 -> { // Stretch
+                    MPVLib.setPropertyString("video-aspect-override", "-1")
+                    MPVLib.setPropertyDouble("panscan", 0.0)
+                    MPVLib.setPropertyString("keepaspect", "no")
+                }
+                3 -> { // 16:9
+                    MPVLib.setPropertyString("video-aspect-override", "16:9")
+                    MPVLib.setPropertyDouble("panscan", 0.0)
+                    MPVLib.setPropertyString("keepaspect", "yes")
+                }
+                4 -> { // 4:3
+                    MPVLib.setPropertyString("video-aspect-override", "4:3")
+                    MPVLib.setPropertyDouble("panscan", 0.0)
+                    MPVLib.setPropertyString("keepaspect", "yes")
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun startVlc(seekToMs: Long) {
+        exoTexture.visibility = View.GONE
+        mpvSurface.visibility = View.GONE
+        vlcLayout.visibility = View.VISIBLE
+
+        val opts = arrayListOf(
+            "--no-drop-late-frames",
+            "--no-skip-frames",
+            "--network-caching=2500",
+            "--file-caching=1500",
+            "--http-reconnect",
+        )
+        val vlc = LibVLC(this, opts)
+        val vp = VlcMediaPlayer(vlc)
+        libVlc = vlc
+        vlcPlayer = vp
+
+        vp.attachViews(vlcLayout, null, false, false)
+        applyVlcAspect()
+
+        val media = Media(vlc, Uri.parse(streamUrl)).apply {
+            setHWDecoderEnabled(PlayerPrefs.isVlcHwDecode(this@PlayerActivity), false)
+            addOption(":network-caching=2500")
+            addOption(":http-reconnect")
+        }
+        vp.media = media
+        media.release()
+
+        vp.setEventListener { ev ->
+            if (destroyed) return@setEventListener
+            when (ev.type) {
+                VlcMediaPlayer.Event.Opening -> {
+                    isBuffering = true
+                    handler.post { evalJs("UI.buffering(true)") }
+                }
+                VlcMediaPlayer.Event.Buffering -> {
+                    val pct = ev.buffering
+                    isBuffering = pct < 99.5f
+                    handler.post { evalJs("UI.buffering($isBuffering)") }
+                }
+                VlcMediaPlayer.Event.Playing -> {
+                    isBuffering = false
+                    hasReportedStart = true
+                    handler.post {
+                        if (seekToMs > 1000L && vp.time < 2000L && vp.isSeekable) {
+                            vp.time = seekToMs
+                        }
+                        if (currentSpeed != 1.0f) vp.rate = currentSpeed
+                        vp.volume = if (exoMuted) 0 else 100
+                        refreshVlcTracks()
+                        applyVlcAspect()
+                        evalJs("UI.buffering(false)")
+                        sendState()
+                    }
+                }
+                VlcMediaPlayer.Event.Paused -> handler.post { sendState() }
+                VlcMediaPlayer.Event.EndReached -> handler.post { saveProgressAndFinish() }
+                VlcMediaPlayer.Event.EncounteredError -> handler.post {
+                    if (!tryAutoFallback(ENGINE_VLC, lastPositionMs)) {
+                        isBuffering = false
+                        evalJs("UI.buffering(false)")
+                        evalJs("window._showToast&&window._showToast('LibVLC error — try another Source')")
+                    }
+                }
+                VlcMediaPlayer.Event.LengthChanged,
+                VlcMediaPlayer.Event.TimeChanged -> {
+                    if (vp.time > 0) lastPositionMs = vp.time
+                    if (vp.length > 0) lastDurationMs = vp.length
+                }
+            }
+        }
+
+        vp.play()
+    }
+
+    private fun refreshExoTracks() {
+        val player = exoPlayer ?: return
+        val audioList = mutableListOf<ExoTrackChoice>()
+        val subList = mutableListOf<ExoTrackChoice>()
+        var aIdx = 1
+        var sIdx = 1
+
+        for (g in player.currentTracks.groups) {
+            if (g.type == C.TRACK_TYPE_AUDIO) {
+                for (i in 0 until g.length) {
+                    val f = g.getTrackFormat(i)
+                    val label = buildString {
+                        val lang = f.language?.uppercase().orEmpty()
+                        val name = f.label.orEmpty()
+                        if (name.isNotBlank()) append(name)
+                        else if (lang.isNotBlank()) append(lang)
+                        else append("Track $aIdx")
+                        if (f.channelCount > 0) append(" (${f.channelCount}ch)")
+                    }
+                    audioList.add(ExoTrackChoice(label, g, i, g.isTrackSelected(i)))
+                    aIdx++
+                }
+            } else if (g.type == C.TRACK_TYPE_TEXT) {
+                for (i in 0 until g.length) {
+                    val f = g.getTrackFormat(i)
+                    val label = f.label?.takeIf { it.isNotBlank() }
+                        ?: f.language?.uppercase()?.takeIf { it.isNotBlank() }
+                        ?: "Subtitle $sIdx"
+                    subList.add(ExoTrackChoice(label, g, i, g.isTrackSelected(i)))
+                    sIdx++
+                }
+            }
+        }
+        exoAudioChoices = audioList
+        exoSubChoices = subList
+    }
+
+    private fun refreshVlcTracks() {
+        val vp = vlcPlayer ?: return
+        val aTracks = vp.audioTracks?.filter { it.id != -1 } ?: emptyList()
+        val sTracks = vp.spuTracks?.filter { it.id != -1 } ?: emptyList()
+        vlcAudioIds = aTracks.map { it.id }
+        vlcSubIds = sTracks.map { it.id }
+    }
+
+    private fun applyExoAspect() {
+        val vw = videoContainer.width.toFloat()
+        val vh = videoContainer.height.toFloat()
+        if (vw <= 0f || vh <= 0f) return
+
+        val matrix = Matrix()
+        val cx = vw / 2f
+        val cy = vh / 2f
+
+        val videoRatio = if (exoVideoW > 0 && exoVideoH > 0) {
+            exoVideoW.toFloat() / exoVideoH.toFloat()
+        } else {
+            16f / 9f
+        }
+        val viewRatio = vw / vh
+
+        when (formatMode % 5) {
+            0 -> { // Original (fit)
+                val sx = if (videoRatio > viewRatio) 1f else videoRatio / viewRatio
+                val sy = if (videoRatio > viewRatio) viewRatio / videoRatio else 1f
+                matrix.setScale(sx, sy, cx, cy)
+            }
+            1 -> { // Fill (crop)
+                val sx = if (videoRatio > viewRatio) videoRatio / viewRatio else 1f
+                val sy = if (videoRatio > viewRatio) 1f else viewRatio / videoRatio
+                matrix.setScale(sx, sy, cx, cy)
+            }
+            2 -> { // Stretch
+                matrix.reset()
+            }
+            3 -> { // 16:9
+                val target = 16f / 9f
+                val sx = if (target > viewRatio) 1f else target / viewRatio
+                val sy = if (target > viewRatio) viewRatio / target else 1f
+                matrix.setScale(sx, sy, cx, cy)
+            }
+            4 -> { // 4:3
+                val target = 4f / 3f
+                val sx = if (target > viewRatio) 1f else target / viewRatio
+                val sy = if (target > viewRatio) viewRatio / target else 1f
+                matrix.setScale(sx, sy, cx, cy)
+            }
+        }
+        exoTexture.setTransform(matrix)
+    }
+
+    private fun applyVlcAspect() {
+        val vp = vlcPlayer ?: return
+        val scale = when (formatMode % 5) {
+            0 -> VlcMediaPlayer.ScaleType.SURFACE_BEST_FIT
+            1 -> VlcMediaPlayer.ScaleType.SURFACE_FIT_SCREEN
+            2 -> VlcMediaPlayer.ScaleType.SURFACE_FILL
+            3 -> VlcMediaPlayer.ScaleType.SURFACE_16_9
+            4 -> VlcMediaPlayer.ScaleType.SURFACE_4_3
+            else -> VlcMediaPlayer.ScaleType.SURFACE_BEST_FIT
+        }
+        vp.videoScale = scale
+    }
+
+    // ------------------------------------------------------------------
+    // System Volume & Ticker
+    // ------------------------------------------------------------------
+    private fun getSystemVolumePct(): Int {
+        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return 100
+        val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        if (max <= 0) return 100
+        val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+        return ((cur * 100f) / max).roundToInt().coerceIn(0, 100)
+    }
+
+    private fun setSystemVolumePct(pct: Int) {
+        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        if (max <= 0) return
+        val clamped = pct.coerceIn(0, 100)
+        val target = ((clamped / 100f) * max).roundToInt().coerceIn(0, max)
+        am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            handler.postDelayed({ evalJs("UI.update(${getSystemVolumePct()})") }, 60)
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    private fun startTicker() {
+        val r = object : Runnable {
+            override fun run() {
+                if (!destroyed && overlayReady) {
+                    sendState()
+                }
+                handler.postDelayed(this, 500)
+            }
+        }
+        tickRunnable = r
+        handler.postDelayed(r, 300)
+    }
+
+    private fun buildAudioJson(): JSONArray {
+        val arr = JSONArray()
+        when (activeEngine) {
+            ENGINE_EXO -> {
+                for (c in exoAudioChoices) {
+                    arr.put(JSONObject().put("name", c.label).put("on", c.selected))
+                }
+            }
+            ENGINE_MPV -> {
+                for (c in mpvAudioTracks) {
+                    arr.put(JSONObject().put("name", c.label).put("on", c.selected))
+                }
+            }
+            else -> {
+                val vp = vlcPlayer
+                val curId = vp?.audioTrack ?: -1
+                val list = vp?.audioTracks?.filter { it.id != -1 } ?: emptyList()
+                vlcAudioIds = list.map { it.id }
+                for (t in list) {
+                    arr.put(JSONObject().put("name", t.name ?: "Track").put("on", t.id == curId))
+                }
+            }
+        }
+        return arr
+    }
+
+    private fun buildSubJson(): JSONArray {
+        val arr = JSONArray()
+        when (activeEngine) {
+            ENGINE_EXO -> {
+                for (c in exoSubChoices) {
+                    arr.put(JSONObject().put("name", c.label).put("on", c.selected))
+                }
+            }
+            ENGINE_MPV -> {
+                for (c in mpvSubTracks) {
+                    arr.put(JSONObject().put("name", c.label).put("on", c.selected))
+                }
+            }
+            else -> {
+                val vp = vlcPlayer
+                val curId = vp?.spuTrack ?: -1
+                val list = vp?.spuTracks?.filter { it.id != -1 } ?: emptyList()
+                vlcSubIds = list.map { it.id }
+                for (t in list) {
+                    arr.put(JSONObject().put("name", t.name ?: "Subtitle").put("on", t.id == curId))
+                }
+            }
+        }
+        return arr
+    }
+
+    private fun sendState() {
+        if (!overlayReady) return
+        val posMs: Long
+        val durMs: Long
+        val paused: Boolean
+        when (activeEngine) {
+            ENGINE_EXO -> {
+                val p = exoPlayer
+                posMs = max(0L, p?.currentPosition ?: lastPositionMs)
+                durMs = max(0L, p?.duration?.takeIf { it != C.TIME_UNSET } ?: lastDurationMs)
+                paused = !(p?.isPlaying ?: false) && !(p?.playWhenReady ?: false)
+            }
+            ENGINE_MPV -> {
+                posMs = max(0L, lastPositionMs)
+                durMs = max(0L, lastDurationMs)
+                paused = mpvPaused
+            }
+            else -> {
+                val vp = vlcPlayer
+                posMs = max(0L, vp?.time ?: lastPositionMs)
+                durMs = max(0L, vp?.length ?: lastDurationMs)
+                paused = !(vp?.isPlaying ?: false)
+            }
+        }
+        if (posMs > 0) lastPositionMs = posMs
+        if (durMs > 0) lastDurationMs = durMs
+
+        val obj = JSONObject()
+            .put("t", posMs / 1000.0)
+            .put("d", if (durMs > 0) durMs / 1000.0 else 0.0)
+            .put("paused", paused)
+            .put("wait", isBuffering)
+            .put("lost", false)
+            .put("rate", currentSpeed.toDouble())
+            .put("allowRate", true)
+            .put("muted", exoMuted)
+            .put("formatMode", formatMode)
+            .put("engine", activeEngine)
+            .put("audio", buildAudioJson())
+            .put("subs", buildSubJson())
+            .put("nativeVideo", true)
+        evalJs("UI.update($obj)")
+    }
+
+    private fun evalJs(js: String) {
+        if (destroyed || !::overlay.isInitialized) return
+        handler.post {
+            if (!destroyed) overlay.evaluateJavascript(js, null)
+        }
+    }
+
+    private fun saveProgressAndFinish() {
+        if (lastDurationMs > 0) {
+            PlayerPrefs.saveProgress(this, streamKey, lastPositionMs, lastDurationMs, streamTitle)
+        }
+        finish()
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !isFinishing) {
+            try {
+                val params = PictureInPictureParams.Builder()
+                    .setAspectRatio(Rational(16, 9))
+                    .build()
+                enterPictureInPictureMode(params)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        overlay.visibility = if (isInPictureInPictureMode) View.GONE else View.VISIBLE
+    }
+
+    override fun onPause() {
+        super.onPause()
+        if (!isInPictureInPictureMode) {
+            exoPlayer?.pause()
+            if (mpvActive) try { MPVLib.setPropertyBoolean("pause", true) } catch (_: Throwable) {}
+            vlcPlayer?.pause()
+            if (lastDurationMs > 0) {
+                PlayerPrefs.saveProgress(this, streamKey, lastPositionMs, lastDurationMs, streamTitle)
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        destroyed = true
+        tickRunnable?.let { handler.removeCallbacks(it) }
+        stopEngines()
+        if (::overlay.isInitialized) overlay.destroy()
+        super.onDestroy()
+    }
+
+    inner class DeckBridge {
+
+        @JavascriptInterface
+        fun act(cmd: String, value: Double) {
+            handler.post { handleCommand(cmd, value) }
+        }
+    }
+
+    private fun handleCommand(cmd: String, value: Double) {
+        when (cmd) {
+            "ready" -> {
+                overlayReady = true
+                val cfg = JSONObject()
+                    .put("title", streamTitle)
+                    .put("android", true)
+                    .put("local", true)
+                    .put("online", false)
+                    .put("captionFiles", false)
+                    .put("rating", sourcesJson)
+                    .put("engine", activeEngine)
+                    .put("volume", getSystemVolumePct())
+                evalJs("UI.setup($cfg)")
+                evalJs("UI.update(${getSystemVolumePct()})")
+                evalJs("UI.buffering($isBuffering)")
+                sendState()
+            }
+
+            "back" -> saveProgressAndFinish()
+
+            "menu" -> {
+                panelOpen = value >= 0.5
+                if (::backCallback.isInitialized) {
+                    backCallback.isEnabled = panelOpen
+                }
+            }
+
+            "play" -> {
+                exoPlayer?.play()
+                if (mpvActive) try { MPVLib.setPropertyBoolean("pause", false) } catch (_: Throwable) {}
+                vlcPlayer?.play()
+                sendState()
+            }
+
+            "pause" -> {
+                exoPlayer?.pause()
+                if (mpvActive) try { MPVLib.setPropertyBoolean("pause", true) } catch (_: Throwable) {}
+                vlcPlayer?.pause()
+                sendState()
+            }
+
+            "seek" -> {
+                val targetMs = max(0L, (value * 1000.0).toLong())
+                when (activeEngine) {
+                    ENGINE_EXO -> exoPlayer?.seekTo(targetMs)
+                    ENGINE_MPV -> if (mpvActive) try { MPVLib.command(arrayOf("seek", value.toString(), "absolute")) } catch (_: Throwable) {}
+                    else -> vlcPlayer?.let { if (it.isSeekable) it.time = targetMs }
+                }
+                lastPositionMs = targetMs
+                sendState()
+            }
+
+            "rate" -> {
+                val sp = value.toFloat().coerceIn(0.25f, 3.0f)
+                currentSpeed = sp
+                exoPlayer?.setPlaybackSpeed(sp)
+                if (mpvActive) try { MPVLib.setPropertyDouble("speed", sp.toDouble()) } catch (_: Throwable) {}
+                vlcPlayer?.rate = sp
+                sendState()
+            }
+
+            "mute" -> {
+                exoMuted = value >= 0.5
+                exoPlayer?.volume = if (exoMuted) 0f else 1f
+                if (mpvActive) try { MPVLib.setPropertyBoolean("mute", exoMuted) } catch (_: Throwable) {}
+                vlcPlayer?.volume = if (exoMuted) 0 else 100
+                sendState()
+            }
+
+            "light" -> {
+                val norm = (value.toFloat() / 100f).coerceIn(0.03f, 1.0f)
+                window.attributes = window.attributes.apply {
+                    screenBrightness = norm
+                }
+            }
+
+            "vote" -> {
+                val v = value.roundToInt()
+                when {
+                    v == -999 -> evalJs("UI.update(${getSystemVolumePct()})")
+                    v == -998 -> { // Cycle engine live: ExoPlayer -> LibMPV -> LibVLC -> ExoPlayer
+                        val next = nextEngineName(activeEngine)
+                        val resume = lastPositionMs
+                        evalJs("window._showToast&&window._showToast('Engine: ${engineDisplayName(next)}')")
+                        startEngine(next, resume)
+                    }
+                    v < 0 -> switchSource(-1 - v)
+                    else -> setSystemVolumePct(v)
+                }
+            }
+
+            "format" -> {
+                formatMode = value.roundToInt().coerceIn(0, 4)
+                when (activeEngine) {
+                    ENGINE_EXO -> applyExoAspect()
+                    ENGINE_MPV -> applyMpvAspect()
+                    else -> applyVlcAspect()
+                }
+                sendState()
+            }
+
+            "audio" -> {
+                val idx = value.roundToInt()
+                when (activeEngine) {
+                    ENGINE_EXO -> {
+                        val choice = exoAudioChoices.getOrNull(idx) ?: return
+                        val p = exoPlayer ?: return
+                        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+                            .setOverrideForType(
+                                TrackSelectionOverride(choice.group.mediaTrackGroup, choice.trackIndex),
+                            )
+                            .build()
+                    }
+                    ENGINE_MPV -> {
+                        val choice = mpvAudioTracks.getOrNull(idx) ?: return
+                        if (mpvActive) try { MPVLib.setPropertyInt("aid", choice.id) } catch (_: Throwable) {}
+                        refreshMpvTracks()
+                    }
+                    else -> {
+                        val id = vlcAudioIds.getOrNull(idx) ?: return
+                        vlcPlayer?.setAudioTrack(id)
+                    }
+                }
+                sendState()
+            }
+
+            "subs" -> {
+                val idx = value.roundToInt()
+                when (activeEngine) {
+                    ENGINE_EXO -> {
+                        val p = exoPlayer ?: return
+                        val b = p.trackSelectionParameters.buildUpon()
+                        if (idx < 0) {
+                            b.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                        } else {
+                            val choice = exoSubChoices.getOrNull(idx) ?: return
+                            b.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                                .setOverrideForType(
+                                    TrackSelectionOverride(choice.group.mediaTrackGroup, choice.trackIndex),
+                                )
+                        }
+                        p.trackSelectionParameters = b.build()
+                    }
+                    ENGINE_MPV -> {
+                        if (mpvActive) {
+                            try {
+                                if (idx < 0) MPVLib.setPropertyString("sid", "no")
+                                else mpvSubTracks.getOrNull(idx)?.let { MPVLib.setPropertyInt("sid", it.id) }
+                            } catch (_: Throwable) {
+                            }
+                        }
+                        refreshMpvTracks()
+                    }
+                    else -> {
+                        val vp = vlcPlayer ?: return
+                        if (idx < 0) vp.setSpuTrack(-1)
+                        else vlcSubIds.getOrNull(idx)?.let { vp.setSpuTrack(it) }
+                    }
+                }
+                sendState()
+            }
+
+            "reconnect", "refresh" -> {
+                startEngine(activeEngine, lastPositionMs)
+            }
+        }
+    }
+
+    private fun switchSource(idx: Int) {
+        try {
+            val arr = JSONArray(sourcesJson)
+            val row = arr.optJSONArray(idx) ?: return
+            val nextUrl = row.optString(2).orEmpty()
+            if (nextUrl.isBlank()) return
+            streamUrl = nextUrl
+            failedEngines.clear()
+            startEngine(activeEngine, min(lastPositionMs, lastDurationMs))
+        } catch (_: Throwable) {
+        }
+    }
+}

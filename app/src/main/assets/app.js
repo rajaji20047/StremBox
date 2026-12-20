@@ -1,0 +1,1677 @@
+'use strict';
+
+/*
+ * StremBox UI — Dark cinematic aesthetic, 100% Stremio-addon driven.
+ * Zero bundled catalog. Default addon on first launch: Cinemeta only.
+ */
+
+const STORE_KEY = 'strembox_state_v1';
+const native = window.Native || null;
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+const html = (v) =>
+  String(v ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+
+const spin = '<span class="spin" aria-hidden="true"></span>';
+
+function cloneCinemeta() {
+  return JSON.parse(JSON.stringify(Stremio.DEFAULT_CINEMETA));
+}
+
+function loadState() {
+  try {
+    const raw = localStorage.getItem(STORE_KEY);
+    if (raw) {
+      const s = JSON.parse(raw);
+      if (s && typeof s === 'object') {
+        if (!Array.isArray(s.addons) || !s.addons.length) s.addons = [cloneCinemeta()];
+        if (!Array.isArray(s.saved)) s.saved = [];
+        if (!Array.isArray(s.liked)) s.liked = [];
+        if (!Array.isArray(s.watched)) s.watched = [];
+        if (!Array.isArray(s.history)) s.history = [];
+        if (typeof s.reduceMotion !== 'boolean') s.reduceMotion = false;
+        if (typeof s.pauseHistory !== 'boolean') s.pauseHistory = false;
+        if (!s.catalogPrefs || typeof s.catalogPrefs !== 'object') {
+          s.catalogPrefs = { order: [], hidden: [], layout: {} };
+        }
+        if (!Array.isArray(s.catalogPrefs.order)) s.catalogPrefs.order = [];
+        if (!Array.isArray(s.catalogPrefs.hidden)) s.catalogPrefs.hidden = [];
+        if (!s.catalogPrefs.layout || typeof s.catalogPrefs.layout !== 'object') s.catalogPrefs.layout = {};
+        if (!s.metaMap || typeof s.metaMap !== 'object') s.metaMap = {};
+        return s;
+      }
+    }
+  } catch (_) {}
+  return {
+    addons: [cloneCinemeta()],
+    saved: [],      // array of compact item objects
+    liked: [],      // array of liked item keys
+    watched: [],    // array of item IDs
+    history: [],    // recent viewed/searched history
+    reduceMotion: false,
+    pauseHistory: false,
+    catalogPrefs: { order: [], hidden: [], layout: {} },
+    metaMap: {},    // cached minimal item summaries by `${type}:${id}`
+    engine: 'auto', // 'auto' | 'exo' | 'mpv' | 'vlc'
+    autoFallback: true,
+    mpvHwDecode: true,
+    vlcHwDecode: true,
+  };
+}
+
+let S = loadState();
+let tab = 'home';
+let mode = ''; // '' | 'movie' | 'series'
+let homeRows = []; // [{ key, title, addonName, type, catalogId, items }]
+let heroItems = [];
+let heroIdx = 0;
+let heroTimer = null;
+let searchTimer = null;
+let toastTimer = null;
+let streamChoices = [];
+let streamEngineOverride = '';
+let progressMap = {};
+
+function syncPrefsFromNative() {
+  if (!native?.getPrefs) return;
+  try {
+    const p = JSON.parse(native.getPrefs() || '{}');
+    if (p.engine) S.engine = p.engine;
+    if (typeof p.autoFallback === 'boolean') S.autoFallback = p.autoFallback;
+    if (typeof p.mpvHwDecode === 'boolean') S.mpvHwDecode = p.mpvHwDecode;
+    if (typeof p.vlcHwDecode === 'boolean') S.vlcHwDecode = p.vlcHwDecode;
+  } catch (_) {}
+}
+
+function savePrefsToNative() {
+  if (!native?.savePrefs) return;
+  try {
+    native.savePrefs(JSON.stringify({
+      engine: S.engine,
+      autoFallback: !!S.autoFallback,
+      mpvHwDecode: !!S.mpvHwDecode,
+      vlcHwDecode: !!S.vlcHwDecode,
+    }));
+  } catch (_) {}
+}
+
+function refreshProgress() {
+  if (!native?.getAllProgress) return;
+  try {
+    progressMap = JSON.parse(native.getAllProgress() || '{}') || {};
+  } catch (_) {
+    progressMap = {};
+  }
+}
+
+function applyMotionPref() {
+  document.body.classList.toggle('reduce-motion', !!S.reduceMotion);
+}
+
+function save() {
+  try {
+    localStorage.setItem(STORE_KEY, JSON.stringify(S));
+  } catch (_) {}
+  applyMotionPref();
+  savePrefsToNative();
+}
+
+function notify(msg) {
+  const el = $('#toast');
+  if (!el) return;
+  el.textContent = String(msg || '');
+  el.classList.add('on');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('on'), 2300);
+}
+
+function icon(name, size = 24, filled = false) {
+  const body = (typeof shapes !== 'undefined' && shapes[name]) ? shapes[name] : '';
+  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="${filled ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
+}
+
+function btn(action, label, body, cls = '', key = '', extra = '') {
+  return `<button type="button" class="${cls}" data-do="${action}" data-key="${html(key)}" aria-label="${html(label)}" ${extra}>${body}</button>`;
+}
+
+function tool(ico, action, label, key = '', cls = 'tool', size = 24) {
+  return btn(action, label, icon(ico, size), cls, key);
+}
+
+function pill(action, label, key, on = false) {
+  return btn(action, label, html(label), 'pill' + (on ? ' sel' : ''), key, 'aria-pressed="' + on + '"');
+}
+
+function topLayer() {
+  const layers = $('#layers');
+  return layers ? layers.lastElementChild : null;
+}
+
+function pop(immediate = false) {
+  const el = topLayer();
+  if (!el) return false;
+  if (immediate) {
+    el.remove();
+    return true;
+  }
+  el.style.opacity = '0';
+  el.style.transition = 'opacity 140ms ease';
+  setTimeout(() => el.remove(), 145);
+  return true;
+}
+
+function openPage(title, bodyHtml, cls = '') {
+  const layer = document.createElement('section');
+  layer.className = 'layer page ' + cls;
+  layer.innerHTML = `<header class="bar">${tool('back', 'back', 'Back', '', 'round', 22)}<h2 class="flex">${html(title)}</h2></header><div class="scroll">${bodyHtml}</div>`;
+  $('#layers').appendChild(layer);
+  return layer;
+}
+
+function openSheet(title, bodyHtml, cls = '') {
+  const layer = document.createElement('div');
+  layer.className = 'layer veil ' + cls;
+  layer.innerHTML = `<div class="sheet" role="dialog" aria-label="${html(title)}">
+    <div class="handle"></div>
+    <div class="sheetHead"><h2 class="flex">${html(title)}</h2>${tool('close', 'closeLayer', 'Close', '', 'round', 20)}</div>
+    <div class="sheetBody">${bodyHtml}</div>
+  </div>`;
+  layer.addEventListener('click', (e) => {
+    if (e.target === layer) pop();
+  });
+  $('#layers').appendChild(layer);
+  return layer;
+}
+
+function itemKey(item) {
+  return `${item.type || 'movie'}:${item.id}`;
+}
+
+function rememberItem(m) {
+  if (!m || !m.id) return;
+  const k = itemKey(m);
+  S.metaMap[k] = {
+    id: m.id,
+    type: m.type || 'movie',
+    name: m.name || m.id,
+    poster: m.poster || '',
+    background: m.background || '',
+    logo: m.logo || '',
+    releaseInfo: m.releaseInfo || (m.year ? String(m.year) : ''),
+    imdbRating: m.imdbRating || '',
+    genres: Array.isArray(m.genres) ? m.genres.slice(0, 4) : [],
+    description: m.description ? String(m.description).slice(0, 320) : '',
+  };
+  // Keep cache bounded
+  const keys = Object.keys(S.metaMap);
+  if (keys.length > 600) {
+    for (const old of keys.slice(0, keys.length - 450)) delete S.metaMap[old];
+  }
+}
+
+function getItem(key) {
+  const hit = S.metaMap[key] || S.saved.find((x) => itemKey(x) === key);
+  if (hit) return hit;
+  const [t, ...rest] = String(key || '').split(':');
+  return rest.length ? { id: rest.join(':'), type: t || 'movie', name: rest.join(':') } : null;
+}
+
+function isSaved(key) {
+  return S.saved.some((x) => itemKey(x) === key);
+}
+
+function isLiked(key) {
+  return Array.isArray(S.liked) && S.liked.includes(key);
+}
+
+function isWatched(key) {
+  return S.watched.includes(key);
+}
+
+function progressForKey(playKey) {
+  const p = progressMap[playKey];
+  return (p && typeof p.p === 'number' && p.p > 0.01 && p.p < 0.96) ? p : null;
+}
+
+function posterCard(m, rank = 0) {
+  rememberItem(m);
+  const k = itemKey(m);
+  const imgSrc = m.poster || m.background || '';
+  const prog = progressForKey(k);
+  const imgHtml = imgSrc
+    ? `<img alt="${html(m.name)}" loading="lazy" decoding="async" src="${html(imgSrc)}">`
+    : `<div style="aspect-ratio:2/3;background:#19191f;width:100%"></div>`;
+  const progHtml = prog ? `<span class="progBar"><i style="width:${Math.round(prog.p * 100)}%"></i></span>` : '';
+  const capHtml = `<span class="stremCardTitle">${html(m.name)}</span>`;
+  if (rank > 0) {
+    return `<div class="top10Item">${btn('detail', m.name, `<span class="top10Num">${rank}</span><div class="poster">${imgHtml}${progHtml}</div>`, 'top10Btn', k)}</div>`;
+  }
+  return btn('detail', m.name, `${imgHtml}${capHtml}${progHtml}`, 'poster', k);
+}
+
+function wideCard(m) {
+  rememberItem(m);
+  const k = itemKey(m);
+  const imgSrc = m.background || m.poster || '';
+  const prog = progressForKey(k);
+  const ratingBadge = m.imdbRating ? `<span class="wideMeta">★ ${html(m.imdbRating)}</span>` : '';
+  const titleEl = m.logo
+    ? `<img class="wideLogo" alt="${html(m.name)}" loading="lazy" src="${html(m.logo)}">`
+    : `<span class="wideTitle">${html(m.name)}</span>`;
+  const progHtml = prog ? `<span class="progBar"><i style="width:${Math.round(prog.p * 100)}%"></i></span>` : '';
+  return btn(
+    'detail',
+    m.name,
+    `${imgSrc ? `<img alt="${html(m.name)}" loading="lazy" decoding="async" src="${html(imgSrc)}">` : ''}<span class="wideShade"></span>${ratingBadge}${titleEl}${progHtml}`,
+    'wideCard',
+    k,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Bottom Dock
+// ---------------------------------------------------------------------------
+function renderDock() {
+  const items = [
+    { id: 'home', label: 'Home', ico: 'home' },
+    { id: 'search', label: 'Search', ico: 'search' },
+    { id: 'mine', label: 'My List', ico: 'list' },
+  ];
+  $('#dock').innerHTML = items
+    .map((it) => {
+      const on = tab === it.id;
+      return btn(
+        'tab',
+        it.label,
+        icon(it.ico, 24, on && (it.ico === 'home' || it.ico === 'list')) + it.label,
+        on ? 'on' : '',
+        it.id,
+        on ? 'aria-current="page"' : '',
+      );
+    })
+    .join('');
+}
+
+// ---------------------------------------------------------------------------
+// Home Screen — 100% Live from Stremio Catalog Addons
+// ---------------------------------------------------------------------------
+function catalogKey(addon, cat) {
+  return `${addon.id}|${cat.type}|${cat.id}`;
+}
+
+function getAllCatalogEntries() {
+  const raw = [];
+  const seen = new Set();
+  for (const addon of S.addons) {
+    if (addon.enabled === false) continue;
+    const cats = Array.isArray(addon.catalogs) ? addon.catalogs : [];
+    for (const c of cats) {
+      if (!c || !c.id || !c.type) continue;
+      if (Stremio.isExtraRequired(c, 'search')) continue;
+      if (Stremio.isExtraRequired(c, 'genre')) continue;
+      const key = catalogKey(addon, c);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      raw.push({ addon, cat: c, key });
+    }
+  }
+  const order = Array.isArray(S.catalogPrefs?.order) ? S.catalogPrefs.order : [];
+  const orderIdx = new Map(order.map((k, i) => [k, i]));
+  raw.sort((a, b) => {
+    const ia = orderIdx.has(a.key) ? orderIdx.get(a.key) : 100000;
+    const ib = orderIdx.has(b.key) ? orderIdx.get(b.key) : 100000;
+    return ia - ib;
+  });
+  return raw;
+}
+
+function getCatalogEntries() {
+  const hiddenSet = new Set(Array.isArray(S.catalogPrefs?.hidden) ? S.catalogPrefs.hidden : []);
+  return getAllCatalogEntries().filter((e) => !hiddenSet.has(e.key) && (!mode || e.cat.type === mode));
+}
+
+function catalogSummaryText() {
+  const all = getAllCatalogEntries();
+  const hiddenSet = new Set(Array.isArray(S.catalogPrefs?.hidden) ? S.catalogPrefs.hidden : []);
+  const hiddenCount = all.filter((e) => hiddenSet.has(e.key)).length;
+  const vis = all.length - hiddenCount;
+  if (!all.length) return 'No catalogs available';
+  return hiddenCount > 0 ? `${vis} visible · ${hiddenCount} hidden · ${all.length} total` : `${vis} visible · ${all.length} total`;
+}
+
+function renderHeroHtml() {
+  if (!heroItems.length) return '';
+  const slides = heroItems.slice(0, 6);
+  const slidesHtml = slides.map((m, i) => {
+    rememberItem(m);
+    const k = itemKey(m);
+    const cover = m.background || m.poster || '';
+    const tags = Array.isArray(m.genres) && m.genres.length
+      ? m.genres.slice(0, 3)
+      : [m.type === 'series' ? 'Series' : 'Movie', m.releaseInfo || ''].filter(Boolean);
+    const titleEl = m.logo
+      ? `<img class="stremHeroLogo" alt="${html(m.name)}" src="${html(m.logo)}" ${i > 0 ? 'loading="lazy"' : ''}>`
+      : `<h2 class="stremHeroTitle">${html(m.name)}</h2>`;
+    const saved = isSaved(k);
+    return `<article class="banner" data-id="${html(k)}">
+      ${cover ? `<img class="cover" alt="" src="${html(cover)}" ${i > 0 ? 'loading="lazy"' : ''}>` : ''}
+      <div class="shade"></div>
+      ${btn('detail', m.name, '', 'heroOpen', k)}
+      <div class="heroInfo">
+        ${titleEl}
+        <div class="tags">${tags.map(html).join('<i></i>')}</div>
+        <div class="actions">
+          ${btn('playTitle', 'Play', icon('play', 21, true) + '<span>Play</span>', 'cta primary', k)}
+          ${btn('toggleSave', saved ? 'Remove from My List' : 'Add to My List', icon(saved ? 'tick' : 'plus', 21) + '<span>My List</span>', 'cta', k)}
+        </div>
+      </div>
+    </article>`;
+  }).join('');
+
+  const cur = heroIdx % slides.length;
+  const dots = slides.length > 1
+    ? `<div class="heroDotsFixed">${slides.map((_, i) => `<button type="button" data-hero-dot="${i}" class="${i === cur ? 'on' : ''}" aria-label="Slide ${i + 1}"></button>`).join('')}</div>`
+    : '';
+
+  return `<div class="heroWrap"><div class="heroTrack" id="heroTrack">${slidesHtml}</div>${dots}</div>`;
+}
+
+function wireHeroCarousel() {
+  clearInterval(heroTimer);
+  const track = $('#heroTrack');
+  if (!track) return;
+  const slidesCount = track.children.length;
+  if (slidesCount <= 1) return;
+
+  let touching = false;
+  let scrollDebounce = null;
+  const dots = $$('[data-hero-dot]');
+
+  const syncDots = (idx) => {
+    heroIdx = ((idx % slidesCount) + slidesCount) % slidesCount;
+    dots.forEach((d, i) => d.classList.toggle('on', i === heroIdx));
+  };
+
+  const goTo = (idx, smooth = true) => {
+    const target = ((idx % slidesCount) + slidesCount) % slidesCount;
+    syncDots(target);
+    const w = track.clientWidth;
+    if (w > 0) track.scrollTo({ left: target * w, behavior: smooth ? 'smooth' : 'auto' });
+  };
+
+  const resetAuto = () => {
+    clearInterval(heroTimer);
+    heroTimer = setInterval(() => {
+      if (tab !== 'home' || topLayer() || touching || !track.isConnected) return;
+      goTo(heroIdx + 1, true);
+    }, 5500);
+  };
+
+  // Restore position on re-render
+  if (heroIdx > 0 && heroIdx < slidesCount) {
+    requestAnimationFrame(() => goTo(heroIdx, false));
+  }
+
+  track.addEventListener('touchstart', () => { touching = true; clearInterval(heroTimer); }, { passive: true });
+  track.addEventListener('touchend', () => { touching = false; resetAuto(); }, { passive: true });
+  track.addEventListener('touchcancel', () => { touching = false; resetAuto(); }, { passive: true });
+  track.addEventListener('pointerdown', () => { touching = true; clearInterval(heroTimer); }, { passive: true });
+  track.addEventListener('pointerup', () => { touching = false; resetAuto(); }, { passive: true });
+
+  track.addEventListener('scroll', () => {
+    clearTimeout(scrollDebounce);
+    scrollDebounce = setTimeout(() => {
+      const w = track.clientWidth;
+      if (w > 0) {
+        const idx = Math.round(track.scrollLeft / w);
+        if (idx !== heroIdx) syncDots(idx);
+      }
+    }, 60);
+  }, { passive: true });
+
+  dots.forEach((d) => {
+    d.addEventListener('click', () => {
+      goTo(Number(d.dataset.heroDot), true);
+      resetAuto();
+    });
+  });
+
+  resetAuto();
+}
+
+function startHeroRotation() {
+  wireHeroCarousel();
+}
+
+function renderContinueRow() {
+  refreshProgress();
+  const entries = Object.entries(progressMap)
+    .filter(([, v]) => v && v.p > 0.01 && v.p < 0.96)
+    .sort((a, b) => (b[1].at || 0) - (a[1].at || 0))
+    .slice(0, 12);
+  if (!entries.length) return '';
+  const cards = entries.map(([pk, v]) => {
+    const baseKey = pk.includes('|') ? pk.split('|')[0] : pk;
+    const item = getItem(baseKey);
+    const title = v.title || item?.name || 'Resume';
+    const img = item?.background || v.poster || item?.poster || '';
+    return btn(
+      'playKey',
+      title,
+      `${img ? `<img alt="${html(title)}" loading="lazy" src="${html(img)}">` : ''}<span class="wideShade"></span><span class="wideTitle">${html(title)}</span><span class="progBar"><i style="width:${Math.round(v.p * 100)}%"></i></span>`,
+      'wideCard',
+      pk,
+    );
+  }).join('');
+  return `<section class="row"><h2 class="rowTitle">Continue Watching</h2><div class="rail land">${cards}</div></section>`;
+}
+
+function renderHomeShell(loading = false) {
+  const filters = mode
+    ? tool('close', 'mode', 'All titles', '', 'pill cl', 17) + pill('mode', mode === 'movie' ? 'Movies' : 'TV Shows', mode, true)
+    : pill('mode', 'TV Shows', 'series') + pill('mode', 'Movies', 'movie');
+
+  const chipsRow = `<div class="chips">${filters}</div>`;
+  const bodyHtml = loading
+    ? `<div style="height:26vh"></div>
+       <section class="row"><h2 class="rowTitle">Loading Stremio catalogs…</h2><div class="skelRow">${'<div class="skelCard"></div>'.repeat(5)}</div></section>
+       <section class="row"><div class="skelRow">${'<div class="skelCard"></div>'.repeat(5)}</div></section>`
+    : (!homeRows.length
+      ? `${chipsRow}
+         <div class="mid" style="padding:90px var(--gap) 40px;text-align:center;">
+           ${icon('link', 40)}
+           <h2 style="margin-top:12px;">No catalogs loaded</h2>
+           <p style="color:var(--dim);margin:8px 0 18px;">Add or enable a Stremio catalog addon in Settings to load movies and shows.</p>
+           ${btn('addons', 'Manage Addons', 'Manage Stremio Addons', 'cta primary')}
+         </div>`
+      : renderHeroHtml() +
+        chipsRow +
+        renderContinueRow() +
+        homeRows.map((r, idx) => {
+          // User layout override from Catalog Manager: 'auto' | 'portrait' | 'land'
+          const prefLay = S.catalogPrefs?.layout?.[r.key] || 'auto';
+          const isRank = prefLay === 'auto' && idx === 0 && r.items.length >= 5;
+          const isLand = prefLay === 'land' || (prefLay === 'auto' && !isRank && (idx % 3 === 1));
+          const label = `${r.title} · ${r.type === 'series' ? 'Series' : 'Movies'}`;
+          const railCls = isRank ? 'ranking' : (isLand ? 'land' : '');
+          const cardsHtml = isLand
+            ? r.items.slice(0, 16).map((m) => wideCard(m)).join('')
+            : r.items.slice(0, isRank ? 10 : 20).map((m, i) => posterCard(m, isRank ? i + 1 : 0)).join('');
+          return `<section class="row">
+            <h2>${btn('openCatalog', label, html(r.title) + `<span class="rowHeadMeta">${html(r.type === 'series' ? 'Series' : 'Movies')} · ${html(r.addonName)}</span>` + icon('right', 18), 'rowTitle', r.key)}</h2>
+            <div class="rail ${railCls}">${cardsHtml}</div>
+          </section>`;
+        }).join(''));
+
+  $('#main').innerHTML = `<div class="view scroll">
+    <header class="bar home">
+      ${btn('refreshHome', 'StremBox Home', '<img class="brand" alt="StremBox" src="brand.svg" style="height:26px;width:auto;">')}
+      <div class="tools">
+        ${tool('shuffle', 'random', 'Surprise me')}
+        ${tool('search', 'goSearch', 'Search')}
+        ${tool('settings', 'settings', 'Settings')}
+      </div>
+    </header>
+    ${bodyHtml}
+    <div style="height:calc(var(--dock) + 28px)"></div>
+  </div>`;
+  startHeroRotation();
+}
+
+async function loadHomeCatalogs(force = false) {
+  if (force) Stremio.clearCaches();
+  const entries = getCatalogEntries().slice(0, 14);
+  if (!entries.length) {
+    homeRows = [];
+    heroItems = [];
+    renderHomeShell(false);
+    return;
+  }
+  renderHomeShell(true);
+
+  const results = await Promise.allSettled(
+    entries.map(async ({ addon, cat }) => {
+      const items = await Stremio.fetchCatalog(addon, cat.type, cat.id, null, !force);
+      const niceName = cat.name || cat.id;
+      return {
+        key: `${addon.id}|${cat.type}|${cat.id}`,
+        title: niceName,
+        addonName: addon.name,
+        addonUrl: addon.url,
+        type: cat.type,
+        catalogId: cat.id,
+        items,
+      };
+    }),
+  );
+
+  homeRows = results
+    .filter((r) => r.status === 'fulfilled' && r.value.items.length)
+    .map((r) => r.value);
+
+  heroItems = [];
+  if (homeRows.length) {
+    const withBg = homeRows.flatMap((r) => r.items).filter((m) => m.background || m.poster);
+    const seen = new Set();
+    for (const m of withBg) {
+      const k = itemKey(m);
+      if (!seen.has(k)) {
+        seen.add(k);
+        heroItems.push(m);
+        if (heroItems.length >= 6) break;
+      }
+    }
+  }
+  heroIdx = 0;
+  if (tab === 'home') renderHomeShell(false);
+}
+
+// ---------------------------------------------------------------------------
+// Search Screen — Live across ALL enabled Stremio search catalogs
+// ---------------------------------------------------------------------------
+function renderSearch() {
+  clearInterval(heroTimer);
+  $('#main').innerHTML = `<div class="view scroll">
+    <header class="bar"><h1 class="flex">Search</h1>${tool('settings', 'settings', 'Settings')}</header>
+    <div class="searchBar">
+      ${icon('search', 20)}
+      <input id="searchInput" type="search" placeholder="Search movies & series…" autocomplete="off" />
+      <button type="button" id="searchClear" aria-label="Clear" hidden>${icon('close', 18)}</button>
+    </div>
+    <div id="searchResults" class="pad"><div class="mid" style="padding:70px 0;text-align:center;color:var(--dim);">${icon('search', 36)}<p style="margin-top:10px;">Search directly from your installed Stremio addons.</p></div></div>
+    <div style="height:calc(var(--dock) + 28px)"></div>
+  </div>`;
+
+  const inp = $('#searchInput');
+  const clr = $('#searchClear');
+  inp.addEventListener('input', () => {
+    const q = inp.value.trim();
+    clr.hidden = !q;
+    clearTimeout(searchTimer);
+    if (!q) {
+      $('#searchResults').innerHTML = `<div class="mid" style="padding:70px 0;text-align:center;color:var(--dim);">${icon('search', 36)}<p style="margin-top:10px;">Search directly from your installed Stremio addons.</p></div>`;
+      return;
+    }
+    searchTimer = setTimeout(() => runSearch(q), 340);
+  });
+  clr.addEventListener('click', () => {
+    inp.value = '';
+    clr.hidden = true;
+    inp.focus();
+  });
+}
+
+async function runSearch(query) {
+  const box = $('#searchResults');
+  if (!box) return;
+  const targets = [];
+  for (const addon of S.addons) {
+    if (addon.enabled === false) continue;
+    for (const c of (addon.catalogs || [])) {
+      if (c && c.type && c.id && Stremio.hasSearchExtra(c)) targets.push({ addon, cat: c });
+    }
+  }
+  if (!targets.length) {
+    box.innerHTML = `<p style="color:var(--dim);text-align:center;padding:40px 0;">No search-capable Stremio addons enabled.</p>`;
+    return;
+  }
+  if (!Array.isArray(S.history)) S.history = [];
+  if (!S.pauseHistory) {
+    S.history = [query, ...S.history.filter((h) => h !== query)].slice(0, 30);
+    save();
+  }
+  box.innerHTML = `<div class="streamLoading">${spin}<small>Searching "${html(query)}"…</small></div>`;
+  const results = await Promise.allSettled(
+    targets.map(({ addon, cat }) => Stremio.fetchCatalog(addon, cat.type, cat.id, { search: query }, true).then((items) => ({ addon, cat, items }))),
+  );
+  if ($('#searchInput')?.value.trim() !== query) return;
+
+  const seen = new Set();
+  const movies = [];
+  const series = [];
+  for (const r of results) {
+    if (r.status !== 'fulfilled') continue;
+    for (const m of r.value.items) {
+      const k = itemKey(m);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      if (m.type === 'series') series.push(m);
+      else movies.push(m);
+    }
+  }
+  if (!movies.length && !series.length) {
+    box.innerHTML = `<p style="color:var(--dim);text-align:center;padding:40px 0;">No results found for "${html(query)}".</p>`;
+    return;
+  }
+  let out = '';
+  if (movies.length) out += `<h2 class="sub">Movies</h2><div class="grid">${movies.map((m) => posterCard(m)).join('')}</div>`;
+  if (series.length) out += `<h2 class="sub" style="margin-top:20px;">Series</h2><div class="grid">${series.map((m) => posterCard(m)).join('')}</div>`;
+  box.innerHTML = out;
+}
+
+// ---------------------------------------------------------------------------
+// Library (My List + Continue Watching)
+// ---------------------------------------------------------------------------
+function renderLibrary() {
+  clearInterval(heroTimer);
+  refreshProgress();
+  const cwHtml = renderContinueRow();
+  const savedHtml = S.saved.length
+    ? `<h2 class="sub">My List (${S.saved.length})</h2><div class="grid">${S.saved.map((m) => posterCard(m)).join('')}</div>`
+    : `<div class="mid" style="padding:70px 0;text-align:center;color:var(--dim);">${icon('list', 38)}<p style="margin-top:10px;">Titles you add to My List appear here.</p></div>`;
+
+  $('#main').innerHTML = `<div class="view scroll">
+    <header class="bar"><h1 class="flex">My List</h1>${tool('settings', 'settings', 'Settings')}</header>
+    ${cwHtml}
+    <div class="pad">${savedHtml}</div>
+    <div style="height:calc(var(--dock) + 28px)"></div>
+  </div>`;
+}
+
+// ---------------------------------------------------------------------------
+// Detail Page (.layer.detail) — Reference layout:
+// Full-bleed backdrop, floating v / ••• buttons, bold title,
+// year · runtime · ★ rating · [HD] · CC, plain genre • dots,
+// full-width crisp WHITE Play button, overview, Cast / Directed by,
+// 4-action bar (My List | Like | Mark watched | Share),
+// red-underlined tabs: [Episodes] | More Like This | Details
+// ---------------------------------------------------------------------------
+function getSimilarItems(meta) {
+  const genres = new Set((meta.genres || []).map((g) => String(g).toLowerCase()));
+  const pool = homeRows.flatMap((r) => r.items).filter((m) => m.id !== meta.id);
+  const seen = new Set();
+  const scored = [];
+  for (const m of pool) {
+    const k = itemKey(m);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    let sc = m.type === meta.type ? 2 : 0;
+    if (Array.isArray(m.genres)) {
+      for (const g of m.genres) if (genres.has(String(g).toLowerCase())) sc += 3;
+    }
+    scored.push({ m, sc });
+  }
+  scored.sort((a, b) => b.sc - a.sc);
+  return scored.slice(0, 12).map((x) => x.m);
+}
+
+function formatMetaRow(m) {
+  const year = m.releaseInfo ? String(m.releaseInfo).slice(0, 4) : (m.year ? String(m.year) : '');
+  const rt = m.runtime || '';
+  const rating = m.imdbRating ? `<span class="dtStar">${icon('star', 13, true)}${html(m.imdbRating)}</span>` : '';
+  return [
+    year ? `<span>${html(year)}</span>` : '',
+    rt ? `<span>${html(rt)}</span>` : '',
+    rating,
+    '<span class="dtHd">HD</span>',
+    `<span style="display:inline-flex;opacity:.85;">${icon('captions', 16)}</span>`,
+  ].filter(Boolean).join('');
+}
+
+function renderDetailTab(layer, meta, activeTab) {
+  $$('.dtTabBtn', layer).forEach((b) => b.classList.toggle('on', b.dataset.dtab === activeTab));
+  const pane = $('#dtTabPane', layer);
+  if (!pane) return;
+  if (activeTab === 'episodes') {
+    pane.innerHTML = '<div id="dtEpisodes"></div>';
+    if (Array.isArray(meta.videos) && meta.videos.length) renderEpisodes(layer, meta);
+    else pane.innerHTML = '<p style="color:var(--dim);padding:16px 0;">No episodes found from installed meta addons.</p>';
+  } else if (activeTab === 'similar') {
+    const sims = getSimilarItems(meta);
+    pane.innerHTML = sims.length
+      ? `<div class="dtGrid3">${sims.map((m) => posterCard(m)).join('')}</div>`
+      : '<p style="color:var(--dim);padding:16px 0;">No similar titles loaded yet.</p>';
+  } else {
+    const rows = [
+      ['Type', meta.type === 'series' ? 'TV Series' : 'Movie'],
+      ['Release', meta.releaseInfo || meta.year || '—'],
+      ['Runtime', meta.runtime || '—'],
+      ['IMDb Rating', meta.imdbRating ? `★ ${meta.imdbRating}` : '—'],
+      ['Genres', Array.isArray(meta.genres) && meta.genres.length ? meta.genres.join(', ') : '—'],
+      ['Cast', Array.isArray(meta.cast) && meta.cast.length ? meta.cast.join(', ') : '—'],
+      ['Directed by', Array.isArray(meta.director) && meta.director.length ? meta.director.join(', ') : '—'],
+      ['Writer', Array.isArray(meta.writer) && meta.writer.length ? meta.writer.join(', ') : '—'],
+      ['Country', meta.country || '—'],
+      ['IMDb ID', meta.id || '—'],
+    ];
+    pane.innerHTML = `<div class="dtInfoTable">${rows.map(([k, v]) => `<div class="dtInfoRow"><span>${html(k)}</span><span>${html(v)}</span></div>`).join('')}</div>`;
+  }
+}
+
+async function openDetail(key) {
+  const base = getItem(key);
+  if (!base) return;
+  if (!S.pauseHistory) {
+    if (!Array.isArray(S.history)) S.history = [];
+    S.history = [base.name, ...S.history.filter((h) => h !== base.name)].slice(0, 30);
+    save();
+  }
+  const type = base.type || 'movie';
+  const id = base.id;
+  const cover = base.background || base.poster || '';
+  const saved = isSaved(key);
+  const liked = isLiked(key);
+  const watched = isWatched(key);
+  const isSeries = type === 'series';
+  const initialTab = isSeries ? 'episodes' : 'similar';
+  let currentMeta = Object.assign({}, base);
+
+  const genreText = Array.isArray(base.genres) && base.genres.length
+    ? base.genres.slice(0, 4).map(html).join(' &bull; ')
+    : (isSeries ? 'TV Series' : 'Movie');
+
+  const layer = document.createElement('section');
+  layer.className = 'layer detail';
+  layer.innerHTML = `<div class="dtFloating">
+      ${tool('down', 'closeLayer', 'Close', '', 'round', 22)}
+      ${tool('options', 'shareTitle', 'More options', key, 'round', 22)}
+    </div>
+    <div class="scroll">
+      <div class="artTop">
+        ${cover ? `<img alt="" src="${html(cover)}">` : ''}
+        <div class="vignette"></div>
+        <div class="dtTitleWrap">
+          ${base.logo ? `<img class="dtLogo" alt="${html(base.name)}" src="${html(base.logo)}">` : `<h1 class="dtTitle">${html(base.name)}</h1>`}
+        </div>
+      </div>
+      <div class="dtInfo">
+        <div class="dtMetaLine" id="dtMetaLine">${formatMetaRow(base)}</div>
+        <p class="dtGenreText" id="dtGenreText">${genreText}</p>
+        ${btn('playTitle', 'Play', icon('play', 20, true) + '<span>Play</span>', 'dtPlayBtn', key)}
+        <p class="dtOverview" id="dtDesc">${html(base.description || 'Loading details from Stremio addons…')}</p>
+        <div id="dtCreditsBox"></div>
+        <div class="dtActionBar">
+          ${btn('toggleSave', 'My List', icon(saved ? 'tick' : 'plus', 25) + '<span>My List</span>', 'dtActBtn' + (saved ? ' on' : ''), key)}
+          ${btn('toggleLike', 'Like', icon('like', 24, liked) + '<span>Like</span>', 'dtActBtn' + (liked ? ' on' : ''), key)}
+          ${btn('toggleWatched', 'Mark watched', icon('seen', 25, watched) + '<span>' + (watched ? 'Watched' : 'Mark watched') + '</span>', 'dtActBtn' + (watched ? ' on' : ''), key)}
+          ${btn('shareTitle', 'Share', icon('share', 23) + '<span>Share</span>', 'dtActBtn', key)}
+        </div>
+      </div>
+      <div class="dtTabs">
+        ${isSeries ? '<button type="button" class="dtTabBtn on" data-dtab="episodes">Episodes</button>' : ''}
+        <button type="button" class="dtTabBtn${isSeries ? '' : ' on'}" data-dtab="similar">More Like This</button>
+        <button type="button" class="dtTabBtn" data-dtab="details">Details</button>
+      </div>
+      <div class="dtTabPane" id="dtTabPane"></div>
+    </div>`;
+  $('#layers').appendChild(layer);
+
+  $$('.dtTabBtn', layer).forEach((tb) => {
+    tb.addEventListener('click', () => renderDetailTab(layer, currentMeta, tb.dataset.dtab));
+  });
+  renderDetailTab(layer, currentMeta, initialTab);
+
+  const meta = await Stremio.fetchMeta(S.addons, type, id);
+  if (!layer.isConnected || !meta) return;
+  rememberItem(meta);
+  currentMeta = meta;
+
+  const topImg = $('.artTop > img:first-child', layer);
+  const bg = meta.background || cover;
+  if (bg && topImg && topImg.src !== bg) topImg.src = bg;
+  if (meta.logo && !$('.dtLogo', layer)) {
+    const tw = $('.dtTitleWrap', layer);
+    if (tw) tw.innerHTML = `<img class="dtLogo" alt="${html(meta.name)}" src="${html(meta.logo)}">`;
+  }
+  const ml = $('#dtMetaLine', layer);
+  if (ml) ml.innerHTML = formatMetaRow(meta);
+  const gt = $('#dtGenreText', layer);
+  if (gt && Array.isArray(meta.genres) && meta.genres.length) {
+    gt.innerHTML = meta.genres.slice(0, 4).map(html).join(' &bull; ');
+  }
+  const descEl = $('#dtDesc', layer);
+  if (descEl) descEl.textContent = meta.description || base.description || 'No description available.';
+
+  const credits = $('#dtCreditsBox', layer);
+  if (credits) {
+    const cast = Array.isArray(meta.cast) ? meta.cast.slice(0, 6).join(', ') : '';
+    const dirs = Array.isArray(meta.director) ? meta.director.slice(0, 3).join(', ') : '';
+    credits.innerHTML = [
+      cast ? `<div class="dtCredits"><b>Cast</b>${html(cast)}</div>` : '',
+      dirs ? `<div class="dtCredits"><b>Directed by</b>${html(dirs)}</div>` : '',
+    ].join('');
+  }
+
+  const curTab = $('.dtTabBtn.on', layer)?.dataset.dtab || initialTab;
+  renderDetailTab(layer, currentMeta, curTab);
+}
+
+function renderEpisodes(layer, meta, selectedSeason = null) {
+  const box = $('#dtEpisodes', layer);
+  if (!box) return;
+  const vids = meta.videos.filter((v) => v && v.id);
+  const seasons = [...new Set(vids.map((v) => Number(v.season ?? 1)))].sort((a, b) => a - b);
+  const curSeason = selectedSeason !== null && seasons.includes(selectedSeason)
+    ? selectedSeason
+    : (seasons.includes(1) ? 1 : seasons[0]);
+  const list = vids.filter((v) => Number(v.season ?? 1) === curSeason)
+    .sort((a, b) => Number(a.episode ?? a.number ?? 0) - Number(b.episode ?? b.number ?? 0));
+
+  const seasonBtns = seasons.length > 1
+    ? `<div style="display:flex;gap:8px;overflow-x:auto;padding-bottom:8px;">${seasons.map((sn) => `<button type="button" class="pill${sn === curSeason ? ' sel' : ''}" data-season="${sn}">${sn === 0 ? 'Specials' : 'Season ' + sn}</button>`).join('')}</div>`
+    : `<h2 class="sub">Season ${curSeason}</h2>`;
+
+  box.innerHTML = `${seasonBtns}<div>${list.map((ep) => {
+    const eNum = Number(ep.episode ?? ep.number ?? 0);
+    const title = ep.title || ep.name || ('Episode ' + eNum);
+    const thumb = ep.thumbnail || meta.background || meta.poster || '';
+    const epKey = `series:${meta.id}|${ep.id}`;
+    const label = `${meta.name} · S${curSeason} E${eNum}`;
+    return `<button type="button" class="epRow" data-do="playEp" data-key="${html(epKey)}" data-title="${html(label)}" data-imdb="${html(meta.id)}" data-ep="${html(ep.id)}">
+      ${thumb ? `<img class="epThumb" loading="lazy" alt="" src="${html(thumb)}">` : '<div class="epThumb"></div>'}
+      <div class="epMeta">
+        <strong>${eNum}. ${html(title)}</strong>
+        ${ep.overview ? `<small>${html(ep.overview)}</small>` : ''}
+      </div>
+      <span class="epPlay">${icon('play', 16, true)}</span>
+    </button>`;
+  }).join('')}</div>`;
+
+  $$('[data-season]', box).forEach((b) => {
+    b.addEventListener('click', () => renderEpisodes(layer, meta, Number(b.dataset.season)));
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Stream Picker Sheet — ALL enabled stream addons
+// ---------------------------------------------------------------------------
+let activeStreamAbort = null;
+
+function streamDedupKey(s) {
+  if (s.url) return 'u:' + s.url;
+  if (s.infoHash) return 'h:' + s.infoHash.toLowerCase() + ':' + (s.fileIdx ?? '');
+  if (s.ytId) return 'y:' + s.ytId;
+  if (s.externalUrl) return 'e:' + s.externalUrl;
+  return '';
+}
+
+function renderStreamCardHtml(e, i) {
+  const s = e.stream;
+  const kind = s.url ? 'DIRECT' : (s.ytId ? 'YT' : (s.externalUrl ? 'WEB' : 'MAGNET'));
+  const title = s.name || e.addonName || 'Stream';
+  const desc = String(s.title || s.description || s.behaviorHints?.filename || '').trim();
+  const badges = Stremio.streamFormatBadges(s).map((b) => `<span class="streamKind ${b.cls}">${b.label}</span>`).join('');
+  return `<div class="streamItem">
+    <button type="button" class="streamPick" data-do="pickStream" data-key="${i}">
+      <div class="streamHead">
+        <span class="streamName">${html(title)}</span>
+        <span class="streamBadges">${badges}<span class="streamKind ${kind.toLowerCase()}">${kind}</span></span>
+      </div>
+      ${desc ? `<div class="streamDesc">${html(desc)}</div>` : ''}
+      <small class="streamAddon">${html(e.addonName)}</small>
+    </button>
+    <button type="button" class="streamCopy" data-do="copyStream" data-key="${i}">Copy</button>
+  </div>`;
+}
+
+async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imdbId, force = false) {
+  const eligible = S.addons.filter((a) => Stremio.addonSupports(a, 'stream', mediaType, stremioId));
+  if (!eligible.length) {
+    openSheet(
+      'No Streaming Addon',
+      `<p class="overview">Add a Stremio streaming addon in Settings to load streams for <strong>${html(displayTitle)}</strong>.</p>
+       <div style="margin-top:14px;">${btn('addons', 'Add Stremio Addon', 'Add Stremio Addon', 'cta primary full')}</div>`,
+    );
+    return;
+  }
+
+  if (activeStreamAbort) {
+    try { activeStreamAbort.abort(); } catch (_) {}
+  }
+  const abortCtrl = new AbortController();
+  activeStreamAbort = abortCtrl;
+
+  streamEngineOverride = S.engine || 'auto';
+  const sheetLayer = openSheet(
+    displayTitle,
+    `<div class="streamBody"><div class="streamLoading">${spin}<small>Loading streams from ${eligible.length} addon${eligible.length === 1 ? '' : 's'}…</small></div></div>`,
+    'streamSheet',
+  );
+  const body = $('.sheetBody', sheetLayer);
+  streamChoices = [];
+  const seenKeys = new Set();
+  const errors = [];
+  let doneCount = 0;
+
+  const paintSheet = () => {
+    if (!sheetLayer.isConnected || activeStreamAbort !== abortCtrl) return;
+    const stillLoading = doneCount < eligible.length;
+
+    const engBar = `<div class="streamEngineBar">
+      <small>Engine:</small>
+      <button type="button" class="engChip${streamEngineOverride === 'auto' ? ' on' : ''}" data-eng="auto">Auto</button>
+      <button type="button" class="engChip${streamEngineOverride === 'exo' ? ' on' : ''}" data-eng="exo">ExoPlayer</button>
+      <button type="button" class="engChip${streamEngineOverride === 'mpv' ? ' on' : ''}" data-eng="mpv">LibMPV</button>
+      <button type="button" class="engChip${streamEngineOverride === 'vlc' ? ' on' : ''}" data-eng="vlc">LibVLC</button>
+      <button type="button" class="engChip" id="streamRefreshBtn" style="margin-left:auto;">Refresh</button>
+    </div>`;
+
+    const progressHtml = stillLoading
+      ? `<div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;font-size:12px;color:var(--dim);">${spin}<span>Loaded ${doneCount}/${eligible.length} addon${eligible.length === 1 ? '' : 's'}…</span></div>`
+      : '';
+
+    const warnHtml = errors.length
+      ? `<small class="streamWarn">Failed: ${html(errors.join(' · '))}</small>`
+      : '';
+
+    if (!streamChoices.length) {
+      if (stillLoading) {
+        body.innerHTML = `${engBar}${progressHtml}<div class="streamLoading">${spin}<small>Fetching links…</small></div>`;
+      } else {
+        body.innerHTML = `${engBar}<div class="addonEmpty">
+          <p>No streams found.</p>
+          ${errors.length ? `<small class="streamErr">${html(errors.join(' · '))}</small>` : '<small>Try another title or add more streaming addons.</small>'}
+          <div class="streamEmptyActs">
+            <button type="button" class="cta primary full" id="streamRetryBtn">Retry</button>
+            ${btn('addons', 'Manage Addons', 'Manage Addons', 'cta full')}
+          </div>
+        </div>`;
+      }
+    } else {
+      body.innerHTML = `${engBar}${progressHtml}${warnHtml}<div class="streamList">${streamChoices.map(renderStreamCardHtml).join('')}</div>`;
+    }
+
+    $$('[data-eng]', body).forEach((b) => {
+      b.addEventListener('click', () => {
+        streamEngineOverride = b.dataset.eng;
+        $$('[data-eng]', body).forEach((x) => x.classList.toggle('on', x === b));
+      });
+    });
+    const refBtn = $('#streamRefreshBtn', body);
+    if (refBtn) {
+      refBtn.addEventListener('click', () => {
+        pop(true);
+        openStreamPicker(mediaType, stremioId, displayTitle, playKey, imdbId, true);
+      });
+    }
+    const retryBtn = $('#streamRetryBtn', body);
+    if (retryBtn) {
+      retryBtn.addEventListener('click', () => {
+        pop(true);
+        openStreamPicker(mediaType, stremioId, displayTitle, playKey, imdbId, true);
+      });
+    }
+  };
+
+  // Abort pending addon fetches immediately if user closes the sheet
+  const obs = new MutationObserver(() => {
+    if (!sheetLayer.isConnected) {
+      obs.disconnect();
+      if (activeStreamAbort === abortCtrl) {
+        activeStreamAbort = null;
+        try { abortCtrl.abort(); } catch (_) {}
+      }
+    }
+  });
+  obs.observe($('#layers'), { childList: true });
+
+  paintSheet();
+
+  // Fire all addons concurrently and render progressively as each responds!
+  await Promise.all(
+    eligible.map(async (addon) => {
+      try {
+        const r = await Stremio.fetchStreamsFromAddon(addon, mediaType, stremioId, {
+          force,
+          signal: abortCtrl.signal,
+          imdbId,
+        });
+        if (!abortCtrl.signal.aborted && activeStreamAbort === abortCtrl) {
+          for (const s of r.streams) {
+            const dk = streamDedupKey(s);
+            if (!dk || seenKeys.has(dk)) continue;
+            seenKeys.add(dk);
+            streamChoices.push({ stream: s, addonName: r.addonName, playKey, displayTitle, imdbId });
+          }
+        }
+      } catch (e) {
+        if (!abortCtrl.signal.aborted) {
+          errors.push(e?.message || `${addon.name}: failed`);
+        }
+      } finally {
+        doneCount++;
+        paintSheet();
+      }
+    }),
+  );
+  obs.disconnect();
+  if (activeStreamAbort === abortCtrl) activeStreamAbort = null;
+}
+
+function streamActionUrl(e) {
+  const s = e.stream;
+  return s.url || (s.ytId ? 'https://www.youtube.com/watch?v=' + s.ytId : '') || s.externalUrl || (s.infoHash ? Stremio.buildMagnet(s, e.displayTitle) : '');
+}
+
+function launchStream(idx) {
+  const entry = streamChoices[Number(idx)];
+  if (!entry) return;
+  const s = entry.stream;
+  const targetUrl = streamActionUrl(entry);
+  if (!targetUrl) {
+    notify('Invalid stream link');
+    return;
+  }
+  const isDirect = !!s.url && /^(https?|rtsp):\/\//i.test(s.url);
+  const directRows = [];
+  if (isDirect) {
+    for (const e of streamChoices) {
+      if (!e.stream?.url || !/^(https?|rtsp):\/\//i.test(e.stream.url)) continue;
+      const lbl = String(e.stream.name || e.addonName || 'Source').replace(/\s+/g, ' ').trim().slice(0, 80);
+      const sub = String(e.stream.title || e.stream.description || e.addonName || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+      directRows.push(e === entry ? [lbl, sub, e.stream.url, 1] : [lbl, sub, e.stream.url]);
+      if (directRows.length >= 60) break;
+    }
+  }
+  pop(true);
+  const eng = streamEngineOverride === 'auto' ? '' : streamEngineOverride;
+  if (native?.playStream) {
+    native.playStream(entry.playKey, !isDirect, targetUrl, entry.displayTitle, JSON.stringify(directRows), eng, entry.imdbId || '');
+  } else {
+    window.open(targetUrl, '_blank', 'noopener,noreferrer');
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Settings & Stremio Addons Manager
+// ---------------------------------------------------------------------------
+function openSettings() {
+  syncPrefsFromNative();
+  const addonSub = `${S.addons.filter((a) => a.enabled !== false).length} enabled · ${S.addons.length} total`;
+  const body = `<div class="pad addonsPage">
+    <h2 class="sub">Stremio Addons</h2>
+    <div class="group">
+      ${btn('addons', 'Manage Stremio Addons', icon('link', 22) + `<span class="flex">Manage Stremio Addons<small>${addonSub}</small></span>` + icon('right', 16), 'setting')}
+      ${btn('catalogManager', 'Catalog Manager', icon('rows', 22) + `<span class="flex">Catalog Manager<small id="catMgrSub">${html(catalogSummaryText())}</small></span>` + icon('right', 16), 'setting')}
+    </div>
+
+    <h2 class="sub">Playback Engine</h2>
+    <div class="group">
+      <div class="settingBlock">
+        <div style="font-size:15px;font-weight:700;color:#fff;">Default player engine</div>
+        <small style="display:block;color:rgba(255,255,255,.55);font-size:12.5px;margin-top:2px;">Choose the primary engine for direct streams.</small>
+        <div class="segGroup">
+          <button type="button" class="segBtn${S.engine === 'auto' ? ' on' : ''}" data-set-eng="auto">Auto</button>
+          <button type="button" class="segBtn${S.engine === 'exo' ? ' on' : ''}" data-set-eng="exo">ExoPlayer</button>
+          <button type="button" class="segBtn${S.engine === 'mpv' ? ' on' : ''}" data-set-eng="mpv">LibMPV</button>
+          <button type="button" class="segBtn${S.engine === 'vlc' ? ' on' : ''}" data-set-eng="vlc">LibVLC</button>
+        </div>
+      </div>
+      <button type="button" class="setting" id="tgFallback" role="switch" aria-checked="${!!S.autoFallback}">
+        ${icon('sliders', 22)}
+        <span class="flex">Auto-fallback engines<small>ExoPlayer → LibMPV → LibVLC on error.</small></span>
+        <i class="switch${S.autoFallback ? ' yes' : ''}"></i>
+      </button>
+      <button type="button" class="setting" id="tgMpvHw" role="switch" aria-checked="${!!S.mpvHwDecode}">
+        ${icon('handset', 22)}
+        <span class="flex">LibMPV hardware decoding<small>Uses auto-safe hwdec; turn off if video glitches.</small></span>
+        <i class="switch${S.mpvHwDecode ? ' yes' : ''}"></i>
+      </button>
+      <button type="button" class="setting" id="tgHw" role="switch" aria-checked="${!!S.vlcHwDecode}">
+        ${icon('handset', 22)}
+        <span class="flex">LibVLC hardware decoding<small>Turn off only if video stutters on older devices.</small></span>
+        <i class="switch${S.vlcHwDecode ? ' yes' : ''}"></i>
+      </button>
+    </div>
+
+    <h2 class="sub">Browsing</h2>
+    <div class="group">
+      <button type="button" class="setting" id="tgMotion" role="switch" aria-checked="${!!S.reduceMotion}">
+        ${icon('motion', 22)}
+        <span class="flex">Reduce motion<small>Use fewer animations.</small></span>
+        <i class="switch${S.reduceMotion ? ' yes' : ''}"></i>
+      </button>
+      <button type="button" class="setting" id="tgHistory" role="switch" aria-checked="${!!S.pauseHistory}">
+        ${icon('clock', 22)}
+        <span class="flex">Pause history<small>Hide new searches and views from history.</small></span>
+        <i class="switch${S.pauseHistory ? ' yes' : ''}"></i>
+      </button>
+      ${btn('clearHistory', 'Clear browsing history', icon('trash', 22) + '<span class="flex">Clear browsing history</span>' + icon('right', 16), 'setting')}
+      ${btn('clearCache', 'Clear catalog & WebView cache', icon('folder', 22) + '<span class="flex">Clear catalog &amp; WebView cache</span>' + icon('right', 16), 'setting')}
+    </div>
+
+    <h2 class="sub">About</h2>
+    <div class="group">
+      ${btn('aboutApp', 'StremBox info', icon('info', 22) + '<span class="flex">Check for updates<small>Version 1.0.0 &middot; ARM64 &middot; ExoPlayer + LibMPV + LibVLC</small></span>' + icon('right', 16), 'setting')}
+    </div>
+  </div>`;
+
+  const layer = openPage('Settings', body);
+  const wireSwitch = (id, key, onChange) => {
+    const el = $(id, layer);
+    if (!el) return;
+    el.addEventListener('click', () => {
+      S[key] = !S[key];
+      save();
+      el.setAttribute('aria-checked', String(!!S[key]));
+      $('.switch', el).classList.toggle('yes', !!S[key]);
+      if (onChange) onChange(!!S[key]);
+    });
+  };
+  $$('[data-set-eng]', layer).forEach((b) => {
+    b.addEventListener('click', () => {
+      S.engine = b.dataset.setEng;
+      save();
+      $$('[data-set-eng]', layer).forEach((x) => x.classList.toggle('on', x === b));
+      notify('Default engine: ' + b.textContent);
+    });
+  });
+  wireSwitch('#tgFallback', 'autoFallback');
+  wireSwitch('#tgMpvHw', 'mpvHwDecode');
+  wireSwitch('#tgHw', 'vlcHwDecode');
+  wireSwitch('#tgMotion', 'reduceMotion', (on) => notify(on ? 'Reduced motion enabled' : 'Animations enabled'));
+  wireSwitch('#tgHistory', 'pauseHistory', (on) => notify(on ? 'History paused' : 'History resumed'));
+}
+
+function renderAddonsList(root) {
+  const box = $('#addonsList', root);
+  if (!box) return;
+  if (!S.addons.length) {
+    box.innerHTML = `<div class="addonEmpty"><p>No Stremio addons installed.</p><small>Paste any <code>manifest.json</code> URL above to load catalogs or streams.</small></div>`;
+    return;
+  }
+  box.innerHTML = S.addons.map((a, idx) => {
+    let host = a.baseUrl || a.url;
+    try { host = new URL(host).host; } catch (_) {}
+    const res = Stremio.resourceNames(a);
+    const badges = [
+      res.has('catalog') ? '<span class="addonBadge cat">CATALOG</span>' : '',
+      res.has('meta') ? '<span class="addonBadge meta">META</span>' : '',
+      res.has('stream') ? '<span class="addonBadge">STREAM</span>' : '',
+      res.has('subtitles') ? '<span class="addonBadge sub">SUBS</span>' : '',
+    ].filter(Boolean).join('');
+    const on = a.enabled !== false;
+    return `<div class="addonCard">
+      <div class="addonTop">
+        <div class="flex">
+          <div class="addonNameRow"><strong>${html(a.name)}</strong>${a.version ? `<small class="addonVer">v${html(a.version)}</small>` : ''}${badges}</div>
+          <small class="addonHost">${html(host)}</small>
+        </div>
+        <button type="button" class="addonToggle" data-do="addonToggle" data-key="${idx}" aria-label="Toggle ${html(a.name)}"><i class="switch${on ? ' yes' : ''}"></i></button>
+      </div>
+      ${a.description ? `<p class="addonDesc">${html(a.description)}</p>` : ''}
+      <div class="addonActions">
+        <button type="button" class="addonAct" data-do="addonRefresh" data-key="${idx}">Refresh</button>
+        <button type="button" class="addonAct danger" data-do="addonRemove" data-key="${idx}">Remove</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function ensureCatalogOrder() {
+  const all = getAllCatalogEntries();
+  if (!S.catalogPrefs || typeof S.catalogPrefs !== 'object') S.catalogPrefs = { order: [], hidden: [], layout: {} };
+  S.catalogPrefs.order = all.map((e) => e.key);
+  return all;
+}
+
+function renderCatalogManagerList(root) {
+  const box = $('#catMgrList', root);
+  if (!box) return;
+  const all = ensureCatalogOrder();
+  const hiddenSet = new Set(Array.isArray(S.catalogPrefs.hidden) ? S.catalogPrefs.hidden : []);
+  if (!all.length) {
+    box.innerHTML = `<div class="addonEmpty"><p>No catalogs found.</p><small>Enable a Stremio catalog addon (like Cinemeta) to manage Home shelves.</small></div>`;
+    return;
+  }
+  box.innerHTML = all.map((e, idx) => {
+    const isHidden = hiddenSet.has(e.key);
+    const lay = S.catalogPrefs.layout?.[e.key] || 'auto';
+    const typeCls = e.cat.type === 'series' ? 'series' : 'movie';
+    return `<div class="catCard${isHidden ? ' hiddenCat' : ''}">
+      <div class="catTop">
+        <div class="flex">
+          <strong>${html(e.cat.name || e.cat.id)}</strong>
+          <div class="catMeta"><span class="catType ${typeCls}">${html(e.cat.type)}</span><span>${html(e.addon.name)}</span></div>
+        </div>
+        <button type="button" class="addonToggle" data-cat-toggle="${idx}" role="switch" aria-checked="${!isHidden}" aria-label="Toggle ${html(e.cat.name || e.cat.id)}">
+          <i class="switch${!isHidden ? ' yes' : ''}"></i>
+        </button>
+      </div>
+      <div class="catControls">
+        <div class="catLayoutRow">
+          <button type="button" class="catLayChip${lay === 'auto' ? ' on' : ''}" data-cat-lay="${idx}:auto">Auto</button>
+          <button type="button" class="catLayChip${lay === 'portrait' ? ' on' : ''}" data-cat-lay="${idx}:portrait">Portrait</button>
+          <button type="button" class="catLayChip${lay === 'land' ? ' on' : ''}" data-cat-lay="${idx}:land">Wide</button>
+        </div>
+        <div class="catOrderBtns">
+          <button type="button" class="catMoveBtn" data-cat-up="${idx}" ${idx === 0 ? 'disabled' : ''} aria-label="Move up">&#8593;</button>
+          <button type="button" class="catMoveBtn" data-cat-down="${idx}" ${idx === all.length - 1 ? 'disabled' : ''} aria-label="Move down">&#8595;</button>
+        </div>
+      </div>
+    </div>`;
+  }).join('');
+
+  const applyUpdate = (reload = false) => {
+    save();
+    const subEl = $('#catMgrSub');
+    if (subEl) subEl.textContent = catalogSummaryText();
+    renderCatalogManagerList(root);
+    loadHomeCatalogs(reload);
+  };
+
+  $$('[data-cat-toggle]', box).forEach((b) => {
+    b.addEventListener('click', () => {
+      const entry = all[Number(b.dataset.catToggle)];
+      if (!entry) return;
+      const hs = new Set(S.catalogPrefs.hidden || []);
+      if (hs.has(entry.key)) hs.delete(entry.key);
+      else hs.add(entry.key);
+      S.catalogPrefs.hidden = [...hs];
+      applyUpdate(false);
+    });
+  });
+
+  $$('[data-cat-up]', box).forEach((b) => {
+    b.addEventListener('click', () => {
+      const i = Number(b.dataset.catUp);
+      if (i <= 0) return;
+      const arr = [...S.catalogPrefs.order];
+      [arr[i - 1], arr[i]] = [arr[i], arr[i - 1]];
+      S.catalogPrefs.order = arr;
+      applyUpdate(false);
+    });
+  });
+
+  $$('[data-cat-down]', box).forEach((b) => {
+    b.addEventListener('click', () => {
+      const i = Number(b.dataset.catDown);
+      if (i >= S.catalogPrefs.order.length - 1) return;
+      const arr = [...S.catalogPrefs.order];
+      [arr[i], arr[i + 1]] = [arr[i + 1], arr[i]];
+      S.catalogPrefs.order = arr;
+      applyUpdate(false);
+    });
+  });
+
+  $$('[data-cat-lay]', box).forEach((b) => {
+    b.addEventListener('click', () => {
+      const [idxStr, lay] = b.dataset.catLay.split(':');
+      const entry = all[Number(idxStr)];
+      if (!entry) return;
+      if (!S.catalogPrefs.layout) S.catalogPrefs.layout = {};
+      if (lay === 'auto') delete S.catalogPrefs.layout[entry.key];
+      else S.catalogPrefs.layout[entry.key] = lay;
+      applyUpdate(false);
+    });
+  });
+}
+
+function openCatalogManager() {
+  const layer = openPage(
+    'Catalog Manager',
+    `<div class="pad addonsPage">
+      <div class="addonNote" style="margin-bottom:4px;"><small>Reorder Home shelves (&#8593;/&#8595;), hide/show catalogs, or pick Portrait / Wide (16:9) card layout per shelf.</small></div>
+      <div id="catMgrList"></div>
+      <button type="button" class="cta full" id="catMgrReset" style="margin-top:8px;">Reset order &amp; visibility</button>
+    </div>`,
+  );
+  renderCatalogManagerList(layer);
+  $('#catMgrReset', layer).addEventListener('click', () => {
+    S.catalogPrefs = { order: [], hidden: [], layout: {} };
+    save();
+    const subEl = $('#catMgrSub');
+    if (subEl) subEl.textContent = catalogSummaryText();
+    renderCatalogManagerList(layer);
+    loadHomeCatalogs(false);
+    notify('Catalog order reset');
+  });
+}
+
+function openAddonsPage() {
+  const layer = openPage(
+    'Stremio Addons',
+    `<div class="pad addonsPage">
+      <div class="group addonForm">
+        <label class="addonLabel" for="addonUrlInput">Add Stremio addon URL</label>
+        <input id="addonUrlInput" class="addonInput" type="url" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="https://.../manifest.json or stremio://..." />
+        <button type="button" class="cta primary full addonSubmit" id="addonAddBtn">Add Addon</button>
+        <small class="addonMsg" id="addonMsg"></small>
+      </div>
+      <h2 class="sub">Installed addons</h2>
+      <div id="addonsList"></div>
+      <div class="addonNote"><small>Cinemeta provides official movie &amp; series catalogs by default. Add any Stremio streaming or extra catalog addon above — Home shelves update automatically.</small></div>
+    </div>`,
+  );
+
+  const inp = $('#addonUrlInput', layer);
+  const btnAdd = $('#addonAddBtn', layer);
+  const msg = $('#addonMsg', layer);
+  const submit = async () => {
+    const raw = inp.value.trim();
+    if (!raw) {
+      msg.textContent = 'Enter a valid manifest.json URL.';
+      return;
+    }
+    btnAdd.disabled = true;
+    btnAdd.textContent = 'Checking manifest…';
+    msg.textContent = '';
+    try {
+      const addon = await Stremio.fetchManifest(raw);
+      const existing = S.addons.findIndex((a) => a.url === addon.url || (a.id === addon.id && a.baseUrl === addon.baseUrl));
+      if (existing >= 0) {
+        S.addons[existing] = addon;
+        notify('Updated ' + addon.name);
+      } else {
+        S.addons.push(addon);
+        notify('Added ' + addon.name);
+      }
+      save();
+      Stremio.clearCaches();
+      inp.value = '';
+      msg.textContent = 'Installed: ' + addon.name;
+      renderAddonsList(layer);
+      if (tab === 'home') loadHomeCatalogs(true);
+    } catch (e) {
+      msg.textContent = 'Could not load addon: ' + (e.name === 'AbortError' ? 'Timed out' : (e.message || 'Network error'));
+    } finally {
+      btnAdd.disabled = false;
+      btnAdd.textContent = 'Add Addon';
+    }
+  };
+  btnAdd.addEventListener('click', submit);
+  inp.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); submit(); }
+  });
+  renderAddonsList(layer);
+}
+
+// ---------------------------------------------------------------------------
+// Expand full catalog grid sheet
+// ---------------------------------------------------------------------------
+async function openCatalogPage(rowKey) {
+  const row = homeRows.find((r) => r.key === rowKey);
+  if (!row) return;
+  const layer = openPage(
+    `${row.title} (${row.addonName})`,
+    `<div class="pad"><div class="grid" id="catGrid">${row.items.map((m) => posterCard(m)).join('')}</div>
+      <div style="text-align:center;margin:20px 0;">${btn('catMore', 'Load more', 'Load more', 'cta')}</div></div>`,
+  );
+  let skip = row.items.length;
+  const moreBtn = $('[data-do="catMore"]', layer);
+  if (moreBtn) {
+    moreBtn.addEventListener('click', async () => {
+      moreBtn.disabled = true;
+      moreBtn.textContent = 'Loading…';
+      try {
+        const addon = S.addons.find((a) => a.url === row.addonUrl);
+        if (!addon) return;
+        const next = await Stremio.fetchCatalog(addon, row.type, row.catalogId, { skip }, false);
+        if (!next.length) {
+          moreBtn.textContent = 'No more titles';
+          return;
+        }
+        skip += next.length;
+        $('#catGrid', layer).insertAdjacentHTML('beforeend', next.map((m) => posterCard(m)).join(''));
+        moreBtn.disabled = false;
+        moreBtn.textContent = 'Load more';
+      } catch (_) {
+        moreBtn.disabled = false;
+        moreBtn.textContent = 'Retry';
+      }
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Global Event Delegation
+// ---------------------------------------------------------------------------
+document.addEventListener('click', async (e) => {
+  const b = e.target.closest('[data-do]');
+  if (!b) return;
+  const act = b.dataset.do;
+  const k = b.dataset.key || '';
+
+  switch (act) {
+    case 'tab':
+      tab = k;
+      renderDock();
+      if (tab === 'home') renderHomeShell(false);
+      else if (tab === 'search') renderSearch();
+      else if (tab === 'mine') renderLibrary();
+      break;
+    case 'goSearch':
+      tab = 'search';
+      renderDock();
+      renderSearch();
+      setTimeout(() => $('#searchInput')?.focus(), 80);
+      break;
+    case 'mode':
+      mode = (mode === k || !k) ? '' : k;
+      loadHomeCatalogs(false);
+      break;
+    case 'refreshHome':
+      loadHomeCatalogs(true);
+      break;
+    case 'random': {
+      const pool = homeRows.flatMap((r) => r.items);
+      if (pool.length) {
+        const pick = pool[Math.floor(Math.random() * pool.length)];
+        openDetail(itemKey(pick));
+      }
+      break;
+    }
+    case 'detail':
+      openDetail(k);
+      break;
+    case 'openCatalog':
+      openCatalogPage(k);
+      break;
+    case 'closeLayer':
+    case 'back':
+      pop();
+      break;
+    case 'settings':
+      openSettings();
+      break;
+    case 'addons':
+      if (topLayer()?.classList.contains('veil')) pop(true);
+      openAddonsPage();
+      break;
+    case 'catalogManager':
+      openCatalogManager();
+      break;
+    case 'clearHistory':
+      S.history = [];
+      S.metaMap = {};
+      save();
+      notify('Browsing history cleared');
+      break;
+    case 'clearCache':
+      Stremio.clearCaches();
+      if (native?.clearCache) native.clearCache();
+      else notify('Cache cleared');
+      break;
+    case 'aboutApp': {
+      const sheetLayer = openSheet(
+        'Check for updates',
+        `<div class="streamLoading" id="updBox">${spin}<small>Checking GitHub releases…</small></div>`,
+      );
+      const updBox = $('#updBox', sheetLayer);
+      try {
+        const res = await fetch('https://api.github.com/repos/rajaji20047/StremBox/releases/latest', {
+          headers: { Accept: 'application/vnd.github+json' },
+        });
+        if (!sheetLayer.isConnected) break;
+        if (res.status === 404) {
+          updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">Version 1.0.0 · Up to date</p>
+            <small style="color:var(--dim);margin-bottom:12px;">No tagged releases published yet. Latest builds are on GitHub Actions.</small>
+            <button type="button" class="cta primary full" data-do="openRepo">Open GitHub Actions</button>`;
+        } else if (res.ok) {
+          const rel = await res.json();
+          const tag = String(rel.tag_name || '').replace(/^v/i, '');
+          const isNewer = tag && tag !== '1.0.0';
+          updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">${isNewer ? 'Update available: v' + html(tag) : 'Version 1.0.0 · Up to date'}</p>
+            <small style="color:var(--dim);margin-bottom:12px;">ARM64 · ExoPlayer + LibMPV + LibVLC</small>
+            <button type="button" class="cta primary full" data-do="openRepo">${isNewer ? 'Download Update' : 'Open GitHub'}</button>`;
+        } else {
+          throw new Error('HTTP ' + res.status);
+        }
+      } catch (_) {
+        if (!sheetLayer.isConnected) break;
+        updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">Version 1.0.0</p>
+          <small style="color:var(--dim);margin-bottom:12px;">Could not check updates right now. ARM64 · ExoPlayer + LibMPV + LibVLC.</small>
+          <button type="button" class="cta primary full" data-do="openRepo">Open GitHub</button>`;
+      }
+      break;
+    }
+    case 'openRepo':
+      if (native?.openExternal) native.openExternal('https://github.com/rajaji20047/StremBox/actions');
+      else window.open('https://github.com/rajaji20047/StremBox/actions', '_blank', 'noopener,noreferrer');
+      break;
+    case 'toggleSave': {
+      const item = getItem(k);
+      if (!item) break;
+      const idx = S.saved.findIndex((x) => itemKey(x) === k);
+      if (idx >= 0) { S.saved.splice(idx, 1); notify('Removed from My List'); }
+      else { S.saved.unshift(item); notify('Added to My List'); }
+      save();
+      const on = isSaved(k);
+      b.classList.toggle('on', on);
+      b.innerHTML = icon(on ? 'tick' : 'plus', b.classList.contains('dtActBtn') ? 25 : 21) + '<span>My List</span>';
+      if (tab === 'mine') renderLibrary();
+      break;
+    }
+    case 'toggleLike': {
+      if (!Array.isArray(S.liked)) S.liked = [];
+      const idx = S.liked.indexOf(k);
+      if (idx >= 0) { S.liked.splice(idx, 1); notify('Removed Like'); }
+      else { S.liked.push(k); notify('Liked'); }
+      save();
+      const on = isLiked(k);
+      b.classList.toggle('on', on);
+      b.innerHTML = icon('like', 24, on) + '<span>Like</span>';
+      break;
+    }
+    case 'toggleWatched': {
+      const idx = S.watched.indexOf(k);
+      if (idx >= 0) { S.watched.splice(idx, 1); notify('Marked unwatched'); }
+      else { S.watched.push(k); notify('Marked watched'); }
+      save();
+      const w = isWatched(k);
+      b.classList.toggle('on', w);
+      b.innerHTML = icon('seen', 25, w) + '<span>' + (w ? 'Watched' : 'Mark watched') + '</span>';
+      break;
+    }
+    case 'shareTitle': {
+      const item = getItem(k);
+      const txt = item ? `${item.name} (${item.id})` : k;
+      if (native?.copyText) native.copyText(txt);
+      notify('Copied: ' + txt);
+      break;
+    }
+    case 'playTitle': {
+      const item = getItem(k);
+      if (!item) break;
+      if (item.type === 'series') {
+        openDetail(k);
+      } else {
+        openStreamPicker('movie', item.id, item.name, k, item.id);
+      }
+      break;
+    }
+    case 'playEp': {
+      const epId = b.dataset.ep || '';
+      const label = b.dataset.title || epId;
+      const imdbId = b.dataset.imdb || '';
+      openStreamPicker('series', epId, label, k, imdbId);
+      break;
+    }
+    case 'playKey': {
+      if (k.includes('|')) {
+        const [baseKey, epId] = k.split('|');
+        const item = getItem(baseKey);
+        openStreamPicker('series', epId, item?.name || epId, k, item?.id || '');
+      } else {
+        const item = getItem(k);
+        if (item) openStreamPicker(item.type || 'movie', item.id, item.name, k, item.id);
+      }
+      break;
+    }
+    case 'pickStream':
+      launchStream(k);
+      break;
+    case 'copyStream': {
+      const entry = streamChoices[Number(k)];
+      if (!entry) break;
+      const url = streamActionUrl(entry);
+      if (native?.copyText) native.copyText(url);
+      else if (navigator.clipboard?.writeText) navigator.clipboard.writeText(url).catch(() => {});
+      notify('Stream link copied');
+      break;
+    }
+    case 'addonToggle': {
+      const a = S.addons[Number(k)];
+      if (!a) break;
+      a.enabled = a.enabled === false;
+      save();
+      Stremio.clearCaches();
+      renderAddonsList(topLayer());
+      loadHomeCatalogs(true);
+      break;
+    }
+    case 'addonRemove': {
+      const a = S.addons[Number(k)];
+      if (!a) break;
+      S.addons.splice(Number(k), 1);
+      save();
+      Stremio.clearCaches();
+      renderAddonsList(topLayer());
+      notify('Removed ' + a.name);
+      loadHomeCatalogs(true);
+      break;
+    }
+    case 'addonRefresh': {
+      const a = S.addons[Number(k)];
+      if (!a) break;
+      b.disabled = true;
+      b.textContent = 'Refreshing…';
+      try {
+        const fresh = await Stremio.fetchManifest(a.url);
+        fresh.enabled = a.enabled;
+        S.addons[Number(k)] = fresh;
+        save();
+        Stremio.clearCaches();
+        renderAddonsList(topLayer());
+        notify('Refreshed ' + fresh.name);
+        loadHomeCatalogs(true);
+      } catch (err) {
+        b.disabled = false;
+        b.textContent = 'Refresh';
+        notify('Refresh failed: ' + (err.message || 'Network error'));
+      }
+      break;
+    }
+  }
+});
+
+// Android lifecycle hooks
+window.handleAndroidBack = () => {
+  if (topLayer()) { pop(); return true; }
+  if (tab !== 'home') {
+    tab = 'home';
+    renderDock();
+    renderHomeShell(false);
+    return true;
+  }
+  return false;
+};
+
+window.onAppResume = () => {
+  refreshProgress();
+  if (tab === 'home' && homeRows.length) renderHomeShell(false);
+  else if (tab === 'mine') renderLibrary();
+};
+
+// Boot
+applyMotionPref();
+syncPrefsFromNative();
+refreshProgress();
+renderDock();
+loadHomeCatalogs(false);

@@ -1,0 +1,5 @@
+button.ccMark{min-width:27px;position:relative}
+button.ccMark::before{content:'';position:absolute;inset:-10px -3px}
+.captionChoices .langList{display:grid;grid-template-columns:repeat(auto-fit,minmax(134px,1fr));gap:0 18px;padding-bottom:10px}
+.captionChoices .langList span{font-size:15px;font-weight:550;border-top:1px solid #ffffff14;display:flex;align-items:center;gap:10px;min-height:47px}
+.captionChoices .langList svg{color:#bfc0c6}

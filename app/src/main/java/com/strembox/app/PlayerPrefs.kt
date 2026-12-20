@@ -1,0 +1,127 @@
+package com.strembox.app
+
+import android.content.Context
+import org.json.JSONObject
+
+object PlayerPrefs {
+    private const val PREFS_NAME = "strembox_prefs"
+    private const val PROGRESS_NAME = "strembox_progress"
+
+    const val ENGINE_AUTO = "auto"
+    const val ENGINE_EXO = "exo"
+    const val ENGINE_MPV = "mpv"
+    const val ENGINE_VLC = "vlc"
+
+    private const val KEY_ENGINE = "engine"
+    private const val KEY_AUTO_FALLBACK = "autoFallback"
+    private const val KEY_MPV_HW = "mpvHwDecode"
+    private const val KEY_VLC_HW = "vlcHwDecode"
+
+    fun getEngine(ctx: Context): String =
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_ENGINE, ENGINE_AUTO) ?: ENGINE_AUTO
+
+    fun setEngine(ctx: Context, engine: String) {
+        val clean = when (engine) {
+            ENGINE_EXO, ENGINE_MPV, ENGINE_VLC -> engine
+            else -> ENGINE_AUTO
+        }
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString(KEY_ENGINE, clean).apply()
+    }
+
+    fun isAutoFallback(ctx: Context): Boolean =
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_AUTO_FALLBACK, true)
+
+    fun setAutoFallback(ctx: Context, enabled: Boolean) {
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_AUTO_FALLBACK, enabled).apply()
+    }
+
+    fun isMpvHwDecode(ctx: Context): Boolean =
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_MPV_HW, true)
+
+    fun setMpvHwDecode(ctx: Context, enabled: Boolean) {
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_MPV_HW, enabled).apply()
+    }
+
+    fun isVlcHwDecode(ctx: Context): Boolean =
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_VLC_HW, true)
+
+    fun setVlcHwDecode(ctx: Context, enabled: Boolean) {
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_VLC_HW, enabled).apply()
+    }
+
+    fun toJson(ctx: Context): String {
+        return JSONObject()
+            .put(KEY_ENGINE, getEngine(ctx))
+            .put(KEY_AUTO_FALLBACK, isAutoFallback(ctx))
+            .put(KEY_MPV_HW, isMpvHwDecode(ctx))
+            .put(KEY_VLC_HW, isVlcHwDecode(ctx))
+            .toString()
+    }
+
+    fun updateFromJson(ctx: Context, json: String) {
+        try {
+            val obj = JSONObject(json)
+            if (obj.has(KEY_ENGINE)) setEngine(ctx, obj.optString(KEY_ENGINE, ENGINE_AUTO))
+            if (obj.has(KEY_AUTO_FALLBACK)) setAutoFallback(ctx, obj.optBoolean(KEY_AUTO_FALLBACK, true))
+            if (obj.has(KEY_MPV_HW)) setMpvHwDecode(ctx, obj.optBoolean(KEY_MPV_HW, true))
+            if (obj.has(KEY_VLC_HW)) setVlcHwDecode(ctx, obj.optBoolean(KEY_VLC_HW, true))
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun saveProgress(ctx: Context, key: String, positionMs: Long, durationMs: Long, title: String, poster: String = "") {
+        if (key.isBlank() || durationMs <= 0L) return
+        val prefs = ctx.getSharedPreferences(PROGRESS_NAME, Context.MODE_PRIVATE)
+        val pct = (positionMs.toDouble() / durationMs.toDouble()).coerceIn(0.0, 1.0)
+        if (pct >= 0.96) {
+            prefs.edit().remove(key).apply()
+            return
+        }
+        val obj = JSONObject()
+            .put("t", positionMs / 1000.0)
+            .put("d", durationMs / 1000.0)
+            .put("p", pct)
+            .put("title", title)
+            .put("poster", poster)
+            .put("at", System.currentTimeMillis())
+        prefs.edit().putString(key, obj.toString()).apply()
+    }
+
+    fun getPositionMs(ctx: Context, key: String): Long {
+        if (key.isBlank()) return 0L
+        val raw = ctx.getSharedPreferences(PROGRESS_NAME, Context.MODE_PRIVATE)
+            .getString(key, null) ?: return 0L
+        return try {
+            val sec = JSONObject(raw).optDouble("t", 0.0)
+            if (sec > 5.0) (sec * 1000.0).toLong() else 0L
+        } catch (_: Throwable) {
+            0L
+        }
+    }
+
+    fun getAllProgressJson(ctx: Context): String {
+        val all = ctx.getSharedPreferences(PROGRESS_NAME, Context.MODE_PRIVATE).all
+        val out = JSONObject()
+        for ((k, v) in all) {
+            if (v is String) {
+                try {
+                    out.put(k, JSONObject(v))
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        return out.toString()
+    }
+
+    fun clearProgress(ctx: Context, key: String) {
+        ctx.getSharedPreferences(PROGRESS_NAME, Context.MODE_PRIVATE).edit().remove(key).apply()
+    }
+}

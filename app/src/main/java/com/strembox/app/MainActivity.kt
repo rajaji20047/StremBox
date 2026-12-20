@@ -1,0 +1,200 @@
+package com.strembox.app
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.graphics.Color
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.view.View
+import android.view.WindowInsetsController
+import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.WindowCompat
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var webView: WebView
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.insetsController?.setSystemBarsAppearance(
+                0,
+                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility =
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+        }
+
+        webView = WebView(this).apply {
+            setBackgroundColor(Color.parseColor("#070708"))
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                databaseEnabled = true
+                allowFileAccess = true
+                allowContentAccess = true
+                @Suppress("DEPRECATION")
+                allowFileAccessFromFileURLs = true
+                @Suppress("DEPRECATION")
+                allowUniversalAccessFromFileURLs = true
+                mediaPlaybackRequiresUserGesture = false
+                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                cacheMode = WebSettings.LOAD_DEFAULT
+                userAgentString = "$userAgentString StremBox/1.0"
+            }
+            addJavascriptInterface(Bridge(), "Native")
+            webChromeClient = WebChromeClient()
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+                    if (url.isNullOrBlank()) return false
+                    return if (url.startsWith("file:///android_asset/")) {
+                        false
+                    } else {
+                        openExternalUrl(url)
+                        true
+                    }
+                }
+            }
+        }
+
+        setContentView(webView)
+        webView.loadUrl("file:///android_asset/index.html")
+
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    webView.evaluateJavascript(
+                        "(function(){return window.handleAndroidBack?window.handleAndroidBack():false;})()",
+                    ) { res ->
+                        if (res != "true") {
+                            finish()
+                        }
+                    }
+                }
+            },
+        )
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::webView.isInitialized) {
+            webView.onResume()
+            webView.evaluateJavascript("window.onAppResume&&window.onAppResume()", null)
+        }
+    }
+
+    override fun onPause() {
+        if (::webView.isInitialized) {
+            webView.onPause()
+        }
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        if (::webView.isInitialized) {
+            webView.destroy()
+        }
+        super.onDestroy()
+    }
+
+    private fun openExternalUrl(rawUrl: String) {
+        try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(rawUrl)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+        } catch (_: Throwable) {
+            Toast.makeText(this, "No app available to open link", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    inner class Bridge {
+
+        @JavascriptInterface
+        fun playStream(
+            key: String,
+            isExternal: Boolean,
+            url: String,
+            title: String,
+            sourcesJson: String,
+            preferredEngine: String,
+            imdbId: String,
+        ) {
+            if (url.isBlank()) return
+            runOnUiThread {
+                if (isExternal) {
+                    openExternalUrl(url)
+                    return@runOnUiThread
+                }
+                val intent = Intent(this@MainActivity, PlayerActivity::class.java).apply {
+                    putExtra(PlayerActivity.EXTRA_KEY, key)
+                    putExtra(PlayerActivity.EXTRA_URL, url)
+                    putExtra(PlayerActivity.EXTRA_TITLE, title)
+                    putExtra(PlayerActivity.EXTRA_SOURCES, sourcesJson)
+                    putExtra(PlayerActivity.EXTRA_ENGINE, preferredEngine)
+                    putExtra(PlayerActivity.EXTRA_IMDB, imdbId)
+                }
+                startActivity(intent)
+            }
+        }
+
+        @JavascriptInterface
+        fun openExternal(url: String) {
+            if (url.isBlank()) return
+            runOnUiThread { openExternalUrl(url) }
+        }
+
+        @JavascriptInterface
+        fun getPrefs(): String = PlayerPrefs.toJson(this@MainActivity)
+
+        @JavascriptInterface
+        fun savePrefs(json: String) {
+            PlayerPrefs.updateFromJson(this@MainActivity, json)
+        }
+
+        @JavascriptInterface
+        fun getAllProgress(): String = PlayerPrefs.getAllProgressJson(this@MainActivity)
+
+        @JavascriptInterface
+        fun clearProgress(key: String) {
+            PlayerPrefs.clearProgress(this@MainActivity, key)
+        }
+
+        @JavascriptInterface
+        fun clearCache() {
+            runOnUiThread {
+                webView.clearCache(true)
+                Toast.makeText(this@MainActivity, "Cache cleared", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        @JavascriptInterface
+        fun copyText(text: String) {
+            runOnUiThread {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("StremBox", text))
+            }
+        }
+
+        @JavascriptInterface
+        fun getAppVersion(): String = "1.0.0"
+    }
+}

@@ -1,0 +1,401 @@
+'use strict';
+
+/*
+ * StremBox Stremio Addon Protocol Client
+ * ZERO bundled catalog — all catalogs, metadata, search, episodes, and streams
+ * are fetched live from installed Stremio addons.
+ * Default on first launch: Cinemeta (catalog & meta only — user adds stream addons).
+ */
+
+const CINEMETA_URL = 'https://v3-cinemeta.strem.io/manifest.json';
+
+const DEFAULT_CINEMETA = {
+  url: CINEMETA_URL,
+  baseUrl: 'https://v3-cinemeta.strem.io',
+  id: 'com.linvo.cinemeta',
+  name: 'Cinemeta',
+  version: '3.0.13',
+  description: 'Official Stremio catalog & metadata addon for movies and series.',
+  resources: ['catalog', 'meta', 'addon_catalog'],
+  types: ['movie', 'series'],
+  idPrefixes: ['tt'],
+  catalogs: [
+    { type: 'movie', id: 'top', name: 'Popular', extra: [{ name: 'search' }, { name: 'genre' }, { name: 'skip' }] },
+    { type: 'series', id: 'top', name: 'Popular', extra: [{ name: 'search' }, { name: 'genre' }, { name: 'skip' }] },
+    { type: 'movie', id: 'year', name: 'New', extra: [{ name: 'genre' }, { name: 'skip' }] },
+    { type: 'series', id: 'year', name: 'New', extra: [{ name: 'genre' }, { name: 'skip' }] },
+    { type: 'movie', id: 'imdbRating', name: 'Featured', extra: [{ name: 'genre' }, { name: 'skip' }] },
+    { type: 'series', id: 'imdbRating', name: 'Featured', extra: [{ name: 'genre' }, { name: 'skip' }] },
+  ],
+  enabled: true,
+  isDefault: true,
+  addedAt: 0,
+};
+
+const Stremio = (() => {
+  const catalogCache = new Map();
+  const metaCache = new Map();
+  const streamCache = new Map();
+  const inflight = new Map();
+  const CACHE_TTL_MS = 10 * 60 * 1000;
+  const STREAM_CACHE_TTL_MS = 90 * 1000;
+
+  function normalizeAddonUrl(raw) {
+    let u = String(raw || '').trim();
+    if (!u) return '';
+    if (/^stremio:\/\//i.test(u)) u = 'https://' + u.slice(10);
+    if (!/^https?:\/\//i.test(u)) u = 'https://' + u;
+    u = u.replace(/[#?].*$/, '').replace(/\/+$/, '');
+    if (!u.endsWith('/manifest.json')) u += '/manifest.json';
+    return u;
+  }
+
+  function addonBaseUrl(manifestUrl) {
+    return String(manifestUrl || '').replace(/\/manifest\.json$/i, '').replace(/\/+$/, '');
+  }
+
+  function resourceNames(addon) {
+    const out = new Set();
+    const res = addon?.resources;
+    if (!Array.isArray(res)) return out;
+    for (const r of res) {
+      if (typeof r === 'string') out.add(r);
+      else if (r && typeof r === 'object' && r.name) out.add(String(r.name));
+    }
+    return out;
+  }
+
+  function matchesPrefix(prefixes, id) {
+    if (!Array.isArray(prefixes) || !prefixes.length || !id) return true;
+    return prefixes.some((p) => p && id.startsWith(String(p)));
+  }
+
+  function addonSupports(addon, resource, type, id) {
+    if (!addon || addon.enabled === false) return false;
+    const res = addon.resources;
+    let ok = false;
+    let matchedObj = null;
+
+    if (Array.isArray(res) && res.length) {
+      for (const r of res) {
+        if (r === resource) {
+          ok = true;
+          break;
+        }
+        if (r && typeof r === 'object' && r.name === resource) {
+          if (type && Array.isArray(r.types) && r.types.length && !r.types.includes(type)) continue;
+          if (!matchesPrefix(r.idPrefixes, id)) continue;
+          ok = true;
+          matchedObj = r;
+          break;
+        }
+      }
+    } else if (resource === 'catalog' && Array.isArray(addon.catalogs) && addon.catalogs.length) {
+      ok = true;
+    } else if (resource === 'stream') {
+      // Some minimal manifests omit resources array; only allow if they don't explicitly forbid type
+      ok = !Array.isArray(res);
+    }
+
+    if (!ok) return false;
+    if (!matchedObj) {
+      if (type && Array.isArray(addon.types) && addon.types.length && !addon.types.includes(type)) return false;
+      if (!matchesPrefix(addon.idPrefixes, id)) return false;
+    }
+    return true;
+  }
+
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  function isRetryableStatus(status) {
+    return status === 408 || status === 429 || (status >= 500 && status <= 504);
+  }
+
+  async function fetchJsonOnce(url, timeoutMs, outerSignal) {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), timeoutMs);
+    const onOuterAbort = () => ac.abort();
+    if (outerSignal) {
+      if (outerSignal.aborted) { clearTimeout(timer); throw new DOMException('Aborted', 'AbortError'); }
+      outerSignal.addEventListener('abort', onOuterAbort, { once: true });
+    }
+    try {
+      const res = await fetch(url, {
+        signal: ac.signal,
+        credentials: 'omit',
+        headers: { Accept: 'application/json' },
+      });
+      if (!res.ok) {
+        const err = new Error('HTTP ' + res.status);
+        err.status = res.status;
+        throw err;
+      }
+      const text = await res.text();
+      if (!text || !text.trim()) throw new Error('Empty response');
+      try {
+        return JSON.parse(text);
+      } catch (_) {
+        throw new Error('Invalid JSON response');
+      }
+    } finally {
+      clearTimeout(timer);
+      if (outerSignal) outerSignal.removeEventListener('abort', onOuterAbort);
+    }
+  }
+
+  async function fetchJson(url, timeoutMs = 15000, opts = {}) {
+    const retries = opts.retries ?? 1;
+    const outerSignal = opts.signal || null;
+    const dedupeKey = opts.dedupe === false ? null : url;
+
+    if (dedupeKey && inflight.has(dedupeKey) && !outerSignal) {
+      return inflight.get(dedupeKey);
+    }
+
+    const task = (async () => {
+      let lastErr = null;
+      for (let attempt = 0; attempt <= retries; attempt++) {
+        if (outerSignal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        try {
+          return await fetchJsonOnce(url, timeoutMs, outerSignal);
+        } catch (e) {
+          lastErr = e;
+          if (outerSignal?.aborted) throw e;
+          // Don't retry definitive client errors (400, 401, 403, 404, Invalid JSON)
+          const nonRetry = e && typeof e.status === 'number' && !isRetryableStatus(e.status);
+          const badJson = e && e.message === 'Invalid JSON response';
+          if (nonRetry || badJson || attempt >= retries) break;
+          await sleep(450 * (attempt + 1));
+        }
+      }
+      throw lastErr || new Error('Network error');
+    })();
+
+    if (dedupeKey && !outerSignal) {
+      inflight.set(dedupeKey, task);
+      task.finally(() => inflight.delete(dedupeKey)).catch(() => {});
+    }
+    return task;
+  }
+
+  async function fetchManifest(rawUrl) {
+    const manifestUrl = normalizeAddonUrl(rawUrl);
+    if (!manifestUrl) throw new Error('Invalid addon URL');
+    const m = await fetchJson(manifestUrl, 15000);
+    if (!m || typeof m !== 'object' || !m.id || !m.name) {
+      throw new Error('Invalid Stremio manifest');
+    }
+    return {
+      url: manifestUrl,
+      baseUrl: addonBaseUrl(manifestUrl),
+      id: String(m.id),
+      name: String(m.name),
+      version: String(m.version || ''),
+      description: String(m.description || '').slice(0, 220),
+      resources: Array.isArray(m.resources) ? m.resources : [],
+      types: Array.isArray(m.types) ? m.types : [],
+      idPrefixes: Array.isArray(m.idPrefixes) ? m.idPrefixes : null,
+      catalogs: Array.isArray(m.catalogs) ? m.catalogs : [],
+      enabled: true,
+      addedAt: Date.now(),
+    };
+  }
+
+  function isExtraRequired(cat, extraName) {
+    const extra = Array.isArray(cat?.extra) ? cat.extra : [];
+    const found = extra.find((e) => e && e.name === extraName);
+    return !!(found && found.isRequired);
+  }
+
+  function hasSearchExtra(cat) {
+    if (Array.isArray(cat?.extraSupported) && cat.extraSupported.includes('search')) return true;
+    const extra = Array.isArray(cat?.extra) ? cat.extra : [];
+    return extra.some((e) => e && e.name === 'search');
+  }
+
+  function buildCatalogUrl(addon, type, catalogId, extraObj) {
+    const parts = [];
+    if (extraObj) {
+      for (const [k, v] of Object.entries(extraObj)) {
+        if (v !== undefined && v !== null && String(v).trim() !== '') {
+          parts.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`);
+        }
+      }
+    }
+    const suffix = parts.length ? '/' + parts.join('&') : '';
+    return `${addon.baseUrl}/catalog/${encodeURIComponent(type)}/${encodeURIComponent(catalogId)}${suffix}.json`;
+  }
+
+  async function fetchCatalog(addon, type, catalogId, extraObj = null, useCache = true) {
+    const url = buildCatalogUrl(addon, type, catalogId, extraObj);
+    if (useCache) {
+      const hit = catalogCache.get(url);
+      if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.data;
+    }
+    const data = await fetchJson(url, 15000);
+    const metas = Array.isArray(data?.metas) ? data.metas.filter((m) => m && m.id && m.name) : [];
+    catalogCache.set(url, { at: Date.now(), data: metas });
+    return metas;
+  }
+
+  async function fetchMeta(addons, type, id) {
+    const cacheKey = `${type}:${id}`;
+    const hit = metaCache.get(cacheKey);
+    if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.data;
+
+    const eligible = addons.filter((a) => addonSupports(a, 'meta', type, id));
+    for (const addon of eligible) {
+      const urls = [
+        `${addon.baseUrl}/meta/${encodeURIComponent(type)}/${id}.json`,
+        `${addon.baseUrl}/meta/${encodeURIComponent(type)}/${encodeURIComponent(id)}.json`,
+      ];
+      for (const u of urls) {
+        try {
+          const data = await fetchJson(u, 15000);
+          if (data?.meta && data.meta.id) {
+            metaCache.set(cacheKey, { at: Date.now(), data: data.meta });
+            return data.meta;
+          }
+        } catch (_) {}
+      }
+    }
+    return null;
+  }
+
+  function sanitizeStream(s) {
+    if (!s || typeof s !== 'object') return null;
+    const out = Object.assign({}, s);
+    if (typeof out.url === 'string') out.url = out.url.trim();
+    if (typeof out.externalUrl === 'string') out.externalUrl = out.externalUrl.trim();
+    if (typeof out.ytId === 'string') out.ytId = out.ytId.trim();
+    if (typeof out.infoHash === 'string') out.infoHash = out.infoHash.trim().toLowerCase();
+    const hasValidUrl = !!(out.url && /^(https?|rtsp|ftp):\/\//i.test(out.url));
+    const hasValidExt = !!(out.externalUrl && /^https?:\/\//i.test(out.externalUrl));
+    const hasValidYt = !!(out.ytId && /^[A-Za-z0-9_-]{6,}$/.test(out.ytId));
+    const hasValidHash = !!(out.infoHash && /^[0-9a-f]{32,40}$/i.test(out.infoHash));
+    if (!hasValidUrl) out.url = '';
+    if (!hasValidExt) out.externalUrl = '';
+    if (!hasValidYt) out.ytId = '';
+    if (!hasValidHash) out.infoHash = '';
+    if (!out.url && !out.externalUrl && !out.ytId && !out.infoHash) return null;
+    return out;
+  }
+
+  function buildStreamIdCandidates(type, stremioId, fallbackImdbId) {
+    const ids = [];
+    const primary = String(stremioId || '').trim();
+    if (primary) ids.push(primary);
+    // For series episodes: if primary lacks ':' and fallbackImdbId has it (or vice versa), add safe fallback
+    if (type === 'series' && fallbackImdbId && primary && primary !== fallbackImdbId) {
+      const m = primary.match(/(\d+)[:_xXeE](\d+)$/);
+      if (m && !primary.startsWith(fallbackImdbId + ':')) {
+        ids.push(`${fallbackImdbId}:${Number(m[1])}:${Number(m[2])}`);
+      }
+    }
+    return [...new Set(ids)];
+  }
+
+  function buildStreamUrlCandidates(addon, type, stremioId, fallbackImdbId) {
+    const base = addonBaseUrl(addon.baseUrl || addon.url);
+    const ids = buildStreamIdCandidates(type, stremioId, fallbackImdbId);
+    const urls = [];
+    for (const sid of ids) {
+      // Standard Stremio protocol uses literal ':' (e.g. /stream/series/tt0944947:1:1.json)
+      urls.push(`${base}/stream/${type}/${sid}.json`);
+      // Fallback for addons/proxies expecting URL-encoded '%3A'
+      if (sid.includes(':')) {
+        urls.push(`${base}/stream/${type}/${encodeURIComponent(sid)}.json`);
+      }
+    }
+    return [...new Set(urls)];
+  }
+
+  async function fetchStreamsFromAddon(addon, type, stremioId, opts = {}) {
+    const force = !!opts.force;
+    const signal = opts.signal || null;
+    const fallbackImdb = opts.imdbId || '';
+    const cacheKey = `${addon.baseUrl}|${type}|${stremioId}`;
+
+    if (!force) {
+      const hit = streamCache.get(cacheKey);
+      if (hit && Date.now() - hit.at < STREAM_CACHE_TTL_MS) {
+        return { addonName: addon.name, streams: hit.streams, cached: true };
+      }
+    }
+
+    const urls = buildStreamUrlCandidates(addon, type, stremioId, fallbackImdb);
+    let lastErr = null;
+    for (let i = 0; i < urls.length; i++) {
+      const url = urls[i];
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      try {
+        const data = await fetchJson(url, 18000, { retries: i === 0 ? 1 : 0, signal });
+        const rawList = Array.isArray(data?.streams) ? data.streams : [];
+        const clean = rawList.map(sanitizeStream).filter(Boolean);
+        if (clean.length || i === urls.length - 1) {
+          streamCache.set(cacheKey, { at: Date.now(), streams: clean });
+          return { addonName: addon.name, streams: clean, cached: false };
+        }
+      } catch (e) {
+        if (signal?.aborted || e?.name === 'AbortError' && signal?.aborted) throw e;
+        const msg = e?.name === 'AbortError' ? 'Timed out' : (e?.message || 'Network error');
+        lastErr = new Error(`${addon.name}: ${msg}`);
+      }
+    }
+    throw lastErr || new Error(`${addon.name}: No streams`);
+  }
+
+  function buildMagnet(s, dn) {
+    let uri = 'magnet:?xt=urn:btih:' + s.infoHash;
+    if (dn) uri += '&dn=' + encodeURIComponent(dn);
+    if (Array.isArray(s.sources)) {
+      for (const src of s.sources) {
+        if (typeof src === 'string' && src.startsWith('tracker:')) {
+          uri += '&tr=' + encodeURIComponent(src.slice(8));
+        }
+      }
+    }
+    return uri;
+  }
+
+  function streamFormatBadges(s) {
+    const txt = [s.url, s.name, s.title, s.description, s.behaviorHints?.filename].filter(Boolean).join(' ');
+    const badges = [];
+    if (/\.m3u8(\?|$)/i.test(s.url || '')) badges.push({ label: 'HLS', cls: 'fmt' });
+    else if (/\.mpd(\?|$)/i.test(s.url || '')) badges.push({ label: 'DASH', cls: 'fmt' });
+    else if (/\.mp4(\?|$)/i.test(s.url || '') || /\bmp4\b/i.test(txt)) badges.push({ label: 'MP4', cls: 'fmt good' });
+    else if (/\.webm(\?|$)/i.test(s.url || '')) badges.push({ label: 'WEBM', cls: 'fmt good' });
+    else if (/\.mkv(\?|$)/i.test(s.url || '') || /\bmkv\b/i.test(txt)) badges.push({ label: 'MKV', cls: 'fmt' });
+    if (/\b(hevc|h\.?265|x265)\b/i.test(txt)) badges.push({ label: 'HEVC', cls: 'fmt warn' });
+    if (/\b(ac-?3|e-?ac-?3|ddp\d*|dts|truehd|atmos)\b|\bdd\+(?=\s|$|\d)/i.test(txt)) badges.push({ label: 'DD/AC3', cls: 'fmt warn' });
+    if (/\b(4k|2160p)\b/i.test(txt)) badges.push({ label: '4K', cls: 'fmt good' });
+    else if (/\b1080p\b/i.test(txt)) badges.push({ label: '1080p', cls: 'fmt' });
+    else if (/\b720p\b/i.test(txt)) badges.push({ label: '720p', cls: 'fmt' });
+    return badges;
+  }
+
+  function clearCaches() {
+    catalogCache.clear();
+    metaCache.clear();
+    streamCache.clear();
+  }
+
+  return {
+    DEFAULT_CINEMETA,
+    normalizeAddonUrl,
+    addonBaseUrl,
+    resourceNames,
+    addonSupports,
+    isExtraRequired,
+    hasSearchExtra,
+    sanitizeStream,
+    buildStreamUrlCandidates,
+    fetchManifest,
+    fetchCatalog,
+    fetchMeta,
+    fetchStreamsFromAddon,
+    buildMagnet,
+    streamFormatBadges,
+    clearCaches,
+  };
+})();
