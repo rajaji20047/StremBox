@@ -2,7 +2,7 @@
 
 # StremBox
 
-A sleek, lightweight Android streaming client (**arm64-v8a + armeabi-v7a** separate APKs) with a **dark cinematic UI**, **zero bundled catalog**, and a **triple native player engine (Media3 ExoPlayer + LibMPV + LibVLC)**.
+A sleek, lightweight Android streaming client (**arm64-v8a + armeabi-v7a** separate APKs) with a **dark cinematic UI**, **zero bundled catalog**, and a **triple native player engine (EXO + MPV + VLC)**.
 
 ## Features
 
