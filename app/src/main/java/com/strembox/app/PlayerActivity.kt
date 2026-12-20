@@ -570,10 +570,16 @@ class PlayerActivity : AppCompatActivity() {
         vlcSubIds = emptyList()
     }
 
-    private fun handleStreamEnd(engine: String, gen: Int) {
+    private fun handleStreamEnd(engine: String, gen: Int, eofReached: Boolean = false) {
         if (destroyed || gen != engineGeneration) return
-        captureCurrentPosition()
-        val realEnd = hasReportedStart && lastDurationMs > 10_000L && lastPositionMs >= lastDurationMs - 5_000L
+        // Do NOT capture position here: at END_FILE mpv reports time-pos as
+        // the full duration even when the stream died mid-playback, which
+        // made a mid-stream drop look like a finished title and closed the
+        // player to home with no toast. Trust only the last tracked
+        // position, and for mpv the eof-reached flag.
+        val realEnd = hasReportedStart && lastDurationMs > 60_000L &&
+            (eofReached || lastPositionMs >= lastDurationMs - 3_000L) &&
+            lastPositionMs >= lastDurationMs - 30_000L
         if (realEnd) {
             saveProgressAndFinish()
         } else if (!tryAutoFallback(engine, lastPositionMs, gen)) {
@@ -930,7 +936,12 @@ class PlayerActivity : AppCompatActivity() {
                             }
                         }
                         MPVLib.MPV_EVENT_END_FILE -> {
-                            handler.post { handleStreamEnd(ENGINE_MPV, gen) }
+                            val eof = try {
+                                MPVLib.getPropertyBoolean("eof-reached") == true
+                            } catch (_: Throwable) {
+                                false
+                            }
+                            handler.post { handleStreamEnd(ENGINE_MPV, gen, eof) }
                         }
                     }
                 }
