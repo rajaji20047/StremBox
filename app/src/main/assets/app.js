@@ -180,12 +180,12 @@ function openPage(title, bodyHtml, cls = '') {
   return layer;
 }
 
-function openSheet(title, bodyHtml, cls = '') {
+function openSheet(title, bodyHtml, cls = '', headAction = '') {
   const layer = document.createElement('div');
   layer.className = 'layer veil ' + cls;
   layer.innerHTML = `<div class="sheet" role="dialog" aria-label="${html(title)}">
     <div class="handle"></div>
-    <div class="sheetHead"><h2 class="flex">${html(title)}</h2>${tool('close', 'closeLayer', 'Close', '', 'round', 20)}</div>
+    <div class="sheetHead"><h2 class="flex">${html(title)}</h2>${headAction}${tool('close', 'closeLayer', 'Close', '', 'round', 20)}</div>
     <div class="sheetBody">${bodyHtml}</div>
   </div>`;
   layer.addEventListener('click', (e) => {
@@ -1123,8 +1123,14 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
     displayTitle,
     `<div class="streamBody"><div class="streamLoading">${spin}<small>Loading streams from ${eligible.length} addon${eligible.length === 1 ? '' : 's'}…</small></div></div>`,
     'streamSheet',
+    // Refresh sits beside the title, before Close.
+    `<button type="button" class="streamRefresh spinning" id="streamRefreshBtn" aria-label="Refresh links" title="Refresh links">${icon('refresh', 19)}</button>`,
   );
   const body = $('.sheetBody', sheetLayer);
+  $('#streamRefreshBtn', sheetLayer).addEventListener('click', () => {
+    pop(true);
+    openStreamPicker(mediaType, stremioId, displayTitle, playKey, imdbId, true);
+  });
   streamChoices = [];
   const seenKeys = new Set();
   const errors = [];
@@ -1134,10 +1140,9 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
     if (!sheetLayer.isConnected || activeStreamAbort !== abortCtrl) return;
     const stillLoading = doneCount < eligible.length;
 
-    const engBar = `<div class="streamTopBar">
-      <button type="button" class="streamRefresh${stillLoading ? ' spinning' : ''}" id="streamRefreshBtn" aria-label="Refresh links" title="Refresh links">${icon('refresh', 19)}</button>
-    </div>
-    <div class="streamEngineBar">
+    const refBtn = $('#streamRefreshBtn', sheetLayer);
+    if (refBtn) refBtn.classList.toggle('spinning', stillLoading);
+    const engBar = `<div class="streamEngineBar">
       <small>Engine:</small>
       <button type="button" class="engChip${streamEngineOverride === 'auto' ? ' on' : ''}" data-eng="auto">Auto</button>
       <button type="button" class="engChip${streamEngineOverride === 'exo' ? ' on' : ''}" data-eng="exo">ExoPlayer</button>
@@ -1184,13 +1189,6 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
         notify('Player: ' + b.textContent);
       });
     });
-    const refBtn = $('#streamRefreshBtn', body);
-    if (refBtn) {
-      refBtn.addEventListener('click', () => {
-        pop(true);
-        openStreamPicker(mediaType, stremioId, displayTitle, playKey, imdbId, true);
-      });
-    }
     const retryBtn = $('#streamRetryBtn', body);
     if (retryBtn) {
       retryBtn.addEventListener('click', () => {
