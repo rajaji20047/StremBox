@@ -399,11 +399,11 @@
         overflow: hidden;
       }
       .layer.veil .sheet {
-        width: 100%; max-width: 600px; max-height: 86vh;
+        width: 100%; max-width: 640px; max-height: 88vh;
         display: flex; flex-direction: column;
         background: #17171a;
         border-radius: 20px 20px 0 0;
-        padding: 0 var(--gap) calc(var(--bt) + 20px);
+        padding: 0 var(--gap) 0;
         overflow: hidden;
         border-top: 1px solid rgba(255,255,255,.08);
       }
@@ -425,9 +425,44 @@
       .layer.veil .sheetHead .round { width: 34px; height: 34px; border-radius: 99px; background: rgba(255,255,255,.1); flex-shrink: 0; }
       .layer.veil .sheetBody {
         flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden;
-        padding: 12px 0 6px;
+        padding: 12px 0 calc(var(--bt) + 20px);
         -webkit-overflow-scrolling: touch;
       }
+      .layer.veil.streamSheet .sheetBody {
+        display: flex; flex-direction: column; overflow: hidden; padding: 0;
+      }
+      .streamScroll {
+        flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden;
+        padding: 10px 0 calc(var(--bt) + 22px);
+        -webkit-overflow-scrolling: touch;
+      }
+      .streamKind.last { background: #f5a623; color: #111; }
+      .streamKind.fmt.lang { background: rgba(11, 236, 211, 0.18); color: #7ffaf0; border: 1px solid rgba(11, 236, 211, 0.3); }
+      .streamItem.isLast { border-color: rgba(245, 166, 35, 0.55) !important; }
+      .streamAddonBar {
+        display: flex; align-items: center; gap: 5px;
+        padding: 7px 0; margin: 0;
+        border-bottom: 1px solid rgba(255,255,255,.07);
+        overflow-x: auto; overflow-y: hidden; flex-wrap: nowrap; flex-shrink: 0;
+        scrollbar-width: none; -webkit-overflow-scrolling: touch;
+      }
+      .streamAddonBar::-webkit-scrollbar { display: none; }
+      .streamAddonBar[hidden] { display: none !important; }
+      .addonFilterChip {
+        height: 26px; padding: 0 11px; border-radius: 99px;
+        font-size: 11px; font-weight: 700; line-height: 1;
+        background: rgba(255,255,255,.10); color: rgba(255,255,255,.84);
+        border: 1px solid rgba(255,255,255,.14);
+        white-space: nowrap; flex: 0 0 auto;
+      }
+      .addonFilterChip.on {
+        background: rgba(229,9,20,.82); color: #fff; border-color: rgba(255,255,255,.22);
+      }
+      .streamItem { position: relative; }
+      .streamItem .streamPick { width: 100%; padding: 11px 12px; }
+      .streamItem .streamHead { padding-right: 68px; }
+      .streamCopy { position: absolute; top: 9px; right: 10px; height: auto; width: auto; padding: 4px 8px; display: inline-flex; align-items: center; justify-content: center; white-space: nowrap; font-size: 10.5px; font-weight: 700; line-height: 1.1; color: rgba(255,255,255,.92); background: rgba(255,255,255,.10) !important; border: 1px solid rgba(255,255,255,.16) !important; border-radius: 7px; box-shadow: none !important; }
+      .streamCopy:active { background: rgba(255,255,255,.20) !important; }
 
       /* ===== Search Bar ===== */
       .searchBar {
@@ -478,10 +513,9 @@
       .streamRefresh { width: 34px; height: 34px; padding: 0; border-radius: 50%; display: grid; place-items: center; background: #242429; color: #fff; border: 1px solid rgba(255,255,255,.1); flex-shrink: 0; }
       .streamRefresh svg { display: block; }
       .streamRefresh.spinning svg { animation: rotate .8s linear infinite; }
-      .streamEngineBar { display: flex; align-items: center; gap: 5px; margin-bottom: 10px; flex-wrap: nowrap; max-width: 100%; overflow-x: auto; overflow-y: hidden; padding-bottom: 2px; scrollbar-width: none; -webkit-overflow-scrolling: touch; overscroll-behavior-x: contain; touch-action: pan-x pan-y; }
+      .streamEngineBar { display: flex; align-items: center; gap: 6px; margin: 0; padding: 10px 0; border-bottom: 1px solid rgba(255,255,255,.07); flex-wrap: nowrap; flex-shrink: 0; max-width: 100%; overflow: hidden; }
       .streamEngineBar::-webkit-scrollbar { display: none; }
-      .streamEngineBar small { color: var(--dim); font-size: 11px; margin-right: 2px; flex: 0 0 auto; white-space: nowrap; font-weight: 600; }
-      .engChip { padding: 5px 11px; border-radius: 99px; font-size: 11.5px; font-weight: 700; line-height: 1.3; background: #242429; color: rgba(255,255,255,.8); border: 1px solid rgba(255,255,255,.09); white-space: nowrap; flex: 0 0 auto; }
+      .engChip { flex: 1; min-width: 0; height: 32px; padding: 0 6px; border-radius: 99px; font-size: 11.5px; font-weight: 700; line-height: 1; background: #242429; color: rgba(255,255,255,.8); border: 1px solid rgba(255,255,255,.09); white-space: nowrap; text-align: center; justify-content: center; }
       .engChip.on { background: var(--red); color: #fff; border-color: var(--red); }
 
       /* ===== Details Page (Reference Screenshot Layout) ===== */
@@ -504,9 +538,9 @@
         display: flex; justify-content: space-between; align-items: center; z-index: 30; pointer-events: none;
       }
       .detail .dtFloating button {
-        pointer-events: auto; width: 40px; height: 40px; border-radius: 99px;
-        background: rgba(20,20,24,.72); color: #fff; backdrop-filter: blur(8px);
-        -webkit-backdrop-filter: blur(8px);
+        pointer-events: auto; width: 40px; height: 40px; padding: 0; border: 0; border-radius: 0;
+        background: transparent; color: #fff; box-shadow: none;
+        filter: drop-shadow(0 1px 4px rgba(0,0,0,.85));
       }
       .detail .dtTitleWrap { position: absolute; left: var(--gap); right: var(--gap); bottom: 10px; z-index: 2; }
       .detail .dtLogo { max-width: 70%; max-height: 68px; object-fit: contain; filter: drop-shadow(0 3px 10px rgba(0,0,0,.85)); }
@@ -542,12 +576,18 @@
       .dtInfoRow span:last-child { color: #fff; text-align: right; font-weight: 600; word-break: break-word; }
 
       /* Episodes List */
+      .seasonPills { position: relative; display: flex; align-items: center; gap: 8px; overflow-x: auto; padding: 2px 0 10px; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+      .seasonPills::-webkit-scrollbar { display: none; }
+      .seasonPills .pill { height: 32px; padding: 0 14px; border-radius: 99px; font-size: 12.5px; font-weight: 700; white-space: nowrap; flex-shrink: 0; color: rgba(255,255,255,.9); }
+      .seasonPills .pill.sel { background: rgba(229,9,20,.88); color: #fff; border-color: rgba(255,255,255,.28); }
       .epRow { display: flex; align-items: center; gap: 12px; width: 100%; padding: 11px 0; border-bottom: 1px solid rgba(255,255,255,.07); text-align: left; }
       .epThumb { width: 112px; height: 64px; border-radius: 8px; object-fit: cover; background: #1a1a1f; flex-shrink: 0; }
       .epMeta { flex: 1; min-width: 0; }
       .epMeta strong { display: block; font-size: 14px; font-weight: 700; color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       .epMeta small { display: block; font-size: 12px; color: var(--dim); margin-top: 3px; line-height: 1.32; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
       .epPlay { width: 34px; height: 34px; border-radius: 99px; background: rgba(255,255,255,.12); color: #fff; display: grid; place-items: center; flex-shrink: 0; }
+      .epRow.lastEp { background: rgba(255,255,255,.05); border-radius: 10px; padding: 11px 8px; }
+      .epLastTag { font-size: 9.5px; font-weight: 760; letter-spacing: .3px; padding: 2px 6px; border-radius: 4px; background: rgba(229,9,20,.82); color: #fff; margin-left: 6px; vertical-align: middle; text-transform: uppercase; }
 
       /* ===== Catalog Manager ===== */
       .catCard {
@@ -586,6 +626,7 @@
         pointer-events: none; opacity: 0; z-index: 80; transition: opacity .18s ease, transform .18s ease;
         max-width: calc(100vw - 32px); text-align: center;
       }
+      .imgDead { opacity: 0 !important; pointer-events: none !important; }
       #toast.on { opacity: 1; transform: translateX(-50%) translateY(0); }
 
       /* ===== Clear liquid haze, lag-free =====

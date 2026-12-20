@@ -28,8 +28,12 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
-        window.statusBarColor = Color.TRANSPARENT
-        window.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            @Suppress("DEPRECATION")
+            window.statusBarColor = Color.TRANSPARENT
+            @Suppress("DEPRECATION")
+            window.navigationBarColor = Color.TRANSPARENT
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             window.insetsController?.setSystemBarsAppearance(
                 0,
@@ -47,7 +51,6 @@ class MainActivity : AppCompatActivity() {
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
-                databaseEnabled = true
                 allowFileAccess = true
                 allowContentAccess = true
                 @Suppress("DEPRECATION")
@@ -127,6 +130,26 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun openExternalVideo(rawUrl: String, title: String) {
+        val uri = Uri.parse(rawUrl)
+        val isStream = rawUrl.startsWith("http://", true) ||
+            rawUrl.startsWith("https://", true) ||
+            rawUrl.startsWith("rtsp://", true)
+        if (isStream) {
+            try {
+                val intent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, "video/*")
+                    putExtra("title", title)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(Intent.createChooser(intent, "Open with player"))
+                return
+            } catch (_: Throwable) {
+            }
+        }
+        openExternalUrl(rawUrl)
+    }
+
     inner class Bridge {
 
         @JavascriptInterface
@@ -139,13 +162,16 @@ class MainActivity : AppCompatActivity() {
             preferredEngine: String,
             imdbId: String,
             episodesJson: String,
+            poster: String,
+            headersJson: String,
         ) {
             if (url.isBlank()) return
             runOnUiThread {
                 if (isExternal) {
-                    openExternalUrl(url)
+                    openExternalVideo(url, title)
                     return@runOnUiThread
                 }
+                PlayerPrefs.recordLaunch(this@MainActivity, key, title, poster, url)
                 val epToken = if (episodesJson.isNotBlank()) {
                     PlayerActivity.storeLaunchEpisodes(key, episodesJson)
                 } else {
@@ -158,10 +184,18 @@ class MainActivity : AppCompatActivity() {
                     putExtra(PlayerActivity.EXTRA_SOURCES, sourcesJson)
                     putExtra(PlayerActivity.EXTRA_ENGINE, preferredEngine)
                     putExtra(PlayerActivity.EXTRA_IMDB, imdbId)
+                    putExtra(PlayerActivity.EXTRA_POSTER, poster)
+                    if (headersJson.isNotBlank()) putExtra(PlayerActivity.EXTRA_HEADERS, headersJson)
                     if (epToken.isNotBlank()) putExtra(PlayerActivity.EXTRA_EPISODES_TOKEN, epToken)
                 }
                 startActivity(intent)
             }
+        }
+
+        @JavascriptInterface
+        fun openExternalVideo(url: String, title: String) {
+            if (url.isBlank()) return
+            runOnUiThread { openExternalVideo(url, title) }
         }
 
         @JavascriptInterface
@@ -187,6 +221,17 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun recordLaunch(key: String, title: String, poster: String, url: String, label: String) {
+            PlayerPrefs.recordLaunch(this@MainActivity, key, title, poster, url, label)
+        }
+
+        @JavascriptInterface
+        fun getLastLink(key: String): String = PlayerPrefs.getLastLinkJson(this@MainActivity, key)
+
+        @JavascriptInterface
+        fun getAllLastLinks(): String = PlayerPrefs.getAllLastLinksJson(this@MainActivity)
+
+        @JavascriptInterface
         fun clearCache() {
             runOnUiThread {
                 webView.clearCache(true)
@@ -203,6 +248,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun getAppVersion(): String = "1.0.0"
+        fun getAppVersion(): String = try {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.0.1"
+        } catch (_: Throwable) {
+            "1.0.1"
+        }
     }
 }

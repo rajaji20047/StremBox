@@ -370,9 +370,43 @@ const Stremio = (() => {
     return uri;
   }
 
+  function streamLanguages(txt) {
+    const t = String(txt || '');
+    const langs = [];
+    const tests = [
+      [/\b(multi(?:[- .]?audio)?|multi[- .]?lang)\b/i, 'MULTI'],
+      [/\b(dual(?:[- .]?audio)?)\b/i, 'DUAL'],
+      [/\b(hindi|hin)\b/i, 'HI'],
+      [/\b(english|eng)\b/i, 'EN'],
+      [/\b(tamil|tam)\b/i, 'TA'],
+      [/\b(telugu|tel)\b/i, 'TE'],
+      [/\b(malayalam|mal)\b/i, 'ML'],
+      [/\b(kannada|kan)\b/i, 'KN'],
+      [/\b(bengali|bangla|ben)\b/i, 'BN'],
+      [/\b(punjabi|pun)\b/i, 'PA'],
+      [/\b(marathi|mar)\b/i, 'MR'],
+      [/\b(gujarati|guj)\b/i, 'GU'],
+      [/\b(urdu)\b/i, 'UR'],
+      [/\b(japanese|jpn|jap)\b/i, 'JA'],
+      [/\b(korean|kor)\b/i, 'KO'],
+      [/\b(spanish|spa|esp)\b/i, 'ES'],
+      [/\b(french|fre|fra)\b/i, 'FR'],
+      [/\b(german|ger|deu)\b/i, 'DE'],
+      [/\b(chinese|chi|mandarin|cantonese)\b/i, 'ZH'],
+    ];
+    for (const [re, code] of tests) {
+      if (re.test(t) && !langs.includes(code)) langs.push(code);
+      if (langs.length >= 3) break;
+    }
+    return langs;
+  }
+
   function streamFormatBadges(s) {
     const txt = [s.url, s.name, s.title, s.description, s.behaviorHints?.filename].filter(Boolean).join(' ');
     const badges = [];
+    for (const code of streamLanguages(txt)) {
+      badges.push({ label: code, cls: 'fmt lang' });
+    }
     if (/\.m3u8(\?|$)/i.test(s.url || '')) badges.push({ label: 'HLS', cls: 'fmt' });
     else if (/\.mpd(\?|$)/i.test(s.url || '')) badges.push({ label: 'DASH', cls: 'fmt' });
     else if (/\.mp4(\?|$)/i.test(s.url || '') || /\bmp4\b/i.test(txt)) badges.push({ label: 'MP4', cls: 'fmt good' });

@@ -411,22 +411,30 @@
       #buffer {
         position: absolute;
         left: 50%;
-        top: 47.5%;
-        width: 34px;
-        height: 34px;
-        margin: -17px;
-        border: 3px solid rgba(255, 255, 255, 0.220);
+        top: 49.4%;
+        width: 40px;
+        height: 40px;
+        margin: -20px;
+        border: 3.5px solid rgba(255, 255, 255, 0.220);
         border-top-color: var(--red);
+        border-right-color: var(--red);
         border-radius: 50%;
         animation: spin 0.8s linear infinite;
         pointer-events: none;
+        z-index: 6;
       }
       body.show #buffer {
-        top: 30%;
-        width: 24px;
-        height: 24px;
-        margin: -12px;
+        top: 49.4%;
+        width: 40px;
+        height: 40px;
+        margin: -20px;
       }
+      body.buffering #play {
+        opacity: 0 !important;
+        pointer-events: none !important;
+      }
+      body.starting #buffer { display: none !important; }
+      body.starting #play { opacity: 1 !important; }
       #modal:not([hidden]) ~ #buffer {
         display: none;
       }
@@ -749,7 +757,7 @@
         display: none;
       }
       body.show #buffer {
-        top: 27%;
+        top: 49.4%;
       }
       @media (max-width: 700px) {
         #picker {
@@ -1104,44 +1112,32 @@
       #actions button { white-space: nowrap; flex-shrink: 0; padding: 6px 10px; font-size: 12.5px; }
       #bar #engine {
         box-sizing: border-box !important;
-        /* Older top-bar rules pin every right-side button to icon width
-           (4.65vw / 37px / 31px); the engine pill must size to its text. */
         width: auto !important;
         min-width: max-content !important;
         flex: 0 0 auto !important;
-        min-height: 36px !important;
-        height: 36px !important;
-        padding: 0 14px !important;
-        /* Clear air before the volume button: pill never touches it. */
+        min-height: 34px !important;
+        height: 34px !important;
+        padding: 0 4px !important;
         margin-right: 10px !important;
-        border-radius: 999px !important;
-        background: rgba(255, 255, 255, 0.14) !important;
-        border: 1px solid rgba(255, 255, 255, 0.2) !important;
-        font-size: 13px !important;
+        border-radius: 0 !important;
+        background: transparent !important;
+        border: 0 !important;
+        box-shadow: none !important;
+        font-size: 13.5px !important;
         line-height: 1 !important;
         letter-spacing: 0.01em !important;
         font-weight: 700 !important;
-        gap: 6px !important;
         color: #fff !important;
+        text-shadow: 0 1px 4px rgba(0, 0, 0, 0.85) !important;
         white-space: nowrap !important;
       }
       #bar #engine svg {
-        width: 18px !important;
-        height: 18px !important;
-        min-width: 0 !important;
-        min-height: 0 !important;
-        flex: none !important;
-        display: block !important;
-      }
-      #bar #engine span {
-        display: block !important;
-        line-height: 1 !important;
-        padding-top: 1px !important;
+        display: none !important;
       }
 
-      /* ===== Unified Panel Layout (same clean card UI & padding for ALL player buttons) ===== */
+      /* ===== Unified Clear Glass Haze Panels (ALL player buttons) ===== */
       #modal {
-        background: rgba(0, 0, 0, 0.58) !important;
+        background: rgba(0, 0, 0, 0.42) !important;
         backdrop-filter: blur(4px);
         -webkit-backdrop-filter: blur(4px);
         padding: 16px max(16px, env(safe-area-inset-left, 16px)) 16px max(16px, env(safe-area-inset-right, 16px)) !important;
@@ -1161,10 +1157,12 @@
         height: auto !important;
         margin: 0 auto !important;
         padding: 0 !important;
-        border-radius: 16px !important;
-        background: rgba(24, 24, 28, 0.96) !important;
-        border: 1px solid rgba(255, 255, 255, 0.1) !important;
-        box-shadow: 0 18px 48px rgba(0, 0, 0, 0.65) !important;
+        border-radius: 18px !important;
+        background: rgba(22, 22, 26, 0.62) !important;
+        backdrop-filter: blur(18px) !important;
+        -webkit-backdrop-filter: blur(18px) !important;
+        border: 1px solid rgba(255, 255, 255, 0.16) !important;
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 18px 50px rgba(0, 0, 0, 0.52) !important;
         overflow: hidden !important;
         display: flex !important;
         flex-direction: column !important;
@@ -1179,7 +1177,8 @@
         min-height: 52px !important;
         padding: 10px 16px !important;
         margin: 0 !important;
-        border-bottom: 1px solid rgba(255, 255, 255, 0.09) !important;
+        background: transparent !important;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.12) !important;
         box-sizing: border-box !important;
         flex-shrink: 0 !important;
       }
@@ -1202,17 +1201,86 @@
         box-sizing: border-box !important;
         max-height: calc(82vh - 54px) !important;
         height: auto !important;
+        background: transparent !important;
       }
       #modal #options button {
-        border-radius: 10px !important;
+        border-radius: 12px !important;
         padding: 11px 14px !important;
         min-height: 44px !important;
         font-size: 14px !important;
         box-sizing: border-box !important;
+        background: rgba(255, 255, 255, 0.06) !important;
+        border: 1px solid rgba(255, 255, 255, 0.1) !important;
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08) !important;
+        margin-bottom: 7px !important;
       }
+      #modal #options button:last-child { margin-bottom: 0 !important; }
       #modal #options button.on {
+        background: rgba(255, 255, 255, 0.17) !important;
+        border-color: rgba(255, 255, 255, 0.28) !important;
+        color: #fff !important;
+      }
+      #modal #options .srcCard {
+        flex-direction: column !important;
+        align-items: stretch !important;
+        justify-content: flex-start !important;
+        gap: 5px !important;
+        padding: 11px 13px !important;
+        text-align: left !important;
+        white-space: normal !important;
+        margin-bottom: 8px !important;
+      }
+      #modal #options .srcCard.on {
+        background: rgba(250, 21, 43, 0.16) !important;
+        border-color: rgba(250, 21, 43, 0.62) !important;
+      }
+      #modal #options .srcHead {
+        display: flex !important;
+        align-items: center !important;
+        justify-content: space-between !important;
+        gap: 8px !important;
+        width: 100% !important;
+      }
+      #modal #options .srcTitle {
+        font-size: 13.5px !important;
+        font-weight: 740 !important;
+        color: #fff !important;
+        line-height: 1.25 !important;
+        min-width: 0 !important;
+        word-break: break-word !important;
+        flex: 1 !important;
+      }
+      #modal #options .srcMeta {
+        display: inline-flex !important;
+        align-items: center !important;
+        gap: 5px !important;
+        flex-shrink: 0 !important;
+      }
+      #modal #options .srcTag {
+        font-size: 9.5px !important;
+        font-weight: 760 !important;
+        letter-spacing: 0.4px !important;
+        padding: 2px 6px !important;
+        border-radius: 5px !important;
         background: rgba(255, 255, 255, 0.14) !important;
         color: #fff !important;
+      }
+      #modal #options .srcTag.lang {
+        background: rgba(11, 236, 211, 0.18) !important;
+        color: #7ffaf0 !important;
+        border: 1px solid rgba(11, 236, 211, 0.3) !important;
+      }
+      #modal #options .srcCard.on .srcTag.live {
+        background: #fa152b !important;
+        color: #fff !important;
+      }
+      #modal #options .srcDetail {
+        font-size: 11.5px !important;
+        font-weight: 450 !important;
+        color: rgba(255, 255, 255, 0.72) !important;
+        line-height: 1.38 !important;
+        word-break: break-word !important;
+        width: 100% !important;
       }
       #modal #options .setting {
         padding: 11px 14px !important;
@@ -1232,17 +1300,19 @@
       #modal #options .seasonHeader { padding: 0 2px 10px !important; margin: 0 !important; }
       #modal #options .gallery { gap: 10px !important; padding: 4px 0 8px !important; }
       #modal #options .speedControl { position: relative !important; left: auto !important; right: auto !important; bottom: auto !important; padding: 12px 10px 6px !important; }
-      #modal #options .speeds { margin: 0 !important; height: auto !important; gap: 4px !important; }
-      #modal #options #speedClose { position: relative !important; top: auto !important; bottom: auto !important; width: auto !important; min-height: 36px !important; padding: 4px 8px !important; margin-bottom: 6px !important; }
+      #modal #options .speeds { margin: 0 !important; height: auto !important; gap: 6px !important; }
+      #modal #options .speeds button { margin-bottom: 0 !important; }
+      #modal #options #speedClose { position: relative !important; top: auto !important; bottom: auto !important; width: auto !important; min-height: 36px !important; padding: 4px 10px !important; margin-bottom: 8px !important; }
+      #modal #options .ccHeader button, #modal #options .ccFooter button, #modal #options .seasonHeader button { margin-bottom: 0 !important; }
 
-      /* Center controls only: rounded clear-glass pills. No backdrop blur
-         over the video surface (glitch); translucent fill + bright rim. */
+      /* Center controls: clean plain icons, no rounded pill */
       #center button {
-        border-radius: 999px;
-        padding: 14px;
-        background: rgba(255,255,255,.14);
-        border: 1px solid rgba(255,255,255,.30);
-        box-shadow: inset 0 1px 0 rgba(255,255,255,.35), 0 6px 20px rgba(0,0,0,.40);
+        border-radius: 0 !important;
+        padding: 0 !important;
+        background: transparent !important;
+        border: 0 !important;
+        box-shadow: none !important;
+        filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.58));
       }
         </style>
   </head>
@@ -1335,6 +1405,7 @@
         speed:
           '<path d="M5 20A10 10 0 1 1 19 20M5 14h1m.7-5 .8.75M12 6v1M18 14h1m-9 2 6-7"/><circle cx="10" cy="16" r="1.2"/>',
         episodes: '<rect x="2" y="9" width="14" height="11" rx="1.6"/><path d="M5 6h14v11m-11-14h14v11"/>',
+        sources: '<path d="M12 3 3 8l9 5 9-5-9-5Z"/><path d="m3 13 9 5 9-5"/><path d="m3 17.5 9 5 9-5"/>',
         tracks: '<path d="M3 4h18v13h-5v4l-5-4H3zM6.5 9h3m3 0h5m-11 4h6m3 0h2"/>',
         next: '<path d="m5 5 11 7-11 7zM19 5v14"/>',
         dismiss: '<path d="m5 5 14 14M19 5 5 19"/>',
@@ -1658,7 +1729,7 @@
         resumeOptions();
         confirmChoices();
         syncActions();
-        buffering(!!data.lost || (!!data.wait && !data.paused));
+        buffering(!!data.lost || !!data.wait);
         if (performance.now() > hold) {
           clock = data.t;
           at = performance.now();
@@ -1698,10 +1769,6 @@
               window._streamSrcHash = String(h);
               let picked = parsed.findIndex((r) => r && r[3] === 1);
               if (picked < 0) picked = 0;
-              try {
-                const saved = JSON.parse(localStorage.getItem('bb_src_idx') || 'null');
-                if (saved && saved.h === window._streamSrcHash && saved.i >= 0 && saved.i < parsed.length) picked = saved.i;
-              } catch (_) {}
               window._streamSrcIdx = picked;
             }
           } catch (_) {}
@@ -1714,7 +1781,7 @@
         const _sb = $('sources');
         if (_sb) {
           _sb.hidden = !window._streamSources.length;
-          if (!_sb.hidden) label('sources', 'Sources', 'episodes');
+          if (!_sb.hidden) label('sources', 'Sources', 'sources');
         }
         list = cfg.episodes || [];
         idx = list.findIndex((x) => Number(x[0]) === cfg.s && Number(x[1]) === cfg.e);
@@ -1803,8 +1870,8 @@
         hold = at + 420;
         clearTimeout(burst);
         const destination=clock;
-        if(quick)burst=setTimeout(()=>send('seek',destination),95);
-        else send('seek', destination);
+        if(quick)burst=setTimeout(()=>{ buffering(true); send('seek',destination); },95);
+        else { buffering(true); send('seek', destination); }
         tick();
         show();
       }
@@ -1994,7 +2061,7 @@
           const hasSrc = !!(window._streamSources && window._streamSources.length);
           _srcBtn.hidden = !hasSrc;
           _srcBtn.disabled = false;
-          if (hasSrc && _srcBtn.textContent !== 'Sources') label('sources', 'Sources', 'episodes');
+          if (hasSrc && _srcBtn.textContent !== 'Sources') label('sources', 'Sources', 'sources');
         }
         const epBtn = $('episodes');
         if (epBtn) {
@@ -2008,7 +2075,7 @@
           const engLabel = _curEng === 'mpv' ? 'LibMPV' : (_curEng === 'vlc' ? 'LibVLC' : 'ExoPlayer');
           engBtn.hidden = false;
           engBtn.disabled = false;
-          if (engBtn.textContent !== engLabel) engBtn.innerHTML = icon('quality') + '<span>' + engLabel + '</span>';
+          if (engBtn.textContent !== engLabel) engBtn.textContent = engLabel;
         }
         const audioTracks = available('audio');
         $('audio').hidden = !audioTracks.length;
@@ -2113,6 +2180,7 @@
             (id==='tracks'&&!trackLabel()) || (id==='audio'&&!available('audio').length) || (id==='sources'&&!(window._streamSources&&window._streamSources.length)))return closeMenu();
         const title = {
           format:'Zoom / Aspect',
+          engine:'Player engine',
           sources:'Sources',
           audio:'Audio & language',
           tracks: trackLabel(),
@@ -2161,26 +2229,105 @@
           if(fresh&&!state.checking&&(state.hasMenu||hadLevels&&!hasQuality()))send('discover');
         } else if (id==='format'){
           formats.forEach((name,i)=>row(name,(state.formatMode||0)===i,()=>send('format',i)));
+        } else if (id==='engine'){
+          const cur = state.engine || prefs.engine || 'exo';
+          const items = [
+            ['exo', 'ExoPlayer', -997],
+            ['mpv', 'LibMPV', -996],
+            ['vlc', 'LibVLC', -995],
+          ];
+          items.forEach(([key, label, code]) => {
+            const active = cur === key;
+            const button = row(label, active, () => {
+              closeMenu();
+              if (active) return;
+              state.engine = key;
+              prefs.engine = key;
+              syncActions();
+              if (window._showToast) window._showToast('Engine: ' + label, 1600);
+              send('vote', code);
+            });
+            button.setAttribute('aria-pressed', String(active));
+          });
         } else if (id==='sources'){
           (window._streamSources||[]).forEach((srcRow,i)=>{
             const title = String(srcRow[0] || ('Source '+(i+1)));
             const detail = String(srcRow[1] || '');
             const active = i === window._streamSrcIdx;
-            const btn = row(title, active, ()=>{
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'srcCard' + (active ? ' on' : '');
+            btn.setAttribute('aria-pressed', String(active));
+            const head = document.createElement('div');
+            head.className = 'srcHead';
+            const ttl = document.createElement('span');
+            ttl.className = 'srcTitle';
+            ttl.textContent = title;
+            head.appendChild(ttl);
+            const meta = document.createElement('span');
+            meta.className = 'srcMeta';
+            const fullTxt = title + ' ' + detail + ' ' + String(srcRow[2] || '');
+            const langTests = [
+              [/\b(multi(?:[- .]?audio)?|multi[- .]?lang)\b/i, 'MULTI'],
+              [/\b(dual(?:[- .]?audio)?)\b/i, 'DUAL'],
+              [/\b(hindi|hin)\b/i, 'HI'],
+              [/\b(english|eng)\b/i, 'EN'],
+              [/\b(tamil|tam)\b/i, 'TA'],
+              [/\b(telugu|tel)\b/i, 'TE'],
+              [/\b(malayalam|mal)\b/i, 'ML'],
+              [/\b(kannada|kan)\b/i, 'KN'],
+              [/\b(bengali|bangla|ben)\b/i, 'BN'],
+              [/\b(punjabi|pun)\b/i, 'PA'],
+              [/\b(marathi|mar)\b/i, 'MR'],
+              [/\b(gujarati|guj)\b/i, 'GU'],
+              [/\b(urdu)\b/i, 'UR'],
+              [/\b(japanese|jpn|jap)\b/i, 'JA'],
+              [/\b(korean|kor)\b/i, 'KO'],
+              [/\b(spanish|spa|esp)\b/i, 'ES'],
+              [/\b(french|fre|fra)\b/i, 'FR'],
+              [/\b(german|ger|deu)\b/i, 'DE'],
+              [/\b(chinese|chi|mandarin|cantonese)\b/i, 'ZH'],
+            ];
+            const foundLangs = [];
+            for (const [re, code] of langTests) {
+              if (re.test(fullTxt) && !foundLangs.includes(code)) foundLangs.push(code);
+              if (foundLangs.length >= 2) break;
+            }
+            foundLangs.forEach((code) => {
+              const lt = document.createElement('span');
+              lt.className = 'srcTag lang';
+              lt.textContent = code;
+              meta.appendChild(lt);
+            });
+            const qm = fullTxt.match(/\b(2160p|4K|1080p|720p|480p)\b/i);
+            if (qm) {
+              const qt = document.createElement('span');
+              qt.className = 'srcTag';
+              qt.textContent = qm[1].toUpperCase();
+              meta.appendChild(qt);
+            }
+            if (active) {
+              const live = document.createElement('span');
+              live.className = 'srcTag live';
+              live.textContent = 'PLAYING';
+              meta.appendChild(live);
+            }
+            head.appendChild(meta);
+            btn.appendChild(head);
+            if (detail) {
+              const sm = document.createElement('div');
+              sm.className = 'srcDetail';
+              sm.textContent = detail;
+              btn.appendChild(sm);
+            }
+            btn.onclick = () => {
               if (i === window._streamSrcIdx) { closeMenu(); return; }
               window._streamSrcIdx = i;
-              try { localStorage.setItem('bb_src_idx', JSON.stringify({ h: window._streamSrcHash, i })); } catch (_) {}
               closeMenu();
               if (window._showToast) window._showToast('Switching source…', 2000);
               send('vote', -1 - i);
-            });
-            if (detail) {
-              const sm = document.createElement('small');
-              sm.textContent = detail;
-              sm.style.cssText = 'display:block;font-size:11.5px;opacity:.68;margin-top:2px;font-weight:400;';
-              btn.appendChild(sm);
-            }
-            btn.setAttribute('aria-pressed', String(active));
+            };
+            $('options').appendChild(btn);
           });
         } else if (id==='audio'){
           available('audio').forEach((pick,i)=>{
@@ -2556,7 +2703,14 @@
           const img=make('img','',null,scene);img.alt='';img.id='episode-image-'+i;
           if(entry[7]&&/^https?:\/\//i.test(entry[7])){
             img.onload=()=>img.classList.add('live');
+            img.onerror=()=>{
+              if(img.dataset.fb)return;
+              img.dataset.fb='1';
+              const m=String(entry[6]||'').match(/\b(tt\d{5,10})\b/i);
+              if(m)img.src='https://images.metahub.space/background/medium/'+m[1].toLowerCase()+'/img';
+            };
             img.loading='lazy';
+            img.decoding='async';
             img.src=entry[7];
           }
           if(i!==idx)make('i','',null,scene).innerHTML=icon('play');
@@ -2669,17 +2823,9 @@
           case 'audio':
             openPanel('audio');
             break;
-          case 'engine': {
-            const cur = state.engine || prefs.engine || 'exo';
-            const next = cur === 'exo' ? 'mpv' : (cur === 'mpv' ? 'vlc' : 'exo');
-            const name = next === 'mpv' ? 'LibMPV' : (next === 'vlc' ? 'LibVLC' : 'ExoPlayer');
-            state.engine = next;
-            prefs.engine = next;
-            syncActions();
-            if (window._showToast) window._showToast('Engine: ' + name, 1600);
-            send('vote', -998);
+          case 'engine':
+            openPanel('engine');
             break;
-          }
           case 'return':
             if (previousPane) openPanel(previousPane);
             break;
@@ -2821,10 +2967,16 @@
       }
       function buffering(on) {
         const ahead=Number(state.ahead)||0;
+        document.body.classList.toggle('buffering', !!on);
         if(waiting===on){
-          if(on&&ahead>highWater+.25){
-            highWater=ahead;
-            lastGrowth=performance.now();
+          if(on){
+            if($('buffer').hidden && !document.body.classList.contains('starting')){
+              $('buffer').hidden=false;
+            }
+            if(ahead>highWater+.25){
+              highWater=ahead;
+              lastGrowth=performance.now();
+            }
           }
           return;
         }
@@ -2838,7 +2990,9 @@
         }
         highWater=ahead;
         waitStart=lastGrowth=performance.now();
-        waitTimer=setTimeout(()=>{$('buffer').hidden=false;},pending.quality?950:550);
+        waitTimer=setTimeout(()=>{
+          if(waiting && !document.body.classList.contains('starting')) $('buffer').hidden=false;
+        },pending.quality?320:0);
         if(!prefs.local)offerTimer=offerReload(false);
       }
       window.UI = { setup, starting, update, feedback, buffering, sidecars, subtitles, art, back, directory, onlineSubtitle };

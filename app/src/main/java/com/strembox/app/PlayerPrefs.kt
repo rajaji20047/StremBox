@@ -6,6 +6,7 @@ import org.json.JSONObject
 object PlayerPrefs {
     private const val PREFS_NAME = "strembox_prefs"
     private const val PROGRESS_NAME = "strembox_progress"
+    private const val LAST_LINK_NAME = "strembox_last_link"
 
     const val ENGINE_AUTO = "auto"
     const val ENGINE_EXO = "exo"
@@ -77,22 +78,111 @@ object PlayerPrefs {
         }
     }
 
-    fun saveProgress(ctx: Context, key: String, positionMs: Long, durationMs: Long, title: String, poster: String = "") {
-        if (key.isBlank() || durationMs <= 0L) return
-        val prefs = ctx.getSharedPreferences(PROGRESS_NAME, Context.MODE_PRIVATE)
-        val pct = (positionMs.toDouble() / durationMs.toDouble()).coerceIn(0.0, 1.0)
-        if (pct >= 0.96) {
-            prefs.edit().remove(key).apply()
-            return
-        }
+    fun saveLastLink(ctx: Context, key: String, url: String, label: String = "") {
+        if (key.isBlank() || url.isBlank()) return
+        val prefs = ctx.getSharedPreferences(LAST_LINK_NAME, Context.MODE_PRIVATE)
+        val prevLabel = try {
+            val raw = prefs.getString(key, null)
+            if (raw != null) {
+                val p = JSONObject(raw)
+                if (p.optString("url") == url) p.optString("label", "") else ""
+            } else ""
+        } catch (_: Throwable) { "" }
         val obj = JSONObject()
-            .put("t", positionMs / 1000.0)
-            .put("d", durationMs / 1000.0)
-            .put("p", pct)
-            .put("title", title)
-            .put("poster", poster)
+            .put("url", url)
+            .put("label", label.ifBlank { prevLabel })
             .put("at", System.currentTimeMillis())
         prefs.edit().putString(key, obj.toString()).apply()
+    }
+
+    fun getLastLinkJson(ctx: Context, key: String): String {
+        if (key.isBlank()) return ""
+        return ctx.getSharedPreferences(LAST_LINK_NAME, Context.MODE_PRIVATE)
+            .getString(key, "").orEmpty()
+    }
+
+    fun getAllLastLinksJson(ctx: Context): String {
+        val all = ctx.getSharedPreferences(LAST_LINK_NAME, Context.MODE_PRIVATE).all
+        val out = JSONObject()
+        for ((k, v) in all) {
+            if (v is String) {
+                try {
+                    out.put(k, JSONObject(v))
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        return out.toString()
+    }
+
+    fun recordLaunch(
+        ctx: Context,
+        key: String,
+        title: String,
+        poster: String = "",
+        url: String = "",
+        label: String = "",
+    ) {
+        if (key.isBlank()) return
+        if (url.isNotBlank()) saveLastLink(ctx, key, url, label)
+        val prefs = ctx.getSharedPreferences(PROGRESS_NAME, Context.MODE_PRIVATE)
+        val existing = try {
+            val raw = prefs.getString(key, null)
+            if (raw != null) JSONObject(raw) else JSONObject()
+        } catch (_: Throwable) {
+            JSONObject()
+        }
+        existing
+            .put("t", existing.optDouble("t", 0.0))
+            .put("d", existing.optDouble("d", 0.0))
+            .put("p", existing.optDouble("p", 0.0))
+            .put("title", title.ifBlank { existing.optString("title", "") })
+            .put("poster", poster.ifBlank { existing.optString("poster", "") })
+            .put("url", url.ifBlank { existing.optString("url", "") })
+            .put("label", label.ifBlank { existing.optString("label", "") })
+            .put("started", true)
+            .put("at", System.currentTimeMillis())
+        prefs.edit().putString(key, existing.toString()).apply()
+    }
+
+    fun saveProgress(
+        ctx: Context,
+        key: String,
+        positionMs: Long,
+        durationMs: Long,
+        title: String,
+        poster: String = "",
+        url: String = "",
+        label: String = "",
+    ) {
+        if (key.isBlank()) return
+        if (url.isNotBlank()) saveLastLink(ctx, key, url, label)
+        val prefs = ctx.getSharedPreferences(PROGRESS_NAME, Context.MODE_PRIVATE)
+        val existing = try {
+            val raw = prefs.getString(key, null)
+            if (raw != null) JSONObject(raw) else JSONObject()
+        } catch (_: Throwable) {
+            JSONObject()
+        }
+        if (durationMs > 0L) {
+            val pct = (positionMs.toDouble() / durationMs.toDouble()).coerceIn(0.0, 1.0)
+            if (pct >= 0.96) {
+                prefs.edit().remove(key).apply()
+                return
+            }
+            existing
+                .put("t", positionMs / 1000.0)
+                .put("d", durationMs / 1000.0)
+                .put("p", pct)
+        }
+        existing
+            .put("title", title.ifBlank { existing.optString("title", "") })
+            .put("poster", poster.ifBlank { existing.optString("poster", "") })
+            .put("url", url.ifBlank { existing.optString("url", "") })
+            .put("label", label.ifBlank { existing.optString("label", "") })
+            .put("started", true)
+            .put("at", System.currentTimeMillis())
+        prefs.edit().putString(key, existing.toString()).apply()
     }
 
     fun getPositionMs(ctx: Context, key: String): Long {
@@ -101,7 +191,7 @@ object PlayerPrefs {
             .getString(key, null) ?: return 0L
         return try {
             val sec = JSONObject(raw).optDouble("t", 0.0)
-            if (sec > 5.0) (sec * 1000.0).toLong() else 0L
+            if (sec >= 3.0) (sec * 1000.0).toLong() else 0L
         } catch (_: Throwable) {
             0L
         }
