@@ -1588,7 +1588,7 @@ function openSettings() {
       ${btn('aboutApp', 'StremBox info', '<img src="logo.png" alt="" style="width:26px;height:26px;object-fit:contain;flex-shrink:0;">' + '<span class="flex">Check for updates<small>Version 1.0.1 &middot; ARM64 &middot; ExoPlayer + LibMPV + LibVLC</small></span>' + icon('right', 16), 'setting')}
     </div>
     <div style="text-align:center;padding:22px 0 8px;">
-      <img src="logo.png" alt="StremBox" style="width:72px;height:72px;object-fit:contain;">
+      <img src="logo.png" alt="StremBox" style="width:72px;height:72px;object-fit:contain;display:block;margin:0 auto;">
       <div style="font-size:21px;font-weight:850;letter-spacing:.02em;margin-top:8px;">STREM<span style="color:#0becd3;">BOX</span></div>
       <div style="font-size:10px;font-weight:600;letter-spacing:.42em;color:var(--dim);margin-top:3px;padding-left:.42em;">STREAMING HUB</div>
     </div>
