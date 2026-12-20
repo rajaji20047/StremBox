@@ -1297,7 +1297,7 @@ function renderStreamCardHtml(e, i, lastUrl = '') {
       </div>
       ${desc ? `<div class="streamDesc">${html(desc)}</div>` : ''}
     </button>
-    <button type="button" class="streamCopy" data-do="extStream" data-key="${i}">External</button>
+    <button type="button" class="streamCopy" data-do="extStream" data-key="${i}" aria-label="Open in external player">${icon('share', 18)}</button>
   </div>`;
 }
 
