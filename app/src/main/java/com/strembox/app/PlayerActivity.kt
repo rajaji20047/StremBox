@@ -143,9 +143,11 @@ class PlayerActivity : AppCompatActivity() {
     private var destroyed = false
 
     private var exoPlayer: ExoPlayer? = null
+    private var mpvInitialized = false
     private var mpvActive = false
     private var mpvObserver: MPVLib.EventObserver? = null
     private var mpvSurfaceReady = false
+    private var mpvSurfaceAttached = false
     private var mpvPaused = false
     private var mpvFileLoaded = false
     private var mpvPendingSeekMs = 0L
@@ -282,26 +284,13 @@ class PlayerActivity : AppCompatActivity() {
                 object : SurfaceHolder.Callback {
                     override fun surfaceCreated(holder: SurfaceHolder) {
                         mpvSurfaceReady = true
-                        if (mpvActive && activeEngine == ENGINE_MPV && holder.surface?.isValid == true) {
-                            try {
-                                MPVLib.attachSurface(holder.surface)
-                                MPVLib.setPropertyString("vo", "gpu")
-                                if (width > 0 && height > 0) {
-                                    MPVLib.setPropertyString("android-surface-size", "${width}x${height}")
-                                }
-                                if (mpvPendingUrl.isNotBlank()) {
-                                    val u = mpvPendingUrl
-                                    mpvPendingUrl = ""
-                                    MPVLib.command(arrayOf("loadfile", u, "replace"))
-                                }
-                            } catch (t: Throwable) {
-                                android.util.Log.e("StremBoxMPV", "Surface attach/load failed", t)
-                            }
+                        if (mpvInitialized && mpvActive && activeEngine == ENGINE_MPV && holder.surface?.isValid == true) {
+                            attachMpvSurfaceAndLoad(holder.surface, width, height)
                         }
                     }
 
                     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                        if (mpvActive && activeEngine == ENGINE_MPV && width > 0 && height > 0) {
+                        if (mpvInitialized && mpvActive && activeEngine == ENGINE_MPV && mpvSurfaceAttached && width > 0 && height > 0) {
                             try {
                                 MPVLib.setPropertyString("android-surface-size", "${width}x${height}")
                             } catch (_: Throwable) {
@@ -311,9 +300,14 @@ class PlayerActivity : AppCompatActivity() {
 
                     override fun surfaceDestroyed(holder: SurfaceHolder) {
                         mpvSurfaceReady = false
-                        if (mpvActive) {
+                        if (mpvInitialized) {
+                            // Never double-detach or clear surface while decoding loop is active.
+                            if (mpvActive) try { MPVLib.setPropertyBoolean("pause", true) } catch (_: Throwable) {}
                             try { MPVLib.setPropertyString("vo", "null") } catch (_: Throwable) {}
-                            try { MPVLib.detachSurface() } catch (_: Throwable) {}
+                            if (mpvSurfaceAttached) {
+                                mpvSurfaceAttached = false
+                                try { MPVLib.detachSurface() } catch (_: Throwable) {}
+                            }
                         }
                     }
                 },
@@ -500,12 +494,16 @@ class PlayerActivity : AppCompatActivity() {
         mpvFileLoaded = false
         mpvPendingUrl = ""
         mpvPendingSeekMs = 0L
-        if (hadMpv) {
+        if (hadMpv && mpvInitialized) {
+            // Strict upstream teardown order: removeObserver -> stop -> vo=null -> detachSurface (ONCE).
+            // Never call MPVLib.destroy() until onDestroy() — recreating the singleton C handle races & crashes!
             try { oldObs?.let { MPVLib.removeObserver(it) } } catch (_: Throwable) {}
             try { MPVLib.command(arrayOf("stop")) } catch (_: Throwable) {}
             try { MPVLib.setPropertyString("vo", "null") } catch (_: Throwable) {}
-            try { if (mpvSurfaceReady) MPVLib.detachSurface() } catch (_: Throwable) {}
-            try { MPVLib.destroy() } catch (_: Throwable) {}
+            if (mpvSurfaceAttached) {
+                mpvSurfaceAttached = false
+                try { MPVLib.detachSurface() } catch (_: Throwable) {}
+            }
         }
 
         exoTexture.alpha = 0f
@@ -627,6 +625,60 @@ class PlayerActivity : AppCompatActivity() {
         player.playWhenReady = true
     }
 
+    private fun ensureMpvInitialized() {
+        if (mpvInitialized) return
+        MPVLib.create(this.applicationContext)
+        MPVLib.setOptionString("config", "no")
+        // Init with vo=null so EGL/GPU context is NEVER created before a valid Surface is attached.
+        MPVLib.setOptionString("force-window", "no")
+        MPVLib.setOptionString("vo", "null")
+        MPVLib.setOptionString("gpu-context", "android")
+        MPVLib.setOptionString("opengl-es", "yes")
+        MPVLib.setOptionString("fbo-format", "rgba8")
+        MPVLib.setOptionString("ao", "audiotrack")
+        MPVLib.setOptionString("hwdec", if (PlayerPrefs.isMpvHwDecode(this)) "mediacodec-copy" else "no")
+        MPVLib.setOptionString("hwdec-codecs", "all")
+        // libmpv-0.4.1 uses mbedtls without Android system CA store — disable strict TLS verify so HTTPS streams play.
+        MPVLib.setOptionString("tls-verify", "no")
+        MPVLib.setOptionString("network-timeout", "25")
+        MPVLib.setOptionString("cache", "yes")
+        MPVLib.setOptionString("cache-secs", "25")
+        MPVLib.setOptionString("demuxer-readahead-secs", "15")
+        // Keep RAM bounded (64+16 MiB) so low-memory killer never terminates PlayerActivity on 4K streams.
+        MPVLib.setOptionString("demuxer-max-bytes", "64MiB")
+        MPVLib.setOptionString("demuxer-max-back-bytes", "16MiB")
+        MPVLib.setOptionString("cache-pause", "yes")
+        MPVLib.setOptionString("cache-pause-wait", "1.5")
+        MPVLib.setOptionString("sub-auto", "fuzzy")
+        MPVLib.setOptionString("keep-open", "yes")
+        MPVLib.setOptionString("user-agent", "StremBox/1.0 LibMPV")
+        MPVLib.init()
+        MPVLib.observeProperty("time-pos", MPVLib.MPV_FORMAT_DOUBLE)
+        MPVLib.observeProperty("duration", MPVLib.MPV_FORMAT_DOUBLE)
+        MPVLib.observeProperty("pause", MPVLib.MPV_FORMAT_FLAG)
+        MPVLib.observeProperty("paused-for-cache", MPVLib.MPV_FORMAT_FLAG)
+        mpvInitialized = true
+    }
+
+    private fun attachMpvSurfaceAndLoad(surface: android.view.Surface, w: Int, h: Int) {
+        if (!mpvInitialized || !mpvActive || activeEngine != ENGINE_MPV) return
+        if (!mpvSurfaceAttached && surface.isValid) {
+            MPVLib.attachSurface(surface)
+            mpvSurfaceAttached = true
+        }
+        if (mpvSurfaceAttached) {
+            MPVLib.setPropertyString("vo", "gpu")
+            if (w > 0 && h > 0) {
+                MPVLib.setPropertyString("android-surface-size", "${w}x${h}")
+            }
+            if (mpvPendingUrl.isNotBlank()) {
+                val u = mpvPendingUrl
+                mpvPendingUrl = ""
+                MPVLib.command(arrayOf("loadfile", u, "replace"))
+            }
+        }
+    }
+
     private fun startMpv(seekToMs: Long, gen: Int) {
         exoTexture.visibility = View.GONE
         mpvSurface.visibility = View.VISIBLE
@@ -635,39 +687,17 @@ class PlayerActivity : AppCompatActivity() {
         mpvPaused = false
         mpvFileLoaded = false
         mpvPendingSeekMs = seekToMs
+        mpvPendingUrl = streamUrl
 
         try {
-            MPVLib.create(this.applicationContext)
+            ensureMpvInitialized()
             mpvActive = true
-            MPVLib.setOptionString("force-window", "no")
-            MPVLib.setOptionString("vo", "gpu")
-            MPVLib.setOptionString("gpu-context", "android")
-            MPVLib.setOptionString("opengl-es", "yes")
-            MPVLib.setOptionString("fbo-format", "rgba8")
-            MPVLib.setOptionString("ao", "audiotrack")
-            // mediacodec-copy avoids zero-copy EGL interop crashes on ARM64 Android 10-15 GPUs.
-            MPVLib.setOptionString("hwdec", if (PlayerPrefs.isMpvHwDecode(this)) "mediacodec-copy" else "no")
-            // libmpv-0.4.1 uses mbedtls without Android system CA store — disable strict TLS verify so HTTPS streams play!
-            MPVLib.setOptionString("tls-verify", "no")
-            MPVLib.setOptionString("network-timeout", "25")
-            MPVLib.setOptionString("demuxer-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5")
-            MPVLib.setOptionString("cache", "yes")
-            MPVLib.setOptionString("cache-secs", "30")
-            MPVLib.setOptionString("demuxer-readahead-secs", "20")
-            MPVLib.setOptionString("demuxer-max-bytes", "128MiB")
-            MPVLib.setOptionString("demuxer-max-back-bytes", "32MiB")
-            MPVLib.setOptionString("cache-pause", "yes")
-            MPVLib.setOptionString("cache-pause-wait", "1.5")
-            MPVLib.setOptionString("sub-auto", "fuzzy")
-            // keep-open=yes prevents libmpv from tearing down its EGL/VO context on transient stream drops!
-            MPVLib.setOptionString("keep-open", "yes")
-            MPVLib.setOptionString("user-agent", "StremBox/1.0 LibMPV")
-            MPVLib.init()
-
-            MPVLib.observeProperty("time-pos", MPVLib.MPV_FORMAT_DOUBLE)
-            MPVLib.observeProperty("duration", MPVLib.MPV_FORMAT_DOUBLE)
-            MPVLib.observeProperty("pause", MPVLib.MPV_FORMAT_FLAG)
-            MPVLib.observeProperty("paused-for-cache", MPVLib.MPV_FORMAT_FLAG)
+            try {
+                MPVLib.setPropertyString("hwdec", if (PlayerPrefs.isMpvHwDecode(this)) "mediacodec-copy" else "no")
+                MPVLib.setPropertyBoolean("pause", false)
+                MPVLib.setPropertyBoolean("mute", exoMuted)
+            } catch (_: Throwable) {
+            }
 
             val obs = object : MPVLib.EventObserver {
                 override fun eventProperty(property: String) {}
@@ -754,25 +784,23 @@ class PlayerActivity : AppCompatActivity() {
             MPVLib.addObserver(obs)
 
             if (mpvSurfaceReady && mpvSurface.holder.surface?.isValid == true) {
-                MPVLib.attachSurface(mpvSurface.holder.surface)
-                if (mpvSurface.width > 0 && mpvSurface.height > 0) {
-                    MPVLib.setPropertyString("android-surface-size", "${mpvSurface.width}x${mpvSurface.height}")
-                }
-                mpvPendingUrl = ""
-                MPVLib.command(arrayOf("loadfile", streamUrl, "replace"))
-            } else {
-                mpvPendingUrl = streamUrl
+                attachMpvSurfaceAndLoad(mpvSurface.holder.surface, mpvSurface.width, mpvSurface.height)
             }
         } catch (t: Throwable) {
             android.util.Log.e("StremBoxMPV", "LibMPV init/play failed", t)
             val oldObs = mpvObserver
             mpvObserver = null
-            if (mpvActive) {
-                try { oldObs?.let { MPVLib.removeObserver(it) } } catch (_: Throwable) {}
-                try { if (mpvSurfaceReady) MPVLib.detachSurface() } catch (_: Throwable) {}
-                try { MPVLib.destroy() } catch (_: Throwable) {}
-            }
             mpvActive = false
+            mpvPendingUrl = ""
+            if (mpvInitialized) {
+                try { oldObs?.let { MPVLib.removeObserver(it) } } catch (_: Throwable) {}
+                try { MPVLib.command(arrayOf("stop")) } catch (_: Throwable) {}
+                try { MPVLib.setPropertyString("vo", "null") } catch (_: Throwable) {}
+                if (mpvSurfaceAttached) {
+                    mpvSurfaceAttached = false
+                    try { MPVLib.detachSurface() } catch (_: Throwable) {}
+                }
+            }
             val reason = (t.message ?: t.javaClass.simpleName).replace("'", "").take(48)
             if (!tryAutoFallback(ENGINE_MPV, seekToMs, gen)) {
                 isBuffering = false
@@ -1265,6 +1293,10 @@ class PlayerActivity : AppCompatActivity() {
         episodeFetchGen++
         tickRunnable?.let { handler.removeCallbacks(it) }
         stopEngines()
+        if (mpvInitialized) {
+            mpvInitialized = false
+            try { MPVLib.destroy() } catch (_: Throwable) {}
+        }
         if (::overlay.isInitialized) overlay.destroy()
         super.onDestroy()
     }
