@@ -317,6 +317,7 @@ function renderDock() {
     { id: 'home', label: 'Home', ico: 'home' },
     { id: 'search', label: 'Search', ico: 'search' },
     { id: 'mine', label: 'My List', ico: 'list' },
+    { id: 'settings', label: 'Settings', ico: 'settings' },
   ];
   $('#dock').innerHTML = items
     .map((it) => {
@@ -757,11 +758,6 @@ function renderHomeShell(loading = false) {
   $('#main').innerHTML = `<div class="view scroll">
     <header class="bar home">
       ${btn('refreshHome', 'StremBox Home', '<img class="brand" alt="StremBox" src="brand.png" style="height:30px;width:auto;">')}
-      <div class="tools">
-        ${tool('shuffle', 'random', 'Surprise me')}
-        ${tool('search', 'goSearch', 'Search')}
-        ${tool('settings', 'settings', 'Settings')}
-      </div>
     </header>
     ${bodyHtml}
     <div style="height:calc(var(--dock) + 28px)"></div>
@@ -1954,6 +1950,10 @@ document.addEventListener('click', async (e) => {
 
   switch (act) {
     case 'tab':
+      if (k === 'settings') {
+        openSettings();
+        break;
+      }
       tab = k;
       renderDock();
       if (tab === 'home') renderHomeShell(false);
