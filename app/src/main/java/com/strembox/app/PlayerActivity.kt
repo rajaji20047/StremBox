@@ -1343,15 +1343,12 @@ class PlayerActivity : AppCompatActivity() {
         val startSec = if (seekToMs > 2000L) seekToMs / 1000L else 0L
 
         val opts = arrayListOf(
-            "--no-skip-frames",
-            "--no-drop-late-frames",
             "--avcodec-threads=0",
-            // Keep startup buffer compact (1.8s) and cap VLC prefetch (default 16 MiB) to save MBs & start fast.
-            "--network-caching=12000",
-            "--file-caching=6000",
-            "--live-caching=6000",
-            "--prefetch-buffer-size=4096",
-            "--http-reconnect",
+            // Deep network cache so VLC does not rebuffer on big files; late frames may drop instead of stalling playback.
+            "--network-caching=30000",
+            "--file-caching=10000",
+            "--live-caching=10000",
+                        "--http-reconnect",
             "--http-forward-cookies",
             "--adaptive-logic=predictive",
             "--http-user-agent=$ua",
@@ -1367,13 +1364,12 @@ class PlayerActivity : AppCompatActivity() {
 
         val media = Media(vlc, Uri.parse(streamUrl)).apply {
             setHWDecoderEnabled(useHw, false)
-            addOption(":network-caching=12000")
-            addOption(":file-caching=6000")
-            addOption(":live-caching=6000")
+            addOption(":network-caching=30000")
+            addOption(":file-caching=10000")
+            addOption(":live-caching=10000")
             if (startSec > 0L) addOption(":start-time=$startSec")
             addOption(":avcodec-skip-frame=0")
             addOption(":avcodec-skip-idct=0")
-            addOption(":avcodec-hurry-up=0")
             addOption(":http-reconnect")
             addOption(":http-user-agent=$ua")
             if (ref.isNotBlank()) addOption(":http-referrer=$ref")
