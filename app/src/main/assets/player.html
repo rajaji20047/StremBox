@@ -433,11 +433,7 @@
         opacity: 0 !important;
         pointer-events: none !important;
       }
-      body.starting #buffer { display: none !important; }
       body.starting #play { opacity: 1 !important; }
-      #modal:not([hidden]) ~ #buffer {
-        display: none;
-      }
       @keyframes spin {
         to {
           transform: rotate(360deg);
@@ -1858,7 +1854,6 @@
         enableTransport(false);
         clearTimeout(startOffer);
         $('retryStream').hidden=true;
-        if (!prefs.local) startOffer=offerReload(true);
         syncActions();
         closeMenu();
       }
@@ -2945,55 +2940,13 @@
       setInterval(tick, 100);
       let startOffer=0,waitTimer=0,offerTimer=0,waiting=false;
       let lastReload=-Infinity,waitStart=0,lastGrowth=0,highWater=0;
-      // Use one quiet period across automatic reconnects. A growing buffer
-      // gets time to finish. Back and the transport stay usable throughout.
-      function offerReload(launch){
-        const start=performance.now();
-        const delay=launch?15000:14500;
-        function consider(){
-          if((launch?!!state.d:!waiting)||prefs.local)return;
-          const now=performance.now();
-          const due=Math.max(lastReload+45000,start+delay,
-            launch?0:Math.min(waitStart+23000,lastGrowth+8000));
-          if(now+5<due){
-            const id=setTimeout(consider,due-now);
-            if(launch)startOffer=id;else offerTimer=id;
-            return;
-          }
-          lastReload=now;
-          $('retryStream').hidden=false;
-        }
-        return setTimeout(consider,delay);
-      }
       function buffering(on) {
-        const ahead=Number(state.ahead)||0;
+        // Ring spins from the moment loading/buffering starts until it
+        // fully completes. No time limit, no auto-retry rules.
         document.body.classList.toggle('buffering', !!on);
-        if(waiting===on){
-          if(on){
-            if($('buffer').hidden && !document.body.classList.contains('starting')){
-              $('buffer').hidden=false;
-            }
-            if(ahead>highWater+.25){
-              highWater=ahead;
-              lastGrowth=performance.now();
-            }
-          }
-          return;
-        }
-        waiting=on;
-        clearTimeout(waitTimer);
-        clearTimeout(offerTimer);
-        $('retryStream').hidden=true;
-        if(!on){
-          $('buffer').hidden=true;
-          return;
-        }
-        highWater=ahead;
-        waitStart=lastGrowth=performance.now();
-        waitTimer=setTimeout(()=>{
-          if(waiting && !document.body.classList.contains('starting')) $('buffer').hidden=false;
-        },pending.quality?320:0);
-        if(!prefs.local)offerTimer=offerReload(false);
+        waiting=!!on;
+        $('buffer').hidden=!on;
+        if(on)$('retryStream').hidden=true;
       }
       window.UI = { setup, starting, update, feedback, buffering, sidecars, subtitles, art, back, directory, onlineSubtitle };
       send('ready');

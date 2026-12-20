@@ -136,9 +136,6 @@ class PlayerActivity : AppCompatActivity() {
     private var autoEngineMode = true
     private var engineGeneration = 0
     private val failedEngines = mutableSetOf<String>()
-    private var engineStartedAtMs = 0L
-    private var lastProgressAtMs = 0L
-    private var lastProgressPosMs = -1L
     private var userPaused = false
     private var wasPlayingBeforePause = false
     private var overlayReady = false
@@ -504,9 +501,6 @@ class PlayerActivity : AppCompatActivity() {
         userPaused = false
         isBuffering = true
         hasReportedStart = false
-        engineStartedAtMs = System.currentTimeMillis()
-        lastProgressAtMs = engineStartedAtMs
-        lastProgressPosMs = -1L
         evalJs("window._setEngine&&window._setEngine('$engine')")
         evalJs("UI.buffering(true)")
 
@@ -637,14 +631,18 @@ class PlayerActivity : AppCompatActivity() {
         mpvSurface.visibility = View.GONE
         vlcLayout.visibility = View.GONE
 
+        // Deep buffer for smooth playback: keep minutes ahead, start once a
+        // solid chunk is in, and after a rebuffer wait for a bigger chunk
+        // instead of stuttering. No time limit on loading/buffering.
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                15_000, // minBufferMs
-                60_000, // maxBufferMs
-                1_000,  // bufferForPlaybackMs (fast start on big files)
-                2_000,  // bufferForPlaybackAfterRebufferMs
+                50_000,  // minBufferMs
+                180_000, // maxBufferMs
+                2_500,   // bufferForPlaybackMs
+                5_000,   // bufferForPlaybackAfterRebufferMs
             )
-            .setBackBuffer(15_000, true)
+            .setBackBuffer(30_000, true)
+            .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
         val hdrs = parseStreamHeaders(streamHeadersJson)
@@ -653,8 +651,8 @@ class PlayerActivity : AppCompatActivity() {
 
         val httpFactory = DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(15_000)
-            .setReadTimeoutMs(35_000)
+            .setConnectTimeoutMs(20_000)
+            .setReadTimeoutMs(60_000)
             .setUserAgent(ua)
         if (extraHdrs.isNotEmpty()) {
             httpFactory.setDefaultRequestProperties(extraHdrs)
@@ -665,7 +663,7 @@ class PlayerActivity : AppCompatActivity() {
             .setConstantBitrateSeekingEnabled(true)
             .setConstantBitrateSeekingAlwaysEnabled(true)
         val mediaSourceFactory = DefaultMediaSourceFactory(dsFactory, extractors)
-            .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(6))
+            .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(10))
         val renderers = DefaultRenderersFactory(this)
             .setEnableDecoderFallback(true)
             .setAllowedVideoJoiningTimeMs(5_000)
@@ -772,20 +770,20 @@ class PlayerActivity : AppCompatActivity() {
         MPVLib.setOptionString("hwdec-codecs", "all")
         // libmpv-0.4.1 uses mbedtls without Android system CA store — disable strict TLS verify so HTTPS streams play.
         MPVLib.setOptionString("tls-verify", "no")
-        MPVLib.setOptionString("network-timeout", "30")
+        MPVLib.setOptionString("network-timeout", "60")
         MPVLib.setOptionString("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5")
         // Fast stream open: trim lavf probe size/duration so large MKVs start quickly.
         MPVLib.setOptionString("demuxer-lavf-probesize", "1048576")
         MPVLib.setOptionString("demuxer-lavf-analyzeduration", "1.5")
         MPVLib.setOptionString("cache", "yes")
-        MPVLib.setOptionString("cache-secs", "15")
-        MPVLib.setOptionString("demuxer-readahead-secs", "10")
+        MPVLib.setOptionString("cache-secs", "120")
+        MPVLib.setOptionString("demuxer-readahead-secs", "60")
         // Keep RAM/data bounded (32+8 MiB) while buffering smoothly before start & on underruns.
-        MPVLib.setOptionString("demuxer-max-bytes", "32MiB")
-        MPVLib.setOptionString("demuxer-max-back-bytes", "8MiB")
+        MPVLib.setOptionString("demuxer-max-bytes", "256MiB")
+        MPVLib.setOptionString("demuxer-max-back-bytes", "64MiB")
         MPVLib.setOptionString("cache-pause", "yes")
         MPVLib.setOptionString("cache-pause-initial", "yes")
-        MPVLib.setOptionString("cache-pause-wait", "0.8")
+        MPVLib.setOptionString("cache-pause-wait", "2.5")
         MPVLib.setOptionString("sub-auto", "fuzzy")
         MPVLib.setOptionString("keep-open", "yes")
         MPVLib.setOptionString("user-agent", DEFAULT_UA)
@@ -1077,9 +1075,9 @@ class PlayerActivity : AppCompatActivity() {
             "--no-drop-late-frames",
             "--avcodec-threads=0",
             // Keep startup buffer compact (1.8s) and cap VLC prefetch (default 16 MiB) to save MBs & start fast.
-            "--network-caching=1800",
-            "--file-caching=1000",
-            "--live-caching=1000",
+            "--network-caching=12000",
+            "--file-caching=6000",
+            "--live-caching=6000",
             "--prefetch-buffer-size=4096",
             "--http-reconnect",
             "--http-forward-cookies",
@@ -1097,9 +1095,9 @@ class PlayerActivity : AppCompatActivity() {
 
         val media = Media(vlc, Uri.parse(streamUrl)).apply {
             setHWDecoderEnabled(useHw, false)
-            addOption(":network-caching=1800")
-            addOption(":file-caching=1000")
-            addOption(":live-caching=1000")
+            addOption(":network-caching=12000")
+            addOption(":file-caching=6000")
+            addOption(":live-caching=6000")
             if (startSec > 0L) addOption(":start-time=$startSec")
             addOption(":avcodec-skip-frame=0")
             addOption(":avcodec-skip-idct=0")
@@ -1365,36 +1363,12 @@ class PlayerActivity : AppCompatActivity() {
             override fun run() {
                 if (!destroyed && overlayReady) {
                     sendState()
-                    checkStall()
                 }
                 handler.postDelayed(this, 500)
             }
         }
         tickRunnable = r
         handler.postDelayed(r, 300)
-    }
-
-    // A source that buffers forever (black screen, spinner) never raises an
-    // error event, so nothing used to rescue it. If position has not moved
-    // for a while and the user has not paused, fall forward an engine.
-    private fun checkStall() {
-        if (destroyed || userPaused || panelOpen) return
-        val now = System.currentTimeMillis()
-        if (lastPositionMs != lastProgressPosMs) {
-            lastProgressPosMs = lastPositionMs
-            lastProgressAtMs = now
-            return
-        }
-        if (!isBuffering && hasReportedStart) return
-        val limit = if (hasReportedStart) 20_000L else 25_000L
-        if (now - lastProgressAtMs < limit) return
-        lastProgressAtMs = now
-        val gen = engineGeneration
-        if (!tryAutoFallback(activeEngine, captureCurrentPosition(), gen)) {
-            isBuffering = false
-            evalJs("UI.buffering(false)")
-            evalJs("window._showToast&&window._showToast('Stream not responding — try switching Engine or Source')")
-        }
     }
 
     private fun buildAudioJson(): JSONArray {
