@@ -458,7 +458,11 @@
       .addonFilterChip.on {
         background: rgba(229,9,20,.82); color: #fff; border-color: rgba(255,255,255,.22);
       }
-      .streamCopy { width: 42px; flex-shrink: 0; padding: 0; display: grid; place-items: center; background: transparent !important; border: 0 !important; box-shadow: none !important; color: rgba(255,255,255,.85); }
+      .streamItem { position: relative; }
+      .streamItem .streamPick { width: 100%; padding: 11px 12px; }
+      .streamItem .streamHead { padding-right: 32px; }
+      .streamCopy { position: absolute; top: 6px; right: 6px; width: 32px; height: 32px; padding: 0; display: grid; place-items: center; background: transparent !important; border: 0 !important; box-shadow: none !important; color: rgba(255,255,255,.85); border-radius: 99px; }
+      .streamCopy:active { background: rgba(255,255,255,.12) !important; }
 
       /* ===== Search Bar ===== */
       .searchBar {
