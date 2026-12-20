@@ -1668,8 +1668,36 @@ class PlayerActivity : AppCompatActivity() {
         if (loading) showFreezeFrame() else hideFreezeFrame()
     }
 
+    // A black capture must never replace a real frame: MPV's window
+    // PixelCopy can come back black (child layer not composited into
+    // the copy), and that black bitmap was then shown as the "freeze
+    // frame" -- the black screen on engine switch.
+    private fun isMostlyBlack(bmp: Bitmap): Boolean {
+        return try {
+            var dark = 0
+            var total = 0
+            var y = bmp.height / 4
+            while (y < bmp.height * 3 / 4) {
+                var x = bmp.width / 4
+                while (x < bmp.width * 3 / 4) {
+                    val px = bmp.getPixel(x, y)
+                    val lum = (android.graphics.Color.red(px) +
+                        android.graphics.Color.green(px) +
+                        android.graphics.Color.blue(px)) / 3
+                    if (lum < 12) dark++
+                    total++
+                    x += max(1, bmp.width / 16)
+                }
+                y += max(1, bmp.height / 16)
+            }
+            total > 0 && dark * 100 / total >= 92
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     private fun setFreezeBitmap(bmp: Bitmap) {
-        if (destroyed) {
+        if (destroyed || isMostlyBlack(bmp)) {
             bmp.recycle()
             return
         }
