@@ -1075,6 +1075,12 @@ function streamDedupKey(s) {
   return '';
 }
 
+// WEB = external page only (donation/discord/promo cards), not a playable link.
+function isWebStream(e) {
+  const s = e.stream;
+  return !s.url && !s.infoHash && !!s.externalUrl;
+}
+
 function renderStreamCardHtml(e, i) {
   const s = e.stream;
   const kind = s.url ? 'DIRECT' : (s.ytId ? 'YT' : (s.externalUrl ? 'WEB' : 'MAGNET'));
@@ -1147,7 +1153,14 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
       ? `<small class="streamWarn">Failed: ${html(errors.join(' · '))}</small>`
       : '';
 
-    if (!streamChoices.length) {
+    // Hide WEB links whenever a playable link exists; if WEB is all there is,
+    // show them (at the bottom) instead of an empty box. Original indexes are
+    // kept so pick/copy still point at the right stream.
+    const indexed = streamChoices.map((e, i) => ({ e, i }));
+    const playable = indexed.filter(({ e }) => !isWebStream(e));
+    const visible = playable.length || stillLoading ? playable : indexed;
+
+    if (!visible.length) {
       if (stillLoading) {
         body.innerHTML = `${engBar}${progressHtml}<div class="streamLoading">${spin}<small>Fetching links…</small></div>`;
       } else {
@@ -1161,7 +1174,7 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
         </div>`;
       }
     } else {
-      body.innerHTML = `${engBar}${progressHtml}${warnHtml}<div class="streamList">${streamChoices.map(renderStreamCardHtml).join('')}</div>`;
+      body.innerHTML = `${engBar}${progressHtml}${warnHtml}<div class="streamList">${visible.map(({ e, i }) => renderStreamCardHtml(e, i)).join('')}</div>`;
     }
 
     $$('[data-eng]', body).forEach((b) => {
