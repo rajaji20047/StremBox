@@ -472,7 +472,9 @@
 .streamErr { display: block; color: #ff8a8a; margin-top: 6px; }
 .streamEmptyActs { display: flex; flex-direction: column; gap: 8px; margin-top: 14px; }
 
-.streamBadges { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; flex-wrap: wrap; justify-content: flex-end; }
+.streamBadges { display: flex; align-items: center; gap: 4px; flex-wrap: nowrap; max-width: 100%; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; -webkit-overflow-scrolling: touch; overscroll-behavior-x: contain; touch-action: pan-x pan-y; }
+.streamBadges::-webkit-scrollbar { display: none; }
+.streamBadges .streamKind { flex: 0 0 auto; white-space: nowrap; }
 .streamKind.fmt { background: #2d2d34; color: #ddd; }
 .streamKind.fmt.good { background: #1c5f3f; color: #d8ffea; }
 .streamKind.fmt.warn { background: #6b4714; color: #ffe7b8; }
