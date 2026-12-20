@@ -85,7 +85,17 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.webkit:webkit:1.12.1")
 
-    // Only player: LibMPV (FFmpeg + libass — AC3/EAC3/DTS/TrueHD,
+    // First-priority player: LibMPV (FFmpeg + libass — AC3/EAC3/DTS/TrueHD,
     // ASS/SSA styled subs, big remuxes). Same library Nuvio Android uses.
     implementation("io.github.abdallahmehiz:mpv-android-lib:0.2.2")
+
+    // Second/fallback player: IJKPlayer 0.8.8 (bilibili, FFmpeg n3.4).
+    // Official artifacts were only on jcenter (dead) and are not on
+    // Maven Central, so the three AARs are vendored in app/libs
+    // (hash-verified identical across two jcenter mirrors). Its native
+    // libs are libijkffmpeg/libijkplayer/libijksdl — no name clash with
+    // MPV's libav* set, so both engines coexist in one APK.
+    implementation(files("libs/ijkplayer-java.aar"))
+    implementation(files("libs/ijkplayer-arm64.aar"))
+    implementation(files("libs/ijkplayer-armv7a.aar"))
 }

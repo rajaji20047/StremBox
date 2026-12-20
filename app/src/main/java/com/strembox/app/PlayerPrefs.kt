@@ -9,6 +9,33 @@ object PlayerPrefs {
     private const val LAST_LINK_NAME = "strembox_last_link"
 
     private const val KEY_MPV_HW = "mpvHwDecode"
+    private const val KEY_IJK_HW = "ijkHwDecode"
+    private const val KEY_ENGINE = "engine"
+
+    const val ENGINE_AUTO = "auto"
+    const val ENGINE_MPV = "mpv"
+    const val ENGINE_IJK = "ijk"
+
+    fun getEngine(ctx: Context): String {
+        val v = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_ENGINE, ENGINE_AUTO)
+        return if (v == ENGINE_MPV || v == ENGINE_IJK) v else ENGINE_AUTO
+    }
+
+    fun setEngine(ctx: Context, engine: String) {
+        val v = if (engine == ENGINE_MPV || engine == ENGINE_IJK) engine else ENGINE_AUTO
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString(KEY_ENGINE, v).apply()
+    }
+
+    fun isIjkHwDecode(ctx: Context): Boolean =
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_IJK_HW, true)
+
+    fun setIjkHwDecode(ctx: Context, enabled: Boolean) {
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_IJK_HW, enabled).apply()
+    }
 
     fun isMpvHwDecode(ctx: Context): Boolean =
         ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -22,6 +49,8 @@ object PlayerPrefs {
     fun toJson(ctx: Context): String {
         return JSONObject()
             .put(KEY_MPV_HW, isMpvHwDecode(ctx))
+            .put(KEY_IJK_HW, isIjkHwDecode(ctx))
+            .put(KEY_ENGINE, getEngine(ctx))
             .toString()
     }
 
@@ -29,6 +58,8 @@ object PlayerPrefs {
         try {
             val obj = JSONObject(json)
             if (obj.has(KEY_MPV_HW)) setMpvHwDecode(ctx, obj.optBoolean(KEY_MPV_HW, true))
+            if (obj.has(KEY_IJK_HW)) setIjkHwDecode(ctx, obj.optBoolean(KEY_IJK_HW, true))
+            if (obj.has(KEY_ENGINE)) setEngine(ctx, obj.optString(KEY_ENGINE, ENGINE_AUTO))
         } catch (_: Throwable) {
         }
     }
