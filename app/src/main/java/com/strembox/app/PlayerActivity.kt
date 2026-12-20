@@ -1630,6 +1630,7 @@ class PlayerActivity : AppCompatActivity() {
 
             "play" -> {
                 userPaused = false
+                evalJs("UI.buffering(${isBuffering || !hasReportedStart})")
                 exoPlayer?.play()
                 if (mpvActive) try { MPVLib.setPropertyBoolean("pause", false) } catch (_: Throwable) {}
                 vlcPlayer?.play()
@@ -1638,6 +1639,7 @@ class PlayerActivity : AppCompatActivity() {
 
             "pause" -> {
                 userPaused = true
+                evalJs("UI.buffering(false)")
                 exoPlayer?.pause()
                 if (mpvActive) try { MPVLib.setPropertyBoolean("pause", true) } catch (_: Throwable) {}
                 vlcPlayer?.pause()
