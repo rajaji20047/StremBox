@@ -938,15 +938,9 @@ class PlayerActivity : AppCompatActivity() {
                     if (destroyed || !mpvActive || gen != engineGeneration) return
                     when (property) {
                         "time-pos" -> if (value >= 0.0) {
-                            val newMs = (value * 1000.0).toLong()
-                            val moved = newMs != lastPositionMs
-                            lastPositionMs = newMs
-                            if (isBuffering && hasReportedStart && !mpvPaused && moved && !userPaused) {
-                                isBuffering = false
-                                handler.post {
-                                    if (!destroyed && gen == engineGeneration) evalJs("UI.buffering(false)")
-                                }
-                            }
+                            // Position moving is not buffering-complete;
+                            // paused-for-cache alone decides the ring.
+                            lastPositionMs = (value * 1000.0).toLong()
                         }
                         "duration" -> if (value > 0.0) lastDurationMs = (value * 1000.0).toLong()
                     }
@@ -1126,8 +1120,8 @@ class PlayerActivity : AppCompatActivity() {
                     }
                 }
                 VlcMediaPlayer.Event.Playing -> {
-                    isBuffering = false
                     hasReportedStart = true
+                    isBuffering = vlcPendingSeekMs > 1000L
                     handler.post {
                         if (destroyed || gen != engineGeneration) return@post
                         // If :start-time already jumped close to target, skip re-seeking (avoids double-buffer).
@@ -1152,7 +1146,7 @@ class PlayerActivity : AppCompatActivity() {
                             }, 200)
                         }
                         refreshVlcTracks()
-                        evalJs("UI.buffering(false)")
+                        evalJs("UI.buffering($isBuffering)")
                         onPlaybackReadyCommon(gen)
                     }
                 }
@@ -1209,14 +1203,8 @@ class PlayerActivity : AppCompatActivity() {
                         }
                     } else {
                         if (vp.time > 0) {
-                            val moved = vp.time != lastPositionMs
+                            // Buffering event percentage alone decides the ring.
                             lastPositionMs = vp.time
-                            if (isBuffering && hasReportedStart && vp.isPlaying && moved && !userPaused) {
-                                isBuffering = false
-                                handler.post {
-                                    if (!destroyed && gen == engineGeneration) evalJs("UI.buffering(false)")
-                                }
-                            }
                         }
                         if (vp.length > 0) lastDurationMs = vp.length
                     }
@@ -1454,7 +1442,7 @@ class PlayerActivity : AppCompatActivity() {
             .put("t", posMs / 1000.0)
             .put("d", if (durMs > 0) durMs / 1000.0 else 0.0)
             .put("paused", paused)
-            .put("wait", isBuffering)
+            .put("wait", isBuffering || !hasReportedStart)
             .put("lost", false)
             .put("rate", currentSpeed.toDouble())
             .put("allowRate", true)

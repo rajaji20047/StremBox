@@ -1703,6 +1703,7 @@
           state.engine = data.engine;
         }
         if (!data || !Number.isFinite(data.d) || data.d <= 0) {
+          if (data) buffering(!!data.lost || data.wait !== false);
           if (data && data.engine) syncActions();
           return;
         }
@@ -1747,7 +1748,7 @@
         });
       }
       function setup(cfg) {
-        buffering(false);
+        buffering(true);
         lastToggle = -1000;
         prefs = cfg;external=null;
         currentGroup=chosenLanguage=searchPhase=lookupError='';library=null;onlineLoading=-1;
