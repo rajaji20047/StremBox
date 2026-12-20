@@ -1017,8 +1017,7 @@ async function openDetail(key) {
   const layer = document.createElement('section');
   layer.className = 'layer detail';
   layer.innerHTML = `<div class="dtFloating">
-      ${tool('down', 'closeLayer', 'Close', '', 'round', 22)}
-      ${tool('options', 'shareTitle', 'More options', key, 'round', 22)}
+      ${tool('back', 'closeLayer', 'Back', '', 'dtBack', 24)}
     </div>
     <div class="scroll">
       <div class="artTop">
