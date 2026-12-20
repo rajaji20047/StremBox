@@ -1106,7 +1106,10 @@
       }
       #actions { flex-wrap: nowrap; overflow-x: auto; gap: 6px; justify-content: center; padding-inline: 8px; }
       #actions button { white-space: nowrap; flex-shrink: 0; padding: 6px 10px; font-size: 12.5px; }
-      #bar #engine {
+      #bar #playerName {
+        display: flex !important;
+        align-items: center !important;
+        justify-content: center !important;
         box-sizing: border-box !important;
         width: auto !important;
         min-width: max-content !important;
@@ -1127,7 +1130,7 @@
         text-shadow: 0 1px 4px rgba(0, 0, 0, 0.85) !important;
         white-space: nowrap !important;
       }
-      #bar #engine svg {
+      #bar #playerName svg {
         display: none !important;
       }
 
@@ -1322,8 +1325,8 @@
           ><button id="love" aria-label="I love this"></button>
         </div>
         <div class="tools">
-          <button id="engine" aria-label="Switch player engine"></button>
-          <button id="decoder" aria-label="Switch HW SW decoder" hidden></button>
+          <span id="playerName">MPV</span>
+          <button id="decoder" aria-label="Switch HW SW decoder">HW</button>
           <button id="muteAudio" aria-label="Mute"></button>
           <button id="lock" aria-label="Lock screen"></button>
         </div>
@@ -1701,13 +1704,13 @@
       }
       function update(data) {
         if (typeof data === 'number') { if (window._syncVol) window._syncVol(data); return; }
-        if (data && typeof data.engine === 'string' && data.engine) {
-          prefs.engine = data.engine;
-          state.engine = data.engine;
-        }
         if (!data || !Number.isFinite(data.d) || data.d <= 0) {
-          if (data) buffering(!!data.lost || data.wait !== false);
-          if (data && data.engine) syncActions();
+          if (data) {
+            if (data.decoderMode) state.decoderMode = data.decoderMode;
+            if (typeof data.decoderHw === 'boolean') state.decoderHw = data.decoderHw;
+            buffering(!!data.lost || data.wait !== false);
+            syncActions();
+          }
           return;
         }
         if (!state.d && data.lost) return;
@@ -2045,7 +2048,7 @@
       function syncActions() {
         const staging=false;
         const tracks=staging?'Subtitles':trackLabel();
-        for(const name of ['tracks','quality','sources','audio','engine','tempo'])$(name).disabled=false;
+        for(const name of ['tracks','quality','sources','audio','tempo'])$(name).disabled=false;
         $('quality').hidden=!staging&&!videoAction();
         const shortFmt=['Original','Fill','Stretch','16:9','4:3'];
         const labelQuality=shortFmt[(state.formatMode||0)%5];
@@ -2068,18 +2071,9 @@
           epBtn.disabled = false;
           if (!epBtn.hidden && epBtn.textContent !== 'Episodes') label('episodes', 'Episodes', 'episodes');
         }
-        const engBtn = $('engine');
-        if (engBtn) {
-          const _curEng = state.engine || prefs.engine;
-          const engLabel = _curEng === 'mpv' ? 'MPV' : (_curEng === 'vlc' ? 'VLC' : 'NEXT');
-          engBtn.hidden = false;
-          engBtn.disabled = false;
-          if (engBtn.textContent !== engLabel) engBtn.textContent = engLabel;
-        }
         const decBtn = $('decoder');
         if (decBtn) {
-          const _eng = state.engine || prefs.engine;
-          decBtn.hidden = !(_eng === 'mpv' || _eng === 'vlc');
+          decBtn.hidden = false;
           const decLabel = state.decoderMode || (state.decoderHw === false ? 'SW' : 'HW');
           if (decBtn.textContent !== decLabel) decBtn.textContent = decLabel;
         }
@@ -2186,7 +2180,6 @@
             (id==='tracks'&&!trackLabel()) || (id==='audio'&&!available('audio').length) || (id==='sources'&&!(window._streamSources&&window._streamSources.length)))return closeMenu();
         const title = {
           format:'Zoom / Aspect',
-          engine:'Player engine',
           sources:'Sources',
           audio:'Audio & language',
           tracks: trackLabel(),
@@ -2235,26 +2228,6 @@
           if(fresh&&!state.checking&&(state.hasMenu||hadLevels&&!hasQuality()))send('discover');
         } else if (id==='format'){
           formats.forEach((name,i)=>row(name,(state.formatMode||0)===i,()=>send('format',i)));
-        } else if (id==='engine'){
-          const cur = state.engine || prefs.engine || 'next';
-          const items = [
-            ['next', 'NEXT', -997],
-            ['mpv', 'MPV', -996],
-            ['vlc', 'VLC', -995],
-          ];
-          items.forEach(([key, label, code]) => {
-            const active = cur === key;
-            const button = row(label, active, () => {
-              closeMenu();
-              if (active) return;
-              state.engine = key;
-              prefs.engine = key;
-              syncActions();
-              if (window._showToast) window._showToast('Engine: ' + label, 1600);
-              send('vote', code);
-            });
-            button.setAttribute('aria-pressed', String(active));
-          });
         } else if (id==='sources'){
           (window._streamSources||[]).forEach((srcRow,i)=>{
             const title = String(srcRow[0] || ('Source '+(i+1)));
@@ -2829,9 +2802,6 @@
           case 'audio':
             openPanel('audio');
             break;
-          case 'engine':
-            openPanel('engine');
-            break;
           case 'decoder':
             send('decoder', state.decoderMode === 'SW' ? 1 : 0);
             show();
@@ -2881,12 +2851,6 @@
           zt.classList.remove('on');
           document.body.classList.remove('center-popup');
         }, ms);
-      };
-      window._setEngine = (eng) => {
-        if (!eng) return;
-        state.engine = eng;
-        prefs.engine = eng;
-        syncActions();
       };
       window._syncVol = (pct) => {
           const v = Math.max(0, Math.min(100, Math.round(+pct)));

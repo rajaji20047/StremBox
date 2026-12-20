@@ -8,41 +8,7 @@ object PlayerPrefs {
     private const val PROGRESS_NAME = "strembox_progress"
     private const val LAST_LINK_NAME = "strembox_last_link"
 
-    const val ENGINE_AUTO = "auto"
-    const val ENGINE_EXO = "next"
-    const val ENGINE_MPV = "mpv"
-    const val ENGINE_VLC = "vlc"
-
-    private const val KEY_ENGINE = "engine"
-    private const val KEY_AUTO_FALLBACK = "autoFallback"
     private const val KEY_MPV_HW = "mpvHwDecode"
-    private const val KEY_VLC_HW = "vlcHwDecode"
-
-    fun getEngine(ctx: Context): String {
-        val saved = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_ENGINE, ENGINE_AUTO) ?: ENGINE_AUTO
-        // EXO engine replaced by NEXT (Next Player engine) in 1.2.0.
-        return if (saved == "exo") ENGINE_EXO else saved
-    }
-
-    fun setEngine(ctx: Context, engine: String) {
-        val clean = when (engine) {
-            "exo" -> ENGINE_EXO
-            ENGINE_EXO, ENGINE_MPV, ENGINE_VLC -> engine
-            else -> ENGINE_AUTO
-        }
-        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit().putString(KEY_ENGINE, clean).apply()
-    }
-
-    fun isAutoFallback(ctx: Context): Boolean =
-        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_AUTO_FALLBACK, true)
-
-    fun setAutoFallback(ctx: Context, enabled: Boolean) {
-        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit().putBoolean(KEY_AUTO_FALLBACK, enabled).apply()
-    }
 
     fun isMpvHwDecode(ctx: Context): Boolean =
         ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -53,31 +19,16 @@ object PlayerPrefs {
             .edit().putBoolean(KEY_MPV_HW, enabled).apply()
     }
 
-    fun isVlcHwDecode(ctx: Context): Boolean =
-        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_VLC_HW, true)
-
-    fun setVlcHwDecode(ctx: Context, enabled: Boolean) {
-        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit().putBoolean(KEY_VLC_HW, enabled).apply()
-    }
-
     fun toJson(ctx: Context): String {
         return JSONObject()
-            .put(KEY_ENGINE, getEngine(ctx))
-            .put(KEY_AUTO_FALLBACK, isAutoFallback(ctx))
             .put(KEY_MPV_HW, isMpvHwDecode(ctx))
-            .put(KEY_VLC_HW, isVlcHwDecode(ctx))
             .toString()
     }
 
     fun updateFromJson(ctx: Context, json: String) {
         try {
             val obj = JSONObject(json)
-            if (obj.has(KEY_ENGINE)) setEngine(ctx, obj.optString(KEY_ENGINE, ENGINE_AUTO))
-            if (obj.has(KEY_AUTO_FALLBACK)) setAutoFallback(ctx, obj.optBoolean(KEY_AUTO_FALLBACK, true))
             if (obj.has(KEY_MPV_HW)) setMpvHwDecode(ctx, obj.optBoolean(KEY_MPV_HW, true))
-            if (obj.has(KEY_VLC_HW)) setVlcHwDecode(ctx, obj.optBoolean(KEY_VLC_HW, true))
         } catch (_: Throwable) {
         }
     }

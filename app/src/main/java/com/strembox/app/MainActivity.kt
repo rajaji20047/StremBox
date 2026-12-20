@@ -193,7 +193,6 @@ class MainActivity : AppCompatActivity() {
             url: String,
             title: String,
             sourcesJson: String,
-            preferredEngine: String,
             imdbId: String,
             episodesJson: String,
             poster: String,
@@ -216,7 +215,6 @@ class MainActivity : AppCompatActivity() {
                     putExtra(PlayerActivity.EXTRA_URL, url)
                     putExtra(PlayerActivity.EXTRA_TITLE, title)
                     putExtra(PlayerActivity.EXTRA_SOURCES, sourcesJson)
-                    putExtra(PlayerActivity.EXTRA_ENGINE, preferredEngine)
                     putExtra(PlayerActivity.EXTRA_IMDB, imdbId)
                     putExtra(PlayerActivity.EXTRA_POSTER, poster)
                     if (headersJson.isNotBlank()) putExtra(PlayerActivity.EXTRA_HEADERS, headersJson)

@@ -2,21 +2,18 @@
 
 # StremBox
 
-A sleek, lightweight Android streaming client (**arm64-v8a + armeabi-v7a** separate APKs) with a **dark cinematic UI**, **zero bundled catalog**, and a **triple native player engine (EXO + MPV + VLC)**.
+A sleek, lightweight Android streaming client (**arm64-v8a + armeabi-v7a** separate APKs) with a **dark cinematic UI**, **zero bundled catalog**, and a **native MPV player**.
 
 ## Features
 
 - **100% Stremio Addon Driven**: No offline `catalog.json` bundled. Every home shelf, hero banner, genre, search result, movie/series detail, and episode list comes live from your enabled Stremio addons.
 - **Default Catalog Addon**: Pre-installs only **Cinemeta** (`https://v3-cinemeta.strem.io/manifest.json`) on first launch. Add your own streaming and catalog addons in **Settings → Stremio Addons**.
 - **Dark Cinematic UI**: Edge-to-edge dark theme (`#070708` / `#ff192b`), Figtree font, hero banner carousel, horizontal shelves, Top 10 numbered rows, detail sheets, seasons/episodes picker, Search, Library (`My List`, `Continue Watching`, `Watched`).
-- **Triple Native Player (Landscape Fullscreen, Cutout `ALWAYS`, PiP)**:
-  - **Primary**: AndroidX **Media3 ExoPlayer `1.5.1`** (fast-start big-file buffers `1s / 2s / 15s / 50s / 15s`, cross-protocol redirects, cleartext HTTP, HLS/DASH/RTSP/MP4/MKV/WebM).
-  - **Fallback 1**: **LibMPV (`dev.jdtech.mpv:libmpv:0.4.1`)** (FFmpeg + `libass` — AC3/EAC3/DTS/TrueHD, styled ASS/SSA anime subs, 128 MiB demuxer cache).
-  - **Fallback 2**: **LibVLC `3.6.0`** (AC3, EAC3, DTS, TrueHD, MKV, AVI, large remuxes). Automatically chains `ExoPlayer → LibMPV → LibVLC` on error (toggleable in Settings) and cycles **live inside the player** via the bottom **Engine** button.
+- **Native MPV Player (Landscape Fullscreen, Cutout `ALWAYS`, PiP)**: LibMPV (FFmpeg + `libass` — AC3/EAC3/DTS/TrueHD, styled ASS/SSA subs, big remuxes, HLS/DASH/RTSP/MP4/MKV/WebM), auto HW+ / HW / SW decoding with a top-bar decoder switch, reconnect on stream drops.
 - **In-Player Overlay Controls (`player.html`)**:
   - Left vertical **Brightness** bar (real window brightness)
   - Right vertical **Volume** bar connected to Android `AudioManager.STREAM_MUSIC` (synced on open & hardware volume keys)
-  - Bottom live buttons (even while buffering): **Zoom** (one-tap cycle `Original` / `Fill` / `Stretch` / `16:9` / `4:3`), **Sources** (switch Stremio streams in-player), **Audio** (audio/language tracks), **Subtitles** (embedded + Stremio addon subtitles), **Speed**, **Engine** (`ExoPlayer` / `LibVLC`).
+  - Bottom live buttons (even while buffering): **Zoom** (one-tap cycle `Original` / `Fill` / `Stretch` / `16:9` / `4:3`), **Sources** (switch Stremio streams in-player), **Audio** (audio/language tracks), **Subtitles** (embedded + Stremio addon subtitles), **Speed**.
   - No rating buttons, no `"This option is unavailable"` toast.
 
 ## Build via GitHub Actions

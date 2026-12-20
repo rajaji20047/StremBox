@@ -486,10 +486,7 @@
       }
       .group .setting > svg:first-child { opacity: .9; flex-shrink: 0; }
       .group .setting > svg:last-child { opacity: .7; flex-shrink: 0; }
-      .group .setting + .setting,
-      .group .settingBlock + .setting,
-      .group .setting + .settingBlock { border-top: 1px solid rgba(255,255,255,.08); }
-      .group .settingBlock { padding: 14px 0; }
+      .group .setting + .setting { border-top: 1px solid rgba(255,255,255,.08); }
       .group .setting small { display: block; color: rgba(255,255,255,.55); font-size: 12.5px; font-weight: 500; margin-top: 3px; line-height: 1.38; }
       .group .setting .switch { width: 44px; height: 26px; padding: 3px; background: #48484f; }
       .group .setting .switch:before { width: 20px; height: 20px; }
@@ -499,9 +496,6 @@
         animation-duration: 0.01ms !important;
         transition-duration: 0.01ms !important;
       }
-      .segGroup { display: flex; gap: 6px; margin-top: 8px; flex-wrap: nowrap; }
-      .segBtn { flex: 1; min-width: 0; padding: 9px 6px; border-radius: 9px; background: #232328; color: rgba(255,255,255,.84); font-size: 12.5px; font-weight: 700; border: 1px solid rgba(255,255,255,.08); white-space: nowrap; }
-      .segBtn.on { background: var(--red); color: #fff; border-color: var(--red); }
       .addonBadge.cat { background: #244a9c; }
       .addonBadge.meta { background: #5a3c9e; }
       .addonBadge.sub { background: #1f6b5a; }
@@ -509,14 +503,10 @@
       .skelCard { width: var(--poster); aspect-ratio: 2/3; border-radius: 8px; background: linear-gradient(90deg, #161619 25%, #232328 50%, #161619 75%); background-size: 200% 100%; animation: skel 1.25s infinite; flex-shrink: 0; }
       @keyframes skel { from { background-position: 200% 0; } to { background-position: -200% 0; } }
 
-      /* Compact Stream Picker Engine Chips */
+      /* Stream picker refresh */
       .streamRefresh { width: 34px; height: 34px; padding: 0; border-radius: 50%; display: grid; place-items: center; background: #242429; color: #fff; border: 1px solid rgba(255,255,255,.1); flex-shrink: 0; }
       .streamRefresh svg { display: block; }
       .streamRefresh.spinning svg { animation: rotate .8s linear infinite; }
-      .streamEngineBar { display: flex; align-items: center; gap: 6px; margin: 0; padding: 10px 0; border-bottom: 1px solid rgba(255,255,255,.07); flex-wrap: nowrap; flex-shrink: 0; max-width: 100%; overflow: hidden; }
-      .streamEngineBar::-webkit-scrollbar { display: none; }
-      .engChip { flex: 1; min-width: 0; height: 32px; padding: 0 6px; border-radius: 99px; font-size: 11.5px; font-weight: 700; line-height: 1; background: #242429; color: rgba(255,255,255,.8); border: 1px solid rgba(255,255,255,.09); white-space: nowrap; text-align: center; justify-content: center; }
-      .engChip.on { background: var(--red); color: #fff; border-color: var(--red); }
 
       /* ===== Details Page (Reference Screenshot Layout) ===== */
       .layer.detail {
@@ -669,7 +659,7 @@
         border: 1px solid rgba(255,255,255,.16);
         box-shadow: inset 0 1px 0 rgba(255,255,255,.14);
       }
-      .cta, .pill, .engChip, .catLayChip, .catMoveBtn, .streamRefresh,
+      .cta, .pill, .catLayChip, .catMoveBtn, .streamRefresh,
       .round, .epPlay, .tool {
         background: rgba(255,255,255,.11);
         backdrop-filter: none;
@@ -682,7 +672,7 @@
         border: 1px solid rgba(255,255,255,.5);
         box-shadow: inset 0 1px 0 rgba(255,255,255,.65), 0 8px 24px rgba(0,0,0,.28);
       }
-      .engChip.on, .pill.sel, .catLayChip.on {
+      .pill.sel, .catLayChip.on {
         background: rgba(229,9,20,.78);
         border-color: rgba(255,255,255,.22);
         box-shadow: inset 0 1px 0 rgba(255,255,255,.28);

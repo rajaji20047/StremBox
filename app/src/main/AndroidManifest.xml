@@ -5,8 +5,8 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Wi-Fi vs mobile data state, for network-aware playback. -->
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
-    <!-- Keeps CPU/network awake during playback and PiP; ExoPlayer
-         wake mode needs it. Screen-on is a window flag, no permission. -->
+    <!-- Keeps CPU/network awake during playback and PiP.
+         Screen-on is a window flag, no permission. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <queries>

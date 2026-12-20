@@ -46,11 +46,11 @@ function loadState() {
         if (!s.metaMap || typeof s.metaMap !== 'object') s.metaMap = {};
         if (!s.lastSeason || typeof s.lastSeason !== 'object') s.lastSeason = {};
         if (!s.lastEpisode || typeof s.lastEpisode !== 'object') s.lastEpisode = {};
-        if (s.engine === 'exo') s.engine = 'next'; // EXO replaced by NEXT in 1.2.0
-        if (!['auto', 'next', 'mpv', 'vlc'].includes(s.engine)) s.engine = 'auto';
-        if (typeof s.autoFallback !== 'boolean') s.autoFallback = true;
+        // Old saved player-choice keys are ignored; MPV is the only player.
+        delete s.engine;
+        delete s.autoFallback;
+        Object.keys(s).forEach((k) => { if (k.endsWith('HwDecode') && k !== 'mpvHwDecode') delete s[k]; });
         if (typeof s.mpvHwDecode !== 'boolean') s.mpvHwDecode = true;
-        if (typeof s.vlcHwDecode !== 'boolean') s.vlcHwDecode = true;
         return s;
       }
     }
@@ -67,10 +67,7 @@ function loadState() {
     metaMap: {},    // cached minimal item summaries by `${type}:${id}`
     lastSeason: {}, // remembered selected season per `series:<id>`
     lastEpisode: {}, // remembered last played episode per `series:<id>`
-    engine: 'auto', // 'auto' | 'next' | 'mpv' | 'vlc'
-    autoFallback: true,
     mpvHwDecode: true,
-    vlcHwDecode: true,
   };
 }
 
@@ -86,7 +83,6 @@ let heroTimer = null;
 let searchTimer = null;
 let toastTimer = null;
 let streamChoices = [];
-let streamEngineOverride = '';
 let progressMap = {};
 let lastLinksMap = {};
 
@@ -122,10 +118,7 @@ function syncPrefsFromNative() {
   if (!native?.getPrefs) return;
   try {
     const p = JSON.parse(native.getPrefs() || '{}');
-    if (p.engine) S.engine = p.engine;
-    if (typeof p.autoFallback === 'boolean') S.autoFallback = p.autoFallback;
     if (typeof p.mpvHwDecode === 'boolean') S.mpvHwDecode = p.mpvHwDecode;
-    if (typeof p.vlcHwDecode === 'boolean') S.vlcHwDecode = p.vlcHwDecode;
   } catch (_) {}
 }
 
@@ -133,10 +126,7 @@ function savePrefsToNative() {
   if (!native?.savePrefs) return;
   try {
     native.savePrefs(JSON.stringify({
-      engine: S.engine,
-      autoFallback: !!S.autoFallback,
       mpvHwDecode: !!S.mpvHwDecode,
-      vlcHwDecode: !!S.vlcHwDecode,
     }));
   } catch (_) {}
 }
@@ -1408,7 +1398,6 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   }
   streamChoices = entries;
   syncPrefsFromNative();
-  streamEngineOverride = S.engine || 'auto';
   launchStream(best);
 }
 
@@ -1471,7 +1460,6 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
 
   syncPrefsFromNative();
   const lastUrl = getLastLink(playKey)?.url || '';
-  streamEngineOverride = ['auto', 'next', 'mpv', 'vlc'].includes(S.engine) ? S.engine : 'auto';
   let activeAddonFilter = '';
   const sheetLayer = openSheet(
     displayTitle,
@@ -1579,7 +1567,7 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
 
   // One load pass over all addons, rendering progressively as each responds.
   // Refresh runs this again in place: previous fetches abort, the box, title
-  // and chosen engine stay exactly as they are.
+  // stays exactly as it is.
   const loadStreams = async (forceFetch) => {
     if (abortCtrl) {
       try { abortCtrl.abort(); } catch (_) {}
@@ -1659,7 +1647,6 @@ function launchStream(idx) {
   const activeHeaders = s.behaviorHints?.proxyHeaders?.request;
   const headersJson = activeHeaders && typeof activeHeaders === 'object' ? JSON.stringify(activeHeaders) : '';
   pop(true);
-  const eng = streamEngineOverride || S.engine || 'auto';
   const baseKey = entry.playKey && entry.playKey.includes('|') ? entry.playKey.split('|')[0] : entry.playKey;
   const item = getItem(baseKey);
   const prevProg = progressMap[entry.playKey] || {};
@@ -1686,7 +1673,7 @@ function launchStream(idx) {
       native.recordLaunch(entry.playKey, entry.displayTitle, poster, targetUrl, srcLabel);
       lastLinksMap[entry.playKey] = { url: targetUrl, label: srcLabel, at: Date.now() };
     }
-    native.playStream(entry.playKey, !isDirect, targetUrl, entry.displayTitle, JSON.stringify(directRows), eng, entry.imdbId || '', episodesJson, poster, headersJson);
+    native.playStream(entry.playKey, !isDirect, targetUrl, entry.displayTitle, JSON.stringify(directRows), entry.imdbId || '', episodesJson, poster, headersJson);
   } else {
     window.open(targetUrl, '_blank', 'noopener,noreferrer');
   }
@@ -1760,32 +1747,12 @@ function openSettings() {
       ${btn('catalogManager', 'Catalog Manager', icon('rows', 22) + `<span class="flex">Catalog Manager<small id="catMgrSub">${html(catalogSummaryText())}</small></span>` + icon('right', 16), 'setting')}
     </div>
 
-    <h2 class="sub">Playback Engine</h2>
+    <h2 class="sub">Playback</h2>
     <div class="group">
-      <div class="settingBlock">
-        <div style="font-size:15px;font-weight:700;color:#fff;">Default player engine</div>
-        <small style="display:block;color:rgba(255,255,255,.55);font-size:12.5px;margin-top:2px;">Choose the primary engine for direct streams.</small>
-        <div class="segGroup">
-          <button type="button" class="segBtn${S.engine === 'auto' ? ' on' : ''}" data-set-eng="auto">Auto</button>
-          <button type="button" class="segBtn${S.engine === 'next' ? ' on' : ''}" data-set-eng="next">NEXT</button>
-          <button type="button" class="segBtn${S.engine === 'mpv' ? ' on' : ''}" data-set-eng="mpv">MPV</button>
-          <button type="button" class="segBtn${S.engine === 'vlc' ? ' on' : ''}" data-set-eng="vlc">VLC</button>
-        </div>
-      </div>
-      <button type="button" class="setting" id="tgFallback" role="switch" aria-checked="${!!S.autoFallback}">
-        ${icon('sliders', 22)}
-        <span class="flex">Auto-fallback engines<small>Auto plays MPV first; on error it switches to NEXT, then VLC.</small></span>
-        <i class="switch${S.autoFallback ? ' yes' : ''}"></i>
-      </button>
       <button type="button" class="setting" id="tgMpvHw" role="switch" aria-checked="${!!S.mpvHwDecode}">
         ${icon('handset', 22)}
-        <span class="flex">MPV hardware decoding<small>Uses auto-safe hwdec; turn off if video glitches.</small></span>
+        <span class="flex">MPV hardware decoding<small>Auto HW+ / HW / SW; turn off only if video glitches.</small></span>
         <i class="switch${S.mpvHwDecode ? ' yes' : ''}"></i>
-      </button>
-      <button type="button" class="setting" id="tgHw" role="switch" aria-checked="${!!S.vlcHwDecode}">
-        ${icon('handset', 22)}
-        <span class="flex">VLC hardware decoding<small>Turn off only if video stutters on older devices.</small></span>
-        <i class="switch${S.vlcHwDecode ? ' yes' : ''}"></i>
       </button>
     </div>
 
@@ -1807,7 +1774,7 @@ function openSettings() {
 
     <h2 class="sub">About</h2>
     <div class="group">
-      ${btn('aboutApp', 'StremBox info', '<img src="logo.png" alt="" style="width:26px;height:26px;object-fit:contain;flex-shrink:0;">' + '<span class="flex">Check for updates<small>Version 1.2.1 &middot; ARM64/v7</small></span>' + icon('right', 16), 'setting')}
+      ${btn('aboutApp', 'StremBox info', '<img src="logo.png" alt="" style="width:26px;height:26px;object-fit:contain;flex-shrink:0;">' + '<span class="flex">Check for updates<small>Version 1.3.0 &middot; ARM64/v7</small></span>' + icon('right', 16), 'setting')}
     </div>
     <div style="text-align:center;padding:22px 0 8px;">
       <img src="logo.png" alt="StremBox" style="width:72px;height:72px;object-fit:contain;display:block;margin:0 auto;">
@@ -1828,17 +1795,7 @@ function openSettings() {
       if (onChange) onChange(!!S[key]);
     });
   };
-  $$('[data-set-eng]', layer).forEach((b) => {
-    b.addEventListener('click', () => {
-      S.engine = b.dataset.setEng;
-      save();
-      $$('[data-set-eng]', layer).forEach((x) => x.classList.toggle('on', x === b));
-      notify('Default engine: ' + b.textContent);
-    });
-  });
-  wireSwitch('#tgFallback', 'autoFallback');
   wireSwitch('#tgMpvHw', 'mpvHwDecode');
-  wireSwitch('#tgHw', 'vlcHwDecode');
   wireSwitch('#tgMotion', 'reduceMotion', (on) => notify(on ? 'Reduced motion enabled' : 'Animations enabled'));
   wireSwitch('#tgHistory', 'pauseHistory', (on) => notify(on ? 'History paused' : 'History resumed'));
 }
@@ -2188,13 +2145,13 @@ document.addEventListener('click', async (e) => {
         });
         if (!sheetLayer.isConnected) break;
         if (res.status === 404) {
-          updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">Version 1.2.1 · Up to date</p>
+          updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">Version 1.3.0 · Up to date</p>
             <small style="color:var(--dim);">No new update available.</small>`;
         } else if (res.ok) {
           const rel = await res.json();
           const tag = String(rel.tag_name || '').replace(/^v/i, '');
-          const isNewer = tag && tag !== '1.2.1';
-          updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">${isNewer ? 'Update available: v' + html(tag) : 'Version 1.2.1 · Up to date'}</p>
+          const isNewer = tag && tag !== '1.3.0';
+          updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">${isNewer ? 'Update available: v' + html(tag) : 'Version 1.3.0 · Up to date'}</p>
             <small style="color:var(--dim);${isNewer ? 'margin-bottom:12px;' : ''}">ARM64/v7</small>
             ${isNewer ? `<button type="button" class="cta primary full" data-do="openRelease" data-key="${html(rel.html_url || '')}">Download Update</button>` : ''}`;
         } else {
@@ -2202,7 +2159,7 @@ document.addEventListener('click', async (e) => {
         }
       } catch (_) {
         if (!sheetLayer.isConnected) break;
-        updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">Version 1.2.1</p>
+        updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">Version 1.3.0</p>
           <small style="color:var(--dim);">Could not check updates right now.</small>`;
       }
       break;

@@ -5,9 +5,7 @@ import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
-import android.graphics.Matrix
 import android.media.AudioManager
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -19,7 +17,6 @@ import android.view.Surface
 import android.view.SurfaceControl
 import android.view.SurfaceHolder
 import android.view.SurfaceView
-import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
@@ -34,33 +31,11 @@ import android.widget.ImageView
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
-import androidx.media3.common.AudioAttributes
-import androidx.media3.common.C
-import androidx.media3.common.MediaItem
-import androidx.media3.common.PlaybackException
-import androidx.media3.common.Player
-import androidx.media3.common.TrackSelectionOverride
-import androidx.media3.common.Tracks
-import androidx.media3.common.VideoSize
-import androidx.media3.common.util.UnstableApi
-import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.DefaultHttpDataSource
-import androidx.media3.exoplayer.DefaultLoadControl
-import androidx.media3.exoplayer.DefaultRenderersFactory
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.SeekParameters
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
-import androidx.media3.extractor.DefaultExtractorsFactory
 import `is`.xyz.mpv.MPV
 import `is`.xyz.mpv.MPVNode
 import `is`.xyz.mpv.Utils
 import org.json.JSONArray
 import org.json.JSONObject
-import org.videolan.libvlc.LibVLC
-import org.videolan.libvlc.Media
-import org.videolan.libvlc.MediaPlayer as VlcMediaPlayer
-import org.videolan.libvlc.util.VLCVideoLayout
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
@@ -72,7 +47,6 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-@androidx.annotation.OptIn(UnstableApi::class)
 class PlayerActivity : AppCompatActivity() {
 
     companion object {
@@ -80,7 +54,6 @@ class PlayerActivity : AppCompatActivity() {
         const val EXTRA_URL = "url"
         const val EXTRA_TITLE = "title"
         const val EXTRA_SOURCES = "sources"
-        const val EXTRA_ENGINE = "engine"
         const val EXTRA_IMDB = "imdb"
         const val EXTRA_POSTER = "poster"
         const val EXTRA_HEADERS = "headers"
@@ -108,17 +81,11 @@ class PlayerActivity : AppCompatActivity() {
             return synchronized(launchEpisodesCache) { launchEpisodesCache[token].orEmpty() }
         }
 
-        private const val ENGINE_AUTO = "auto"
-        private const val ENGINE_EXO = "next"
-        private const val ENGINE_MPV = "mpv"
-        private const val ENGINE_VLC = "vlc"
     }
 
     private lateinit var root: FrameLayout
     private lateinit var videoContainer: FrameLayout
-    private lateinit var exoTexture: TextureView
     private lateinit var mpvSurface: SurfaceView
-    private lateinit var vlcLayout: VLCVideoLayout
     private lateinit var freezeView: ImageView
     private lateinit var overlay: WebView
 
@@ -140,8 +107,6 @@ class PlayerActivity : AppCompatActivity() {
     private var imdbId = ""
     private var streamPoster = ""
     private var streamHeadersJson = ""
-    private var vlcTriedSwFallback = false
-    private var vlcForceSwActive = false
     private var seriesId = ""
     private var seriesName = ""
     private var curSeason = 0
@@ -151,10 +116,7 @@ class PlayerActivity : AppCompatActivity() {
     private var streamAddons = JSONArray()
     private var episodeFetchGen = 0
 
-    private var activeEngine = ENGINE_EXO
-    private var autoEngineMode = true
-    private var engineGeneration = 0
-    private val failedEngines = mutableSetOf<String>()
+    private var playbackGeneration = 0
     private var userPaused = false
     private var wasPlayingBeforePause = false
     private var lastProgressSaveAtMs = 0L
@@ -162,9 +124,7 @@ class PlayerActivity : AppCompatActivity() {
     private var mpvRetryAtPosMs = -1L
     private var overlayReady = false
     private var formatMode = 0
-    private var exoVideoW = 0
-    private var exoVideoH = 0
-    private var exoMuted = false
+    private var muted = false
     private var currentSpeed = 1.0f
     private var lastPositionMs = 0L
     private var lastDurationMs = 0L
@@ -175,7 +135,6 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var backCallback: OnBackPressedCallback
     private var destroyed = false
 
-    private var exoPlayer: ExoPlayer? = null
     // LibMPV (mpv-android-lib, same library Nuvio Android uses). One MPV
     // instance per player screen; every call into it is serialized on this
     // single-thread executor, like Nuvio, so surface attach/detach, loadfile
@@ -192,11 +151,8 @@ class PlayerActivity : AppCompatActivity() {
     @Volatile private var mpvFileLoaded = false
     @Volatile private var mpvPendingSeekMs = 0L
     @Volatile private var mpvStartTimeApplied = false
-    private var vlcPendingSeekMs = 0L
-    private var vlcLastSeenPosMs = -1L
-    private var engineStartedAtMs = 0L
+    private var playbackStartedAtMs = 0L
     @Volatile private var mpvHwdecCurrent: String? = null
-    private var vlcPosStuckSinceMs = 0L
     @Volatile private var mpvPendingUrl = ""
     // Nuvio renders libmpv into a SurfaceControl child layer of the
     // SurfaceView (API 29+), not the holder surface directly.
@@ -218,22 +174,10 @@ class PlayerActivity : AppCompatActivity() {
         } catch (_: Throwable) {
         }
     }
-    private var libVlc: LibVLC? = null
-    private var vlcPlayer: VlcMediaPlayer? = null
 
-    private var exoAudioChoices: List<ExoTrackChoice> = emptyList()
-    private var exoSubChoices: List<ExoTrackChoice> = emptyList()
     private var mpvAudioTracks: List<MpvTrackChoice> = emptyList()
     private var mpvSubTracks: List<MpvTrackChoice> = emptyList()
-    private var vlcAudioIds: List<Int> = emptyList()
-    private var vlcSubIds: List<Int> = emptyList()
 
-    private data class ExoTrackChoice(
-        val label: String,
-        val group: Tracks.Group,
-        val trackIndex: Int,
-        val selected: Boolean,
-    )
 
     private data class MpvTrackChoice(
         val id: Int,
@@ -290,22 +234,11 @@ class PlayerActivity : AppCompatActivity() {
             return
         }
 
-        val reqEngine = intent.getStringExtra(EXTRA_ENGINE).orEmpty().trim().lowercase()
-        val savedEngine = PlayerPrefs.getEngine(this)
-        val reqClean = if (reqEngine == "exo") ENGINE_EXO else reqEngine
-        val wanted = if (reqClean in listOf(ENGINE_AUTO, ENGINE_EXO, ENGINE_MPV, ENGINE_VLC)) reqClean else savedEngine
-        autoEngineMode = wanted == ENGINE_AUTO
-        activeEngine = when (wanted) {
-            ENGINE_MPV -> ENGINE_MPV
-            ENGINE_VLC -> ENGINE_VLC
-            ENGINE_EXO -> ENGINE_EXO
-            else -> resolveAutoEngine(streamUrl, streamTitle)
-        }
         pendingResumeMs = PlayerPrefs.getPositionMs(this, streamKey)
 
         buildViews()
         applyImmersive()
-        startEngine(activeEngine, pendingResumeMs)
+        startPlayback(pendingResumeMs)
         startTicker()
 
         backCallback = object : OnBackPressedCallback(false) {
@@ -332,13 +265,6 @@ class PlayerActivity : AppCompatActivity() {
         videoContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
             fitsSystemWindows = false
-        }
-        exoTexture = TextureView(this).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
-            )
-            visibility = View.GONE
         }
         mpvSurface = SurfaceView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
@@ -367,7 +293,7 @@ class PlayerActivity : AppCompatActivity() {
                         } else {
                             holder.surface
                         }
-                        if (mpvActive && activeEngine == ENGINE_MPV && output?.isValid == true) {
+                        if (mpvActive && output?.isValid == true) {
                             attachMpvSurfaceAndLoad(output, width, height)
                         }
                     }
@@ -378,7 +304,7 @@ class PlayerActivity : AppCompatActivity() {
                                 SurfaceControl.Transaction().use { it.setBufferSize(layer, width, height).apply() }
                             }
                         }
-                        if (mpvActive && activeEngine == ENGINE_MPV && mpvSurfaceAttached && width > 0 && height > 0) {
+                        if (mpvActive && mpvSurfaceAttached && width > 0 && height > 0) {
                             mpvExec { it.setPropertyString("android-surface-size", "${width}x${height}") }
                             applyMpvAspect()
                         }
@@ -416,19 +342,7 @@ class PlayerActivity : AppCompatActivity() {
                 },
             )
         }
-        vlcLayout = VLCVideoLayout(this).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
-            )
-            visibility = View.GONE
-        }
-        videoContainer.addView(exoTexture)
         videoContainer.addView(mpvSurface)
-        videoContainer.addView(vlcLayout)
-        videoContainer.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-            if (activeEngine == ENGINE_EXO) applyExoAspect()
-        }
 
         overlay = WebView(this).apply {
             setBackgroundColor(Color.TRANSPARENT)
@@ -519,111 +433,43 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     // ------------------------------------------------------------------
-    // Engine Lifecycle (ExoPlayer <-> LibMPV <-> LibVLC)
+    // MPV lifecycle
     // ------------------------------------------------------------------
-    private fun engineDisplayName(engine: String): String = when (engine) {
-        ENGINE_MPV -> "MPV"
-        ENGINE_VLC -> "VLC"
-        else -> "NEXT"
-    }
 
-    private fun nextEngineName(current: String): String = when (current) {
-        ENGINE_EXO -> ENGINE_MPV
-        ENGINE_MPV -> ENGINE_VLC
-        else -> ENGINE_EXO
-    }
 
     private fun captureCurrentPosition(): Long {
-        try {
-            when (activeEngine) {
-                ENGINE_EXO -> {
-                    exoPlayer?.let { p ->
-                        if (p.currentPosition > 0L) lastPositionMs = p.currentPosition
-                        if (p.duration > 0L && p.duration != C.TIME_UNSET) lastDurationMs = p.duration
-                    }
-                }
-                ENGINE_MPV -> {
-                    // Position/duration come from the observed time-pos and
-                    // duration properties; no synchronous mpv call here, so
-                    // this can never block or race the mpv executor thread.
-                }
-                ENGINE_VLC -> {
-                    vlcPlayer?.let { vp ->
-                        if (vp.time > 0L) lastPositionMs = vp.time
-                        if (vp.length > 0L) lastDurationMs = vp.length
-                    }
-                }
-            }
-        } catch (_: Throwable) {
-        }
+        // Position/duration come from the observed time-pos and duration
+        // properties; no synchronous mpv call here, so this can never
+        // block or race the mpv executor thread.
         return lastPositionMs
     }
 
-    // Auto rule (KING 2026-12-20): MPV is the first-priority engine for
-    // every content type, HLS/DASH included -- mpvEx and Nuvio play
-    // adaptive streams through libmpv as their only/primary engine.
-    // NEXT and VLC are fallback only, reached on MPV failure.
-    @Suppress("UNUSED_PARAMETER")
-    private fun resolveAutoEngine(url: String, label: String): String = ENGINE_MPV
 
-    private fun tryAutoFallback(failed: String, resumeMs: Long, gen: Int): Boolean {
-        if (destroyed || gen != engineGeneration) return false
-        if (!PlayerPrefs.isAutoFallback(this)) return false
-        failedEngines.add(failed)
-        // Fall forward from the failed engine, never back into one that
-        // already failed on this source.
-        val order = when (failed) {
-            ENGINE_MPV -> listOf(ENGINE_EXO, ENGINE_VLC)
-            ENGINE_EXO -> listOf(ENGINE_MPV, ENGINE_VLC)
-            else -> listOf(ENGINE_MPV, ENGINE_EXO)
-        }
-        val candidates = order.filter { it !in failedEngines }
-        val next = candidates.firstOrNull() ?: return false
-        handler.post {
-            if (destroyed || gen != engineGeneration) return@post
-            evalJs("window._showToast&&window._showToast('Switching to ${engineDisplayName(next)}…')")
-            startEngine(next, resumeMs)
-        }
-        return true
-    }
-
-    private fun startEngine(engine: String, seekToMs: Long) {
+    private fun startPlayback(seekToMs: Long) {
         val safeSeek = if (lastDurationMs > 0L && seekToMs > lastDurationMs - 2000L) 0L else max(0L, seekToMs)
-        stopEngines()
-        val gen = engineGeneration
-        activeEngine = engine
+        stopPlayback()
+        val gen = playbackGeneration
         // Seek bar must show the resume point we are connecting at, not
-        // the previous engine's stale position (full bar + 00:00 bug).
+        // a stale position from the previous source (full bar + 00:00 bug).
         lastPositionMs = safeSeek
         userPaused = false
         isBuffering = true
         hasReportedStart = false
-        engineStartedAtMs = System.currentTimeMillis()
-        evalJs("window._setEngine&&window._setEngine('$engine')")
+        playbackStartedAtMs = System.currentTimeMillis()
         evalJs("UI.buffering(true)")
         showFreezeFrame()
-
-        when (engine) {
-            ENGINE_MPV -> startMpv(safeSeek, gen)
-            ENGINE_VLC -> startVlc(safeSeek, gen, forceSw = vlcForceSwActive)
-            else -> startExo(safeSeek, gen)
-        }
+        startMpv(safeSeek, gen)
         sendState()
     }
 
-    private fun stopEngines() {
-        engineGeneration++
-        captureCurrentPosition()
-        // Views are about to go alpha=0/GONE; keep the last frame up so
-        // the switch never flashes black. No-op before the first frame
-        // and in onDestroy (destroyed is already true there).
-        showFreezeFrame()
 
-        val exo = exoPlayer
-        exoPlayer = null
-        if (exo != null) {
-            try { exo.release() } catch (_: Throwable) {}
-        }
+    private fun stopPlayback() {
+        playbackGeneration++
+        captureCurrentPosition()
+        // Keep the last frame up so a source/episode switch or reconnect
+        // never flashes black. No-op before the first frame and in
+        // onDestroy (destroyed is already true there).
+        showFreezeFrame()
 
         val hadMpv = mpvActive
         mpvActive = false
@@ -636,8 +482,8 @@ class PlayerActivity : AppCompatActivity() {
         mpvPaused = false
         if (hadMpv) {
             // Same order as Nuvio: stop, vo=null + force-window=no, detach
-            // once. The MPV instance itself stays alive for the next engine
-            // switch (idle=yes) and is only closed in onDestroy.
+            // once. The MPV instance itself stays alive for the next load
+            // (idle=yes) and is only closed in onDestroy.
             mpvExec { m ->
                 m.command("stop")
                 if (mpvSurfaceAttached) {
@@ -652,53 +498,29 @@ class PlayerActivity : AppCompatActivity() {
             }
         }
 
-        exoTexture.alpha = 0f
-        vlcLayout.animate().cancel()
-        vlcLayout.alpha = 0f
-
-        val vp = vlcPlayer
-        vlcPlayer = null
-        if (vp != null) {
-            try { vp.setEventListener(null) } catch (_: Throwable) {}
-            try { vp.stop() } catch (_: Throwable) {}
-            try { vp.detachViews() } catch (_: Throwable) {}
-            try { vp.release() } catch (_: Throwable) {}
-        }
-
-        val vlc = libVlc
-        libVlc = null
-        if (vlc != null) {
-            try { vlc.release() } catch (_: Throwable) {}
-        }
-
-        exoAudioChoices = emptyList()
-        exoSubChoices = emptyList()
         mpvAudioTracks = emptyList()
         mpvSubTracks = emptyList()
-        vlcAudioIds = emptyList()
-        vlcSubIds = emptyList()
     }
 
-    private fun handleStreamEnd(engine: String, gen: Int, eofReached: Boolean = false) {
-        if (destroyed || gen != engineGeneration) return
+
+    private fun handleStreamEnd(gen: Int, eofReached: Boolean = false) {
+        if (destroyed || gen != playbackGeneration) return
         // Do NOT capture position here: at END_FILE mpv reports time-pos as
         // the full duration even when the stream died mid-playback, which
         // made a mid-stream drop look like a finished title and closed the
         // player to home with no toast. Trust only the last tracked
-        // position, and for mpv the eof-reached flag.
-        // An end event in the first seconds after a switch/seek is a
-        // stale position/duration mismatch, not a finished title --
-        // VLC auto-closed to home on it. Real end needs real play time.
+        // position and the eof-reached flag. An end event in the first
+        // seconds after a switch/seek is a stale position/duration
+        // mismatch, not a finished title; a real end needs real play time.
         val realEnd = hasReportedStart && lastDurationMs > 60_000L &&
-            System.currentTimeMillis() - engineStartedAtMs > 10_000L &&
+            System.currentTimeMillis() - playbackStartedAtMs > 10_000L &&
             (eofReached || lastPositionMs >= lastDurationMs - 3_000L) &&
             lastPositionMs >= lastDurationMs - 30_000L
         if (realEnd) {
             saveProgressAndFinish()
-        } else if ((engine == ENGINE_MPV || engine == ENGINE_VLC) && mpvRetryCount < 5) {
-            // Stream dropped mid-playback: reload the same file on LibMPV at
-            // the same position instead of stopping. Only after 5 failed
-            // reconnects does the engine fallback take over.
+        } else if (mpvRetryCount < 5) {
+            // Stream dropped mid-playback: reload the same file at the
+            // same position instead of stopping.
             mpvRetryCount++
             mpvRetryAtPosMs = lastPositionMs
             isBuffering = true
@@ -707,47 +529,32 @@ class PlayerActivity : AppCompatActivity() {
             evalJs("window._showToast&&window._showToast('Reconnecting…')")
             val resume = lastPositionMs
             handler.postDelayed({
-                if (!destroyed && gen == engineGeneration) startEngine(engine, resume)
+                if (!destroyed && gen == playbackGeneration) startPlayback(resume)
             }, 1500L * mpvRetryCount)
-        } else if (!tryAutoFallback(engine, lastPositionMs, gen)) {
+        } else {
             isBuffering = false
             evalJs("UI.buffering(false)")
             hideFreezeFrame()
-            val why = if (engine == ENGINE_MPV) {
-                mpvLastErrorLog?.replace("'", "")?.take(90)?.let { ": $it" } ?: ""
-            } else {
-                ""
-            }
-            evalJs("window._showToast&&window._showToast('${engineDisplayName(engine)} stopped$why — try switching Engine or Source')")
+            val why = mpvLastErrorLog?.replace("'", "")?.take(90)?.let { ": $it" } ?: ""
+            evalJs("window._showToast&&window._showToast('MPV stopped$why — try another Source')")
         }
     }
+
 
     private fun applyLivePreferences() {
-        when (activeEngine) {
-            ENGINE_EXO -> exoPlayer?.let {
-                it.setPlaybackSpeed(currentSpeed)
-                it.volume = if (exoMuted) 0f else 1f
-                applyExoAspect()
-            }
-            ENGINE_MPV -> if (mpvActive) {
-                val speed = currentSpeed.toDouble()
-                val muted = exoMuted
-                mpvExec { m ->
-                    m.setPropertyDouble("speed", speed)
-                    m.setPropertyBoolean("mute", muted)
-                }
-                applyMpvAspect()
-            }
-            else -> vlcPlayer?.let {
-                try { it.rate = currentSpeed } catch (_: Throwable) {}
-                try { it.volume = if (exoMuted) 0 else 100 } catch (_: Throwable) {}
-                applyVlcAspect()
-            }
+        if (!mpvActive) return
+        val speed = currentSpeed.toDouble()
+        val isMuted = muted
+        mpvExec { m ->
+            m.setPropertyDouble("speed", speed)
+            m.setPropertyBoolean("mute", isMuted)
         }
+        applyMpvAspect()
     }
 
+
     private fun onPlaybackReadyCommon(gen: Int) {
-        if (destroyed || gen != engineGeneration) return
+        if (destroyed || gen != playbackGeneration) return
         hasReportedStart = true
         if (!isBuffering) hideFreezeFrame()
         applyLivePreferences()
@@ -770,152 +577,6 @@ class PlayerActivity : AppCompatActivity() {
         return out
     }
 
-    private fun startExo(seekToMs: Long, gen: Int) {
-        exoTexture.alpha = 0f
-        exoTexture.visibility = View.VISIBLE
-        mpvSurface.visibility = View.GONE
-        vlcLayout.visibility = View.GONE
-
-        // Deep buffer for smooth playback: keep minutes ahead, start once a
-        // solid chunk is in, and after a rebuffer wait for a bigger chunk
-        // instead of stuttering. No time limit on loading/buffering.
-        val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(
-                50_000,  // minBufferMs
-                180_000, // maxBufferMs
-                2_500,   // bufferForPlaybackMs
-                5_000,   // bufferForPlaybackAfterRebufferMs
-            )
-            .setBackBuffer(30_000, true)
-            .setPrioritizeTimeOverSizeThresholds(true)
-            .build()
-
-        val hdrs = parseStreamHeaders(streamHeadersJson)
-        val ua = hdrs.entries.firstOrNull { it.key.equals("user-agent", true) }?.value ?: DEFAULT_UA
-        val extraHdrs = hdrs.filterKeys { !it.equals("user-agent", true) }
-
-        val httpFactory = DefaultHttpDataSource.Factory()
-            .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(20_000)
-            .setReadTimeoutMs(60_000)
-            .setUserAgent(ua)
-        if (extraHdrs.isNotEmpty()) {
-            httpFactory.setDefaultRequestProperties(extraHdrs)
-        }
-
-        val dsFactory = DefaultDataSource.Factory(this, httpFactory)
-        val extractors = DefaultExtractorsFactory()
-            .setConstantBitrateSeekingEnabled(true)
-            .setConstantBitrateSeekingAlwaysEnabled(true)
-        val mediaSourceFactory = DefaultMediaSourceFactory(dsFactory, extractors)
-            .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(10))
-        // NEXT = plain Media3 hardware decoding, decoder fallback on.
-        // No FFmpeg extension renderer: nextlib's native FFmpeg libs
-        // collide with LibMPV's same-named, incompatible-major libs
-        // and broke MPV at dlopen. Unsupported codecs fall back to MPV.
-        val renderers = DefaultRenderersFactory(this)
-            .setEnableDecoderFallback(true)
-            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
-            .setAllowedVideoJoiningTimeMs(5_000)
-
-        val player = ExoPlayer.Builder(this, renderers)
-            .setLoadControl(loadControl)
-            .setMediaSourceFactory(mediaSourceFactory)
-            .build()
-
-        exoPlayer = player
-        player.setVideoTextureView(exoTexture)
-        player.setSeekParameters(SeekParameters.CLOSEST_SYNC)
-        player.setAudioAttributes(AudioAttributes.DEFAULT, true)
-        player.setHandleAudioBecomingNoisy(true)
-        // WAKE_LOCK permission: CPU + Wi-Fi stay awake while playing/PiP.
-        player.setWakeMode(C.WAKE_MODE_NETWORK)
-        player.setPlaybackSpeed(currentSpeed)
-        player.volume = if (exoMuted) 0f else 1f
-
-        player.addListener(
-            object : Player.Listener {
-                override fun onPlaybackStateChanged(playbackState: Int) {
-                    if (destroyed || gen != engineGeneration) return
-                    isBuffering = playbackState == Player.STATE_BUFFERING
-                    if (isBuffering) showFreezeFrame()
-                    if (playbackState == Player.STATE_READY) {
-                        exoTexture.alpha = 1f
-                        hideFreezeFrame()
-                        refreshExoTracks()
-                        onPlaybackReadyCommon(gen)
-                    }
-                    if (playbackState == Player.STATE_ENDED) {
-                        handleStreamEnd(ENGINE_EXO, gen)
-                        return
-                    }
-                    evalJs("UI.buffering($isBuffering)")
-                    sendState()
-                }
-
-                override fun onVideoSizeChanged(videoSize: VideoSize) {
-                    if (destroyed || gen != engineGeneration) return
-                    exoVideoW = videoSize.width
-                    exoVideoH = videoSize.height
-                    applyExoAspect()
-                }
-
-                override fun onTracksChanged(tracks: Tracks) {
-                    if (destroyed || gen != engineGeneration) return
-                    // Video track exists but no decoder supports it: black
-                    // screen with audio. Hand over to LibMPV instead.
-                    val videoGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO }
-                    val audioGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
-                    // Without nextlib FFmpeg, AC3/DTS-only audio is
-                    // unsupported here too: hand over to MPV instead of
-                    // playing silent video.
-                    if ((videoGroups.isNotEmpty() && videoGroups.none { it.isSupported }) ||
-                        (audioGroups.isNotEmpty() && audioGroups.none { it.isSupported })
-                    ) {
-                        if (tryAutoFallback(ENGINE_EXO, max(lastPositionMs, player.currentPosition), gen)) return
-                    }
-                    refreshExoTracks()
-                    sendState()
-                }
-
-                override fun onPositionDiscontinuity(
-                    oldPosition: Player.PositionInfo,
-                    newPosition: Player.PositionInfo,
-                    reason: Int,
-                ) {
-                    if (destroyed || gen != engineGeneration) return
-                    if (reason == Player.DISCONTINUITY_REASON_SEEK && player.playbackState == Player.STATE_READY && isBuffering) {
-                        isBuffering = false
-                        evalJs("UI.buffering(false)")
-                        hideFreezeFrame()
-                        sendState()
-                    }
-                }
-
-                override fun onPlayerError(error: PlaybackException) {
-                    if (destroyed || gen != engineGeneration) return
-                    val resume = max(lastPositionMs, player.currentPosition)
-                    if (!tryAutoFallback(ENGINE_EXO, resume, gen)) {
-                        isBuffering = false
-                        evalJs("UI.buffering(false)")
-                        hideFreezeFrame()
-                        evalJs("window._showToast&&window._showToast('Playback error — try switching Engine or Source')")
-                    }
-                }
-            },
-        )
-
-        val item = MediaItem.Builder()
-            .setUri(Uri.parse(streamUrl))
-            .build()
-        if (seekToMs > 1000L) {
-            player.setMediaItem(item, seekToMs)
-        } else {
-            player.setMediaItem(item)
-        }
-        player.prepare()
-        player.playWhenReady = true
-    }
 
     // Creates the MPV instance on the mpv executor thread on first use.
     // Runs inside mpvExecutor only.
@@ -928,8 +589,8 @@ class PlayerActivity : AppCompatActivity() {
         m.setCacheDir(cacheDir.path)
         m.setOptionString("vo", "gpu-next")
         m.setOptionString("force-window", "no")
-        // Keep libmpv alive after an end-file error so reconnect/fallback
-        // retries can loadfile again on the same instance.
+        // Keep libmpv alive after an end-file error so reconnect retries
+        // can loadfile again on the same instance.
         m.setOptionString("idle", "yes")
         m.command("apply-profile", "fast")
         // mpvEx hwdec chain: HW+ -> HW(copy) -> SW, all codecs.
@@ -948,18 +609,15 @@ class PlayerActivity : AppCompatActivity() {
         m.setOptionString("tls-ca-file", "${filesDir.path}/cacert.pem")
         // Cache exactly like Nuvio: demuxer byte caps only, no cache /
         // cache-secs / readahead / cache-pause options. Those extra
-        // options made MPV stall and rebuffer on device even though the
-        // same stream played fine in EXO (phone-proven 2026-12-20).
-        // Forward cap is Nuvio's exact 64 MiB: the bigger 256 MiB cap
-        // made MPV rebuffer on device (memory/readahead pressure) even
-        // though EXO played the same stream fine. 32 MiB back is about
-        // 10 seconds. A 20 GB remux still streams: cache size is not a
-        // file-size limit, range requests feed it continuously.
+        // options made MPV stall and rebuffer on device (phone-proven
+        // 2026-12-20). Forward cap is Nuvio's exact 64 MiB; 32 MiB back
+        // is about 10 seconds. A 20 GB remux still streams: cache size
+        // is not a file-size limit, range requests feed it continuously.
         m.setOptionString("demuxer-lavf-o", "protocol_whitelist=[file,crypto,data,http,https,tcp,tls]")
         m.setOptionString("demuxer-max-bytes", "64MiB")
         m.setOptionString("demuxer-max-back-bytes", "32MiB")
         m.setOptionString("user-agent", DEFAULT_UA)
-        // Remaining Nuvio initOptions (initOptions in PlayerEngine.android.kt).
+        // Remaining Nuvio initOptions.
         m.setOptionString("vd-lavc-film-grain", "cpu")
         m.setOptionString("sub-use-margins", "yes")
         m.setOptionString("sub-ass-force-margins", "no")
@@ -1033,13 +691,13 @@ class PlayerActivity : AppCompatActivity() {
 
         override fun event(eventId: Int, data: MPVNode) {
             val gen = mpvActiveGen
-            if (destroyed || !mpvActive || gen != engineGeneration) return
+            if (destroyed || !mpvActive || gen != playbackGeneration) return
             when (eventId) {
                 MPV.mpvEvent.MPV_EVENT_START_FILE -> {
                     mpvLastErrorLog = null
                     isBuffering = true
                     handler.post {
-                        if (!destroyed && gen == engineGeneration) {
+                        if (!destroyed && gen == playbackGeneration) {
                             evalJs("UI.buffering(true)")
                             showFreezeFrame()
                         }
@@ -1049,7 +707,7 @@ class PlayerActivity : AppCompatActivity() {
                     mpvFileLoaded = true
                     hasReportedStart = true
                     mpvExec { m ->
-                        if (destroyed || !mpvActive || gen != engineGeneration) return@mpvExec
+                        if (destroyed || !mpvActive || gen != playbackGeneration) return@mpvExec
                         var didFallbackSeek = false
                         if (mpvPendingSeekMs > 1000L) {
                             val target = mpvPendingSeekMs
@@ -1064,11 +722,11 @@ class PlayerActivity : AppCompatActivity() {
                             }
                         }
                         if (currentSpeed != 1.0f) m.setPropertyDouble("speed", currentSpeed.toDouble())
-                        m.setPropertyBoolean("mute", exoMuted)
+                        m.setPropertyBoolean("mute", muted)
                         val stillCaching = m.getPropertyBoolean("paused-for-cache") == true
                         val tracks = readMpvTracksLocked(m)
                         handler.post {
-                            if (destroyed || !mpvActive || gen != engineGeneration) return@post
+                            if (destroyed || !mpvActive || gen != playbackGeneration) return@post
                             mpvAudioTracks = tracks.first
                             mpvSubTracks = tracks.second
                             isBuffering = didFallbackSeek || stillCaching
@@ -1080,7 +738,7 @@ class PlayerActivity : AppCompatActivity() {
                 }
                 MPV.mpvEvent.MPV_EVENT_PLAYBACK_RESTART -> {
                     mpvExec { m ->
-                        if (destroyed || !mpvActive || gen != engineGeneration) return@mpvExec
+                        if (destroyed || !mpvActive || gen != playbackGeneration) return@mpvExec
                         if (mpvPendingSeekMs > 1000L) {
                             val target = mpvPendingSeekMs
                             mpvPendingSeekMs = 0L
@@ -1089,7 +747,7 @@ class PlayerActivity : AppCompatActivity() {
                             if (!alreadyAtTarget) {
                                 m.command("seek", (target / 1000.0).toString(), "absolute")
                                 handler.post {
-                                    if (!destroyed && gen == engineGeneration) {
+                                    if (!destroyed && gen == playbackGeneration) {
                                         isBuffering = true
                                         evalJs("UI.buffering(true)")
                                         showFreezeFrame()
@@ -1101,7 +759,7 @@ class PlayerActivity : AppCompatActivity() {
                         val stillCaching = m.getPropertyBoolean("paused-for-cache") == true
                         val tracks = readMpvTracksLocked(m)
                         handler.post {
-                            if (destroyed || !mpvActive || gen != engineGeneration) return@post
+                            if (destroyed || !mpvActive || gen != playbackGeneration) return@post
                             mpvAudioTracks = tracks.first
                             mpvSubTracks = tracks.second
                             isBuffering = stillCaching
@@ -1122,14 +780,14 @@ class PlayerActivity : AppCompatActivity() {
                     android.util.Log.w("StremBoxMPV", "END_FILE reason=$endReason fileError=$fileError log=$mpvLastErrorLog")
                     mpvExec { m ->
                         val eof = m.getPropertyBoolean("eof-reached") == true
-                        handler.post { handleStreamEnd(ENGINE_MPV, gen, eof) }
+                        handler.post { handleStreamEnd(gen, eof) }
                     }
                 }
             }
         }
 
         override fun eventProperty(property: String, value: Double) {
-            if (destroyed || !mpvActive || mpvActiveGen != engineGeneration) return
+            if (destroyed || !mpvActive || mpvActiveGen != playbackGeneration) return
             when (property) {
                 "time-pos" -> if (value >= 0.0 && mpvFileLoaded) {
                     // Position moving is not buffering-complete;
@@ -1147,13 +805,13 @@ class PlayerActivity : AppCompatActivity() {
         }
 
         override fun eventProperty(property: String, value: Boolean) {
-            if (destroyed || !mpvActive || mpvActiveGen != engineGeneration) return
+            if (destroyed || !mpvActive || mpvActiveGen != playbackGeneration) return
             when (property) {
                 "pause" -> mpvPaused = value
                 "paused-for-cache" -> {
                     isBuffering = value
                     handler.post {
-                        if (!destroyed && mpvActiveGen == engineGeneration) {
+                        if (!destroyed && mpvActiveGen == playbackGeneration) {
                             evalJs("UI.buffering(${value && !userPaused})")
                             syncFreezeFrame()
                         }
@@ -1195,10 +853,10 @@ class PlayerActivity : AppCompatActivity() {
         }
 
     private fun attachMpvSurfaceAndLoad(surface: android.view.Surface, w: Int, h: Int) {
-        val gen = engineGeneration
+        val gen = playbackGeneration
         try {
             mpvExecutor.execute {
-                if (destroyed || !mpvActive || gen != engineGeneration || activeEngine != ENGINE_MPV) return@execute
+                if (destroyed || !mpvActive || gen != playbackGeneration) return@execute
                 try {
                     val m = ensureMpvLocked()
                     if (!mpvSurfaceAttached && surface.isValid) {
@@ -1215,7 +873,7 @@ class PlayerActivity : AppCompatActivity() {
                             applyMpvHeadersLocked(m)
                             m.setPropertyString("hwdec", if (PlayerPrefs.isMpvHwDecode(this@PlayerActivity)) "mediacodec,mediacodec-copy,no" else "no")
                             m.setPropertyBoolean("pause", false)
-                            m.setPropertyBoolean("mute", exoMuted)
+                            m.setPropertyBoolean("mute", muted)
                             m.setPropertyString("aid", "auto")
                             // Jump straight to resume position via HTTP range
                             // request instead of downloading from 0:00.
@@ -1237,15 +895,11 @@ class PlayerActivity : AppCompatActivity() {
                     android.util.Log.e("StremBoxMPV", "LibMPV init/play failed", t)
                     val reason = (t.message ?: t.javaClass.simpleName).replace("'", "").take(48)
                     handler.post {
-                        if (destroyed || gen != engineGeneration) return@post
-                        // Always show why LibMPV failed, even when the
-                        // fallback engine takes over silently.
+                        if (destroyed || gen != playbackGeneration) return@post
                         evalJs("window._showToast&&window._showToast('MPV: $reason')")
-                        if (!tryAutoFallback(ENGINE_MPV, mpvPendingSeekMs, gen)) {
-                            isBuffering = false
-                            evalJs("UI.buffering(false)")
-                            hideFreezeFrame()
-                        }
+                        isBuffering = false
+                        evalJs("UI.buffering(false)")
+                        hideFreezeFrame()
                     }
                 }
             }
@@ -1254,9 +908,7 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun startMpv(seekToMs: Long, gen: Int) {
-        exoTexture.visibility = View.GONE
         mpvSurface.visibility = View.VISIBLE
-        vlcLayout.visibility = View.GONE
 
         mpvPaused = false
         mpvFileLoaded = false
@@ -1302,11 +954,11 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun refreshMpvTracks() {
         if (!mpvActive) return
-        val gen = engineGeneration
+        val gen = playbackGeneration
         mpvExec { m ->
             val tracks = readMpvTracksLocked(m)
             handler.post {
-                if (!destroyed && gen == engineGeneration) {
+                if (!destroyed && gen == playbackGeneration) {
                     mpvAudioTracks = tracks.first
                     mpvSubTracks = tracks.second
                     sendState()
@@ -1349,324 +1001,6 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
-    private fun startVlc(seekToMs: Long, gen: Int, forceSw: Boolean = false) {
-        exoTexture.visibility = View.GONE
-        mpvSurface.visibility = View.GONE
-        vlcLayout.alpha = 0f
-        vlcLayout.visibility = View.VISIBLE
-        vlcPendingSeekMs = seekToMs
-        vlcTriedSwFallback = forceSw
-        vlcForceSwActive = forceSw
-        vlcLastSeenPosMs = -1L
-        vlcPosStuckSinceMs = System.currentTimeMillis()
-        // Defensive: never leak a previous VLC instance if startVlc is
-        // reached without stopEngines first.
-        vlcPlayer?.let { old ->
-            try { old.setEventListener(null) } catch (_: Throwable) {}
-            try { old.stop() } catch (_: Throwable) {}
-            try { old.detachViews() } catch (_: Throwable) {}
-            try { old.release() } catch (_: Throwable) {}
-        }
-        vlcPlayer = null
-        libVlc?.let { old -> try { old.release() } catch (_: Throwable) {} }
-        libVlc = null
-
-        val hdrs = parseStreamHeaders(streamHeadersJson)
-        val ua = hdrs.entries.firstOrNull { it.key.equals("user-agent", true) }?.value ?: DEFAULT_UA
-        val ref = hdrs.entries.firstOrNull { it.key.equals("referer", true) || it.key.equals("referrer", true) }?.value.orEmpty()
-        val useHw = !forceSw && PlayerPrefs.isVlcHwDecode(this@PlayerActivity)
-
-        val opts = arrayListOf(
-            "--avcodec-threads=0",
-            // Deep network cache so VLC does not rebuffer on big files; late frames may drop instead of stalling playback.
-            "--network-caching=30000",
-            "--file-caching=10000",
-            "--live-caching=10000",
-            "--http-reconnect",
-            "--http-forward-cookies",
-            "--adaptive-logic=predictive",
-            "--clock-jitter=0",
-            "--no-video-title-show",
-            "--http-user-agent=$ua",
-        )
-        val vlc = LibVLC(this, opts)
-        val vp = VlcMediaPlayer(vlc)
-        libVlc = vlc
-        vlcPlayer = vp
-
-        // Use TextureView (true) to avoid SurfaceView stale-buffer artifacts; keep alpha=0 until first clean frame.
-        vp.attachViews(vlcLayout, null, false, true)
-        applyVlcAspect()
-
-        val media = Media(vlc, Uri.parse(streamUrl)).apply {
-            setHWDecoderEnabled(useHw, false)
-            addOption(":network-caching=30000")
-            addOption(":file-caching=10000")
-            addOption(":live-caching=10000")
-            // No :start-time: it clips the timeline in libvlc (duration
-            // shrinks, absolute seek lands wrong / EndReached). Resume
-            // is applied as a pending seek once Playing/TimeChanged fire.
-            // No avcodec-skip-*=0 either: 0 disables frame skipping and
-            // makes SW decode stall instead of dropping late frames.
-            addOption(":http-reconnect")
-            addOption(":input-fast-seek")
-            addOption(":http-user-agent=$ua")
-            if (ref.isNotBlank()) addOption(":http-referrer=$ref")
-        }
-        vp.media = media
-        media.release()
-
-        vp.setEventListener { ev ->
-            if (destroyed || gen != engineGeneration) return@setEventListener
-            when (ev.type) {
-                VlcMediaPlayer.Event.Opening -> {
-                    isBuffering = true
-                    handler.post {
-                        if (!destroyed && gen == engineGeneration) {
-                            evalJs("UI.buffering(true)")
-                            showFreezeFrame()
-                        }
-                    }
-                }
-                VlcMediaPlayer.Event.Buffering -> {
-                    val pct = ev.buffering
-                    isBuffering = pct < 99.5f
-                    handler.post {
-                        if (!destroyed && gen == engineGeneration) {
-                            evalJs("UI.buffering(${isBuffering && !userPaused})")
-                            syncFreezeFrame()
-                        }
-                    }
-                }
-                VlcMediaPlayer.Event.Playing -> {
-                    hasReportedStart = true
-                    isBuffering = vlcPendingSeekMs > 1000L
-                    handler.post {
-                        if (destroyed || gen != engineGeneration) return@post
-                        // If already close to target, skip re-seeking (avoids double-buffer).
-                        if (vlcPendingSeekMs > 1000L) {
-                            val cur = vp.time
-                            val alreadyAtTarget = cur > 0L && cur >= (vlcPendingSeekMs - 8000L).coerceAtLeast(1000L)
-                            if (alreadyAtTarget) {
-                                lastPositionMs = cur.coerceAtLeast(vlcPendingSeekMs)
-                                vlcPendingSeekMs = 0L
-                            } else if (vp.isSeekable) {
-                                vp.time = vlcPendingSeekMs
-                                lastPositionMs = vlcPendingSeekMs
-                                vlcPendingSeekMs = 0L
-                            }
-                        }
-                        // Delay reveal slightly so initial non-keyframe (P/B) macroblocks never flash on black.
-                        // Reveal even if a pending seek could not be applied,
-                        // otherwise the picture stays black forever.
-                        if (vlcLayout.alpha < 1f) {
-                            handler.postDelayed({
-                                if (!destroyed && gen == engineGeneration && activeEngine == ENGINE_VLC) {
-                                    vlcLayout.animate().alpha(1f).setDuration(140).start()
-                                }
-                            }, 200)
-                        }
-                        refreshVlcTracks()
-                        evalJs("UI.buffering($isBuffering)")
-                        syncFreezeFrame()
-                        onPlaybackReadyCommon(gen)
-                    }
-                }
-                VlcMediaPlayer.Event.Paused -> handler.post {
-                    if (!destroyed && gen == engineGeneration) sendState()
-                }
-                VlcMediaPlayer.Event.EndReached -> handler.post {
-                    handleStreamEnd(ENGINE_VLC, gen)
-                }
-                VlcMediaPlayer.Event.EncounteredError -> handler.post {
-                    if (destroyed || gen != engineGeneration) return@post
-                    // Retry VLC once in software decoding before abandoning (fixes HEVC/10-bit/HDR MKV crashes).
-                    if (!hasReportedStart && !vlcTriedSwFallback && PlayerPrefs.isVlcHwDecode(this@PlayerActivity)) {
-                        evalJs("window._showToast&&window._showToast('Retrying VLC (SW decode)…')")
-                        val resumeMs = lastPositionMs
-                        stopEngines()
-                        val swGen = engineGeneration
-                        activeEngine = ENGINE_VLC
-                        hasReportedStart = false
-                        engineStartedAtMs = System.currentTimeMillis()
-                        lastPositionMs = resumeMs
-                        isBuffering = true
-                        evalJs("UI.buffering(true)")
-                        showFreezeFrame()
-                        startVlc(resumeMs, swGen, forceSw = true)
-                        return@post
-                    }
-                    if (hasReportedStart && mpvRetryCount < 5) {
-                        mpvRetryCount++
-                        mpvRetryAtPosMs = lastPositionMs
-                        isBuffering = true
-                        evalJs("UI.buffering(true)")
-                        showFreezeFrame()
-                        evalJs("window._showToast&&window._showToast('Reconnecting…')")
-                        val resume = lastPositionMs
-                        handler.postDelayed({
-                            if (!destroyed && gen == engineGeneration) startEngine(ENGINE_VLC, resume)
-                        }, 1500L * mpvRetryCount)
-                        return@post
-                    }
-                    if (!tryAutoFallback(ENGINE_VLC, lastPositionMs, gen)) {
-                        isBuffering = false
-                        evalJs("UI.buffering(false)")
-                        hideFreezeFrame()
-                        evalJs("window._showToast&&window._showToast('VLC error — try another Source')")
-                    }
-                }
-                VlcMediaPlayer.Event.LengthChanged,
-                VlcMediaPlayer.Event.TimeChanged -> {
-                    if (vlcPendingSeekMs > 1000L && vp.isSeekable && vp.length > 0L) {
-                        val target = vlcPendingSeekMs
-                        val cur = vp.time
-                        val alreadyAtTarget = cur > 0L && cur >= (target - 8000L).coerceAtLeast(1000L)
-                        vlcPendingSeekMs = 0L
-                        handler.post {
-                            if (!destroyed && gen == engineGeneration) {
-                                if (alreadyAtTarget) {
-                                    lastPositionMs = cur.coerceAtLeast(target)
-                                } else {
-                                    try {
-                                        vp.time = target
-                                        lastPositionMs = target
-                                    } catch (_: Throwable) {}
-                                }
-                                if (vlcLayout.alpha < 1f) {
-                                    handler.postDelayed({
-                                        if (!destroyed && gen == engineGeneration && activeEngine == ENGINE_VLC) {
-                                            vlcLayout.animate().alpha(1f).setDuration(140).start()
-                                        }
-                                    }, if (alreadyAtTarget) 180L else 300L)
-                                }
-                            }
-                        }
-                    } else {
-                        if (vp.time > 0) {
-                            // Buffering event percentage alone decides the ring.
-                            lastPositionMs = vp.time
-                            if (mpvRetryCount > 0 && mpvRetryAtPosMs >= 0L &&
-                                lastPositionMs > mpvRetryAtPosMs + 30_000L
-                            ) {
-                                mpvRetryCount = 0
-                                mpvRetryAtPosMs = -1L
-                            }
-                        }
-                        if (vp.length > 0) lastDurationMs = vp.length
-                    }
-                }
-            }
-        }
-
-        try { vp.rate = currentSpeed } catch (_: Throwable) {}
-        try { vp.volume = if (exoMuted) 0 else 100 } catch (_: Throwable) {}
-        vp.play()
-    }
-
-    private fun refreshExoTracks() {
-        val player = exoPlayer ?: return
-        val audioList = mutableListOf<ExoTrackChoice>()
-        val subList = mutableListOf<ExoTrackChoice>()
-        var aIdx = 1
-        var sIdx = 1
-
-        for (g in player.currentTracks.groups) {
-            if (g.type == C.TRACK_TYPE_AUDIO) {
-                for (i in 0 until g.length) {
-                    val f = g.getTrackFormat(i)
-                    val label = buildString {
-                        val lang = f.language?.uppercase().orEmpty()
-                        val name = f.label.orEmpty()
-                        if (name.isNotBlank()) append(name)
-                        else if (lang.isNotBlank()) append(lang)
-                        else append("Track $aIdx")
-                        if (f.channelCount > 0) append(" (${f.channelCount}ch)")
-                    }
-                    audioList.add(ExoTrackChoice(label, g, i, g.isTrackSelected(i)))
-                    aIdx++
-                }
-            } else if (g.type == C.TRACK_TYPE_TEXT) {
-                for (i in 0 until g.length) {
-                    val f = g.getTrackFormat(i)
-                    val label = f.label?.takeIf { it.isNotBlank() }
-                        ?: f.language?.uppercase()?.takeIf { it.isNotBlank() }
-                        ?: "Subtitle $sIdx"
-                    subList.add(ExoTrackChoice(label, g, i, g.isTrackSelected(i)))
-                    sIdx++
-                }
-            }
-        }
-        exoAudioChoices = audioList
-        exoSubChoices = subList
-    }
-
-    private fun refreshVlcTracks() {
-        val vp = vlcPlayer ?: return
-        val aTracks = vp.audioTracks?.filter { it.id != -1 } ?: emptyList()
-        val sTracks = vp.spuTracks?.filter { it.id != -1 } ?: emptyList()
-        vlcAudioIds = aTracks.map { it.id }
-        vlcSubIds = sTracks.map { it.id }
-    }
-
-    private fun applyExoAspect() {
-        val vw = videoContainer.width.toFloat()
-        val vh = videoContainer.height.toFloat()
-        if (vw <= 0f || vh <= 0f) return
-
-        val matrix = Matrix()
-        val cx = vw / 2f
-        val cy = vh / 2f
-
-        val videoRatio = if (exoVideoW > 0 && exoVideoH > 0) {
-            exoVideoW.toFloat() / exoVideoH.toFloat()
-        } else {
-            16f / 9f
-        }
-        val viewRatio = vw / vh
-
-        when (formatMode % 5) {
-            0 -> { // Original (fit)
-                val sx = if (videoRatio > viewRatio) 1f else videoRatio / viewRatio
-                val sy = if (videoRatio > viewRatio) viewRatio / videoRatio else 1f
-                matrix.setScale(sx, sy, cx, cy)
-            }
-            1 -> { // Fill (crop)
-                val sx = if (videoRatio > viewRatio) videoRatio / viewRatio else 1f
-                val sy = if (videoRatio > viewRatio) 1f else viewRatio / videoRatio
-                matrix.setScale(sx, sy, cx, cy)
-            }
-            2 -> { // Stretch
-                matrix.reset()
-            }
-            3 -> { // 16:9
-                val target = 16f / 9f
-                val sx = if (target > viewRatio) 1f else target / viewRatio
-                val sy = if (target > viewRatio) viewRatio / target else 1f
-                matrix.setScale(sx, sy, cx, cy)
-            }
-            4 -> { // 4:3
-                val target = 4f / 3f
-                val sx = if (target > viewRatio) 1f else target / viewRatio
-                val sy = if (target > viewRatio) viewRatio / target else 1f
-                matrix.setScale(sx, sy, cx, cy)
-            }
-        }
-        exoTexture.setTransform(matrix)
-    }
-
-    private fun applyVlcAspect() {
-        val vp = vlcPlayer ?: return
-        val scale = when (formatMode % 5) {
-            0 -> VlcMediaPlayer.ScaleType.SURFACE_BEST_FIT
-            1 -> VlcMediaPlayer.ScaleType.SURFACE_FIT_SCREEN
-            2 -> VlcMediaPlayer.ScaleType.SURFACE_FILL
-            3 -> VlcMediaPlayer.ScaleType.SURFACE_16_9
-            4 -> VlcMediaPlayer.ScaleType.SURFACE_4_3
-            else -> VlcMediaPlayer.ScaleType.SURFACE_BEST_FIT
-        }
-        vp.videoScale = scale
-    }
 
     // ------------------------------------------------------------------
     // System Volume & Ticker
@@ -1697,8 +1031,8 @@ class PlayerActivity : AppCompatActivity() {
 
     // ------------------------------------------------------------------
     // Freeze frame: while playing, keep a recent frame; the moment
-    // loading/buffering starts (rebuffer, seek, engine/source/episode
-    // switch, reconnect) show it under the ring instead of black.
+    // loading/buffering starts (rebuffer, seek, source/episode switch,
+    // reconnect) show it under the ring instead of black.
     // First load has no frame yet, so it stays black + ring as before.
     // ------------------------------------------------------------------
     private fun showFreezeFrame() {
@@ -1722,7 +1056,7 @@ class PlayerActivity : AppCompatActivity() {
     // A black capture must never replace a real frame: MPV's window
     // PixelCopy can come back black (child layer not composited into
     // the copy), and that black bitmap was then shown as the "freeze
-    // frame" -- the black screen on engine switch.
+    // frame" -- the black screen on switch.
     private fun isMostlyBlack(bmp: Bitmap): Boolean {
         return try {
             var dark = 0
@@ -1758,15 +1092,6 @@ class PlayerActivity : AppCompatActivity() {
         if (old != null && old !== bmp) old.recycle()
     }
 
-    private fun findTextureView(view: View): TextureView? {
-        if (view is TextureView) return view
-        if (view is ViewGroup) {
-            for (i in 0 until view.childCount) {
-                findTextureView(view.getChildAt(i))?.let { return it }
-            }
-        }
-        return null
-    }
 
     // Called from the 500ms ticker; captures at most every 2s and only
     // while actually playing, scaled down so playback pays almost nothing.
@@ -1780,55 +1105,34 @@ class PlayerActivity : AppCompatActivity() {
         if (w <= 0 || h <= 0) return
         val targetW = min(640, w)
         val targetH = max(1, h * targetW / w)
-        when (activeEngine) {
-            ENGINE_EXO -> {
-                if (!exoTexture.isAvailable || exoTexture.alpha < 1f) return
-                lastFreezeCaptureAtMs = now
-                try {
-                    exoTexture.getBitmap(targetW, targetH)?.let { setFreezeBitmap(it) }
-                } catch (_: Throwable) {
-                }
-            }
-            ENGINE_VLC -> {
-                if (vlcLayout.alpha < 1f) return
-                val tex = findTextureView(vlcLayout) ?: return
-                if (!tex.isAvailable) return
-                lastFreezeCaptureAtMs = now
-                try {
-                    tex.getBitmap(targetW, targetH)?.let { setFreezeBitmap(it) }
-                } catch (_: Throwable) {
-                }
-            }
-            else -> {
-                // MPV renders into a SurfaceControl child layer, so only a
-                // window PixelCopy sees it. That also sees the overlay, so
-                // capture only while controls/panels are hidden (the ring
-                // is already hidden while playing); the frame may be a few
-                // seconds old if controls stay up, which is fine.
-                if (controlsVisible || panelOpen) return
-                lastFreezeCaptureAtMs = now
-                val bmp = try {
-                    Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-                } catch (_: Throwable) {
-                    return
-                }
-                freezeCaptureInFlight = true
-                try {
-                    PixelCopy.request(window, bmp, { result ->
-                        freezeCaptureInFlight = false
-                        if (destroyed || result != PixelCopy.SUCCESS) {
-                            bmp.recycle()
-                        } else {
-                            setFreezeBitmap(bmp)
-                        }
-                    }, handler)
-                } catch (_: Throwable) {
-                    freezeCaptureInFlight = false
+        // MPV renders into a SurfaceControl child layer, so only a window
+        // PixelCopy sees it. That also sees the overlay, so capture only
+        // while controls/panels are hidden (the ring is already hidden
+        // while playing); the frame may be a few seconds old if controls
+        // stay up, which is fine.
+        if (controlsVisible || panelOpen) return
+        lastFreezeCaptureAtMs = now
+        val bmp = try {
+            Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+        } catch (_: Throwable) {
+            return
+        }
+        freezeCaptureInFlight = true
+        try {
+            PixelCopy.request(window, bmp, { result ->
+                freezeCaptureInFlight = false
+                if (destroyed || result != PixelCopy.SUCCESS) {
                     bmp.recycle()
+                } else {
+                    setFreezeBitmap(bmp)
                 }
-            }
+            }, handler)
+        } catch (_: Throwable) {
+            freezeCaptureInFlight = false
+            bmp.recycle()
         }
     }
+
 
     private fun startTicker() {
         val r = object : Runnable {
@@ -1836,29 +1140,6 @@ class PlayerActivity : AppCompatActivity() {
                 if (!destroyed) {
                     maybeCaptureFreezeFrame()
                     syncFreezeFrame()
-                    // VLC sometimes stalls without a Buffering event, so
-                    // the ring never spun. If VLC says playing but the
-                    // position has not moved for 1.5s, it is buffering.
-                    if (activeEngine == ENGINE_VLC && hasReportedStart && !userPaused) {
-                        val vp = vlcPlayer
-                        val pos = vp?.time ?: -1L
-                        val nowMs = System.currentTimeMillis()
-                        if (vp != null && vp.isPlaying && pos >= 0L) {
-                            if (pos != vlcLastSeenPosMs) {
-                                vlcLastSeenPosMs = pos
-                                vlcPosStuckSinceMs = nowMs
-                                if (isBuffering && vlcPendingSeekMs <= 1000L) {
-                                    isBuffering = false
-                                    evalJs("UI.buffering(false)")
-                                    syncFreezeFrame()
-                                }
-                            } else if (!isBuffering && nowMs - vlcPosStuckSinceMs >= 1_500L) {
-                                isBuffering = true
-                                evalJs("UI.buffering(true)")
-                                showFreezeFrame()
-                            }
-                        }
-                    }
                 }
                 if (!destroyed && overlayReady) {
                     sendState()
@@ -1881,80 +1162,27 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun buildAudioJson(): JSONArray {
         val arr = JSONArray()
-        when (activeEngine) {
-            ENGINE_EXO -> {
-                for (c in exoAudioChoices) {
-                    arr.put(JSONObject().put("name", c.label).put("on", c.selected))
-                }
-            }
-            ENGINE_MPV -> {
-                for (c in mpvAudioTracks) {
-                    arr.put(JSONObject().put("name", c.label).put("on", c.selected))
-                }
-            }
-            else -> {
-                val vp = vlcPlayer
-                val curId = vp?.audioTrack ?: -1
-                val list = vp?.audioTracks?.filter { it.id != -1 } ?: emptyList()
-                vlcAudioIds = list.map { it.id }
-                for (t in list) {
-                    arr.put(JSONObject().put("name", t.name ?: "Track").put("on", t.id == curId))
-                }
-            }
+        for (c in mpvAudioTracks) {
+            arr.put(JSONObject().put("name", c.label).put("on", c.selected))
         }
         return arr
     }
+
 
     private fun buildSubJson(): JSONArray {
         val arr = JSONArray()
-        when (activeEngine) {
-            ENGINE_EXO -> {
-                for (c in exoSubChoices) {
-                    arr.put(JSONObject().put("name", c.label).put("on", c.selected))
-                }
-            }
-            ENGINE_MPV -> {
-                for (c in mpvSubTracks) {
-                    arr.put(JSONObject().put("name", c.label).put("on", c.selected))
-                }
-            }
-            else -> {
-                val vp = vlcPlayer
-                val curId = vp?.spuTrack ?: -1
-                val list = vp?.spuTracks?.filter { it.id != -1 } ?: emptyList()
-                vlcSubIds = list.map { it.id }
-                for (t in list) {
-                    arr.put(JSONObject().put("name", t.name ?: "Subtitle").put("on", t.id == curId))
-                }
-            }
+        for (c in mpvSubTracks) {
+            arr.put(JSONObject().put("name", c.label).put("on", c.selected))
         }
         return arr
     }
 
+
     private fun sendState() {
         if (!overlayReady) return
-        val posMs: Long
-        val durMs: Long
-        val paused: Boolean
-        when (activeEngine) {
-            ENGINE_EXO -> {
-                val p = exoPlayer
-                posMs = max(0L, p?.currentPosition ?: lastPositionMs)
-                durMs = max(0L, p?.duration?.takeIf { it != C.TIME_UNSET } ?: lastDurationMs)
-                paused = userPaused && !(p?.isPlaying ?: false)
-            }
-            ENGINE_MPV -> {
-                posMs = max(0L, lastPositionMs)
-                durMs = max(0L, lastDurationMs)
-                paused = userPaused && mpvPaused
-            }
-            else -> {
-                val vp = vlcPlayer
-                posMs = max(0L, vp?.time?.takeIf { it > 0L } ?: lastPositionMs)
-                durMs = max(0L, vp?.length?.takeIf { it > 0L } ?: lastDurationMs)
-                paused = userPaused && !(vp?.isPlaying ?: false)
-            }
-        }
+        val posMs = max(0L, lastPositionMs)
+        val durMs = max(0L, lastDurationMs)
+        val paused = userPaused && mpvPaused
         if (posMs > 0) lastPositionMs = posMs
         if (durMs > 0) lastDurationMs = durMs
 
@@ -1966,30 +1194,18 @@ class PlayerActivity : AppCompatActivity() {
             .put("lost", false)
             .put("rate", currentSpeed.toDouble())
             .put("allowRate", true)
-            .put("muted", exoMuted)
+            .put("muted", muted)
             .put("formatMode", formatMode)
-            .put("engine", activeEngine)
-            .put(
-                "decoderHw",
-                when (activeEngine) {
-                    ENGINE_MPV -> PlayerPrefs.isMpvHwDecode(this)
-                    ENGINE_VLC -> PlayerPrefs.isVlcHwDecode(this) && !vlcForceSwActive
-                    else -> true
-                },
-            )
+            .put("decoderHw", PlayerPrefs.isMpvHwDecode(this))
             .put(
                 "decoderMode",
-                when (activeEngine) {
-                    ENGINE_MPV -> when (mpvHwdecCurrent?.lowercase()) {
-                        "mediacodec" -> "HW+"
-                        "mediacodec-copy" -> "HW"
-                        "no" -> "SW"
-                        // Not reported yet: claim only the auto chain,
-                        // not a specific HW+ that may not be running.
-                        "", null -> if (PlayerPrefs.isMpvHwDecode(this)) "HW" else "SW"
-                        else -> "HW"
-                    }
-                    ENGINE_VLC -> if (vlcForceSwActive || !PlayerPrefs.isVlcHwDecode(this)) "SW" else "HW"
+                when (mpvHwdecCurrent?.lowercase()) {
+                    "mediacodec" -> "HW+"
+                    "mediacodec-copy" -> "HW"
+                    "no" -> "SW"
+                    // Not reported yet: claim only the auto chain,
+                    // not a specific HW+ that may not be running.
+                    "", null -> if (PlayerPrefs.isMpvHwDecode(this)) "HW" else "SW"
                     else -> "HW"
                 },
             )
@@ -1998,6 +1214,7 @@ class PlayerActivity : AppCompatActivity() {
             .put("nativeVideo", true)
         evalJs("UI.update($obj)")
     }
+
 
     private fun evalJs(js: String) {
         if (destroyed || !::overlay.isInitialized) return
@@ -2088,9 +1305,7 @@ class PlayerActivity : AppCompatActivity() {
         applyImmersive()
         if (wasPlayingBeforePause && !userPaused) {
             wasPlayingBeforePause = false
-            exoPlayer?.play()
             if (mpvActive) mpvExec { it.setPropertyBoolean("pause", false) }
-            vlcPlayer?.play()
         }
     }
 
@@ -2098,11 +1313,9 @@ class PlayerActivity : AppCompatActivity() {
         super.onPause()
         if (!isInPictureInPictureMode) {
             wasPlayingBeforePause = !userPaused &&
-                (hasReportedStart || activeEngine == ENGINE_VLC || activeEngine == ENGINE_MPV)
+                (hasReportedStart || mpvActive)
             saveCurrentProgress()
-            exoPlayer?.pause()
             if (mpvActive) mpvExec { it.setPropertyBoolean("pause", true) }
-            vlcPlayer?.pause()
         }
     }
 
@@ -2113,7 +1326,7 @@ class PlayerActivity : AppCompatActivity() {
         freezeBitmap = null
         episodeFetchGen++
         tickRunnable?.let { handler.removeCallbacks(it) }
-        stopEngines()
+        stopPlayback()
         // Close libmpv on its own thread after the stop/detach queued above.
         try {
             mpvExecutor.execute {
@@ -2148,7 +1361,6 @@ class PlayerActivity : AppCompatActivity() {
         .put("online", false)
         .put("captionFiles", false)
         .put("rating", sourcesJson)
-        .put("engine", activeEngine)
         .put("volume", getSystemVolumePct())
         .put("s", curSeason)
         .put("e", curEpisode)
@@ -2196,9 +1408,7 @@ class PlayerActivity : AppCompatActivity() {
                 userPaused = false
                 evalJs("UI.buffering(${isBuffering || !hasReportedStart})")
                 syncFreezeFrame()
-                exoPlayer?.play()
                 if (mpvActive) mpvExec { it.setPropertyBoolean("pause", false) }
-                vlcPlayer?.play()
                 sendState()
             }
 
@@ -2206,51 +1416,19 @@ class PlayerActivity : AppCompatActivity() {
                 userPaused = true
                 evalJs("UI.buffering(false)")
                 hideFreezeFrame()
-                exoPlayer?.pause()
                 if (mpvActive) mpvExec { it.setPropertyBoolean("pause", true) }
-                vlcPlayer?.pause()
                 sendState()
             }
 
             "seek" -> {
                 val targetMs = max(0L, (value * 1000.0).toLong())
-                when (activeEngine) {
-                    ENGINE_EXO -> {
-                        val p = exoPlayer ?: return
-                        if (!p.isCurrentMediaItemSeekable) {
-                            isBuffering = false
-                            evalJs("UI.buffering(false)")
-                            hideFreezeFrame()
-                            evalJs("window._showToast&&window._showToast('Not seekable in NEXT — switch to MPV / VLC', 2200)")
-                            sendState()
-                            return
-                        }
-                        if (kotlin.math.abs(p.currentPosition - targetMs) > 300L) {
-                            isBuffering = true
-                            evalJs("UI.buffering(true)")
-                        }
-                        p.seekTo(targetMs)
-                    }
-                    ENGINE_MPV -> {
-                        isBuffering = !userPaused
-                        evalJs("UI.buffering(${!userPaused})")
-                        if (mpvActive && mpvFileLoaded) {
-                            val seekSec = value.toString()
-                            mpvExec { it.command("seek", seekSec, "absolute") }
-                        } else {
-                            mpvPendingSeekMs = targetMs
-                        }
-                    }
-                    else -> {
-                        isBuffering = !userPaused
-                        evalJs("UI.buffering(${!userPaused})")
-                        val vp = vlcPlayer
-                        if (vp != null && vp.isSeekable) {
-                            vp.time = targetMs
-                        } else {
-                            vlcPendingSeekMs = targetMs
-                        }
-                    }
+                isBuffering = !userPaused
+                evalJs("UI.buffering(${!userPaused})")
+                if (mpvActive && mpvFileLoaded) {
+                    val seekSec = value.toString()
+                    mpvExec { it.command("seek", seekSec, "absolute") }
+                } else {
+                    mpvPendingSeekMs = targetMs
                 }
                 if (!userPaused) showFreezeFrame()
                 lastPositionMs = targetMs
@@ -2258,25 +1436,17 @@ class PlayerActivity : AppCompatActivity() {
             }
 
             "decoder" -> {
-                // Top-bar HW/SW switch (MPV/VLC only): save the choice
-                // and restart the same engine at the same position so
-                // the new decoder actually takes over.
+                // Top-bar HW/SW switch: save the choice and restart MPV
+                // at the same position so the new decoder takes over.
                 val hw = value >= 0.5
-                when (activeEngine) {
-                    ENGINE_MPV -> PlayerPrefs.setMpvHwDecode(this, hw)
-                    ENGINE_VLC -> {
-                        PlayerPrefs.setVlcHwDecode(this, hw)
-                        if (hw) vlcForceSwActive = false
-                    }
-                    else -> return
-                }
+                PlayerPrefs.setMpvHwDecode(this, hw)
                 val resume = captureCurrentPosition()
                 mpvRetryCount = 0
                 mpvRetryAtPosMs = -1L
                 evalJs(
                     "window._showToast&&window._showToast('Decoder: ${if (hw) "HW" else "SW"}')",
                 )
-                startEngine(activeEngine, resume)
+                startPlayback(resume)
             }
 
             "rate" -> {
@@ -2287,7 +1457,7 @@ class PlayerActivity : AppCompatActivity() {
             }
 
             "mute" -> {
-                exoMuted = value >= 0.5
+                muted = value >= 0.5
                 applyLivePreferences()
                 sendState()
             }
@@ -2303,34 +1473,6 @@ class PlayerActivity : AppCompatActivity() {
                 val v = value.roundToInt()
                 when {
                     v == -999 -> evalJs("UI.update(${getSystemVolumePct()})")
-                    v == -998 -> { // Cycle engine live: ExoPlayer -> LibMPV -> LibVLC -> ExoPlayer
-                        val next = nextEngineName(activeEngine)
-                        val resume = captureCurrentPosition()
-                        autoEngineMode = false
-                        failedEngines.remove(next)
-                        mpvRetryCount = 0
-                        mpvRetryAtPosMs = -1L
-                        evalJs("window._showToast&&window._showToast('Engine: ${engineDisplayName(next)}')")
-                        startEngine(next, resume)
-                    }
-                    v == -997 || v == -996 || v == -995 -> { // Direct engine selection from in-player panel (keeps fallback rules intact)
-                        val target = when (v) {
-                            -997 -> ENGINE_EXO
-                            -996 -> ENGINE_MPV
-                            else -> ENGINE_VLC
-                        }
-                        if (target != activeEngine) {
-                            val resume = captureCurrentPosition()
-                            // Manual pick sticks: source/episode change must
-                            // keep this engine, not re-resolve back to Exo.
-                            autoEngineMode = false
-                            failedEngines.remove(target)
-                            mpvRetryCount = 0
-                            mpvRetryAtPosMs = -1L
-                            evalJs("window._showToast&&window._showToast('Engine: ${engineDisplayName(target)}')")
-                            startEngine(target, resume)
-                        }
-                    }
                     v < 0 -> switchSource(-1 - v)
                     else -> setSystemVolumePct(v)
                 }
@@ -2344,71 +1486,30 @@ class PlayerActivity : AppCompatActivity() {
 
             "audio" -> {
                 val idx = value.roundToInt()
-                when (activeEngine) {
-                    ENGINE_EXO -> {
-                        val choice = exoAudioChoices.getOrNull(idx) ?: return
-                        val p = exoPlayer ?: return
-                        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
-                            .setOverrideForType(
-                                TrackSelectionOverride(choice.group.mediaTrackGroup, choice.trackIndex),
-                            )
-                            .build()
-                    }
-                    ENGINE_MPV -> {
-                        val choice = mpvAudioTracks.getOrNull(idx) ?: return
-                        if (mpvActive) mpvExec { it.setPropertyInt("aid", choice.id) }
-                        refreshMpvTracks()
-                    }
-                    else -> {
-                        val id = vlcAudioIds.getOrNull(idx) ?: return
-                        vlcPlayer?.setAudioTrack(id)
-                    }
-                }
+                val choice = mpvAudioTracks.getOrNull(idx) ?: return
+                if (mpvActive) mpvExec { it.setPropertyInt("aid", choice.id) }
+                refreshMpvTracks()
                 sendState()
             }
 
             "subs" -> {
                 val idx = value.roundToInt()
-                when (activeEngine) {
-                    ENGINE_EXO -> {
-                        val p = exoPlayer ?: return
-                        val b = p.trackSelectionParameters.buildUpon()
-                        if (idx < 0) {
-                            b.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
-                        } else {
-                            val choice = exoSubChoices.getOrNull(idx) ?: return
-                            b.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                                .setOverrideForType(
-                                    TrackSelectionOverride(choice.group.mediaTrackGroup, choice.trackIndex),
-                                )
-                        }
-                        p.trackSelectionParameters = b.build()
-                    }
-                    ENGINE_MPV -> {
-                        if (mpvActive) {
-                            val subId = if (idx < 0) null else mpvSubTracks.getOrNull(idx)?.id
-                            mpvExec { m ->
-                                if (subId == null) m.setPropertyString("sid", "no")
-                                else m.setPropertyInt("sid", subId)
-                            }
-                        }
-                        refreshMpvTracks()
-                    }
-                    else -> {
-                        val vp = vlcPlayer ?: return
-                        if (idx < 0) vp.setSpuTrack(-1)
-                        else vlcSubIds.getOrNull(idx)?.let { vp.setSpuTrack(it) }
+                if (mpvActive) {
+                    val subId = if (idx < 0) null else mpvSubTracks.getOrNull(idx)?.id
+                    mpvExec { m ->
+                        if (subId == null) m.setPropertyString("sid", "no")
+                        else m.setPropertyInt("sid", subId)
                     }
                 }
+                refreshMpvTracks()
                 sendState()
             }
 
             "reconnect", "refresh" -> {
                 val resume = captureCurrentPosition()
-                failedEngines.clear()
                 mpvRetryCount = 0
                 mpvRetryAtPosMs = -1L
-                startEngine(activeEngine, resume)
+                startPlayback(resume)
             }
 
             "episode" -> switchEpisode(value.roundToInt())
@@ -2434,7 +1535,7 @@ class PlayerActivity : AppCompatActivity() {
         saveCurrentProgress()
 
         val reqGen = ++episodeFetchGen
-        stopEngines()
+        stopPlayback()
         isBuffering = true
         evalJs("UI.buffering(true)")
         showFreezeFrame()
@@ -2531,16 +1632,13 @@ class PlayerActivity : AppCompatActivity() {
                 PlayerPrefs.recordLaunch(this, streamKey, streamTitle, streamPoster, streamUrl, activeSourceLabel())
                 lastPositionMs = 0L
                 lastDurationMs = 0L
-                failedEngines.clear()
                 mpvRetryCount = 0
                 mpvRetryAtPosMs = -1L
                 pendingResumeMs = PlayerPrefs.getPositionMs(this, streamKey)
                 val safeEpTitle = nextEpTitle.replace("\\", "").replace("'", "").replace("\n", " ").take(42)
                 evalJs("UI.setup(${buildSetupConfig()})")
                 evalJs("window._showToast&&window._showToast('S$nextSeason E$nextEp · $safeEpTitle', 1800)")
-                val epLabel = streamTitle
-                val engine = if (autoEngineMode) resolveAutoEngine(streamUrl, epLabel) else activeEngine
-                startEngine(engine, pendingResumeMs)
+                startPlayback(pendingResumeMs)
             }
         }.start()
     }
@@ -2577,13 +1675,9 @@ class PlayerActivity : AppCompatActivity() {
             markActiveSourceInJson(nextUrl)
             PlayerPrefs.saveLastLink(this, streamKey, streamUrl, row.optString(0))
             saveCurrentProgress()
-            failedEngines.clear()
             mpvRetryCount = 0
             mpvRetryAtPosMs = -1L
-            vlcForceSwActive = false
-            val label = row.optString(0) + " " + row.optString(1)
-            val engine = if (autoEngineMode) resolveAutoEngine(nextUrl, label) else activeEngine
-            startEngine(engine, if (lastDurationMs > 0L) min(resume, lastDurationMs) else resume)
+            startPlayback(if (lastDurationMs > 0L) min(resume, lastDurationMs) else resume)
         } catch (_: Throwable) {
         }
     }
