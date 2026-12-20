@@ -499,14 +499,17 @@ function renderContinueRow() {
   return `<section class="row"><h2 class="rowTitle">Continue Watching</h2><div class="rail land">${cards}</div></section>`;
 }
 
-function playContinue(pk) {
+function playContinue(pk, manual = false) {
   if (pk.includes('|')) {
     const [baseKey, epId] = pk.split('|');
     const item = getItem(baseKey);
-    openStreamPicker('series', epId, item?.name || epId, pk, item?.id || '');
+    if (manual) openStreamPicker('series', epId, item?.name || epId, pk, item?.id || '');
+    else autoPlay('series', epId, item?.name || epId, pk, item?.id || '');
   } else {
     const item = getItem(pk);
-    if (item) openStreamPicker(item.type || 'movie', item.id, item.name, pk, item.id);
+    if (!item) return;
+    if (manual) openStreamPicker(item.type || 'movie', item.id, item.name, pk, item.id);
+    else autoPlay(item.type || 'movie', item.id, item.name, pk, item.id);
   }
 }
 
@@ -585,8 +588,40 @@ document.addEventListener('pointermove', (e) => {
   }),
 );
 document.addEventListener('contextmenu', (e) => {
-  if (e.target.closest?.('.cwCard')) e.preventDefault();
+  if (e.target.closest?.('.cwCard, [data-do="playTitle"], [data-do="playEp"]')) e.preventDefault();
 });
+
+// Tap-hold on a Play button / episode row opens the link box; a plain tap
+// auto-plays the best link up to 4 GB.
+let playHoldTimer = null;
+let playHoldStart = null;
+document.addEventListener('pointerdown', (e) => {
+  const btnEl = e.target.closest?.('[data-do="playTitle"], [data-do="playEp"]');
+  if (!btnEl) return;
+  playHoldStart = { x: e.clientX, y: e.clientY };
+  clearTimeout(playHoldTimer);
+  playHoldTimer = setTimeout(() => {
+    cwSuppressClickUntil = Date.now() + 700;
+    if (btnEl.dataset.do === 'playTitle') {
+      playTitleAction(btnEl.dataset.key || '', true);
+    } else {
+      openStreamPicker('series', btnEl.dataset.ep || '', btnEl.dataset.title || '', btnEl.dataset.key || '', btnEl.dataset.imdb || '');
+    }
+  }, 480);
+});
+document.addEventListener('pointermove', (e) => {
+  if (!playHoldStart) return;
+  if (Math.hypot(e.clientX - playHoldStart.x, e.clientY - playHoldStart.y) > 10) {
+    clearTimeout(playHoldTimer);
+    playHoldStart = null;
+  }
+});
+['pointerup', 'pointercancel'].forEach((ev) =>
+  document.addEventListener(ev, () => {
+    clearTimeout(playHoldTimer);
+    playHoldStart = null;
+  }),
+);
 
 const DEFAULT_GENRES = [
   'Action', 'Adventure', 'Animation', 'Biography', 'Comedy', 'Crime',
@@ -1098,6 +1133,153 @@ function renderStreamCardHtml(e, i) {
     </button>
     <button type="button" class="streamCopy" data-do="copyStream" data-key="${i}">Copy</button>
   </div>`;
+}
+
+
+// ---------------------------------------------------------------------------
+// Auto play: Play tap picks the best direct link up to 4 GB and plays it.
+// Play tap-hold opens the link box instead (manual choice).
+// ---------------------------------------------------------------------------
+const AUTO_PLAY_MAX_BYTES = 4 * 1024 * 1024 * 1024;
+
+function streamSizeBytes(s) {
+  const hinted = Number(s.behaviorHints?.videoSize);
+  if (hinted > 0) return hinted;
+  const txt = [s.name, s.title, s.description, s.behaviorHints?.filename].filter(Boolean).join(' ');
+  const m = txt.match(/(\d+(?:\.\d+)?)\s*(GiB|GB|MiB|MB)\b/i);
+  if (!m) return 0;
+  const n = parseFloat(m[1]);
+  return /g/i.test(m[2]) ? n * 1024 * 1024 * 1024 : n * 1024 * 1024;
+}
+
+function autoPlayScore(s) {
+  const txt = [s.name, s.title, s.description, s.behaviorHints?.filename].filter(Boolean).join(' ');
+  let score = streamSizeBytes(s) / (1024 * 1024 * 1024); // bigger within the cap = better bitrate
+  if (/\b(2160p|4k)\b/i.test(txt)) score += 30;
+  else if (/\b1080p\b/i.test(txt)) score += 20;
+  else if (/\b720p\b/i.test(txt)) score += 10;
+  if (/\bhindi\b/i.test(txt)) score += 15;
+  if (/\b(cam|hdcam|hdts|telesync|predvd)\b/i.test(txt)) score -= 100;
+  return score;
+}
+
+async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
+  const eligible = S.addons.filter((a) => Stremio.addonSupports(a, 'stream', mediaType, stremioId));
+  if (!eligible.length) {
+    openStreamPicker(mediaType, stremioId, displayTitle, playKey, imdbId);
+    return;
+  }
+  if (activeStreamAbort) {
+    try { activeStreamAbort.abort(); } catch (_) {}
+  }
+  const ctrl = new AbortController();
+  activeStreamAbort = ctrl;
+  const sheetLayer = openSheet(
+    displayTitle,
+    `<div class="streamLoading">${spin}<small id="autoPlayMsg">Finding the best link under 4 GB…</small></div>`,
+    'streamSheet',
+  );
+  const obs = new MutationObserver(() => {
+    if (!sheetLayer.isConnected) {
+      obs.disconnect();
+      if (activeStreamAbort === ctrl) {
+        activeStreamAbort = null;
+        try { ctrl.abort(); } catch (_) {}
+      }
+    }
+  });
+  obs.observe($('#layers'), { childList: true });
+
+  const entries = [];
+  const seen = new Set();
+  let done = 0;
+  await Promise.all(eligible.map(async (addon) => {
+    try {
+      const r = await Stremio.fetchStreamsFromAddon(addon, mediaType, stremioId, {
+        force: false, signal: ctrl.signal, imdbId,
+      });
+      if (!ctrl.signal.aborted) {
+        for (const st of r.streams) {
+          const dk = streamDedupKey(st);
+          if (!dk || seen.has(dk)) continue;
+          seen.add(dk);
+          entries.push({ stream: st, addonName: r.addonName, playKey, displayTitle, imdbId });
+        }
+      }
+    } catch (_) { /* one addon failing must not block auto play */ }
+    done++;
+    const msg = $('#autoPlayMsg', sheetLayer);
+    if (msg && done < eligible.length) msg.textContent = `Finding the best link under 4 GB… (${done}/${eligible.length})`;
+  }));
+  obs.disconnect();
+  if (ctrl.signal.aborted || !sheetLayer.isConnected) return;
+  if (activeStreamAbort === ctrl) activeStreamAbort = null;
+
+  let best = -1;
+  let bestScore = -Infinity;
+  entries.forEach((e, i) => {
+    const st = e.stream;
+    if (!st.url || !/^https?:\/\//i.test(st.url)) return;
+    const size = streamSizeBytes(st);
+    if (!size || size > AUTO_PLAY_MAX_BYTES) return;
+    const score = autoPlayScore(st);
+    if (score > bestScore) { bestScore = score; best = i; }
+  });
+
+  if (best < 0) {
+    pop(true);
+    notify('No link under 4 GB — pick manually');
+    openStreamPicker(mediaType, stremioId, displayTitle, playKey, imdbId);
+    return;
+  }
+  streamChoices = entries;
+  syncPrefsFromNative();
+  streamEngineOverride = S.engine || 'auto';
+  launchStream(best);
+}
+
+// Series Play resolves an episode first: the one in progress, else S1 E1.
+async function resolveSeriesEpisode(item) {
+  const baseKey = `series:${item.id}`;
+  let videos = seriesEpisodesMap.get(baseKey)?.videos;
+  if (!Array.isArray(videos) || !videos.length) {
+    const meta = await Stremio.fetchMeta(S.addons, 'series', item.id);
+    videos = Array.isArray(meta?.videos) ? meta.videos.filter((v) => v && v.id) : [];
+    if (videos.length) {
+      seriesEpisodesMap.set(baseKey, {
+        seriesId: item.id, seriesName: item.name, background: item.background || '', videos,
+      });
+    }
+  }
+  if (!videos.length) return null;
+  refreshProgress();
+  const inProgress = Object.entries(progressMap)
+    .filter(([pk, v]) => pk.startsWith(baseKey + '|') && v && v.p > 0.01 && v.p < 0.96)
+    .sort((a, b) => (b[1].at || 0) - (a[1].at || 0))[0];
+  let ep = inProgress ? videos.find((v) => v.id === inProgress[0].split('|')[1]) : null;
+  if (!ep) {
+    const sorted = [...videos].sort((a, b) =>
+      (Number(a.season ?? 1) - Number(b.season ?? 1)) ||
+      (Number(a.episode ?? a.number ?? 0) - Number(b.episode ?? b.number ?? 0)));
+    ep = sorted.find((v) => Number(v.season ?? 1) > 0) || sorted[0];
+  }
+  const label = `${item.name} · S${Number(ep.season ?? 1)} E${Number(ep.episode ?? ep.number ?? 0)}`;
+  return { epId: ep.id, label, playKey: `${baseKey}|${ep.id}` };
+}
+
+async function playTitleAction(key, manual) {
+  const item = getItem(key);
+  if (!item) return;
+  if (item.type === 'series') {
+    const ep = await resolveSeriesEpisode(item).catch(() => null);
+    if (!ep) { openDetail(key); return; }
+    if (manual) openStreamPicker('series', ep.epId, ep.label, ep.playKey, item.id);
+    else autoPlay('series', ep.epId, ep.label, ep.playKey, item.id);
+  } else if (manual) {
+    openStreamPicker('movie', item.id, item.name, key, item.id);
+  } else {
+    autoPlay('movie', item.id, item.name, key, item.id);
+  }
 }
 
 async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imdbId, force = false) {
@@ -1848,21 +2030,16 @@ document.addEventListener('click', async (e) => {
       notify('Copied: ' + txt);
       break;
     }
-    case 'playTitle': {
-      const item = getItem(k);
-      if (!item) break;
-      if (item.type === 'series') {
-        openDetail(k);
-      } else {
-        openStreamPicker('movie', item.id, item.name, k, item.id);
-      }
+    case 'playTitle':
+      if (Date.now() < cwSuppressClickUntil) break;
+      playTitleAction(k, false);
       break;
-    }
     case 'playEp': {
+      if (Date.now() < cwSuppressClickUntil) break;
       const epId = b.dataset.ep || '';
       const label = b.dataset.title || epId;
       const imdbId = b.dataset.imdb || '';
-      openStreamPicker('series', epId, label, k, imdbId);
+      autoPlay('series', epId, label, k, imdbId);
       break;
     }
     case 'playKey':
@@ -1883,7 +2060,7 @@ document.addEventListener('click', async (e) => {
     }
     case 'cwPlay':
       pop(true);
-      playContinue(k);
+      playContinue(k, true);
       break;
     case 'cwRestart':
       pop(true);
