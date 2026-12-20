@@ -570,7 +570,7 @@ function renderHomeShell(loading = false) {
 
   $('#main').innerHTML = `<div class="view scroll">
     <header class="bar home">
-      ${btn('refreshHome', 'StremBox Home', '<img class="brand" alt="StremBox" src="brand.svg" style="height:26px;width:auto;">')}
+      ${btn('refreshHome', 'StremBox Home', '<img class="brand" alt="StremBox" src="brand.png" style="height:30px;width:auto;">')}
       <div class="tools">
         ${tool('shuffle', 'random', 'Surprise me')}
         ${tool('search', 'goSearch', 'Search')}
@@ -1269,8 +1269,9 @@ function openSettings() {
     </div>
 
     <h2 class="sub">About</h2>
+    <div style="text-align:center;padding:10px 0 14px;"><img src="brand-full.png" alt="StremBox" style="width:168px;max-width:58%;height:auto;"></div>
     <div class="group">
-      ${btn('aboutApp', 'StremBox info', icon('info', 22) + '<span class="flex">Check for updates<small>Version 1.0.0 &middot; ARM64 &middot; ExoPlayer + LibMPV + LibVLC</small></span>' + icon('right', 16), 'setting')}
+      ${btn('aboutApp', 'StremBox info', '<img src="logo.png" alt="" style="width:26px;height:26px;object-fit:contain;flex-shrink:0;">' + '<span class="flex">Check for updates<small>Version 1.0.0 &middot; ARM64 &middot; ExoPlayer + LibMPV + LibVLC</small></span>' + icon('right', 16), 'setting')}
     </div>
   </div>`;
 
@@ -1633,7 +1634,7 @@ document.addEventListener('click', async (e) => {
     case 'aboutApp': {
       const sheetLayer = openSheet(
         'Check for updates',
-        `<div class="streamLoading" id="updBox">${spin}<small>Checking GitHub releases…</small></div>`,
+        `<div style="text-align:center;padding:2px 0 12px;"><img src="brand.png" alt="StremBox" style="height:42px;width:auto;max-width:80%;"></div><div class="streamLoading" id="updBox">${spin}<small>Checking GitHub releases…</small></div>`,
       );
       const updBox = $('#updBox', sheetLayer);
       try {

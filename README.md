@@ -1,3 +1,5 @@
+<p align="center"><img src="app/src/main/assets/brand-full.png" alt="StremBox" width="280"></p>
+
 # StremBox
 
 A sleek, lightweight **ARM64** Android streaming client with a **dark cinematic UI**, **zero bundled catalog**, and a **triple native player engine (Media3 ExoPlayer + LibMPV + LibVLC)**.

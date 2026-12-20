@@ -1,5 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 34" role="img" aria-label="StremBox">
-  <rect x="2" y="4" width="26" height="26" rx="6" fill="#ff192b"/>
-  <path d="M12 10.5L22 17L12 23.5Z" fill="#fff"/>
-  <text x="36" y="25" fill="#ffffff" font-family="Figtree, Arial, sans-serif" font-weight="900" font-size="22" letter-spacing="-0.6">Strem<tspan fill="#ff192b">Box</tspan></text>
-</svg>
