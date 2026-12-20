@@ -782,6 +782,8 @@ class PlayerActivity : AppCompatActivity() {
         player.setSeekParameters(SeekParameters.CLOSEST_SYNC)
         player.setAudioAttributes(AudioAttributes.DEFAULT, true)
         player.setHandleAudioBecomingNoisy(true)
+        // WAKE_LOCK permission: CPU + Wi-Fi stay awake while playing/PiP.
+        player.setWakeMode(C.WAKE_MODE_NETWORK)
         player.setPlaybackSpeed(currentSpeed)
         player.volume = if (exoMuted) 0f else 1f
 
