@@ -151,6 +151,7 @@ class PlayerActivity : AppCompatActivity() {
     private var mpvPaused = false
     private var mpvFileLoaded = false
     private var mpvPendingSeekMs = 0L
+    private var vlcPendingSeekMs = 0L
     private var mpvPendingUrl = ""
     private var libVlc: LibVLC? = null
     private var vlcPlayer: VlcMediaPlayer? = null
@@ -738,6 +739,11 @@ class PlayerActivity : AppCompatActivity() {
                             isBuffering = false
                             handler.post {
                                 if (destroyed || !mpvActive || gen != engineGeneration) return@post
+                                if (mpvPendingSeekMs > 1000L) {
+                                    val sec = mpvPendingSeekMs / 1000.0
+                                    mpvPendingSeekMs = 0L
+                                    try { MPVLib.command(arrayOf("seek", sec.toString(), "absolute")) } catch (_: Throwable) {}
+                                }
                                 refreshMpvTracks()
                                 evalJs("UI.buffering(false)")
                                 sendState()
@@ -876,6 +882,7 @@ class PlayerActivity : AppCompatActivity() {
         mpvSurface.visibility = View.GONE
         vlcLayout.alpha = 0f
         vlcLayout.visibility = View.VISIBLE
+        vlcPendingSeekMs = seekToMs
 
         val opts = arrayListOf(
             "--drop-late-frames",
@@ -925,8 +932,10 @@ class PlayerActivity : AppCompatActivity() {
                     handler.post {
                         if (destroyed || gen != engineGeneration) return@post
                         vlcLayout.alpha = 1f
-                        if (seekToMs > 1000L && vp.time < 2000L && vp.isSeekable) {
-                            vp.time = seekToMs
+                        if (vlcPendingSeekMs > 1000L && vp.isSeekable) {
+                            vp.time = vlcPendingSeekMs
+                            lastPositionMs = vlcPendingSeekMs
+                            vlcPendingSeekMs = 0L
                         }
                         if (currentSpeed != 1.0f) vp.rate = currentSpeed
                         vp.volume = if (exoMuted) 0 else 100
@@ -952,8 +961,21 @@ class PlayerActivity : AppCompatActivity() {
                 }
                 VlcMediaPlayer.Event.LengthChanged,
                 VlcMediaPlayer.Event.TimeChanged -> {
-                    if (vp.time > 0) lastPositionMs = vp.time
-                    if (vp.length > 0) lastDurationMs = vp.length
+                    if (vlcPendingSeekMs > 1000L && vp.isSeekable && vp.length > 0L) {
+                        val target = vlcPendingSeekMs
+                        vlcPendingSeekMs = 0L
+                        handler.post {
+                            if (!destroyed && gen == engineGeneration) {
+                                try {
+                                    vp.time = target
+                                    lastPositionMs = target
+                                } catch (_: Throwable) {}
+                            }
+                        }
+                    } else {
+                        if (vp.time > 0) lastPositionMs = vp.time
+                        if (vp.length > 0) lastDurationMs = vp.length
+                    }
                 }
             }
         }
@@ -1240,6 +1262,11 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun saveCurrentProgress() {
         captureCurrentPosition()
+        // Never overwrite a real saved resume position with 0s if user exited while still loading.
+        val existingMs = PlayerPrefs.getPositionMs(this, streamKey)
+        if (!hasReportedStart && lastPositionMs < 3000L && existingMs >= 3000L) {
+            return
+        }
         PlayerPrefs.saveProgress(
             this,
             streamKey,

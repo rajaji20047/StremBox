@@ -44,6 +44,8 @@ function loadState() {
         if (!Array.isArray(s.catalogPrefs.hidden)) s.catalogPrefs.hidden = [];
         if (!s.catalogPrefs.layout || typeof s.catalogPrefs.layout !== 'object') s.catalogPrefs.layout = {};
         if (!s.metaMap || typeof s.metaMap !== 'object') s.metaMap = {};
+        if (!s.lastSeason || typeof s.lastSeason !== 'object') s.lastSeason = {};
+        if (!s.lastEpisode || typeof s.lastEpisode !== 'object') s.lastEpisode = {};
         if (!['auto', 'exo', 'mpv', 'vlc'].includes(s.engine)) s.engine = 'auto';
         if (typeof s.autoFallback !== 'boolean') s.autoFallback = true;
         if (typeof s.mpvHwDecode !== 'boolean') s.mpvHwDecode = true;
@@ -62,6 +64,8 @@ function loadState() {
     pauseHistory: false,
     catalogPrefs: { order: [], hidden: [], layout: {} },
     metaMap: {},    // cached minimal item summaries by `${type}:${id}`
+    lastSeason: {}, // remembered selected season per `series:<id>`
+    lastEpisode: {}, // remembered last played episode per `series:<id>`
     engine: 'auto', // 'auto' | 'exo' | 'mpv' | 'vlc'
     autoFallback: true,
     mpvHwDecode: true,
@@ -357,32 +361,28 @@ function posterCard(m, rank = 0) {
   rememberItem(m);
   const k = itemKey(m);
   const { src: imgSrc, imdb } = resolveInitialImg(m.poster, m.background, m.id, 'poster');
-  const prog = progressForKey(k);
   const imgHtml = imgSrc
     ? `<img alt="${html(m.name)}" loading="lazy" decoding="async" data-img-kind="poster" ${imdb ? `data-imdb="${html(imdb)}"` : ''} src="${html(imgSrc)}">`
     : `<div style="aspect-ratio:2/3;background:#19191f;width:100%"></div>`;
-  const progHtml = prog ? `<span class="progBar"><i style="width:${Math.round(prog.p * 100)}%"></i></span>` : '';
   const capHtml = `<span class="stremCardTitle">${html(m.name)}</span>`;
   if (rank > 0) {
-    return `<div class="top10Item">${btn('detail', m.name, `<span class="top10Num">${rank}</span><div class="poster">${imgHtml}${progHtml}</div>`, 'top10Btn', k)}</div>`;
+    return `<div class="top10Item">${btn('detail', m.name, `<span class="top10Num">${rank}</span><div class="poster">${imgHtml}</div>`, 'top10Btn', k)}</div>`;
   }
-  return btn('detail', m.name, `${imgHtml}${capHtml}${progHtml}`, 'poster', k);
+  return btn('detail', m.name, `${imgHtml}${capHtml}`, 'poster', k);
 }
 
 function wideCard(m) {
   rememberItem(m);
   const k = itemKey(m);
   const { src: imgSrc, imdb } = resolveInitialImg(m.background, m.poster, m.id, 'bg');
-  const prog = progressForKey(k);
   const ratingBadge = m.imdbRating ? `<span class="wideMeta">★ ${html(m.imdbRating)}</span>` : '';
   const titleEl = m.logo
     ? `<img class="wideLogo" alt="${html(m.name)}" loading="lazy" decoding="async" data-img-kind="logo" src="${html(m.logo)}">`
     : `<span class="wideTitle">${html(m.name)}</span>`;
-  const progHtml = prog ? `<span class="progBar"><i style="width:${Math.round(prog.p * 100)}%"></i></span>` : '';
   return btn(
     'detail',
     m.name,
-    `${imgSrc ? `<img alt="${html(m.name)}" loading="lazy" decoding="async" data-img-kind="bg" ${imdb ? `data-imdb="${html(imdb)}"` : ''} src="${html(imgSrc)}">` : ''}<span class="wideShade"></span>${ratingBadge}${titleEl}${progHtml}`,
+    `${imgSrc ? `<img alt="${html(m.name)}" loading="lazy" decoding="async" data-img-kind="bg" ${imdb ? `data-imdb="${html(imdb)}"` : ''} src="${html(imgSrc)}">` : ''}<span class="wideShade"></span>${ratingBadge}${titleEl}`,
     'wideCard',
     k,
   );
@@ -1178,14 +1178,42 @@ async function openDetail(key) {
   renderDetailTab(layer, currentMeta, curTab);
 }
 
+function getLastPlayedEpisodeId(baseKey) {
+  refreshProgress();
+  const inProg = Object.entries(progressMap)
+    .filter(([pk, v]) => pk.startsWith(baseKey + '|') && v && (Number(v.at) || 0) > 0)
+    .sort((a, b) => (b[1].at || 0) - (a[1].at || 0))[0];
+  const savedEp = S.lastEpisode?.[baseKey];
+  const pAt = inProg ? (Number(inProg[1].at) || 0) : 0;
+  const sAt = savedEp ? (Number(savedEp.at) || 0) : 0;
+  if (pAt >= sAt && inProg) return inProg[0].split('|')[1] || '';
+  return savedEp?.epId || '';
+}
+
 function renderEpisodes(layer, meta, selectedSeason = null) {
   const box = $('#dtEpisodes', layer);
   if (!box) return;
+  const baseKey = `series:${meta.id}`;
   const vids = meta.videos.filter((v) => v && v.id);
   const seasons = [...new Set(vids.map((v) => Number(v.season ?? 1)))].sort((a, b) => a - b);
-  const curSeason = selectedSeason !== null && seasons.includes(selectedSeason)
-    ? selectedSeason
-    : (seasons.includes(1) ? 1 : seasons[0]);
+  const lastEpId = getLastPlayedEpisodeId(baseKey);
+  const lastEpObj = lastEpId ? vids.find((v) => v.id === lastEpId) : null;
+  const savedSeason = Number(S.lastSeason?.[baseKey]);
+
+  let curSeason;
+  if (selectedSeason !== null && seasons.includes(selectedSeason)) {
+    curSeason = selectedSeason;
+    if (!S.lastSeason || typeof S.lastSeason !== 'object') S.lastSeason = {};
+    S.lastSeason[baseKey] = selectedSeason;
+    save();
+  } else if (Number.isFinite(savedSeason) && seasons.includes(savedSeason)) {
+    curSeason = savedSeason;
+  } else if (lastEpObj && seasons.includes(Number(lastEpObj.season ?? 1))) {
+    curSeason = Number(lastEpObj.season ?? 1);
+  } else {
+    curSeason = seasons.includes(1) ? 1 : seasons[0];
+  }
+
   const list = vids.filter((v) => Number(v.season ?? 1) === curSeason)
     .sort((a, b) => Number(a.episode ?? a.number ?? 0) - Number(b.episode ?? b.number ?? 0));
 
@@ -1197,12 +1225,13 @@ function renderEpisodes(layer, meta, selectedSeason = null) {
     const eNum = Number(ep.episode ?? ep.number ?? 0);
     const title = ep.title || ep.name || ('Episode ' + eNum);
     const { src: thumb, imdb: epImdb } = resolveInitialImg(ep.thumbnail, meta.background || meta.poster, meta.id, 'bg');
-    const epKey = `series:${meta.id}|${ep.id}`;
+    const epKey = `${baseKey}|${ep.id}`;
+    const isLast = !!(lastEpId && ep.id === lastEpId);
     const label = `${meta.name} · S${curSeason} E${eNum}`;
-    return `<button type="button" class="epRow" data-do="playEp" data-key="${html(epKey)}" data-title="${html(label)}" data-imdb="${html(meta.id)}" data-ep="${html(ep.id)}">
+    return `<button type="button" class="epRow${isLast ? ' lastEp' : ''}" data-do="playEp" data-key="${html(epKey)}" data-title="${html(label)}" data-imdb="${html(meta.id)}" data-ep="${html(ep.id)}">
       ${thumb ? `<img class="epThumb" loading="lazy" decoding="async" data-img-kind="bg" ${epImdb ? `data-imdb="${html(epImdb)}"` : ''} alt="" src="${html(thumb)}">` : '<div class="epThumb"></div>'}
       <div class="epMeta">
-        <strong>${eNum}. ${html(title)}</strong>
+        <strong>${eNum}. ${html(title)}${isLast ? ' <span class="epLastTag">Last played</span>' : ''}</strong>
         ${ep.overview ? `<small>${html(ep.overview)}</small>` : ''}
       </div>
       <span class="epPlay">${icon('play', 16, true)}</span>
@@ -1377,11 +1406,8 @@ async function resolveSeriesEpisode(item) {
     }
   }
   if (!videos.length) return null;
-  refreshProgress();
-  const inProgress = Object.entries(progressMap)
-    .filter(([pk, v]) => pk.startsWith(baseKey + '|') && v && v.p > 0.01 && v.p < 0.96)
-    .sort((a, b) => (b[1].at || 0) - (a[1].at || 0))[0];
-  let ep = inProgress ? videos.find((v) => v.id === inProgress[0].split('|')[1]) : null;
+  const lastEpId = getLastPlayedEpisodeId(baseKey);
+  let ep = lastEpId ? videos.find((v) => v.id === lastEpId) : null;
   if (!ep) {
     const sorted = [...videos].sort((a, b) =>
       (Number(a.season ?? 1) - Number(b.season ?? 1)) ||
@@ -1602,8 +1628,19 @@ function launchStream(idx) {
   const srcLabel = String(s.name || entry.addonName || 'Stream').replace(/\s+/g, ' ').trim().slice(0, 80);
   if (item && item.id) {
     rememberItem(item);
-    save();
   }
+  if (entry.playKey && entry.playKey.includes('|')) {
+    const epId = entry.playKey.split('|')[1];
+    const cached = seriesEpisodesMap.get(baseKey);
+    const epObj = cached?.videos?.find((v) => v.id === epId);
+    const sn = Number(epObj?.season ?? 1);
+    const en = Number(epObj?.episode ?? epObj?.number ?? 0);
+    if (!S.lastEpisode || typeof S.lastEpisode !== 'object') S.lastEpisode = {};
+    if (!S.lastSeason || typeof S.lastSeason !== 'object') S.lastSeason = {};
+    S.lastEpisode[baseKey] = { epId, season: sn, episode: en, label: entry.displayTitle, at: Date.now() };
+    S.lastSeason[baseKey] = sn;
+  }
+  save();
   const episodesJson = buildSeriesLaunchPayload(entry);
   if (native?.playStream) {
     if (isDirect && native.recordLaunch) {
