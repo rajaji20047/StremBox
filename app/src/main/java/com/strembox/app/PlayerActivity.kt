@@ -880,17 +880,14 @@ class PlayerActivity : AppCompatActivity() {
         // Real CA bundle ships in the library, so TLS verify can stay on.
         m.setOptionString("tls-verify", "yes")
         m.setOptionString("tls-ca-file", "${filesDir.path}/cacert.pem")
-        m.setOptionString("network-timeout", "60")
-        m.setOptionString("demuxer-lavf-o", "protocol_whitelist=[file,crypto,data,http,https,tcp,tls],reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_at_eof=1,reconnect_delay_max=10")
-        // Fast stream open: trim lavf probe size/duration so large MKVs start quickly.
-        m.setOptionString("demuxer-lavf-probesize", "1048576")
-        m.setOptionString("demuxer-lavf-analyzeduration", "1.5")
-        m.setOptionString("cache", "yes")
-        m.setOptionString("cache-secs", "60")
-        m.setOptionString("demuxer-readahead-secs", "60")
-        m.setOptionString("demuxer-max-bytes", "128MiB")
-        m.setOptionString("demuxer-max-back-bytes", "32MiB")
-        m.setOptionString("cache-pause", "yes")
+        // Cache exactly like Nuvio: 64 MiB demuxer cache both ways and
+        // nothing else. The extra deep-buffer options carried over from
+        // the old library (cache-secs/readahead 60, cache-pause, lavf
+        // reconnect flags) made this library stall and drop the stream,
+        // showing constant loading/reconnecting on device.
+        m.setOptionString("demuxer-lavf-o", "protocol_whitelist=[file,crypto,data,http,https,tcp,tls]")
+        m.setOptionString("demuxer-max-bytes", "64MiB")
+        m.setOptionString("demuxer-max-back-bytes", "64MiB")
         m.setOptionString("sub-auto", "fuzzy")
         m.setOptionString("user-agent", DEFAULT_UA)
         // Remaining Nuvio initOptions (initOptions in PlayerEngine.android.kt).
