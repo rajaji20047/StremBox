@@ -2643,7 +2643,14 @@
           const img=make('img','',null,scene);img.alt='';img.id='episode-image-'+i;
           if(entry[7]&&/^https?:\/\//i.test(entry[7])){
             img.onload=()=>img.classList.add('live');
+            img.onerror=()=>{
+              if(img.dataset.fb)return;
+              img.dataset.fb='1';
+              const m=String(entry[6]||'').match(/\b(tt\d{5,10})\b/i);
+              if(m)img.src='https://images.metahub.space/background/medium/'+m[1].toLowerCase()+'/img';
+            };
             img.loading='lazy';
+            img.decoding='async';
             img.src=entry[7];
           }
           if(i!==idx)make('i','',null,scene).innerHTML=icon('play');

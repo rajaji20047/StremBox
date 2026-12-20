@@ -274,13 +274,92 @@ function progressForKey(playKey) {
   return (p && typeof p.p === 'number' && p.p > 0.01 && p.p < 0.96) ? p : null;
 }
 
+// Zero-battery-drain IMDb / Metahub image fallback (event-driven only on error, capped retries, dead-URL cache).
+const deadImgUrls = new Set();
+
+function extractImdbId(raw) {
+  const m = String(raw || '').match(/\b(tt\d{5,10})\b/i);
+  return m ? m[1].toLowerCase() : '';
+}
+
+function metahubCandidates(imdbId, kind) {
+  if (!imdbId) return [];
+  if (kind === 'poster') {
+    return [
+      `https://images.metahub.space/poster/medium/${imdbId}/img`,
+      `https://live.metahub.space/poster/medium/${imdbId}/img`,
+    ];
+  }
+  if (kind === 'bg') {
+    return [
+      `https://images.metahub.space/background/medium/${imdbId}/img`,
+      `https://images.metahub.space/poster/medium/${imdbId}/img`,
+    ];
+  }
+  return [];
+}
+
+function resolveInitialImg(primary, fallback, idSource, kind) {
+  const imdb = extractImdbId(idSource);
+  const picks = [primary, fallback, ...metahubCandidates(imdb, kind)].filter(Boolean);
+  for (const u of picks) {
+    if (!deadImgUrls.has(u)) return { src: u, imdb };
+  }
+  return { src: '', imdb };
+}
+
+function rememberDeadImg(url) {
+  if (!url) return;
+  if (deadImgUrls.size > 400) {
+    const first = deadImgUrls.values().next().value;
+    if (first) deadImgUrls.delete(first);
+  }
+  deadImgUrls.add(url);
+}
+
+document.addEventListener('error', (ev) => {
+  const img = ev.target;
+  if (!img || img.tagName !== 'IMG') return;
+  const curSrc = img.getAttribute('src') || '';
+  if (!curSrc || curSrc.startsWith('data:') || !/^https?:\/\//i.test(curSrc)) return;
+  rememberDeadImg(curSrc);
+
+  const kind = img.dataset.imgKind || (img.classList.contains('cover') || img.classList.contains('epThumb') || img.classList.contains('cwImg') ? 'bg' : (img.classList.contains('dtLogo') || img.classList.contains('stremHeroLogo') || img.classList.contains('wideLogo') ? 'logo' : 'poster'));
+  if (kind === 'logo') {
+    img.classList.add('imgDead');
+    return;
+  }
+
+  let imdb = extractImdbId(img.dataset.imdb);
+  if (!imdb) {
+    const host = img.closest('[data-imdb],[data-key],[data-ep],[data-id]');
+    if (host) {
+      imdb = extractImdbId(host.dataset.imdb || host.dataset.ep || host.dataset.key || host.dataset.id);
+    }
+  }
+
+  const tries = Number(img.dataset.fbStep || 0);
+  if (!imdb || tries >= 2) {
+    img.classList.add('imgDead');
+    return;
+  }
+
+  const cands = metahubCandidates(imdb, kind).filter((u) => u !== curSrc && !deadImgUrls.has(u));
+  if (!cands.length) {
+    img.classList.add('imgDead');
+    return;
+  }
+  img.dataset.fbStep = String(tries + 1);
+  img.setAttribute('src', cands[0]);
+}, true);
+
 function posterCard(m, rank = 0) {
   rememberItem(m);
   const k = itemKey(m);
-  const imgSrc = m.poster || m.background || '';
+  const { src: imgSrc, imdb } = resolveInitialImg(m.poster, m.background, m.id, 'poster');
   const prog = progressForKey(k);
   const imgHtml = imgSrc
-    ? `<img alt="${html(m.name)}" loading="lazy" decoding="async" src="${html(imgSrc)}">`
+    ? `<img alt="${html(m.name)}" loading="lazy" decoding="async" data-img-kind="poster" ${imdb ? `data-imdb="${html(imdb)}"` : ''} src="${html(imgSrc)}">`
     : `<div style="aspect-ratio:2/3;background:#19191f;width:100%"></div>`;
   const progHtml = prog ? `<span class="progBar"><i style="width:${Math.round(prog.p * 100)}%"></i></span>` : '';
   const capHtml = `<span class="stremCardTitle">${html(m.name)}</span>`;
@@ -293,17 +372,17 @@ function posterCard(m, rank = 0) {
 function wideCard(m) {
   rememberItem(m);
   const k = itemKey(m);
-  const imgSrc = m.background || m.poster || '';
+  const { src: imgSrc, imdb } = resolveInitialImg(m.background, m.poster, m.id, 'bg');
   const prog = progressForKey(k);
   const ratingBadge = m.imdbRating ? `<span class="wideMeta">★ ${html(m.imdbRating)}</span>` : '';
   const titleEl = m.logo
-    ? `<img class="wideLogo" alt="${html(m.name)}" loading="lazy" src="${html(m.logo)}">`
+    ? `<img class="wideLogo" alt="${html(m.name)}" loading="lazy" decoding="async" data-img-kind="logo" src="${html(m.logo)}">`
     : `<span class="wideTitle">${html(m.name)}</span>`;
   const progHtml = prog ? `<span class="progBar"><i style="width:${Math.round(prog.p * 100)}%"></i></span>` : '';
   return btn(
     'detail',
     m.name,
-    `${imgSrc ? `<img alt="${html(m.name)}" loading="lazy" decoding="async" src="${html(imgSrc)}">` : ''}<span class="wideShade"></span>${ratingBadge}${titleEl}${progHtml}`,
+    `${imgSrc ? `<img alt="${html(m.name)}" loading="lazy" decoding="async" data-img-kind="bg" ${imdb ? `data-imdb="${html(imdb)}"` : ''} src="${html(imgSrc)}">` : ''}<span class="wideShade"></span>${ratingBadge}${titleEl}${progHtml}`,
     'wideCard',
     k,
   );
@@ -387,16 +466,16 @@ function renderHeroHtml() {
   const slidesHtml = slides.map((m, i) => {
     rememberItem(m);
     const k = itemKey(m);
-    const cover = m.background || m.poster || '';
+    const { src: cover, imdb } = resolveInitialImg(m.background, m.poster, m.id, 'bg');
     const tags = Array.isArray(m.genres) && m.genres.length
       ? m.genres.slice(0, 3)
       : [m.type === 'series' ? 'Series' : 'Movie', m.releaseInfo || ''].filter(Boolean);
     const titleEl = m.logo
-      ? `<img class="stremHeroLogo" alt="${html(m.name)}" src="${html(m.logo)}" ${i > 0 ? 'loading="lazy"' : ''}>`
+      ? `<img class="stremHeroLogo" alt="${html(m.name)}" decoding="async" data-img-kind="logo" src="${html(m.logo)}" ${i > 0 ? 'loading="lazy"' : ''}>`
       : `<h2 class="stremHeroTitle">${html(m.name)}</h2>`;
     const saved = isSaved(k);
     return `<article class="banner" data-id="${html(k)}">
-      ${cover ? `<img class="cover" alt="" src="${html(cover)}" ${i > 0 ? 'loading="lazy"' : ''}>` : ''}
+      ${cover ? `<img class="cover" alt="" decoding="async" data-img-kind="bg" ${imdb ? `data-imdb="${html(imdb)}"` : ''} src="${html(cover)}" ${i > 0 ? 'loading="lazy"' : ''}>` : ''}
       <div class="shade"></div>
       ${btn('detail', m.name, '', 'heroOpen', k)}
       <div class="heroInfo">
@@ -501,13 +580,15 @@ function cwEntry(pk) {
   const baseKey = pk.includes('|') ? pk.split('|')[0] : pk;
   const item = getItem(baseKey);
   const rawName = (item && item.name && item.name !== item.id) ? item.name : '';
+  const { src: img, imdb } = resolveInitialImg(v.poster, item?.background || item?.poster, baseKey, 'bg');
   return {
     pk,
     v,
     baseKey,
     item,
+    imdb,
     title: v.title || rawName || 'Resume',
-    img: v.poster || item?.background || item?.poster || '',
+    img,
     left: cwLeftLabel(v),
     pct: Math.round((Number(v.p) || 0) * 100),
   };
@@ -525,7 +606,7 @@ function renderContinueRow() {
     return `<div class="cwItem">${btn(
       'playKey',
       e.title,
-      `${e.img ? `<img class="cwImg" alt="${html(e.title)}" loading="lazy" src="${html(e.img)}">` : ''}<span class="wideShade"></span>${e.left ? `<span class="cwLeft">${html(e.left)}</span>` : ''}<span class="wideTitle">${html(e.title)}</span><span class="progBar"><i style="width:${e.pct}%"></i></span>`,
+      `${e.img ? `<img class="cwImg" alt="${html(e.title)}" loading="lazy" decoding="async" data-img-kind="bg" ${e.imdb ? `data-imdb="${html(e.imdb)}"` : ''} src="${html(e.img)}">` : ''}<span class="wideShade"></span>${e.left ? `<span class="cwLeft">${html(e.left)}</span>` : ''}<span class="wideTitle">${html(e.title)}</span><span class="progBar"><i style="width:${e.pct}%"></i></span>`,
       'wideCard cwCard',
       pk,
     )}<button type="button" class="cwRemove" data-do="cwRemove" data-key="${html(pk)}" aria-label="Remove ${html(e.title)} from Continue Watching">${icon('close', 15)}</button></div>`;
@@ -1021,10 +1102,10 @@ async function openDetail(key) {
     </div>
     <div class="scroll">
       <div class="artTop">
-        ${cover ? `<img alt="" src="${html(cover)}">` : ''}
+        ${cover ? `<img alt="" decoding="async" data-img-kind="bg" data-imdb="${html(extractImdbId(id))}" src="${html(cover)}">` : ''}
         <div class="vignette"></div>
         <div class="dtTitleWrap">
-          ${base.logo ? `<img class="dtLogo" alt="${html(base.name)}" src="${html(base.logo)}">` : `<h1 class="dtTitle">${html(base.name)}</h1>`}
+          ${base.logo ? `<img class="dtLogo" alt="${html(base.name)}" decoding="async" data-img-kind="logo" src="${html(base.logo)}">` : `<h1 class="dtTitle">${html(base.name)}</h1>`}
         </div>
       </div>
       <div class="dtInfo">
@@ -1115,11 +1196,11 @@ function renderEpisodes(layer, meta, selectedSeason = null) {
   box.innerHTML = `${seasonBtns}<div>${list.map((ep) => {
     const eNum = Number(ep.episode ?? ep.number ?? 0);
     const title = ep.title || ep.name || ('Episode ' + eNum);
-    const thumb = ep.thumbnail || meta.background || meta.poster || '';
+    const { src: thumb, imdb: epImdb } = resolveInitialImg(ep.thumbnail, meta.background || meta.poster, meta.id, 'bg');
     const epKey = `series:${meta.id}|${ep.id}`;
     const label = `${meta.name} · S${curSeason} E${eNum}`;
     return `<button type="button" class="epRow" data-do="playEp" data-key="${html(epKey)}" data-title="${html(label)}" data-imdb="${html(meta.id)}" data-ep="${html(ep.id)}">
-      ${thumb ? `<img class="epThumb" loading="lazy" alt="" src="${html(thumb)}">` : '<div class="epThumb"></div>'}
+      ${thumb ? `<img class="epThumb" loading="lazy" decoding="async" data-img-kind="bg" ${epImdb ? `data-imdb="${html(epImdb)}"` : ''} alt="" src="${html(thumb)}">` : '<div class="epThumb"></div>'}
       <div class="epMeta">
         <strong>${eNum}. ${html(title)}</strong>
         ${ep.overview ? `<small>${html(ep.overview)}</small>` : ''}
