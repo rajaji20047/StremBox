@@ -1235,53 +1235,6 @@
       #modal #options .speeds { margin: 0 !important; height: auto !important; gap: 4px !important; }
       #modal #options #speedClose { position: relative !important; top: auto !important; bottom: auto !important; width: auto !important; min-height: 36px !important; padding: 4px 8px !important; margin-bottom: 6px !important; }
 
-      /* Clear glass pills/panels. No backdrop-filter over the video surface:
-         it glitches/flickers on-device; translucent fill + bright rim reads
-         as clear glass without it. */
-      #picker {
-        background: rgba(26,26,32,.82) !important;
-        border: 1px solid rgba(255,255,255,.22);
-        box-shadow: inset 0 1px 0 rgba(255,255,255,.20), 0 18px 50px rgba(0,0,0,.5);
-      }
-      #tip, #feedback, #zoomToast {
-        background: rgba(30,30,37,.82);
-        border: 1px solid rgba(255,255,255,.22);
-        box-shadow: inset 0 1px 0 rgba(255,255,255,.20);
-      }
-      #bar .tools button:not(#engine), #ratings button {
-        width: 42px; height: 42px; min-width: 42px; min-height: 42px;
-        padding: 0; border-radius: 999px;
-        background: rgba(255,255,255,.16);
-        border: 1px solid rgba(255,255,255,.30);
-        box-shadow: inset 0 1px 0 rgba(255,255,255,.35), 0 4px 14px rgba(0,0,0,.35);
-      }
-      #bar #engine {
-        height: 42px; padding: 0 16px; border-radius: 999px;
-        background: rgba(255,255,255,.16) !important;
-        border: 1px solid rgba(255,255,255,.30);
-        box-shadow: inset 0 1px 0 rgba(255,255,255,.35), 0 4px 14px rgba(0,0,0,.35);
-      }
-      #center button {
-        border-radius: 999px;
-        background: rgba(255,255,255,.14);
-        border: 1px solid rgba(255,255,255,.28);
-        box-shadow: inset 0 1px 0 rgba(255,255,255,.32), 0 6px 20px rgba(0,0,0,.4);
-      }
-      #actions { gap: 8px; padding: 0 4px; }
-      #actions button {
-        padding: 8px 14px; border-radius: 999px;
-        background: rgba(255,255,255,.14);
-        border: 1px solid rgba(255,255,255,.26);
-        box-shadow: inset 0 1px 0 rgba(255,255,255,.30), 0 4px 14px rgba(0,0,0,.32);
-      }
-      #foot {
-        background: rgba(20,20,25,.55);
-        border: 1px solid rgba(255,255,255,.18);
-        border-radius: 18px;
-        box-shadow: inset 0 1px 0 rgba(255,255,255,.16);
-        padding: 8px 14px 10px;
-      }
-      #ratings button.on { background: rgba(255,255,255,.92); }
         </style>
   </head>
   <body class="starting">
