@@ -411,22 +411,30 @@
       #buffer {
         position: absolute;
         left: 50%;
-        top: 47.5%;
-        width: 34px;
-        height: 34px;
-        margin: -17px;
-        border: 3px solid rgba(255, 255, 255, 0.220);
+        top: 49.4%;
+        width: 40px;
+        height: 40px;
+        margin: -20px;
+        border: 3.5px solid rgba(255, 255, 255, 0.220);
         border-top-color: var(--red);
+        border-right-color: var(--red);
         border-radius: 50%;
         animation: spin 0.8s linear infinite;
         pointer-events: none;
+        z-index: 6;
       }
       body.show #buffer {
-        top: 30%;
-        width: 24px;
-        height: 24px;
-        margin: -12px;
+        top: 49.4%;
+        width: 40px;
+        height: 40px;
+        margin: -20px;
       }
+      body.buffering #play {
+        opacity: 0 !important;
+        pointer-events: none !important;
+      }
+      body.starting #buffer { display: none !important; }
+      body.starting #play { opacity: 1 !important; }
       #modal:not([hidden]) ~ #buffer {
         display: none;
       }
@@ -749,7 +757,7 @@
         display: none;
       }
       body.show #buffer {
-        top: 27%;
+        top: 49.4%;
       }
       @media (max-width: 700px) {
         #picker {
@@ -1715,7 +1723,7 @@
         resumeOptions();
         confirmChoices();
         syncActions();
-        buffering(!!data.lost || (!!data.wait && !data.paused));
+        buffering(!!data.lost || !!data.wait);
         if (performance.now() > hold) {
           clock = data.t;
           at = performance.now();
@@ -2900,10 +2908,16 @@
       }
       function buffering(on) {
         const ahead=Number(state.ahead)||0;
+        document.body.classList.toggle('buffering', !!on);
         if(waiting===on){
-          if(on&&ahead>highWater+.25){
-            highWater=ahead;
-            lastGrowth=performance.now();
+          if(on){
+            if($('buffer').hidden && !document.body.classList.contains('starting')){
+              $('buffer').hidden=false;
+            }
+            if(ahead>highWater+.25){
+              highWater=ahead;
+              lastGrowth=performance.now();
+            }
           }
           return;
         }
@@ -2917,7 +2931,9 @@
         }
         highWater=ahead;
         waitStart=lastGrowth=performance.now();
-        waitTimer=setTimeout(()=>{$('buffer').hidden=false;},pending.quality?950:550);
+        waitTimer=setTimeout(()=>{
+          if(waiting && !document.body.classList.contains('starting')) $('buffer').hidden=false;
+        },pending.quality?320:120);
         if(!prefs.local)offerTimer=offerReload(false);
       }
       window.UI = { setup, starting, update, feedback, buffering, sidecars, subtitles, art, back, directory, onlineSubtitle };

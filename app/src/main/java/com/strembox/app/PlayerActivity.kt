@@ -135,6 +135,7 @@ class PlayerActivity : AppCompatActivity() {
     private var lastPositionMs = 0L
     private var lastDurationMs = 0L
     private var isBuffering = true
+    private var userPaused = false
     private var hasReportedStart = false
     private var pendingResumeMs = 0L
     private var panelOpen = false
@@ -277,6 +278,7 @@ class PlayerActivity : AppCompatActivity() {
                         if (mpvActive && activeEngine == ENGINE_MPV && holder.surface?.isValid == true) {
                             try {
                                 MPVLib.attachSurface(holder.surface)
+                                MPVLib.setPropertyString("vo", "gpu")
                                 if (width > 0 && height > 0) {
                                     MPVLib.setPropertyString("android-surface-size", "${width}x${height}")
                                 }
@@ -303,10 +305,8 @@ class PlayerActivity : AppCompatActivity() {
                     override fun surfaceDestroyed(holder: SurfaceHolder) {
                         mpvSurfaceReady = false
                         if (mpvActive) {
-                            try {
-                                MPVLib.detachSurface()
-                            } catch (_: Throwable) {
-                            }
+                            try { MPVLib.setPropertyString("vo", "null") } catch (_: Throwable) {}
+                            try { MPVLib.detachSurface() } catch (_: Throwable) {}
                         }
                     }
                 },
@@ -458,6 +458,7 @@ class PlayerActivity : AppCompatActivity() {
         stopEngines()
         val gen = engineGeneration
         activeEngine = engine
+        userPaused = false
         isBuffering = true
         hasReportedStart = false
         evalJs("window._setEngine&&window._setEngine('$engine')")
@@ -490,9 +491,14 @@ class PlayerActivity : AppCompatActivity() {
         mpvPendingSeekMs = 0L
         if (hadMpv) {
             try { oldObs?.let { MPVLib.removeObserver(it) } } catch (_: Throwable) {}
+            try { MPVLib.command(arrayOf("stop")) } catch (_: Throwable) {}
+            try { MPVLib.setPropertyString("vo", "null") } catch (_: Throwable) {}
             try { if (mpvSurfaceReady) MPVLib.detachSurface() } catch (_: Throwable) {}
             try { MPVLib.destroy() } catch (_: Throwable) {}
         }
+
+        exoTexture.alpha = 0f
+        vlcLayout.alpha = 0f
 
         val vp = vlcPlayer
         vlcPlayer = null
@@ -518,6 +524,7 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun startExo(seekToMs: Long, gen: Int) {
+        exoTexture.alpha = 0f
         exoTexture.visibility = View.VISIBLE
         mpvSurface.visibility = View.GONE
         vlcLayout.visibility = View.GONE
@@ -560,6 +567,7 @@ class PlayerActivity : AppCompatActivity() {
                     isBuffering = playbackState == Player.STATE_BUFFERING
                     if (playbackState == Player.STATE_READY) {
                         hasReportedStart = true
+                        exoTexture.alpha = 1f
                         refreshExoTracks()
                         applyExoAspect()
                     }
@@ -624,19 +632,24 @@ class PlayerActivity : AppCompatActivity() {
             MPVLib.setOptionString("vo", "gpu")
             MPVLib.setOptionString("gpu-context", "android")
             MPVLib.setOptionString("opengl-es", "yes")
+            MPVLib.setOptionString("fbo-format", "rgba8")
             MPVLib.setOptionString("ao", "audiotrack")
-            MPVLib.setOptionString("hwdec", if (PlayerPrefs.isMpvHwDecode(this)) "auto-safe" else "no")
+            // mediacodec-copy avoids zero-copy EGL interop crashes on ARM64 Android 10-15 GPUs.
+            MPVLib.setOptionString("hwdec", if (PlayerPrefs.isMpvHwDecode(this)) "mediacodec-copy" else "no")
             // libmpv-0.4.1 uses mbedtls without Android system CA store — disable strict TLS verify so HTTPS streams play!
             MPVLib.setOptionString("tls-verify", "no")
-            MPVLib.setOptionString("network-timeout", "20")
+            MPVLib.setOptionString("network-timeout", "25")
             MPVLib.setOptionString("demuxer-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5")
             MPVLib.setOptionString("cache", "yes")
+            MPVLib.setOptionString("cache-secs", "30")
+            MPVLib.setOptionString("demuxer-readahead-secs", "20")
             MPVLib.setOptionString("demuxer-max-bytes", "128MiB")
             MPVLib.setOptionString("demuxer-max-back-bytes", "32MiB")
             MPVLib.setOptionString("cache-pause", "yes")
             MPVLib.setOptionString("cache-pause-wait", "1.5")
             MPVLib.setOptionString("sub-auto", "fuzzy")
-            MPVLib.setOptionString("keep-open", "no")
+            // keep-open=yes prevents libmpv from tearing down its EGL/VO context on transient stream drops!
+            MPVLib.setOptionString("keep-open", "yes")
             MPVLib.setOptionString("user-agent", "StremBox/1.0 LibMPV")
             MPVLib.init()
 
@@ -690,21 +703,15 @@ class PlayerActivity : AppCompatActivity() {
                             }
                         }
                         MPVLib.MPV_EVENT_END_FILE -> {
-                            val reachedEof = try {
-                                MPVLib.getPropertyBoolean("eof-reached") == true
-                            } catch (_: Throwable) {
-                                false
-                            }
                             handler.post {
                                 if (destroyed || !mpvActive || gen != engineGeneration) return@post
-                                if (reachedEof || (lastDurationMs > 0 && lastPositionMs >= lastDurationMs - 3000L)) {
+                                val realEnd = hasReportedStart && lastDurationMs > 10_000L && lastPositionMs >= lastDurationMs - 5_000L
+                                if (realEnd) {
                                     saveProgressAndFinish()
-                                } else if (!hasReportedStart) {
-                                    if (!tryAutoFallback(ENGINE_MPV, lastPositionMs, gen)) {
-                                        isBuffering = false
-                                        evalJs("UI.buffering(false)")
-                                        evalJs("window._showToast&&window._showToast('LibMPV error — try switching Engine or Source')")
-                                    }
+                                } else if (!tryAutoFallback(ENGINE_MPV, lastPositionMs, gen)) {
+                                    isBuffering = false
+                                    evalJs("UI.buffering(false)")
+                                    evalJs("window._showToast&&window._showToast('LibMPV stopped — try switching Engine or Source')")
                                 }
                             }
                         }
@@ -828,13 +835,15 @@ class PlayerActivity : AppCompatActivity() {
     private fun startVlc(seekToMs: Long, gen: Int) {
         exoTexture.visibility = View.GONE
         mpvSurface.visibility = View.GONE
+        vlcLayout.alpha = 0f
         vlcLayout.visibility = View.VISIBLE
 
         val opts = arrayListOf(
-            "--no-drop-late-frames",
-            "--no-skip-frames",
-            "--network-caching=2500",
-            "--file-caching=1500",
+            "--drop-late-frames",
+            "--skip-frames",
+            "--network-caching=3000",
+            "--file-caching=2000",
+            "--live-caching=1500",
             "--http-reconnect",
         )
         val vlc = LibVLC(this, opts)
@@ -842,12 +851,14 @@ class PlayerActivity : AppCompatActivity() {
         libVlc = vlc
         vlcPlayer = vp
 
-        vp.attachViews(vlcLayout, null, false, false)
+        // Use TextureView (true) to eliminate SurfaceView stale/glitched frame flashes while loading!
+        vp.attachViews(vlcLayout, null, false, true)
         applyVlcAspect()
 
         val media = Media(vlc, Uri.parse(streamUrl)).apply {
             setHWDecoderEnabled(PlayerPrefs.isVlcHwDecode(this@PlayerActivity), false)
-            addOption(":network-caching=2500")
+            addOption(":network-caching=3000")
+            addOption(":live-caching=1500")
             addOption(":http-reconnect")
         }
         vp.media = media
@@ -874,6 +885,7 @@ class PlayerActivity : AppCompatActivity() {
                     hasReportedStart = true
                     handler.post {
                         if (destroyed || gen != engineGeneration) return@post
+                        vlcLayout.alpha = 1f
                         if (seekToMs > 1000L && vp.time < 2000L && vp.isSeekable) {
                             vp.time = seekToMs
                         }
@@ -1127,7 +1139,7 @@ class PlayerActivity : AppCompatActivity() {
                 val vp = vlcPlayer
                 posMs = max(0L, vp?.time ?: lastPositionMs)
                 durMs = max(0L, vp?.length ?: lastDurationMs)
-                paused = !(vp?.isPlaying ?: false)
+                paused = userPaused && !(vp?.isPlaying ?: false)
             }
         }
         if (posMs > 0) lastPositionMs = posMs
@@ -1303,6 +1315,7 @@ class PlayerActivity : AppCompatActivity() {
             }
 
             "play" -> {
+                userPaused = false
                 exoPlayer?.play()
                 if (mpvActive) try { MPVLib.setPropertyBoolean("pause", false) } catch (_: Throwable) {}
                 vlcPlayer?.play()
@@ -1310,6 +1323,7 @@ class PlayerActivity : AppCompatActivity() {
             }
 
             "pause" -> {
+                userPaused = true
                 exoPlayer?.pause()
                 if (mpvActive) try { MPVLib.setPropertyBoolean("pause", true) } catch (_: Throwable) {}
                 vlcPlayer?.pause()
