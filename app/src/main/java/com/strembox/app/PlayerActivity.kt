@@ -767,7 +767,7 @@ class PlayerActivity : AppCompatActivity() {
         MPVLib.setOptionString("opengl-es", "yes")
         MPVLib.setOptionString("fbo-format", "rgba8")
         MPVLib.setOptionString("ao", "audiotrack")
-        MPVLib.setOptionString("hwdec", if (PlayerPrefs.isMpvHwDecode(this)) "mediacodec-copy" else "no")
+        MPVLib.setOptionString("hwdec", if (PlayerPrefs.isMpvHwDecode(this)) "mediacodec,mediacodec-copy,no" else "no")
         MPVLib.setOptionString("hwdec-codecs", "all")
         // libmpv-0.4.1 uses mbedtls without Android system CA store — disable strict TLS verify so HTTPS streams play.
         MPVLib.setOptionString("tls-verify", "no")
@@ -777,11 +777,11 @@ class PlayerActivity : AppCompatActivity() {
         MPVLib.setOptionString("demuxer-lavf-probesize", "1048576")
         MPVLib.setOptionString("demuxer-lavf-analyzeduration", "1.5")
         MPVLib.setOptionString("cache", "yes")
-        MPVLib.setOptionString("cache-secs", "120")
+        MPVLib.setOptionString("cache-secs", "60")
         MPVLib.setOptionString("demuxer-readahead-secs", "60")
         // Keep RAM/data bounded (32+8 MiB) while buffering smoothly before start & on underruns.
-        MPVLib.setOptionString("demuxer-max-bytes", "256MiB")
-        MPVLib.setOptionString("demuxer-max-back-bytes", "64MiB")
+        MPVLib.setOptionString("demuxer-max-bytes", "128MiB")
+        MPVLib.setOptionString("demuxer-max-back-bytes", "32MiB")
         MPVLib.setOptionString("cache-pause", "yes")
         MPVLib.setOptionString("cache-pause-initial", "yes")
         MPVLib.setOptionString("cache-pause-wait", "2.5")
@@ -850,7 +850,7 @@ class PlayerActivity : AppCompatActivity() {
             ensureMpvInitialized()
             mpvActive = true
             try {
-                MPVLib.setPropertyString("hwdec", if (PlayerPrefs.isMpvHwDecode(this)) "mediacodec-copy" else "no")
+                MPVLib.setPropertyString("hwdec", if (PlayerPrefs.isMpvHwDecode(this)) "mediacodec,mediacodec-copy,no" else "no")
                 MPVLib.setPropertyBoolean("pause", false)
                 MPVLib.setPropertyBoolean("mute", exoMuted)
             } catch (_: Throwable) {
