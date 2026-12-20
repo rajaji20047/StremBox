@@ -892,6 +892,11 @@ class PlayerActivity : AppCompatActivity() {
         m.setOptionString("demuxer-readahead-secs", "60")
         m.setOptionString("demuxer-max-bytes", "256MiB")
         m.setOptionString("demuxer-max-back-bytes", "32MiB")
+        // Start as soon as a little is buffered, and after a stall resume
+        // after ~1.5s of buffer instead of waiting for a big refill --
+        // the defaults made every stall feel like long buffering.
+        m.setOptionString("cache-pause-initial", "no")
+        m.setOptionString("cache-pause-wait", "1.5")
         m.setOptionString("sub-auto", "fuzzy")
         m.setOptionString("user-agent", DEFAULT_UA)
         // Remaining Nuvio initOptions (initOptions in PlayerEngine.android.kt).
