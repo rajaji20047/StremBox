@@ -65,45 +65,21 @@ android {
 
     kotlinOptions {
         jvmTarget = "17"
+        // mpv-android-lib 0.2.2 is built with Kotlin 2.3 metadata; this
+        // project compiles with Kotlin 2.0.21.
+        freeCompilerArgs += "-Xskip-metadata-version-check"
     }
 
     packaging {
         jniLibs {
             useLegacyPackaging = true
-            // Ensures AGP keeps the NDK r27.1 libc++_shared.so extracted from libmpv-0.4.1
-            // (placed in generated jniLibs, which takes priority over AAR dependencies).
+            // Both the libmpv and LibVLC AARs ship libc++_shared.so.
             pickFirsts += listOf("**/libc++_shared.so")
         }
         resources {
             excludes += listOf("/META-INF/{AL2.0,LGPL2.1}")
         }
     }
-
-    sourceSets {
-        getByName("main") {
-            jniLibs.srcDir(layout.buildDirectory.dir("generated/mpvCxx"))
-        }
-    }
-}
-
-val mpvAarOnly by configurations.creating {
-    isTransitive = false
-}
-
-val extractMpvLibcxx by tasks.registering(Copy::class) {
-    val outDir = layout.buildDirectory.dir("generated/mpvCxx")
-    from({
-        zipTree(mpvAarOnly.singleFile)
-    }) {
-        include("jni/arm64-v8a/libc++_shared.so", "jni/armeabi-v7a/libc++_shared.so")
-        eachFile { path = path.removePrefix("jni/") }
-        includeEmptyDirs = false
-    }
-    into(outDir)
-}
-
-tasks.named("preBuild").configure {
-    dependsOn(extractMpvLibcxx)
 }
 
 dependencies {
@@ -122,8 +98,9 @@ dependencies {
     implementation("androidx.media3:media3-ui:$media3")
 
     // Fallback engine 1: LibMPV (FFmpeg + libass — AC3/EAC3/DTS/TrueHD, ASS/SSA styled subs, big remuxes)
-    implementation("dev.jdtech.mpv:libmpv:0.4.1")
-    mpvAarOnly("dev.jdtech.mpv:libmpv:0.4.1@aar")
+    // Same library Nuvio Android uses; replaces dev.jdtech.mpv:libmpv,
+    // which force-closed mid-playback on device.
+    implementation("io.github.abdallahmehiz:mpv-android-lib:0.2.2")
 
     // Fallback engine 2: LibVLC (AC3, EAC3, DTS, TrueHD, MKV, AVI, remuxes)
     implementation("org.videolan.android:libvlc-all:3.6.0")

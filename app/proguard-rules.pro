@@ -1,4 +1,4 @@
--keep class dev.jdtech.mpv.** { *; }
+-keep class is.xyz.mpv.** { *; }
 -keep class org.videolan.libvlc.** { *; }
 -keepattributes *Annotation*
 -keepclassmembers class com.strembox.app.MainActivity$Bridge {
@@ -11,5 +11,5 @@
 # App classes: JS bridges + player glue stay untouched under R8
 -keep class com.strembox.app.** { *; }
 -keep class androidx.media3.** { *; }
--dontwarn dev.jdtech.mpv.**
+-dontwarn is.xyz.mpv.**
 -dontwarn org.videolan.libvlc.**
