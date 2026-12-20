@@ -15,7 +15,7 @@ android {
         versionName = "1.0.0"
 
         ndk {
-            abiFilters += listOf("arm64-v8a")
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
     }
 
@@ -37,8 +37,8 @@ android {
             isMinifyEnabled = false
         }
         release {
-            isMinifyEnabled = false
-            isShrinkResources = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
@@ -49,6 +49,15 @@ android {
             } else {
                 signingConfigs.getByName("debug")
             }
+        }
+    }
+
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a")
+            isUniversalApk = false
         }
     }
 
@@ -85,12 +94,12 @@ val mpvAarOnly by configurations.creating {
 }
 
 val extractMpvLibcxx by tasks.registering(Copy::class) {
-    val outDir = layout.buildDirectory.dir("generated/mpvCxx/arm64-v8a")
+    val outDir = layout.buildDirectory.dir("generated/mpvCxx")
     from({
         zipTree(mpvAarOnly.singleFile)
     }) {
-        include("jni/arm64-v8a/libc++_shared.so")
-        eachFile { path = name }
+        include("jni/arm64-v8a/libc++_shared.so", "jni/armeabi-v7a/libc++_shared.so")
+        eachFile { path = path.removePrefix("jni/") }
         includeEmptyDirs = false
     }
     into(outDir)

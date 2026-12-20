@@ -2,7 +2,7 @@
 
 # StremBox
 
-A sleek, lightweight **ARM64** Android streaming client with a **dark cinematic UI**, **zero bundled catalog**, and a **triple native player engine (Media3 ExoPlayer + LibMPV + LibVLC)**.
+A sleek, lightweight Android streaming client (**arm64-v8a + armeabi-v7a** separate APKs) with a **dark cinematic UI**, **zero bundled catalog**, and a **triple native player engine (Media3 ExoPlayer + LibMPV + LibVLC)**.
 
 ## Features
 
@@ -21,8 +21,8 @@ A sleek, lightweight **ARM64** Android streaming client with a **dark cinematic 
 
 ## Build via GitHub Actions
 
-Push to `main` or run **Actions → Build StremBox ARM64 APK → Run workflow**.
-Download `StremBox-arm64-v8a.apk` from the workflow artifact (or from Releases when pushing a `v*` tag).
+Run **Actions → Build StremBox APKs → Run workflow** (or push a `v*` tag).
+Download `StremBox-arm64-v8a.apk` or `StremBox-armeabi-v7a.apk` from the workflow artifacts (or from Releases when pushing a `v*` tag).
 
 ### Optional Release Signing Secrets
 Add these repository secrets if you want a custom release signature:

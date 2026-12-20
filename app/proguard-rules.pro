@@ -7,3 +7,9 @@
 -keepclassmembers class com.strembox.app.PlayerActivity$DeckBridge {
     @android.webkit.JavascriptInterface <methods>;
 }
+
+# App classes: JS bridges + player glue stay untouched under R8
+-keep class com.strembox.app.** { *; }
+-keep class androidx.media3.** { *; }
+-dontwarn dev.jdtech.mpv.**
+-dontwarn org.videolan.libvlc.**

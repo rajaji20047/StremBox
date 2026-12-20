@@ -1,4 +1,4 @@
-name: Build StremBox ARM64 APK
+name: Build StremBox APKs
 
 on:
   push:
@@ -39,29 +39,39 @@ jobs:
             echo "present=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build ARM64 Release APK
+      - name: Build Release APKs (arm64 + armv7)
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: gradle --no-daemon assembleRelease
 
-      - name: Rename APK artifact
+      - name: Rename APK artifacts
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk dist/StremBox-arm64-v8a.apk
-          ls -lh dist/StremBox-arm64-v8a.apk
+          cp app/build/outputs/apk/arm64-v8a/release/app-arm64-v8a-release.apk dist/StremBox-arm64-v8a.apk
+          cp app/build/outputs/apk/armeabi-v7a/release/app-armeabi-v7a-release.apk dist/StremBox-armeabi-v7a.apk
+          ls -lh dist/
 
-      - name: Upload ARM64 APK Artifact
+      - name: Upload arm64 APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: StremBox-arm64-v8a
           path: dist/StremBox-arm64-v8a.apk
           if-no-files-found: error
 
+      - name: Upload armv7 APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: StremBox-armeabi-v7a
+          path: dist/StremBox-armeabi-v7a.apk
+          if-no-files-found: error
+
       - name: Publish GitHub Release on tag
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/StremBox-arm64-v8a.apk
+          files: |
+            dist/StremBox-arm64-v8a.apk
+            dist/StremBox-armeabi-v7a.apk
           generate_release_notes: true
