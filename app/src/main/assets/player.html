@@ -1265,6 +1265,11 @@
         background: rgba(255, 255, 255, 0.14) !important;
         color: #fff !important;
       }
+      #modal #options .srcTag.lang {
+        background: rgba(11, 236, 211, 0.18) !important;
+        color: #7ffaf0 !important;
+        border: 1px solid rgba(11, 236, 211, 0.3) !important;
+      }
       #modal #options .srcCard.on .srcTag.live {
         background: #fa152b !important;
         color: #fff !important;
@@ -2239,7 +2244,40 @@
             head.appendChild(ttl);
             const meta = document.createElement('span');
             meta.className = 'srcMeta';
-            const qm = (title + ' ' + detail).match(/\b(2160p|4K|1080p|720p|480p)\b/i);
+            const fullTxt = title + ' ' + detail + ' ' + String(srcRow[2] || '');
+            const langTests = [
+              [/\b(multi(?:[- .]?audio)?|multi[- .]?lang)\b/i, 'MULTI'],
+              [/\b(dual(?:[- .]?audio)?)\b/i, 'DUAL'],
+              [/\b(hindi|hin)\b/i, 'HI'],
+              [/\b(english|eng)\b/i, 'EN'],
+              [/\b(tamil|tam)\b/i, 'TA'],
+              [/\b(telugu|tel)\b/i, 'TE'],
+              [/\b(malayalam|mal)\b/i, 'ML'],
+              [/\b(kannada|kan)\b/i, 'KN'],
+              [/\b(bengali|bangla|ben)\b/i, 'BN'],
+              [/\b(punjabi|pun)\b/i, 'PA'],
+              [/\b(marathi|mar)\b/i, 'MR'],
+              [/\b(gujarati|guj)\b/i, 'GU'],
+              [/\b(urdu)\b/i, 'UR'],
+              [/\b(japanese|jpn|jap)\b/i, 'JA'],
+              [/\b(korean|kor)\b/i, 'KO'],
+              [/\b(spanish|spa|esp)\b/i, 'ES'],
+              [/\b(french|fre|fra)\b/i, 'FR'],
+              [/\b(german|ger|deu)\b/i, 'DE'],
+              [/\b(chinese|chi|mandarin|cantonese)\b/i, 'ZH'],
+            ];
+            const foundLangs = [];
+            for (const [re, code] of langTests) {
+              if (re.test(fullTxt) && !foundLangs.includes(code)) foundLangs.push(code);
+              if (foundLangs.length >= 2) break;
+            }
+            foundLangs.forEach((code) => {
+              const lt = document.createElement('span');
+              lt.className = 'srcTag lang';
+              lt.textContent = code;
+              meta.appendChild(lt);
+            });
+            const qm = fullTxt.match(/\b(2160p|4K|1080p|720p|480p)\b/i);
             if (qm) {
               const qt = document.createElement('span');
               qt.className = 'srcTag';
