@@ -1922,6 +1922,14 @@ class PlayerActivity : AppCompatActivity() {
             .put("muted", exoMuted)
             .put("formatMode", formatMode)
             .put("engine", activeEngine)
+            .put(
+                "decoderHw",
+                when (activeEngine) {
+                    ENGINE_MPV -> PlayerPrefs.isMpvHwDecode(this)
+                    ENGINE_VLC -> PlayerPrefs.isVlcHwDecode(this)
+                    else -> true
+                },
+            )
             .put("audio", buildAudioJson())
             .put("subs", buildSubJson())
             .put("nativeVideo", true)
@@ -2183,6 +2191,23 @@ class PlayerActivity : AppCompatActivity() {
                 showFreezeFrame()
                 lastPositionMs = targetMs
                 sendState()
+            }
+
+            "decoder" -> {
+                // Top-bar HW/SW switch (MPV/VLC only): save the choice
+                // and restart the same engine at the same position so
+                // the new decoder actually takes over.
+                val hw = value >= 0.5
+                when (activeEngine) {
+                    ENGINE_MPV -> PlayerPrefs.setMpvHwDecode(this, hw)
+                    ENGINE_VLC -> PlayerPrefs.setVlcHwDecode(this, hw)
+                    else -> return
+                }
+                val resume = captureCurrentPosition()
+                evalJs(
+                    "window._showToast&&window._showToast('Decoder: ${if (hw) "HW" else "SW"}')",
+                )
+                startEngine(activeEngine, resume)
             }
 
             "rate" -> {
