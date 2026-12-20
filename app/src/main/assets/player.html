@@ -1873,8 +1873,9 @@
         hold = at + 420;
         clearTimeout(burst);
         const destination=clock;
-        if(quick)burst=setTimeout(()=>{ buffering(true); send('seek',destination); },95);
-        else { buffering(true); send('seek', destination); }
+        // Ring only when playing; a paused seek must not spin it.
+        if(quick)burst=setTimeout(()=>{ if(!state.paused)buffering(true); send('seek',destination); },95);
+        else { if(!state.paused)buffering(true); send('seek', destination); }
         tick();
         show();
       }
@@ -1882,7 +1883,13 @@
       function toggle() {
         if (!state.d || performance.now() - lastToggle < 240) return;
         lastToggle = performance.now();
-        send(state.paused ? 'play' : 'pause');
+        // Flip UI at once like normal players; native state confirms.
+        state.paused = !state.paused;
+        lastPaused = state.paused;
+        label('play', '', state.paused ? 'play' : 'pause');
+        $('play').setAttribute('aria-label', state.paused ? 'Play' : 'Pause');
+        if (state.paused) buffering(false);
+        send(state.paused ? 'pause' : 'play');
         show();
       }
       function jump(sign) {

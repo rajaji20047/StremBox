@@ -146,7 +146,9 @@ class PlayerActivity : AppCompatActivity() {
 
     private var playbackGeneration = 0
     private var activeEngine = PlayerPrefs.ENGINE_MPV
+    private var preferredEngine = PlayerPrefs.ENGINE_MPV
     private var autoEngineMode = true
+    private var playbackStopped = false
     private val failedEngines = mutableSetOf<String>()
     private var userPaused = false
     private var wasPlayingBeforePause = false
@@ -213,6 +215,8 @@ class PlayerActivity : AppCompatActivity() {
     private var exoPlayer: ExoPlayer? = null
     private var exoVideoW = 0
     private var exoVideoH = 0
+    private var exoVideoRotation = 0
+    private var exoFirstFrameRendered = false
     private var exoDecoderMode = "HW"
     private var exoAudioTracks: List<ExoTrackChoice> = emptyList()
     private var exoSubTracks: List<ExoTrackChoice> = emptyList()
@@ -288,6 +292,7 @@ class PlayerActivity : AppCompatActivity() {
         } else {
             PlayerPrefs.ENGINE_MPV
         }
+        preferredEngine = activeEngine
 
         buildViews()
         loadPosterFreeze()
@@ -535,7 +540,7 @@ class PlayerActivity : AppCompatActivity() {
         if (engine == PlayerPrefs.ENGINE_EXO) "EXO" else "MPV"
 
     private fun resolveStartEngine(): String =
-        if (autoEngineMode) PlayerPrefs.ENGINE_MPV else activeEngine
+        if (autoEngineMode) PlayerPrefs.ENGINE_MPV else preferredEngine
 
 
     private fun startPlayback(
@@ -548,11 +553,14 @@ class PlayerActivity : AppCompatActivity() {
         // Seek bar must show the resume point we are connecting at, not
         // a stale position from the previous source (full bar + 00:00 bug).
         lastPositionMs = safeSeek
-        userPaused = false
+        // Preserve pause across engine/decoder/source switches and
+        // reconnects, like normal players. A fresh title/episode sets
+        // userPaused=false before calling this.
         isBuffering = true
         hasReportedStart = false
+        playbackStopped = false
         playbackStartedAtMs = System.currentTimeMillis()
-        evalJs("UI.buffering(true)")
+        evalJs("UI.buffering(${!userPaused})")
         showFreezeFrame()
         activeEngine = engine
         if (engine == PlayerPrefs.ENGINE_EXO) {
@@ -624,6 +632,7 @@ class PlayerActivity : AppCompatActivity() {
         engine: String,
         gen: Int,
         eofReached: Boolean = false,
+        failed: Boolean = false,
     ) {
         if (destroyed || gen != playbackGeneration) return
         // Do NOT capture position here: at END_FILE mpv reports time-pos as
@@ -639,13 +648,23 @@ class PlayerActivity : AppCompatActivity() {
             lastPositionMs >= lastDurationMs - 30_000L
         if (realEnd) {
             saveProgressAndFinish()
+        } else if (!hasReportedStart && lastDurationMs > 60_000L &&
+            lastPositionMs >= lastDurationMs - 30_000L && lastPositionMs > 60_000L
+        ) {
+            // Saved resume is past this cut's end: start from 0 instead
+            // of reconnect-looping at a position that cannot play.
+            evalJs("window._showToast&&window._showToast('Starting from beginning')")
+            startPlayback(0L, engine)
+        } else if (failed && !hasReportedStart && tryAutoFallback(engine, lastPositionMs, gen)) {
+            // Never got a frame: hand over to the other engine at once
+            // instead of five same-engine reconnects first.
         } else if (mpvRetryCount < 5) {
             // Stream dropped mid-playback: reload the same engine/file at
             // the same position instead of stopping.
             mpvRetryCount++
             mpvRetryAtPosMs = lastPositionMs
             isBuffering = true
-            evalJs("UI.buffering(true)")
+            evalJs("UI.buffering(${!userPaused})")
             showFreezeFrame()
             evalJs("window._showToast&&window._showToast('Reconnecting…')")
             val resume = lastPositionMs
@@ -653,6 +672,7 @@ class PlayerActivity : AppCompatActivity() {
                 if (!destroyed && gen == playbackGeneration) startPlayback(resume, engine)
             }, 1500L * mpvRetryCount)
         } else if (!tryAutoFallback(engine, lastPositionMs, gen)) {
+            playbackStopped = true
             isBuffering = false
             evalJs("UI.buffering(false)")
             hideFreezeFrame()
@@ -670,10 +690,9 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun tryAutoFallback(engine: String, resumeMs: Long, gen: Int): Boolean {
         if (destroyed || gen != playbackGeneration) return false
-        // Auto is MPV first. A manual MPV/EXO pick sticks, so only Auto
-        // hands over; unsupported-codec handover calls this with
-        // force=true through tryCodecFallback below.
-        if (!autoEngineMode) return false
+        // Auto is MPV first. A manual pick sticks across source/episode
+        // changes, but a failed engine still hands over at the same
+        // position instead of leaving a dead player.
         val next = if (engine == PlayerPrefs.ENGINE_MPV) {
             PlayerPrefs.ENGINE_EXO
         } else {
@@ -726,7 +745,9 @@ class PlayerActivity : AppCompatActivity() {
     private fun onPlaybackReadyCommon(gen: Int) {
         if (destroyed || gen != playbackGeneration) return
         hasReportedStart = true
-        if (!isBuffering) hideFreezeFrame()
+        if (!isBuffering &&
+            (activeEngine != PlayerPrefs.ENGINE_EXO || exoFirstFrameRendered)
+        ) hideFreezeFrame()
         applyLivePreferences()
         sendState()
     }
@@ -899,8 +920,12 @@ class PlayerActivity : AppCompatActivity() {
                             if (destroyed || !mpvActive || gen != playbackGeneration) return@post
                             mpvAudioTracks = tracks.first
                             mpvSubTracks = tracks.second
-                            isBuffering = didFallbackSeek || stillCaching
-                            evalJs("UI.buffering($isBuffering)")
+                            // Keep poster/last frame + ring until
+                            // PLAYBACK_RESTART (first frame), otherwise
+                            // the freeze hides before video is visible
+                            // and the screen flashes black.
+                            isBuffering = true
+                            evalJs("UI.buffering(${!userPaused})")
                             syncFreezeFrame()
                             onPlaybackReadyCommon(gen)
                         }
@@ -948,9 +973,12 @@ class PlayerActivity : AppCompatActivity() {
                         mpvLastErrorLog = fileError
                     }
                     android.util.Log.w("StremBoxMPV", "END_FILE reason=$endReason fileError=$fileError log=$mpvLastErrorLog")
+                    val failed = endReason.equals("error", ignoreCase = true)
                     mpvExec { m ->
                         val eof = m.getPropertyBoolean("eof-reached") == true
-                        handler.post { handleStreamEnd(PlayerPrefs.ENGINE_MPV, gen, eof) }
+                        handler.post {
+                            handleStreamEnd(PlayerPrefs.ENGINE_MPV, gen, eof, failed)
+                        }
                     }
                 }
             }
@@ -1057,7 +1085,7 @@ class PlayerActivity : AppCompatActivity() {
                             mpvPendingUrl = ""
                             applyMpvHeadersLocked(m)
                             m.setPropertyString("hwdec", if (PlayerPrefs.isMpvHwDecode(this@PlayerActivity)) "mediacodec,mediacodec-copy,no" else "no")
-                            m.setPropertyBoolean("pause", false)
+                            m.setPropertyBoolean("pause", userPaused)
                             m.setPropertyBoolean("mute", muted)
                             m.setPropertyString("aid", "auto")
                             // Jump straight to resume position via HTTP range
@@ -1072,8 +1100,9 @@ class PlayerActivity : AppCompatActivity() {
                             }
                             // Nuvio sets pause on both sides of loadfile:
                             // the library constructor starts paused, and a
-                            // load can re-apply that state.
-                            m.setPropertyBoolean("pause", false)
+                            // load can re-apply that state. Preserve a
+                            // user pause across switches/reconnects.
+                            m.setPropertyBoolean("pause", userPaused)
                         }
                     }
                 } catch (t: Throwable) {
@@ -1122,6 +1151,8 @@ class PlayerActivity : AppCompatActivity() {
         mpvSurface.visibility = View.GONE
         exoSubtitleView.setCues(emptyList())
         exoSubtitleView.visibility = View.VISIBLE
+        exoFirstFrameRendered = false
+        exoVideoRotation = 0
         exoDecoderMode = if (PlayerPrefs.isExoHwDecode(this)) "HW" else "SW"
 
         val loadControl = DefaultLoadControl.Builder()
@@ -1228,7 +1259,9 @@ class PlayerActivity : AppCompatActivity() {
                         hasReportedStart = true
                         if (player.duration > 0L) lastDurationMs = player.duration
                         refreshExoTracks()
-                        hideFreezeFrame()
+                        // Texture is still alpha=0 until first frame;
+                        // hiding the poster/freeze here flashes black.
+                        if (exoFirstFrameRendered) hideFreezeFrame()
                         onPlaybackReadyCommon(gen)
                     }
                     Player.STATE_ENDED -> {
@@ -1243,6 +1276,7 @@ class PlayerActivity : AppCompatActivity() {
 
             override fun onRenderedFirstFrame() {
                 if (destroyed || gen != playbackGeneration) return
+                exoFirstFrameRendered = true
                 exoTexture.alpha = 1f
                 if (!isBuffering) hideFreezeFrame()
                 applyExoAspect()
@@ -1252,6 +1286,7 @@ class PlayerActivity : AppCompatActivity() {
                 if (destroyed || gen != playbackGeneration) return
                 exoVideoW = videoSize.width
                 exoVideoH = videoSize.height
+                exoVideoRotation = videoSize.unappliedRotationDegrees
                 applyExoAspect()
             }
 
@@ -1294,11 +1329,23 @@ class PlayerActivity : AppCompatActivity() {
                 if (destroyed || gen != playbackGeneration) return
                 android.util.Log.w("StremBoxEXO", "EXO error", error)
                 captureCurrentPosition()
-                handleStreamEnd(PlayerPrefs.ENGINE_EXO, gen)
+                handleStreamEnd(PlayerPrefs.ENGINE_EXO, gen, failed = true)
             }
         })
 
-        val item = MediaItem.Builder().setUri(Uri.parse(streamUrl)).build()
+        // Signed HLS/DASH URLs often have no .m3u8/.mpd extension;
+        // name the mime type so Media3 picks the right source factory
+        // instead of the progressive extractor.
+        val lowerUrl = streamUrl.lowercase(Locale.ROOT)
+        val mime = when {
+            ".m3u8" in lowerUrl -> MimeTypes.APPLICATION_M3U8
+            ".mpd" in lowerUrl -> MimeTypes.APPLICATION_MPD
+            else -> null
+        }
+        val item = MediaItem.Builder()
+            .setUri(Uri.parse(streamUrl))
+            .apply { if (mime != null) setMimeType(mime) }
+            .build()
         if (seekToMs > 1000L) player.setMediaItem(item, seekToMs) else player.setMediaItem(item)
         player.prepare()
         player.playWhenReady = !userPaused
@@ -1349,8 +1396,10 @@ class PlayerActivity : AppCompatActivity() {
         val viewW = videoContainer.width.toFloat()
         val viewH = videoContainer.height.toFloat()
         if (viewW <= 0f || viewH <= 0f) return
+        val rotated = exoVideoRotation == 90 || exoVideoRotation == 270
         val videoRatio = if (exoVideoW > 0 && exoVideoH > 0) {
-            exoVideoW.toFloat() / exoVideoH.toFloat()
+            if (rotated) exoVideoH.toFloat() / exoVideoW.toFloat()
+            else exoVideoW.toFloat() / exoVideoH.toFloat()
         } else {
             16f / 9f
         }
@@ -1382,6 +1431,9 @@ class PlayerActivity : AppCompatActivity() {
                 val sy = if (target > viewRatio) viewRatio / target else 1f
                 matrix.setScale(sx, sy, cx, cy)
             }
+        }
+        if (exoVideoRotation != 0) {
+            matrix.postRotate(exoVideoRotation.toFloat(), cx, cy)
         }
         exoTexture.setTransform(matrix)
     }
@@ -1509,7 +1561,10 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun syncFreezeFrame() {
-        val loading = (isBuffering || !hasReportedStart) && !userPaused
+        // Poster/last frame stays until a real frame is on screen,
+        // including a paused switch; only the ring is pause-gated.
+        val loading = isBuffering || !hasReportedStart ||
+            (activeEngine == PlayerPrefs.ENGINE_EXO && !exoFirstFrameRendered)
         if (loading) showFreezeFrame() else hideFreezeFrame()
     }
 
@@ -1957,6 +2012,14 @@ class PlayerActivity : AppCompatActivity() {
             }
 
             "play" -> {
+                if (playbackStopped) {
+                    userPaused = false
+                    failedEngines.clear()
+                    mpvRetryCount = 0
+                    mpvRetryAtPosMs = -1L
+                    startPlayback(lastPositionMs, activeEngine)
+                    return
+                }
                 userPaused = false
                 evalJs("UI.buffering(${isBuffering || !hasReportedStart})")
                 syncFreezeFrame()
@@ -2008,6 +2071,7 @@ class PlayerActivity : AppCompatActivity() {
                 if (next != activeEngine) {
                     val resume = captureCurrentPosition()
                     autoEngineMode = false
+                    preferredEngine = next
                     failedEngines.clear()
                     mpvRetryCount = 0
                     mpvRetryAtPosMs = -1L
@@ -2263,6 +2327,7 @@ class PlayerActivity : AppCompatActivity() {
                 mpvRetryCount = 0
                 mpvRetryAtPosMs = -1L
                 pendingResumeMs = PlayerPrefs.getPositionMs(this, streamKey)
+                userPaused = false
                 val safeEpTitle = nextEpTitle.replace("\\", "").replace("'", "").replace("\n", " ").take(42)
                 evalJs("UI.setup(${buildSetupConfig()})")
                 evalJs("window._showToast&&window._showToast('S$nextSeason E$nextEp · $safeEpTitle', 1800)")

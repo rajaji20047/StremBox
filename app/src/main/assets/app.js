@@ -1761,7 +1761,7 @@ function openSettings() {
     <div class="group">
       <button type="button" class="setting" id="playerEngine">
         ${icon('play', 22)}
-        <span class="flex">Player<small id="playerEngineSub">${{ auto: 'Auto plays MPV first; on error it switches to EXO.', mpv: 'Always MPV.', exo: 'Always EXO.' }[S.engine] || 'Auto plays MPV first; on error it switches to EXO.'}</small></span>
+        <span class="flex">Player<small id="playerEngineSub">${{ auto: 'Auto plays MPV first; on error it switches to EXO.', mpv: 'MPV first; on error it switches to EXO.', exo: 'EXO first; on error it switches to MPV.' }[S.engine] || 'Auto plays MPV first; on error it switches to EXO.'}</small></span>
         <strong id="playerEngineValue">${{ auto: 'Auto', mpv: 'MPV', exo: 'EXO' }[S.engine] || 'Auto'}</strong>
       </button>
       <button type="button" class="setting" id="tgMpvHw" role="switch" aria-checked="${!!S.mpvHwDecode}">
@@ -1824,8 +1824,8 @@ function openSettings() {
       $('#playerEngineValue', layer).textContent = { auto: 'Auto', mpv: 'MPV', exo: 'EXO' }[S.engine];
       $('#playerEngineSub', layer).textContent = {
         auto: 'Auto plays MPV first; on error it switches to EXO.',
-        mpv: 'Always MPV.',
-        exo: 'Always EXO.',
+        mpv: 'MPV first; on error it switches to EXO.',
+        exo: 'EXO first; on error it switches to MPV.',
       }[S.engine];
     });
   }
