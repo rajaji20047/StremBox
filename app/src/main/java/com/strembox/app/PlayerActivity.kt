@@ -889,7 +889,7 @@ class PlayerActivity : AppCompatActivity() {
         m.setOptionString("cache-secs", "60")
         m.setOptionString("demuxer-readahead-secs", "60")
         m.setOptionString("demuxer-max-bytes", "256MiB")
-        m.setOptionString("demuxer-max-back-bytes", "64MiB")
+        m.setOptionString("demuxer-max-back-bytes", "16MiB")
         m.setOptionString("sub-auto", "fuzzy")
         m.setOptionString("user-agent", DEFAULT_UA)
         // Remaining Nuvio initOptions (initOptions in PlayerEngine.android.kt).
