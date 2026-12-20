@@ -584,7 +584,7 @@ class PlayerActivity : AppCompatActivity() {
             lastPositionMs >= lastDurationMs - 30_000L
         if (realEnd) {
             saveProgressAndFinish()
-        } else if (engine == ENGINE_MPV && mpvRetryCount < 5) {
+        } else if ((engine == ENGINE_MPV || engine == ENGINE_VLC) && mpvRetryCount < 5) {
             // Stream dropped mid-playback: reload the same file on LibMPV at
             // the same position instead of stopping. Only after 5 failed
             // reconnects does the engine fallback take over.
@@ -595,7 +595,7 @@ class PlayerActivity : AppCompatActivity() {
             evalJs("window._showToast&&window._showToast('Reconnecting…')")
             val resume = lastPositionMs
             handler.postDelayed({
-                if (!destroyed && gen == engineGeneration) startEngine(ENGINE_MPV, resume)
+                if (!destroyed && gen == engineGeneration) startEngine(engine, resume)
             }, 1500L * mpvRetryCount)
         } else if (!tryAutoFallback(engine, lastPositionMs, gen)) {
             isBuffering = false
@@ -1171,7 +1171,9 @@ class PlayerActivity : AppCompatActivity() {
                             }
                         }
                         // Delay reveal slightly so initial non-keyframe (P/B) macroblocks never flash on black.
-                        if (vlcLayout.alpha < 1f && vlcPendingSeekMs == 0L) {
+                        // Reveal even if a pending seek could not be applied,
+                        // otherwise the picture stays black forever.
+                        if (vlcLayout.alpha < 1f) {
                             handler.postDelayed({
                                 if (!destroyed && gen == engineGeneration && activeEngine == ENGINE_VLC) {
                                     vlcLayout.animate().alpha(1f).setDuration(140).start()
@@ -1200,6 +1202,18 @@ class PlayerActivity : AppCompatActivity() {
                         isBuffering = true
                         evalJs("UI.buffering(true)")
                         startVlc(lastPositionMs, swGen, forceSw = true)
+                        return@post
+                    }
+                    if (hasReportedStart && mpvRetryCount < 5) {
+                        mpvRetryCount++
+                        mpvRetryAtPosMs = lastPositionMs
+                        isBuffering = true
+                        evalJs("UI.buffering(true)")
+                        evalJs("window._showToast&&window._showToast('Reconnecting…')")
+                        val resume = lastPositionMs
+                        handler.postDelayed({
+                            if (!destroyed && gen == engineGeneration) startEngine(ENGINE_VLC, resume)
+                        }, 1500L * mpvRetryCount)
                         return@post
                     }
                     if (!tryAutoFallback(ENGINE_VLC, lastPositionMs, gen)) {
@@ -1238,6 +1252,12 @@ class PlayerActivity : AppCompatActivity() {
                         if (vp.time > 0) {
                             // Buffering event percentage alone decides the ring.
                             lastPositionMs = vp.time
+                            if (mpvRetryCount > 0 && mpvRetryAtPosMs >= 0L &&
+                                lastPositionMs > mpvRetryAtPosMs + 30_000L
+                            ) {
+                                mpvRetryCount = 0
+                                mpvRetryAtPosMs = -1L
+                            }
                         }
                         if (vp.length > 0) lastDurationMs = vp.length
                     }
