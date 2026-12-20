@@ -491,9 +491,9 @@ class PlayerActivity : AppCompatActivity() {
     // Engine Lifecycle (ExoPlayer <-> LibMPV <-> LibVLC)
     // ------------------------------------------------------------------
     private fun engineDisplayName(engine: String): String = when (engine) {
-        ENGINE_MPV -> "LibMPV"
-        ENGINE_VLC -> "LibVLC"
-        else -> "ExoPlayer"
+        ENGINE_MPV -> "MPV"
+        ENGINE_VLC -> "VLC"
+        else -> "EXO"
     }
 
     private fun nextEngineName(current: String): String = when (current) {
@@ -1162,7 +1162,7 @@ class PlayerActivity : AppCompatActivity() {
                         if (destroyed || gen != engineGeneration) return@post
                         // Always show why LibMPV failed, even when the
                         // fallback engine takes over silently.
-                        evalJs("window._showToast&&window._showToast('LibMPV: $reason')")
+                        evalJs("window._showToast&&window._showToast('MPV: $reason')")
                         if (!tryAutoFallback(ENGINE_MPV, mpvPendingSeekMs, gen)) {
                             isBuffering = false
                             evalJs("UI.buffering(false)")
@@ -1381,7 +1381,7 @@ class PlayerActivity : AppCompatActivity() {
                     if (destroyed || gen != engineGeneration) return@post
                     // Retry VLC once in software decoding before abandoning (fixes HEVC/10-bit/HDR MKV crashes).
                     if (!hasReportedStart && !vlcTriedSwFallback && PlayerPrefs.isVlcHwDecode(this@PlayerActivity)) {
-                        evalJs("window._showToast&&window._showToast('Retrying LibVLC (SW decode)…')")
+                        evalJs("window._showToast&&window._showToast('Retrying VLC (SW decode)…')")
                         stopEngines()
                         val swGen = engineGeneration
                         activeEngine = ENGINE_VLC
@@ -1405,7 +1405,7 @@ class PlayerActivity : AppCompatActivity() {
                     if (!tryAutoFallback(ENGINE_VLC, lastPositionMs, gen)) {
                         isBuffering = false
                         evalJs("UI.buffering(false)")
-                        evalJs("window._showToast&&window._showToast('LibVLC error — try another Source')")
+                        evalJs("window._showToast&&window._showToast('VLC error — try another Source')")
                     }
                 }
                 VlcMediaPlayer.Event.LengthChanged,
@@ -1912,7 +1912,7 @@ class PlayerActivity : AppCompatActivity() {
                         if (!p.isCurrentMediaItemSeekable) {
                             isBuffering = false
                             evalJs("UI.buffering(false)")
-                            evalJs("window._showToast&&window._showToast('Not seekable in ExoPlayer — switch to LibMPV / LibVLC', 2200)")
+                            evalJs("window._showToast&&window._showToast('Not seekable in EXO — switch to MPV / VLC', 2200)")
                             sendState()
                             return
                         }

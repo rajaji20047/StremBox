@@ -1766,9 +1766,9 @@ function openSettings() {
         <small style="display:block;color:rgba(255,255,255,.55);font-size:12.5px;margin-top:2px;">Choose the primary engine for direct streams.</small>
         <div class="segGroup">
           <button type="button" class="segBtn${S.engine === 'auto' ? ' on' : ''}" data-set-eng="auto">Auto</button>
-          <button type="button" class="segBtn${S.engine === 'exo' ? ' on' : ''}" data-set-eng="exo">ExoPlayer</button>
-          <button type="button" class="segBtn${S.engine === 'mpv' ? ' on' : ''}" data-set-eng="mpv">LibMPV</button>
-          <button type="button" class="segBtn${S.engine === 'vlc' ? ' on' : ''}" data-set-eng="vlc">LibVLC</button>
+          <button type="button" class="segBtn${S.engine === 'exo' ? ' on' : ''}" data-set-eng="exo">EXO</button>
+          <button type="button" class="segBtn${S.engine === 'mpv' ? ' on' : ''}" data-set-eng="mpv">MPV</button>
+          <button type="button" class="segBtn${S.engine === 'vlc' ? ' on' : ''}" data-set-eng="vlc">VLC</button>
         </div>
       </div>
       <button type="button" class="setting" id="tgFallback" role="switch" aria-checked="${!!S.autoFallback}">
@@ -1778,12 +1778,12 @@ function openSettings() {
       </button>
       <button type="button" class="setting" id="tgMpvHw" role="switch" aria-checked="${!!S.mpvHwDecode}">
         ${icon('handset', 22)}
-        <span class="flex">LibMPV hardware decoding<small>Uses auto-safe hwdec; turn off if video glitches.</small></span>
+        <span class="flex">MPV hardware decoding<small>Uses auto-safe hwdec; turn off if video glitches.</small></span>
         <i class="switch${S.mpvHwDecode ? ' yes' : ''}"></i>
       </button>
       <button type="button" class="setting" id="tgHw" role="switch" aria-checked="${!!S.vlcHwDecode}">
         ${icon('handset', 22)}
-        <span class="flex">LibVLC hardware decoding<small>Turn off only if video stutters on older devices.</small></span>
+        <span class="flex">VLC hardware decoding<small>Turn off only if video stutters on older devices.</small></span>
         <i class="switch${S.vlcHwDecode ? ' yes' : ''}"></i>
       </button>
     </div>
@@ -1806,7 +1806,7 @@ function openSettings() {
 
     <h2 class="sub">About</h2>
     <div class="group">
-      ${btn('aboutApp', 'StremBox info', '<img src="logo.png" alt="" style="width:26px;height:26px;object-fit:contain;flex-shrink:0;">' + '<span class="flex">Check for updates<small>Version 1.0.9 &middot; ARM64/v7 &middot; ExoPlayer + LibMPV + LibVLC</small></span>' + icon('right', 16), 'setting')}
+      ${btn('aboutApp', 'StremBox info', '<img src="logo.png" alt="" style="width:26px;height:26px;object-fit:contain;flex-shrink:0;">' + '<span class="flex">Check for updates<small>Version 1.1.0 &middot; ARM64/v7 &middot; EXO + MPV + VLC</small></span>' + icon('right', 16), 'setting')}
     </div>
     <div style="text-align:center;padding:22px 0 8px;">
       <img src="logo.png" alt="StremBox" style="width:72px;height:72px;object-fit:contain;display:block;margin:0 auto;">
@@ -2187,22 +2187,22 @@ document.addEventListener('click', async (e) => {
         });
         if (!sheetLayer.isConnected) break;
         if (res.status === 404) {
-          updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">Version 1.0.9 · Up to date</p>
+          updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">Version 1.1.0 · Up to date</p>
             <small style="color:var(--dim);">No new update available.</small>`;
         } else if (res.ok) {
           const rel = await res.json();
           const tag = String(rel.tag_name || '').replace(/^v/i, '');
-          const isNewer = tag && tag !== '1.0.9';
-          updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">${isNewer ? 'Update available: v' + html(tag) : 'Version 1.0.9 · Up to date'}</p>
-            <small style="color:var(--dim);${isNewer ? 'margin-bottom:12px;' : ''}">ARM64/v7 · ExoPlayer + LibMPV + LibVLC</small>
+          const isNewer = tag && tag !== '1.1.0';
+          updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">${isNewer ? 'Update available: v' + html(tag) : 'Version 1.1.0 · Up to date'}</p>
+            <small style="color:var(--dim);${isNewer ? 'margin-bottom:12px;' : ''}">ARM64/v7 · EXO + MPV + VLC</small>
             ${isNewer ? `<button type="button" class="cta primary full" data-do="openRelease" data-key="${html(rel.html_url || '')}">Download Update</button>` : ''}`;
         } else {
           throw new Error('HTTP ' + res.status);
         }
       } catch (_) {
         if (!sheetLayer.isConnected) break;
-        updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">Version 1.0.9</p>
-          <small style="color:var(--dim);">Could not check updates right now. ARM64/v7 · ExoPlayer + LibMPV + LibVLC.</small>`;
+        updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">Version 1.1.0</p>
+          <small style="color:var(--dim);">Could not check updates right now. ARM64/v7 · EXO + MPV + VLC.</small>`;
       }
       break;
     }

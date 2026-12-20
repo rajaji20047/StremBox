@@ -2068,7 +2068,7 @@
         const engBtn = $('engine');
         if (engBtn) {
           const _curEng = state.engine || prefs.engine;
-          const engLabel = _curEng === 'mpv' ? 'LibMPV' : (_curEng === 'vlc' ? 'LibVLC' : 'ExoPlayer');
+          const engLabel = _curEng === 'mpv' ? 'MPV' : (_curEng === 'vlc' ? 'VLC' : 'EXO');
           engBtn.hidden = false;
           engBtn.disabled = false;
           if (engBtn.textContent !== engLabel) engBtn.textContent = engLabel;
@@ -2228,9 +2228,9 @@
         } else if (id==='engine'){
           const cur = state.engine || prefs.engine || 'exo';
           const items = [
-            ['exo', 'ExoPlayer', -997],
-            ['mpv', 'LibMPV', -996],
-            ['vlc', 'LibVLC', -995],
+            ['exo', 'EXO', -997],
+            ['mpv', 'MPV', -996],
+            ['vlc', 'VLC', -995],
           ];
           items.forEach(([key, label, code]) => {
             const active = cur === key;
