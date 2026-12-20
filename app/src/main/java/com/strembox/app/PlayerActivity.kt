@@ -882,21 +882,15 @@ class PlayerActivity : AppCompatActivity() {
         // Real CA bundle ships in the library, so TLS verify can stay on.
         m.setOptionString("tls-verify", "yes")
         m.setOptionString("tls-ca-file", "${filesDir.path}/cacert.pem")
-        // Prebuffer one minute ahead (KING's order), measured in time
-        // not MB: cache-secs/readahead-secs cap how far ahead mpv reads.
-        // The byte cap only needs to be big enough to hold that minute
-        // even on a 20 GB remux (~22 Mbps = ~165 MB per minute).
+        // Cache exactly like Nuvio: demuxer byte caps only, no cache /
+        // cache-secs / readahead / cache-pause options. Those extra
+        // options made MPV stall and rebuffer on device even though the
+        // same stream played fine in EXO (phone-proven 2026-12-20).
+        // 256 MiB forward still holds about a minute of a 20 GB remux
+        // (~22 Mbps = ~165 MB/min); 32 MiB back is about 10 seconds.
         m.setOptionString("demuxer-lavf-o", "protocol_whitelist=[file,crypto,data,http,https,tcp,tls]")
-        m.setOptionString("cache", "yes")
-        m.setOptionString("cache-secs", "60")
-        m.setOptionString("demuxer-readahead-secs", "60")
         m.setOptionString("demuxer-max-bytes", "256MiB")
         m.setOptionString("demuxer-max-back-bytes", "32MiB")
-        // Start as soon as a little is buffered, and after a stall resume
-        // after ~1.5s of buffer instead of waiting for a big refill --
-        // the defaults made every stall feel like long buffering.
-        m.setOptionString("cache-pause-initial", "no")
-        m.setOptionString("cache-pause-wait", "1.5")
         m.setOptionString("sub-auto", "fuzzy")
         m.setOptionString("user-agent", DEFAULT_UA)
         // Remaining Nuvio initOptions (initOptions in PlayerEngine.android.kt).
