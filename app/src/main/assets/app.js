@@ -2310,6 +2310,7 @@ document.addEventListener('click', async (e) => {
       if (!entry) break;
       const url = streamActionUrl(entry);
       if (!url) { notify('Invalid stream link'); break; }
+      notify('Opening external player…');
       if (native?.openExternalVideo) native.openExternalVideo(url, entry.displayTitle || 'Video');
       else if (native?.openExternal) native.openExternal(url);
       else window.open(url, '_blank', 'noopener,noreferrer');
