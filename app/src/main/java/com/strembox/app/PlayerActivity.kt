@@ -936,7 +936,6 @@ class PlayerActivity : AppCompatActivity() {
         m.setOptionString("demuxer-lavf-o", "protocol_whitelist=[file,crypto,data,http,https,tcp,tls]")
         m.setOptionString("demuxer-max-bytes", "64MiB")
         m.setOptionString("demuxer-max-back-bytes", "32MiB")
-        m.setOptionString("sub-auto", "fuzzy")
         m.setOptionString("user-agent", DEFAULT_UA)
         // Remaining Nuvio initOptions (initOptions in PlayerEngine.android.kt).
         m.setOptionString("vd-lavc-film-grain", "cpu")
