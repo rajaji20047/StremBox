@@ -13,4 +13,3 @@
 -keep class androidx.media3.** { *; }
 -dontwarn is.xyz.mpv.**
 -dontwarn org.videolan.libvlc.**
--keep class io.github.anilbeesetti.nextlib.** { *; }

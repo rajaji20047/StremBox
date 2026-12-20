@@ -86,15 +86,12 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = true
-            pickFirsts += listOf(
-                "**/libc++_shared.so",
-                // nextlib (NEXT) and LibMPV both ship FFmpeg libs.
-                "**/libavcodec.so",
-                "**/libavformat.so",
-                "**/libavutil.so",
-                "**/libswresample.so",
-                "**/libswscale.so",
-            )
+            // Only libc++ still collides (LibMPV vs LibVLC). FFmpeg
+            // libs must NOT be pickFirst-ed: nextlib shipped FFmpeg
+            // LIBAVUTIL_58/LIBAVCODEC_60 while libmpv needs
+            // LIBAVUTIL_61/LIBAVCODEC_63, so whichever copy won broke
+            // the other engine at dlopen (phone-proven 2026-12-20).
+            pickFirsts += listOf("**/libc++_shared.so")
         }
         resources {
             excludes += listOf("/META-INF/{AL2.0,LGPL2.1}")
@@ -107,11 +104,13 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.webkit:webkit:1.12.1")
 
-    // Primary engine: Next Player engine = Media3 + nextlib FFmpeg
-    // extension decoders (AC3/EAC3/DTS/TrueHD audio, FFmpeg video
-    // fallback) via NextRenderersFactory. UI stays StremBox's own.
+    // Primary engine: NEXT = Media3 hardware decoding. nextlib's
+    // FFmpeg extension was removed in 1.2.1: it ships same-named
+    // libavcodec/libavutil/libsw* as LibMPV but an incompatible
+    // FFmpeg major, and Android jniLibs can hold only one copy per
+    // ABI, so it broke MPV at dlopen. Codecs Media3 cannot decode
+    // (AC3/DTS/HEVC...) auto-route/fall back to MPV instead.
     val media3 = "1.9.3"
-    implementation("io.github.anilbeesetti:nextlib-media3ext:1.9.3-0.12.0")
     implementation("androidx.media3:media3-exoplayer:$media3")
     implementation("androidx.media3:media3-exoplayer-hls:$media3")
     implementation("androidx.media3:media3-exoplayer-dash:$media3")
@@ -134,17 +133,7 @@ dependencies {
 val extractMpvLibcxx by tasks.registering(Copy::class) {
     val aar = mpvAarOnly.singleFile
     from(zipTree(aar)) {
-        include(
-            "jni/arm64-v8a/libc++_shared.so", "jni/armeabi-v7a/libc++_shared.so",
-            // MPV's FFmpeg libs must win over nextlib's same-named ones:
-            // nextlib's libavcodec lacks symbols libmpv needs
-            // (dlopen failed: cannot locate symbol "av_default_...").
-            "jni/arm64-v8a/libavcodec.so", "jni/armeabi-v7a/libavcodec.so",
-            "jni/arm64-v8a/libavformat.so", "jni/armeabi-v7a/libavformat.so",
-            "jni/arm64-v8a/libavutil.so", "jni/armeabi-v7a/libavutil.so",
-            "jni/arm64-v8a/libswresample.so", "jni/armeabi-v7a/libswresample.so",
-            "jni/arm64-v8a/libswscale.so", "jni/armeabi-v7a/libswscale.so",
-        )
+        include("jni/arm64-v8a/libc++_shared.so", "jni/armeabi-v7a/libc++_shared.so")
         eachFile { path = path.removePrefix("jni/") }
         includeEmptyDirs = false
     }

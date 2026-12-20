@@ -47,7 +47,6 @@ import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
-import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -641,6 +640,8 @@ class PlayerActivity : AppCompatActivity() {
         mpvPendingUrl = ""
         mpvPendingSeekMs = 0L
         mpvStartTimeApplied = false
+        mpvHwdecCurrent = null
+        mpvPaused = false
         if (hadMpv) {
             // Same order as Nuvio: stop, vo=null + force-window=no, detach
             // once. The MPV instance itself stays alive for the next engine
@@ -816,12 +817,13 @@ class PlayerActivity : AppCompatActivity() {
             .setConstantBitrateSeekingAlwaysEnabled(true)
         val mediaSourceFactory = DefaultMediaSourceFactory(dsFactory, extractors)
             .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(10))
-        // Next Player engine: nextlib FFmpeg audio/video extension
-        // renderers on top of Media3, decoder fallback on so hardware
-        // decoding stays first and FFmpeg covers AC3/DTS/TrueHD etc.
-        val renderers = NextRenderersFactory(this)
+        // NEXT = plain Media3 hardware decoding, decoder fallback on.
+        // No FFmpeg extension renderer: nextlib's native FFmpeg libs
+        // collide with LibMPV's same-named, incompatible-major libs
+        // and broke MPV at dlopen. Unsupported codecs fall back to MPV.
+        val renderers = DefaultRenderersFactory(this)
             .setEnableDecoderFallback(true)
-            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
             .setAllowedVideoJoiningTimeMs(5_000)
 
         val player = ExoPlayer.Builder(this, renderers)
@@ -871,7 +873,13 @@ class PlayerActivity : AppCompatActivity() {
                     // Video track exists but no decoder supports it: black
                     // screen with audio. Hand over to LibMPV instead.
                     val videoGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO }
-                    if (videoGroups.isNotEmpty() && videoGroups.none { it.isSupported }) {
+                    val audioGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
+                    // Without nextlib FFmpeg, AC3/DTS-only audio is
+                    // unsupported here too: hand over to MPV instead of
+                    // playing silent video.
+                    if ((videoGroups.isNotEmpty() && videoGroups.none { it.isSupported }) ||
+                        (audioGroups.isNotEmpty() && audioGroups.none { it.isSupported })
+                    ) {
                         if (tryAutoFallback(ENGINE_EXO, max(lastPositionMs, player.currentPosition), gen)) return
                     }
                     refreshExoTracks()
@@ -1154,7 +1162,7 @@ class PlayerActivity : AppCompatActivity() {
                     isBuffering = value
                     handler.post {
                         if (!destroyed && mpvActiveGen == engineGeneration) {
-                            evalJs("UI.buffering($value)")
+                            evalJs("UI.buffering(${value && !userPaused})")
                             syncFreezeFrame()
                         }
                     }
@@ -1262,6 +1270,7 @@ class PlayerActivity : AppCompatActivity() {
         mpvFileLoaded = false
         mpvPendingSeekMs = seekToMs
         mpvStartTimeApplied = false
+        mpvHwdecCurrent = null
         mpvPendingUrl = streamUrl
         mpvActive = true
         mpvActiveGen = gen
@@ -1714,7 +1723,7 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun syncFreezeFrame() {
-        val loading = isBuffering || (!hasReportedStart && !userPaused)
+        val loading = (isBuffering || !hasReportedStart) && !userPaused
         if (loading) showFreezeFrame() else hideFreezeFrame()
     }
 
@@ -1982,8 +1991,10 @@ class PlayerActivity : AppCompatActivity() {
                     ENGINE_MPV -> when (mpvHwdecCurrent?.lowercase()) {
                         "mediacodec" -> "HW+"
                         "mediacodec-copy" -> "HW"
-                        "no", "" -> "SW"
-                        null -> if (PlayerPrefs.isMpvHwDecode(this)) "HW+" else "SW"
+                        "no" -> "SW"
+                        // Not reported yet: claim only the auto chain,
+                        // not a specific HW+ that may not be running.
+                        "", null -> if (PlayerPrefs.isMpvHwDecode(this)) "HW" else "SW"
                         else -> "HW"
                     }
                     ENGINE_VLC -> if (vlcForceSwActive || !PlayerPrefs.isVlcHwDecode(this)) "SW" else "HW"
@@ -2094,7 +2105,8 @@ class PlayerActivity : AppCompatActivity() {
     override fun onPause() {
         super.onPause()
         if (!isInPictureInPictureMode) {
-            wasPlayingBeforePause = !userPaused && (hasReportedStart || activeEngine == ENGINE_VLC)
+            wasPlayingBeforePause = !userPaused &&
+                (hasReportedStart || activeEngine == ENGINE_VLC || activeEngine == ENGINE_MPV)
             saveCurrentProgress()
             exoPlayer?.pause()
             if (mpvActive) mpvExec { it.setPropertyBoolean("pause", true) }
@@ -2228,8 +2240,8 @@ class PlayerActivity : AppCompatActivity() {
                         p.seekTo(targetMs)
                     }
                     ENGINE_MPV -> {
-                        isBuffering = true
-                        evalJs("UI.buffering(true)")
+                        isBuffering = !userPaused
+                        evalJs("UI.buffering(${!userPaused})")
                         if (mpvActive && mpvFileLoaded) {
                             val seekSec = value.toString()
                             mpvExec { it.command("seek", seekSec, "absolute") }
@@ -2267,6 +2279,8 @@ class PlayerActivity : AppCompatActivity() {
                     else -> return
                 }
                 val resume = captureCurrentPosition()
+                mpvRetryCount = 0
+                mpvRetryAtPosMs = -1L
                 evalJs(
                     "window._showToast&&window._showToast('Decoder: ${if (hw) "HW" else "SW"}')",
                 )
@@ -2302,6 +2316,8 @@ class PlayerActivity : AppCompatActivity() {
                         val resume = captureCurrentPosition()
                         autoEngineMode = false
                         failedEngines.remove(next)
+                        mpvRetryCount = 0
+                        mpvRetryAtPosMs = -1L
                         evalJs("window._showToast&&window._showToast('Engine: ${engineDisplayName(next)}')")
                         startEngine(next, resume)
                     }
@@ -2317,6 +2333,8 @@ class PlayerActivity : AppCompatActivity() {
                             // keep this engine, not re-resolve back to Exo.
                             autoEngineMode = false
                             failedEngines.remove(target)
+                            mpvRetryCount = 0
+                            mpvRetryAtPosMs = -1L
                             evalJs("window._showToast&&window._showToast('Engine: ${engineDisplayName(target)}')")
                             startEngine(target, resume)
                         }
@@ -2396,6 +2414,8 @@ class PlayerActivity : AppCompatActivity() {
             "reconnect", "refresh" -> {
                 val resume = captureCurrentPosition()
                 failedEngines.clear()
+                mpvRetryCount = 0
+                mpvRetryAtPosMs = -1L
                 startEngine(activeEngine, resume)
             }
 
@@ -2520,6 +2540,8 @@ class PlayerActivity : AppCompatActivity() {
                 lastPositionMs = 0L
                 lastDurationMs = 0L
                 failedEngines.clear()
+                mpvRetryCount = 0
+                mpvRetryAtPosMs = -1L
                 pendingResumeMs = PlayerPrefs.getPositionMs(this, streamKey)
                 val safeEpTitle = nextEpTitle.replace("\\", "").replace("'", "").replace("\n", " ").take(42)
                 evalJs("UI.setup(${buildSetupConfig()})")
@@ -2564,6 +2586,8 @@ class PlayerActivity : AppCompatActivity() {
             PlayerPrefs.saveLastLink(this, streamKey, streamUrl, row.optString(0))
             saveCurrentProgress()
             failedEngines.clear()
+            mpvRetryCount = 0
+            mpvRetryAtPosMs = -1L
             vlcForceSwActive = false
             val label = row.optString(0) + " " + row.optString(1)
             val engine = if (autoEngineMode) resolveAutoEngine(nextUrl, label) else activeEngine

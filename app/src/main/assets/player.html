@@ -2833,7 +2833,7 @@
             openPanel('engine');
             break;
           case 'decoder':
-            send('decoder', state.decoderHw === false ? 1 : 0);
+            send('decoder', state.decoderMode === 'SW' ? 1 : 0);
             show();
             break;
           case 'return':
