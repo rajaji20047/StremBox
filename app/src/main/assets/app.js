@@ -1402,9 +1402,13 @@ function openSettings() {
     </div>
 
     <h2 class="sub">About</h2>
-    <div style="text-align:center;padding:10px 0 14px;"><img src="brand-full.png" alt="StremBox" style="width:168px;max-width:58%;height:auto;"></div>
     <div class="group">
       ${btn('aboutApp', 'StremBox info', '<img src="logo.png" alt="" style="width:26px;height:26px;object-fit:contain;flex-shrink:0;">' + '<span class="flex">Check for updates<small>Version 1.0.0 &middot; ARM64 &middot; ExoPlayer + LibMPV + LibVLC</small></span>' + icon('right', 16), 'setting')}
+    </div>
+    <div style="text-align:center;padding:22px 0 8px;">
+      <img src="logo.png" alt="StremBox" style="width:72px;height:72px;object-fit:contain;">
+      <div style="font-size:21px;font-weight:850;letter-spacing:.02em;margin-top:8px;">STREM<span style="color:#0becd3;">BOX</span></div>
+      <div style="font-size:10px;font-weight:600;letter-spacing:.42em;color:var(--dim);margin-top:3px;padding-left:.42em;">STREAMING HUB</div>
     </div>
   </div>`;
 
@@ -1777,30 +1781,32 @@ document.addEventListener('click', async (e) => {
         if (!sheetLayer.isConnected) break;
         if (res.status === 404) {
           updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">Version 1.0.0 · Up to date</p>
-            <small style="color:var(--dim);margin-bottom:12px;">No tagged releases published yet. Latest builds are on GitHub Actions.</small>
-            <button type="button" class="cta primary full" data-do="openRepo">Open GitHub Actions</button>`;
+            <small style="color:var(--dim);">No new update available.</small>`;
         } else if (res.ok) {
           const rel = await res.json();
           const tag = String(rel.tag_name || '').replace(/^v/i, '');
           const isNewer = tag && tag !== '1.0.0';
           updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">${isNewer ? 'Update available: v' + html(tag) : 'Version 1.0.0 · Up to date'}</p>
-            <small style="color:var(--dim);margin-bottom:12px;">ARM64 · ExoPlayer + LibMPV + LibVLC</small>
-            <button type="button" class="cta primary full" data-do="openRepo">${isNewer ? 'Download Update' : 'Open GitHub'}</button>`;
+            <small style="color:var(--dim);${isNewer ? 'margin-bottom:12px;' : ''}">ARM64 · ExoPlayer + LibMPV + LibVLC</small>
+            ${isNewer ? `<button type="button" class="cta primary full" data-do="openRelease" data-key="${html(rel.html_url || '')}">Download Update</button>` : ''}`;
         } else {
           throw new Error('HTTP ' + res.status);
         }
       } catch (_) {
         if (!sheetLayer.isConnected) break;
         updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">Version 1.0.0</p>
-          <small style="color:var(--dim);margin-bottom:12px;">Could not check updates right now. ARM64 · ExoPlayer + LibMPV + LibVLC.</small>
-          <button type="button" class="cta primary full" data-do="openRepo">Open GitHub</button>`;
+          <small style="color:var(--dim);">Could not check updates right now. ARM64 · ExoPlayer + LibMPV + LibVLC.</small>`;
       }
       break;
     }
-    case 'openRepo':
-      if (native?.openExternal) native.openExternal('https://github.com/rajaji20047/StremBox/actions');
-      else window.open('https://github.com/rajaji20047/StremBox/actions', '_blank', 'noopener,noreferrer');
+    case 'openRelease': {
+      // Only this repo's release pages; no Actions/artifact links anywhere.
+      const url = String(k || '');
+      if (!url.startsWith('https://github.com/rajaji20047/StremBox/releases/')) break;
+      if (native?.openExternal) native.openExternal(url);
+      else window.open(url, '_blank', 'noopener,noreferrer');
       break;
+    }
     case 'toggleSave': {
       const item = getItem(k);
       if (!item) break;
