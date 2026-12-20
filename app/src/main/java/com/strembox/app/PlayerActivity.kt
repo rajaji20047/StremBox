@@ -518,6 +518,7 @@ class PlayerActivity : AppCompatActivity() {
         }
 
         exoTexture.alpha = 0f
+        vlcLayout.animate().cancel()
         vlcLayout.alpha = 0f
 
         val vp = vlcPlayer
@@ -986,16 +987,15 @@ class PlayerActivity : AppCompatActivity() {
         val useHw = !forceSw && PlayerPrefs.isVlcHwDecode(this@PlayerActivity)
 
         val opts = arrayListOf(
-            "--drop-late-frames",
-            "--skip-frames",
-            "--network-caching=3500",
-            "--file-caching=2000",
-            "--live-caching=1500",
+            "--no-skip-frames",
+            "--no-drop-late-frames",
+            "--avcodec-threads=0",
+            "--network-caching=4500",
+            "--file-caching=2500",
+            "--live-caching=2000",
             "--http-reconnect",
             "--http-forward-cookies",
             "--adaptive-logic=highest",
-            "--clock-jitter=0",
-            "--clock-synchro=0",
             "--http-user-agent=$ua",
         )
         val vlc = LibVLC(this, opts)
@@ -1003,14 +1003,18 @@ class PlayerActivity : AppCompatActivity() {
         libVlc = vlc
         vlcPlayer = vp
 
-        // Use TextureView (true) to eliminate SurfaceView stale/glitched frame flashes while loading!
+        // Use TextureView (true) to avoid SurfaceView stale-buffer artifacts; keep alpha=0 until first clean frame.
         vp.attachViews(vlcLayout, null, false, true)
         applyVlcAspect()
 
         val media = Media(vlc, Uri.parse(streamUrl)).apply {
             setHWDecoderEnabled(useHw, false)
-            addOption(":network-caching=3500")
-            addOption(":live-caching=1500")
+            addOption(":network-caching=4500")
+            addOption(":file-caching=2500")
+            addOption(":live-caching=2000")
+            addOption(":avcodec-skip-frame=0")
+            addOption(":avcodec-skip-idct=0")
+            addOption(":avcodec-hurry-up=0")
             addOption(":http-reconnect")
             addOption(":http-user-agent=$ua")
             if (ref.isNotBlank()) addOption(":http-referrer=$ref")
@@ -1039,11 +1043,18 @@ class PlayerActivity : AppCompatActivity() {
                     hasReportedStart = true
                     handler.post {
                         if (destroyed || gen != engineGeneration) return@post
-                        vlcLayout.alpha = 1f
                         if (vlcPendingSeekMs > 1000L && vp.isSeekable) {
                             vp.time = vlcPendingSeekMs
                             lastPositionMs = vlcPendingSeekMs
                             vlcPendingSeekMs = 0L
+                        }
+                        // Delay reveal slightly so initial non-keyframe (P/B) macroblocks never flash on black.
+                        if (vlcLayout.alpha < 1f && vlcPendingSeekMs == 0L) {
+                            handler.postDelayed({
+                                if (!destroyed && gen == engineGeneration && activeEngine == ENGINE_VLC) {
+                                    vlcLayout.animate().alpha(1f).setDuration(140).start()
+                                }
+                            }, 260)
                         }
                         refreshVlcTracks()
                         evalJs("UI.buffering(false)")
@@ -1086,6 +1097,13 @@ class PlayerActivity : AppCompatActivity() {
                                     vp.time = target
                                     lastPositionMs = target
                                 } catch (_: Throwable) {}
+                                if (vlcLayout.alpha < 1f) {
+                                    handler.postDelayed({
+                                        if (!destroyed && gen == engineGeneration && activeEngine == ENGINE_VLC) {
+                                            vlcLayout.animate().alpha(1f).setDuration(140).start()
+                                        }
+                                    }, 320)
+                                }
                             }
                         }
                     } else {
