@@ -1129,7 +1129,6 @@ function renderStreamCardHtml(e, i) {
         <span class="streamBadges">${badges}<span class="streamKind ${kind.toLowerCase()}">${kind}</span></span>
       </div>
       ${desc ? `<div class="streamDesc">${html(desc)}</div>` : ''}
-      <small class="streamAddon">${html(e.addonName)}</small>
     </button>
     <button type="button" class="streamCopy" data-do="copyStream" data-key="${i}">Copy</button>
   </div>`;
