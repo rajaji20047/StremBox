@@ -1221,6 +1221,9 @@ function renderEpisodes(layer, meta, selectedSeason = null) {
     ? `<div class="seasonPills">${seasons.map((sn) => `<button type="button" class="pill${sn === curSeason ? ' sel' : ''}" data-season="${sn}">${sn === 0 ? 'Specials' : 'Season ' + sn}</button>`).join('')}</div>`
     : `<h2 class="sub">Season ${curSeason}</h2>`;
 
+  const prevBar = $('.seasonPills', box);
+  const prevScroll = prevBar ? prevBar.scrollLeft : -1;
+
   box.innerHTML = `${seasonBtns}<div>${list.map((ep) => {
     const eNum = Number(ep.episode ?? ep.number ?? 0);
     const title = ep.title || ep.name || ('Episode ' + eNum);
@@ -1242,11 +1245,18 @@ function renderEpisodes(layer, meta, selectedSeason = null) {
     b.addEventListener('click', () => renderEpisodes(layer, meta, Number(b.dataset.season)));
   });
 
-  // Always keep the selected/remembered season pill centered & visible in the horizontal row.
+  // Keep the selected/remembered season pill visible (preserve position on tap, center on reopen).
   requestAnimationFrame(() => {
     const bar = $('.seasonPills', box);
     const act = $('.pill.sel', box);
-    if (bar && act) {
+    if (!bar || !act) return;
+    if (prevScroll >= 0) {
+      bar.scrollLeft = prevScroll;
+      const left = act.offsetLeft;
+      const right = left + act.offsetWidth;
+      if (left < bar.scrollLeft + 8) bar.scrollLeft = Math.max(0, left - 12);
+      else if (right > bar.scrollLeft + bar.clientWidth - 8) bar.scrollLeft = right - bar.clientWidth + 12;
+    } else {
       bar.scrollLeft = Math.max(0, act.offsetLeft - (bar.clientWidth - act.offsetWidth) / 2);
     }
   });
