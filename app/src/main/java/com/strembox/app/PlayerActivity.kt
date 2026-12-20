@@ -338,6 +338,7 @@ class PlayerActivity : AppCompatActivity() {
                 @Suppress("DEPRECATION")
                 allowUniversalAccessFromFileURLs = true
                 mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                cacheMode = android.webkit.WebSettings.LOAD_NO_CACHE
             }
             addJavascriptInterface(DeckBridge(), "Deck")
             webViewClient = WebViewClient()

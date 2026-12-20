@@ -56,7 +56,7 @@ class MainActivity : AppCompatActivity() {
                 allowUniversalAccessFromFileURLs = true
                 mediaPlaybackRequiresUserGesture = false
                 mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                cacheMode = WebSettings.LOAD_DEFAULT
+                cacheMode = WebSettings.LOAD_NO_CACHE
                 userAgentString = "$userAgentString StremBox/1.0"
             }
             addJavascriptInterface(Bridge(), "Native")
@@ -75,6 +75,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         setContentView(webView)
+        webView.clearCache(true)
         webView.loadUrl("file:///android_asset/index.html")
 
         onBackPressedDispatcher.addCallback(
