@@ -5,10 +5,13 @@ import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.SurfaceTexture
 import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import android.net.Uri
 import android.os.Looper
 import android.util.Rational
 import android.view.KeyEvent
@@ -17,6 +20,7 @@ import android.view.Surface
 import android.view.SurfaceControl
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
@@ -31,6 +35,28 @@ import android.widget.ImageView
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
+import androidx.media3.common.VideoSize
+import androidx.media3.common.text.CueGroup
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.ui.SubtitleView
 import `is`.xyz.mpv.MPV
 import `is`.xyz.mpv.MPVNode
 import `is`.xyz.mpv.Utils
@@ -86,6 +112,8 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var root: FrameLayout
     private lateinit var videoContainer: FrameLayout
     private lateinit var mpvSurface: SurfaceView
+    private lateinit var exoTexture: TextureView
+    private lateinit var exoSubtitleView: SubtitleView
     private lateinit var freezeView: ImageView
     private lateinit var overlay: WebView
 
@@ -117,6 +145,9 @@ class PlayerActivity : AppCompatActivity() {
     private var episodeFetchGen = 0
 
     private var playbackGeneration = 0
+    private var activeEngine = PlayerPrefs.ENGINE_MPV
+    private var autoEngineMode = true
+    private val failedEngines = mutableSetOf<String>()
     private var userPaused = false
     private var wasPlayingBeforePause = false
     private var lastProgressSaveAtMs = 0L
@@ -178,6 +209,21 @@ class PlayerActivity : AppCompatActivity() {
     private var mpvAudioTracks: List<MpvTrackChoice> = emptyList()
     private var mpvSubTracks: List<MpvTrackChoice> = emptyList()
 
+    // Second engine: Media3 ExoPlayer + Jellyfin FFmpeg audio decoder.
+    private var exoPlayer: ExoPlayer? = null
+    private var exoVideoW = 0
+    private var exoVideoH = 0
+    private var exoDecoderMode = "HW"
+    private var exoAudioTracks: List<ExoTrackChoice> = emptyList()
+    private var exoSubTracks: List<ExoTrackChoice> = emptyList()
+
+    private data class ExoTrackChoice(
+        val label: String,
+        val group: Tracks.Group,
+        val trackIndex: Int,
+        val selected: Boolean,
+    )
+
 
     private data class MpvTrackChoice(
         val id: Int,
@@ -235,6 +281,13 @@ class PlayerActivity : AppCompatActivity() {
         }
 
         pendingResumeMs = PlayerPrefs.getPositionMs(this, streamKey)
+        val savedEngine = PlayerPrefs.getEngine(this)
+        autoEngineMode = savedEngine == PlayerPrefs.ENGINE_AUTO
+        activeEngine = if (savedEngine == PlayerPrefs.ENGINE_EXO) {
+            PlayerPrefs.ENGINE_EXO
+        } else {
+            PlayerPrefs.ENGINE_MPV
+        }
 
         buildViews()
         loadPosterFreeze()
@@ -343,6 +396,26 @@ class PlayerActivity : AppCompatActivity() {
                 },
             )
         }
+        exoTexture = TextureView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            alpha = 0f
+            visibility = View.GONE
+            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+                    applyExoAspect()
+                }
+                override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
+                    applyExoAspect()
+                }
+                override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean = true
+                override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {}
+            }
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyExoAspect() }
+        }
+        videoContainer.addView(exoTexture)
         videoContainer.addView(mpvSurface)
 
         overlay = WebView(this).apply {
@@ -386,6 +459,14 @@ class PlayerActivity : AppCompatActivity() {
             ),
         )
         root.addView(freezeView)
+        exoSubtitleView = SubtitleView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            visibility = View.GONE
+        }
+        root.addView(exoSubtitleView)
         root.addView(overlay)
         setContentView(root)
         overlay.loadUrl("file:///android_asset/player.html")
@@ -439,14 +520,28 @@ class PlayerActivity : AppCompatActivity() {
 
 
     private fun captureCurrentPosition(): Long {
-        // Position/duration come from the observed time-pos and duration
-        // properties; no synchronous mpv call here, so this can never
-        // block or race the mpv executor thread.
+        if (activeEngine == PlayerPrefs.ENGINE_EXO) {
+            exoPlayer?.let { player ->
+                if (player.currentPosition > 0L) lastPositionMs = player.currentPosition
+                if (player.duration > 0L) lastDurationMs = player.duration
+            }
+        }
+        // MPV position/duration come from observed properties; no
+        // synchronous mpv call here, so this cannot race its executor.
         return lastPositionMs
     }
 
+    private fun engineDisplayName(engine: String): String =
+        if (engine == PlayerPrefs.ENGINE_EXO) "EXO" else "MPV"
 
-    private fun startPlayback(seekToMs: Long) {
+    private fun resolveStartEngine(): String =
+        if (autoEngineMode) PlayerPrefs.ENGINE_MPV else activeEngine
+
+
+    private fun startPlayback(
+        seekToMs: Long,
+        engine: String = resolveStartEngine(),
+    ) {
         val safeSeek = if (lastDurationMs > 0L && seekToMs > lastDurationMs - 2000L) 0L else max(0L, seekToMs)
         stopPlayback()
         val gen = playbackGeneration
@@ -459,7 +554,12 @@ class PlayerActivity : AppCompatActivity() {
         playbackStartedAtMs = System.currentTimeMillis()
         evalJs("UI.buffering(true)")
         showFreezeFrame()
-        startMpv(safeSeek, gen)
+        activeEngine = engine
+        if (engine == PlayerPrefs.ENGINE_EXO) {
+            startExo(safeSeek, gen)
+        } else {
+            startMpv(safeSeek, gen)
+        }
         sendState()
     }
 
@@ -499,12 +599,32 @@ class PlayerActivity : AppCompatActivity() {
             }
         }
 
+        val exo = exoPlayer
+        exoPlayer = null
+        if (exo != null) {
+            try { exo.clearVideoTextureView(exoTexture) } catch (_: Throwable) {}
+            try { exo.release() } catch (_: Throwable) {}
+        }
+        if (::exoTexture.isInitialized) {
+            exoTexture.alpha = 0f
+            exoTexture.visibility = View.GONE
+        }
+        if (::exoSubtitleView.isInitialized) {
+            exoSubtitleView.setCues(emptyList())
+            exoSubtitleView.visibility = View.GONE
+        }
+        exoAudioTracks = emptyList()
+        exoSubTracks = emptyList()
         mpvAudioTracks = emptyList()
         mpvSubTracks = emptyList()
     }
 
 
-    private fun handleStreamEnd(gen: Int, eofReached: Boolean = false) {
+    private fun handleStreamEnd(
+        engine: String,
+        gen: Int,
+        eofReached: Boolean = false,
+    ) {
         if (destroyed || gen != playbackGeneration) return
         // Do NOT capture position here: at END_FILE mpv reports time-pos as
         // the full duration even when the stream died mid-playback, which
@@ -520,8 +640,8 @@ class PlayerActivity : AppCompatActivity() {
         if (realEnd) {
             saveProgressAndFinish()
         } else if (mpvRetryCount < 5) {
-            // Stream dropped mid-playback: reload the same file at the
-            // same position instead of stopping.
+            // Stream dropped mid-playback: reload the same engine/file at
+            // the same position instead of stopping.
             mpvRetryCount++
             mpvRetryAtPosMs = lastPositionMs
             isBuffering = true
@@ -530,19 +650,68 @@ class PlayerActivity : AppCompatActivity() {
             evalJs("window._showToast&&window._showToast('Reconnecting…')")
             val resume = lastPositionMs
             handler.postDelayed({
-                if (!destroyed && gen == playbackGeneration) startPlayback(resume)
+                if (!destroyed && gen == playbackGeneration) startPlayback(resume, engine)
             }, 1500L * mpvRetryCount)
-        } else {
+        } else if (!tryAutoFallback(engine, lastPositionMs, gen)) {
             isBuffering = false
             evalJs("UI.buffering(false)")
             hideFreezeFrame()
-            val why = mpvLastErrorLog?.replace("'", "")?.take(90)?.let { ": $it" } ?: ""
-            evalJs("window._showToast&&window._showToast('MPV stopped$why — try another Source')")
+            val why = if (engine == PlayerPrefs.ENGINE_MPV) {
+                mpvLastErrorLog?.replace("'", "")?.take(90)?.let { ": $it" } ?: ""
+            } else {
+                ""
+            }
+            evalJs(
+                "window._showToast&&window._showToast('${engineDisplayName(engine)} stopped$why — try another Source')",
+            )
         }
     }
 
 
+    private fun tryAutoFallback(engine: String, resumeMs: Long, gen: Int): Boolean {
+        if (destroyed || gen != playbackGeneration) return false
+        // Auto is MPV first. A manual MPV/EXO pick sticks, so only Auto
+        // hands over; unsupported-codec handover calls this with
+        // force=true through tryCodecFallback below.
+        if (!autoEngineMode) return false
+        val next = if (engine == PlayerPrefs.ENGINE_MPV) {
+            PlayerPrefs.ENGINE_EXO
+        } else {
+            PlayerPrefs.ENGINE_MPV
+        }
+        if (next in failedEngines) return false
+        failedEngines.add(engine)
+        mpvRetryCount = 0
+        mpvRetryAtPosMs = -1L
+        evalJs(
+            "window._showToast&&window._showToast('${engineDisplayName(engine)} failed — switching to ${engineDisplayName(next)}')",
+        )
+        startPlayback(resumeMs, next)
+        return true
+    }
+
+    private fun tryCodecFallback(resumeMs: Long, gen: Int): Boolean {
+        if (destroyed || gen != playbackGeneration) return false
+        if (PlayerPrefs.ENGINE_MPV in failedEngines) return false
+        failedEngines.add(PlayerPrefs.ENGINE_EXO)
+        mpvRetryCount = 0
+        mpvRetryAtPosMs = -1L
+        evalJs(
+            "window._showToast&&window._showToast('EXO cannot decode this — switching to MPV')",
+        )
+        startPlayback(resumeMs, PlayerPrefs.ENGINE_MPV)
+        return true
+    }
+
     private fun applyLivePreferences() {
+        if (activeEngine == PlayerPrefs.ENGINE_EXO) {
+            exoPlayer?.let { player ->
+                player.setPlaybackSpeed(currentSpeed)
+                player.volume = if (muted) 0f else 1f
+            }
+            applyExoAspect()
+            return
+        }
         if (!mpvActive) return
         val speed = currentSpeed.toDouble()
         val isMuted = muted
@@ -781,7 +950,7 @@ class PlayerActivity : AppCompatActivity() {
                     android.util.Log.w("StremBoxMPV", "END_FILE reason=$endReason fileError=$fileError log=$mpvLastErrorLog")
                     mpvExec { m ->
                         val eof = m.getPropertyBoolean("eof-reached") == true
-                        handler.post { handleStreamEnd(gen, eof) }
+                        handler.post { handleStreamEnd(PlayerPrefs.ENGINE_MPV, gen, eof) }
                     }
                 }
             }
@@ -912,10 +1081,12 @@ class PlayerActivity : AppCompatActivity() {
                     val reason = (t.message ?: t.javaClass.simpleName).replace("'", "").take(48)
                     handler.post {
                         if (destroyed || gen != playbackGeneration) return@post
-                        evalJs("window._showToast&&window._showToast('MPV: $reason')")
-                        isBuffering = false
-                        evalJs("UI.buffering(false)")
-                        hideFreezeFrame()
+                        if (!tryAutoFallback(PlayerPrefs.ENGINE_MPV, lastPositionMs, gen)) {
+                            evalJs("window._showToast&&window._showToast('MPV: $reason')")
+                            isBuffering = false
+                            evalJs("UI.buffering(false)")
+                            hideFreezeFrame()
+                        }
                     }
                 }
             }
@@ -924,6 +1095,9 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun startMpv(seekToMs: Long, gen: Int) {
+        exoTexture.alpha = 0f
+        exoTexture.visibility = View.GONE
+        exoSubtitleView.visibility = View.GONE
         mpvSurface.visibility = View.VISIBLE
 
         mpvPaused = false
@@ -940,6 +1114,276 @@ class PlayerActivity : AppCompatActivity() {
             attachMpvSurfaceAndLoad(output, mpvSurface.width, mpvSurface.height)
         }
         // If the surface is not ready yet, surfaceCreated attaches and loads.
+    }
+
+    private fun startExo(seekToMs: Long, gen: Int) {
+        exoTexture.alpha = 0f
+        exoTexture.visibility = View.VISIBLE
+        mpvSurface.visibility = View.GONE
+        exoSubtitleView.setCues(emptyList())
+        exoSubtitleView.visibility = View.VISIBLE
+        exoDecoderMode = if (PlayerPrefs.isExoHwDecode(this)) "HW" else "SW"
+
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(15_000, 50_000, 1_500, 3_000)
+            .setBackBuffer(30_000, true)
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .build()
+
+        val hdrs = parseStreamHeaders(streamHeadersJson)
+        val ua = hdrs.entries.firstOrNull { it.key.equals("user-agent", true) }?.value
+            ?: DEFAULT_UA
+        val extraHdrs = hdrs.filterKeys { !it.equals("user-agent", true) }
+        val httpFactory = DefaultHttpDataSource.Factory()
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(20_000)
+            .setReadTimeoutMs(60_000)
+            .setUserAgent(ua)
+        if (extraHdrs.isNotEmpty()) httpFactory.setDefaultRequestProperties(extraHdrs)
+        val dataSourceFactory = DefaultDataSource.Factory(this, httpFactory)
+        val extractors = DefaultExtractorsFactory()
+            .setConstantBitrateSeekingEnabled(true)
+            .setConstantBitrateSeekingAlwaysEnabled(true)
+        val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory, extractors)
+            .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(6))
+
+        val exoHw = PlayerPrefs.isExoHwDecode(this)
+        val ffmpegAudioMimes = setOf(
+            MimeTypes.AUDIO_AC3,
+            MimeTypes.AUDIO_E_AC3,
+            MimeTypes.AUDIO_E_AC3_JOC,
+            MimeTypes.AUDIO_DTS,
+            MimeTypes.AUDIO_DTS_HD,
+            MimeTypes.AUDIO_DTS_EXPRESS,
+            MimeTypes.AUDIO_DTS_X,
+            MimeTypes.AUDIO_TRUEHD,
+        )
+        val codecSelector = MediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
+            when {
+                // Force Jellyfin FFmpeg for surround codecs. Some phones
+                // claim AC3/DTS MediaCodec support but then play silent
+                // or fail; FFmpeg decoding is the reliable path.
+                mimeType in ffmpegAudioMimes -> emptyList()
+                !exoHw && mimeType.startsWith("video/") -> {
+                    MediaCodecSelector.DEFAULT
+                        .getDecoderInfos(mimeType, requiresSecureDecoder, requiresTunnelingDecoder)
+                        .filter { it.softwareOnly || !it.hardwareAccelerated }
+                }
+                else -> MediaCodecSelector.DEFAULT.getDecoderInfos(
+                    mimeType,
+                    requiresSecureDecoder,
+                    requiresTunnelingDecoder,
+                )
+            }
+        }
+        val renderers = DefaultRenderersFactory(this)
+            .setMediaCodecSelector(codecSelector)
+            .setEnableDecoderFallback(true)
+            // Jellyfin FFmpeg renderer is loaded by class name here.
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+            .setAllowedVideoJoiningTimeMs(5_000)
+
+        val player = ExoPlayer.Builder(this, renderers)
+            .setLoadControl(loadControl)
+            .setMediaSourceFactory(mediaSourceFactory)
+            .build()
+        exoPlayer = player
+        player.setVideoTextureView(exoTexture)
+        player.setSeekParameters(SeekParameters.EXACT)
+        player.setAudioAttributes(AudioAttributes.DEFAULT, true)
+        player.setHandleAudioBecomingNoisy(true)
+        player.setWakeMode(C.WAKE_MODE_NETWORK)
+        player.setPlaybackSpeed(currentSpeed)
+        player.volume = if (muted) 0f else 1f
+        player.addAnalyticsListener(object : AnalyticsListener {
+            override fun onVideoDecoderInitialized(
+                eventTime: AnalyticsListener.EventTime,
+                decoderName: String,
+                initializedTimestampMs: Long,
+                initializationDurationMs: Long,
+            ) {
+                if (destroyed || gen != playbackGeneration) return
+                val name = decoderName.lowercase(Locale.ROOT)
+                exoDecoderMode = if (
+                    "ffmpeg" in name || "software" in name ||
+                    name.startsWith("omx.google") || name.startsWith("c2.android")
+                ) {
+                    "SW"
+                } else {
+                    "HW"
+                }
+                sendState()
+            }
+        })
+        player.addListener(object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (destroyed || gen != playbackGeneration) return
+                when (playbackState) {
+                    Player.STATE_BUFFERING -> {
+                        isBuffering = true
+                        if (!userPaused) showFreezeFrame()
+                    }
+                    Player.STATE_READY -> {
+                        isBuffering = false
+                        hasReportedStart = true
+                        if (player.duration > 0L) lastDurationMs = player.duration
+                        refreshExoTracks()
+                        hideFreezeFrame()
+                        onPlaybackReadyCommon(gen)
+                    }
+                    Player.STATE_ENDED -> {
+                        captureCurrentPosition()
+                        handleStreamEnd(PlayerPrefs.ENGINE_EXO, gen, eofReached = true)
+                        return
+                    }
+                }
+                evalJs("UI.buffering(${isBuffering && !userPaused})")
+                sendState()
+            }
+
+            override fun onRenderedFirstFrame() {
+                if (destroyed || gen != playbackGeneration) return
+                exoTexture.alpha = 1f
+                if (!isBuffering) hideFreezeFrame()
+                applyExoAspect()
+            }
+
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (destroyed || gen != playbackGeneration) return
+                exoVideoW = videoSize.width
+                exoVideoH = videoSize.height
+                applyExoAspect()
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                if (destroyed || gen != playbackGeneration) return
+                val videoGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO }
+                val audioGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
+                if ((videoGroups.isNotEmpty() && videoGroups.none { it.isSupported }) ||
+                    (audioGroups.isNotEmpty() && audioGroups.none { it.isSupported })
+                ) {
+                    if (tryCodecFallback(max(lastPositionMs, player.currentPosition), gen)) return
+                }
+                refreshExoTracks()
+                sendState()
+            }
+
+            override fun onCues(cueGroup: CueGroup) {
+                if (destroyed || gen != playbackGeneration) return
+                exoSubtitleView.setCues(cueGroup.cues)
+            }
+
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int,
+            ) {
+                if (destroyed || gen != playbackGeneration) return
+                if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+                    lastPositionMs = newPosition.positionMs
+                    if (player.playbackState == Player.STATE_READY && isBuffering) {
+                        isBuffering = false
+                        evalJs("UI.buffering(false)")
+                        hideFreezeFrame()
+                    }
+                    sendState()
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                if (destroyed || gen != playbackGeneration) return
+                android.util.Log.w("StremBoxEXO", "EXO error", error)
+                captureCurrentPosition()
+                handleStreamEnd(PlayerPrefs.ENGINE_EXO, gen)
+            }
+        })
+
+        val item = MediaItem.Builder().setUri(Uri.parse(streamUrl)).build()
+        if (seekToMs > 1000L) player.setMediaItem(item, seekToMs) else player.setMediaItem(item)
+        player.prepare()
+        player.playWhenReady = !userPaused
+    }
+
+    private fun refreshExoTracks() {
+        val player = exoPlayer ?: return
+        val audio = mutableListOf<ExoTrackChoice>()
+        val subs = mutableListOf<ExoTrackChoice>()
+        var audioIdx = 1
+        var subIdx = 1
+        for (group in player.currentTracks.groups) {
+            if (group.type != C.TRACK_TYPE_AUDIO && group.type != C.TRACK_TYPE_TEXT) continue
+            for (i in 0 until group.length) {
+                val format = group.getTrackFormat(i)
+                val label = buildString {
+                    val name = format.label.orEmpty()
+                    val lang = format.language?.uppercase(Locale.ROOT).orEmpty()
+                    when {
+                        name.isNotBlank() && lang.isNotBlank() -> append("$name ($lang)")
+                        name.isNotBlank() -> append(name)
+                        lang.isNotBlank() -> append(lang)
+                        group.type == C.TRACK_TYPE_AUDIO -> append("Track $audioIdx")
+                        else -> append("Subtitle $subIdx")
+                    }
+                    if (group.type == C.TRACK_TYPE_AUDIO && format.channelCount > 0) {
+                        append(" (${format.channelCount}ch)")
+                    }
+                    val codec = format.codecs?.substringBefore('.')?.uppercase(Locale.ROOT).orEmpty()
+                    if (group.type == C.TRACK_TYPE_AUDIO && codec.isNotBlank()) append(" $codec")
+                }
+                val choice = ExoTrackChoice(label, group, i, group.isTrackSelected(i))
+                if (group.type == C.TRACK_TYPE_AUDIO) {
+                    audio.add(choice)
+                    audioIdx++
+                } else {
+                    subs.add(choice)
+                    subIdx++
+                }
+            }
+        }
+        exoAudioTracks = audio
+        exoSubTracks = subs
+    }
+
+    private fun applyExoAspect() {
+        if (!::exoTexture.isInitialized || !::videoContainer.isInitialized) return
+        val viewW = videoContainer.width.toFloat()
+        val viewH = videoContainer.height.toFloat()
+        if (viewW <= 0f || viewH <= 0f) return
+        val videoRatio = if (exoVideoW > 0 && exoVideoH > 0) {
+            exoVideoW.toFloat() / exoVideoH.toFloat()
+        } else {
+            16f / 9f
+        }
+        val viewRatio = viewW / viewH
+        val matrix = Matrix()
+        val cx = viewW / 2f
+        val cy = viewH / 2f
+        when (formatMode % 5) {
+            0 -> {
+                val sx = if (videoRatio > viewRatio) 1f else videoRatio / viewRatio
+                val sy = if (videoRatio > viewRatio) viewRatio / videoRatio else 1f
+                matrix.setScale(sx, sy, cx, cy)
+            }
+            1 -> {
+                val sx = if (videoRatio > viewRatio) videoRatio / viewRatio else 1f
+                val sy = if (videoRatio > viewRatio) 1f else viewRatio / videoRatio
+                matrix.setScale(sx, sy, cx, cy)
+            }
+            2 -> matrix.reset()
+            3 -> {
+                val target = 16f / 9f
+                val sx = if (target > viewRatio) 1f else target / viewRatio
+                val sy = if (target > viewRatio) viewRatio / target else 1f
+                matrix.setScale(sx, sy, cx, cy)
+            }
+            4 -> {
+                val target = 4f / 3f
+                val sx = if (target > viewRatio) 1f else target / viewRatio
+                val sy = if (target > viewRatio) viewRatio / target else 1f
+                matrix.setScale(sx, sy, cx, cy)
+            }
+        }
+        exoTexture.setTransform(matrix)
     }
 
     // Runs inside mpvExecutor only.
@@ -1121,6 +1565,15 @@ class PlayerActivity : AppCompatActivity() {
         if (w <= 0 || h <= 0) return
         val targetW = min(640, w)
         val targetH = max(1, h * targetW / w)
+        if (activeEngine == PlayerPrefs.ENGINE_EXO) {
+            if (!exoTexture.isAvailable || exoTexture.alpha < 1f) return
+            lastFreezeCaptureAtMs = now
+            try {
+                exoTexture.getBitmap(targetW, targetH)?.let { setFreezeBitmap(it) }
+            } catch (_: Throwable) {
+            }
+            return
+        }
         // MPV renders into a SurfaceControl child layer, so only a window
         // PixelCopy sees it. That also sees the overlay, so capture only
         // while controls/panels are hidden (the ring is already hidden
@@ -1188,6 +1641,20 @@ class PlayerActivity : AppCompatActivity() {
         val r = object : Runnable {
             override fun run() {
                 if (!destroyed) {
+                    if (activeEngine == PlayerPrefs.ENGINE_EXO) {
+                        exoPlayer?.let { player ->
+                            if (player.currentPosition > 0L) {
+                                lastPositionMs = player.currentPosition
+                            }
+                            if (player.duration > 0L) lastDurationMs = player.duration
+                            if (mpvRetryCount > 0 && mpvRetryAtPosMs >= 0L &&
+                                lastPositionMs > mpvRetryAtPosMs + 30_000L
+                            ) {
+                                mpvRetryCount = 0
+                                mpvRetryAtPosMs = -1L
+                            }
+                        }
+                    }
                     maybeCaptureFreezeFrame()
                     syncFreezeFrame()
                 }
@@ -1212,8 +1679,14 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun buildAudioJson(): JSONArray {
         val arr = JSONArray()
-        for (c in mpvAudioTracks) {
-            arr.put(JSONObject().put("name", c.label).put("on", c.selected))
+        if (activeEngine == PlayerPrefs.ENGINE_EXO) {
+            for (c in exoAudioTracks) {
+                arr.put(JSONObject().put("name", c.label).put("on", c.selected))
+            }
+        } else {
+            for (c in mpvAudioTracks) {
+                arr.put(JSONObject().put("name", c.label).put("on", c.selected))
+            }
         }
         return arr
     }
@@ -1221,8 +1694,14 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun buildSubJson(): JSONArray {
         val arr = JSONArray()
-        for (c in mpvSubTracks) {
-            arr.put(JSONObject().put("name", c.label).put("on", c.selected))
+        if (activeEngine == PlayerPrefs.ENGINE_EXO) {
+            for (c in exoSubTracks) {
+                arr.put(JSONObject().put("name", c.label).put("on", c.selected))
+            }
+        } else {
+            for (c in mpvSubTracks) {
+                arr.put(JSONObject().put("name", c.label).put("on", c.selected))
+            }
         }
         return arr
     }
@@ -1246,10 +1725,20 @@ class PlayerActivity : AppCompatActivity() {
             .put("allowRate", true)
             .put("muted", muted)
             .put("formatMode", formatMode)
-            .put("decoderHw", PlayerPrefs.isMpvHwDecode(this))
+            .put("engine", activeEngine)
+            .put(
+                "decoderHw",
+                if (activeEngine == PlayerPrefs.ENGINE_EXO) {
+                    PlayerPrefs.isExoHwDecode(this)
+                } else {
+                    PlayerPrefs.isMpvHwDecode(this)
+                },
+            )
             .put(
                 "decoderMode",
-                when (mpvHwdecCurrent?.lowercase()) {
+                if (activeEngine == PlayerPrefs.ENGINE_EXO) {
+                    exoDecoderMode
+                } else when (mpvHwdecCurrent?.lowercase()) {
                     "mediacodec" -> "HW+"
                     "mediacodec-copy" -> "HW"
                     "no" -> "SW"
@@ -1346,6 +1835,11 @@ class PlayerActivity : AppCompatActivity() {
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         overlay.visibility = if (isInPictureInPictureMode) View.GONE else View.VISIBLE
+        if (::exoSubtitleView.isInitialized) {
+            exoSubtitleView.visibility = if (
+                isInPictureInPictureMode || activeEngine != PlayerPrefs.ENGINE_EXO
+            ) View.GONE else View.VISIBLE
+        }
         // PiP window shows only the video; never the freeze frame.
         if (isInPictureInPictureMode) hideFreezeFrame() else syncFreezeFrame()
     }
@@ -1355,7 +1849,11 @@ class PlayerActivity : AppCompatActivity() {
         applyImmersive()
         if (wasPlayingBeforePause && !userPaused) {
             wasPlayingBeforePause = false
-            if (mpvActive) mpvExec { it.setPropertyBoolean("pause", false) }
+            if (activeEngine == PlayerPrefs.ENGINE_EXO) {
+                exoPlayer?.play()
+            } else if (mpvActive) {
+                mpvExec { it.setPropertyBoolean("pause", false) }
+            }
         }
     }
 
@@ -1363,9 +1861,13 @@ class PlayerActivity : AppCompatActivity() {
         super.onPause()
         if (!isInPictureInPictureMode) {
             wasPlayingBeforePause = !userPaused &&
-                (hasReportedStart || mpvActive)
+                (hasReportedStart || mpvActive || exoPlayer != null)
             saveCurrentProgress()
-            if (mpvActive) mpvExec { it.setPropertyBoolean("pause", true) }
+            if (activeEngine == PlayerPrefs.ENGINE_EXO) {
+                exoPlayer?.pause()
+            } else if (mpvActive) {
+                mpvExec { it.setPropertyBoolean("pause", true) }
+            }
         }
     }
 
@@ -1458,7 +1960,11 @@ class PlayerActivity : AppCompatActivity() {
                 userPaused = false
                 evalJs("UI.buffering(${isBuffering || !hasReportedStart})")
                 syncFreezeFrame()
-                if (mpvActive) mpvExec { it.setPropertyBoolean("pause", false) }
+                if (activeEngine == PlayerPrefs.ENGINE_EXO) {
+                    exoPlayer?.play()
+                } else if (mpvActive) {
+                    mpvExec { it.setPropertyBoolean("pause", false) }
+                }
                 sendState()
             }
 
@@ -1466,7 +1972,11 @@ class PlayerActivity : AppCompatActivity() {
                 userPaused = true
                 evalJs("UI.buffering(false)")
                 hideFreezeFrame()
-                if (mpvActive) mpvExec { it.setPropertyBoolean("pause", true) }
+                if (activeEngine == PlayerPrefs.ENGINE_EXO) {
+                    exoPlayer?.pause()
+                } else if (mpvActive) {
+                    mpvExec { it.setPropertyBoolean("pause", true) }
+                }
                 sendState()
             }
 
@@ -1474,7 +1984,9 @@ class PlayerActivity : AppCompatActivity() {
                 val targetMs = max(0L, (value * 1000.0).toLong())
                 isBuffering = !userPaused
                 evalJs("UI.buffering(${!userPaused})")
-                if (mpvActive && mpvFileLoaded) {
+                if (activeEngine == PlayerPrefs.ENGINE_EXO) {
+                    exoPlayer?.seekTo(targetMs)
+                } else if (mpvActive && mpvFileLoaded) {
                     val seekSec = value.toString()
                     mpvExec { it.command("seek", seekSec, "absolute") }
                 } else {
@@ -1485,18 +1997,45 @@ class PlayerActivity : AppCompatActivity() {
                 sendState()
             }
 
+            "engine" -> {
+                // Top-bar tap is a manual pick: it sticks across source
+                // and episode changes for this player session.
+                val next = if (value >= 0.5) {
+                    PlayerPrefs.ENGINE_EXO
+                } else {
+                    PlayerPrefs.ENGINE_MPV
+                }
+                if (next != activeEngine) {
+                    val resume = captureCurrentPosition()
+                    autoEngineMode = false
+                    failedEngines.clear()
+                    mpvRetryCount = 0
+                    mpvRetryAtPosMs = -1L
+                    evalJs(
+                        "window._showToast&&window._showToast('Player: ${engineDisplayName(next)}')",
+                    )
+                    startPlayback(resume, next)
+                }
+            }
+
             "decoder" -> {
-                // Top-bar HW/SW switch: save the choice and restart MPV
-                // at the same position so the new decoder takes over.
+                // Top-bar HW/SW switch: save the choice and restart the
+                // same engine at the same position.
                 val hw = value >= 0.5
-                PlayerPrefs.setMpvHwDecode(this, hw)
+                if (activeEngine == PlayerPrefs.ENGINE_EXO) {
+                    PlayerPrefs.setExoHwDecode(this, hw)
+                } else {
+                    PlayerPrefs.setMpvHwDecode(this, hw)
+                }
                 val resume = captureCurrentPosition()
+                val engine = activeEngine
+                failedEngines.remove(engine)
                 mpvRetryCount = 0
                 mpvRetryAtPosMs = -1L
                 evalJs(
                     "window._showToast&&window._showToast('Decoder: ${if (hw) "HW" else "SW"}')",
                 )
-                startPlayback(resume)
+                startPlayback(resume, engine)
             }
 
             "rate" -> {
@@ -1536,30 +2075,68 @@ class PlayerActivity : AppCompatActivity() {
 
             "audio" -> {
                 val idx = value.roundToInt()
-                val choice = mpvAudioTracks.getOrNull(idx) ?: return
-                if (mpvActive) mpvExec { it.setPropertyInt("aid", choice.id) }
-                refreshMpvTracks()
+                if (activeEngine == PlayerPrefs.ENGINE_EXO) {
+                    val choice = exoAudioTracks.getOrNull(idx) ?: return
+                    exoPlayer?.let { player ->
+                        player.trackSelectionParameters = player.trackSelectionParameters
+                            .buildUpon()
+                            .setOverrideForType(
+                                TrackSelectionOverride(
+                                    choice.group.mediaTrackGroup,
+                                    choice.trackIndex,
+                                ),
+                            )
+                            .build()
+                    }
+                    refreshExoTracks()
+                } else {
+                    val choice = mpvAudioTracks.getOrNull(idx) ?: return
+                    if (mpvActive) mpvExec { it.setPropertyInt("aid", choice.id) }
+                    refreshMpvTracks()
+                }
                 sendState()
             }
 
             "subs" -> {
                 val idx = value.roundToInt()
-                if (mpvActive) {
-                    val subId = if (idx < 0) null else mpvSubTracks.getOrNull(idx)?.id
-                    mpvExec { m ->
-                        if (subId == null) m.setPropertyString("sid", "no")
-                        else m.setPropertyInt("sid", subId)
+                if (activeEngine == PlayerPrefs.ENGINE_EXO) {
+                    exoPlayer?.let { player ->
+                        val builder = player.trackSelectionParameters.buildUpon()
+                        if (idx < 0) {
+                            builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                        } else {
+                            val choice = exoSubTracks.getOrNull(idx) ?: return
+                            builder
+                                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                                .setOverrideForType(
+                                    TrackSelectionOverride(
+                                        choice.group.mediaTrackGroup,
+                                        choice.trackIndex,
+                                    ),
+                                )
+                        }
+                        player.trackSelectionParameters = builder.build()
                     }
+                    refreshExoTracks()
+                } else {
+                    if (mpvActive) {
+                        val subId = if (idx < 0) null else mpvSubTracks.getOrNull(idx)?.id
+                        mpvExec { m ->
+                            if (subId == null) m.setPropertyString("sid", "no")
+                            else m.setPropertyInt("sid", subId)
+                        }
+                    }
+                    refreshMpvTracks()
                 }
-                refreshMpvTracks()
                 sendState()
             }
 
             "reconnect", "refresh" -> {
                 val resume = captureCurrentPosition()
+                failedEngines.clear()
                 mpvRetryCount = 0
                 mpvRetryAtPosMs = -1L
-                startPlayback(resume)
+                startPlayback(resume, activeEngine)
             }
 
             "episode" -> switchEpisode(value.roundToInt())
@@ -1682,6 +2259,7 @@ class PlayerActivity : AppCompatActivity() {
                 PlayerPrefs.recordLaunch(this, streamKey, streamTitle, streamPoster, streamUrl, activeSourceLabel())
                 lastPositionMs = 0L
                 lastDurationMs = 0L
+                failedEngines.clear()
                 mpvRetryCount = 0
                 mpvRetryAtPosMs = -1L
                 pendingResumeMs = PlayerPrefs.getPositionMs(this, streamKey)
@@ -1725,6 +2303,7 @@ class PlayerActivity : AppCompatActivity() {
             markActiveSourceInJson(nextUrl)
             PlayerPrefs.saveLastLink(this, streamKey, streamUrl, row.optString(0))
             saveCurrentProgress()
+            failedEngines.clear()
             mpvRetryCount = 0
             mpvRetryAtPosMs = -1L
             startPlayback(if (lastDurationMs > 0L) min(resume, lastDurationMs) else resume)

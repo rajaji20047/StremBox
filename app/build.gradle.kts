@@ -85,7 +85,20 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.webkit:webkit:1.12.1")
 
-    // Only player: LibMPV (FFmpeg + libass — AC3/EAC3/DTS/TrueHD,
+    // First player: LibMPV (FFmpeg + libass — AC3/EAC3/DTS/TrueHD,
     // ASS/SSA styled subs, big remuxes). Same library Nuvio Android uses.
     implementation("io.github.abdallahmehiz:mpv-android-lib:0.2.2")
+
+    // Second player: Media3 ExoPlayer 1.9.0 + Jellyfin FFmpeg decoder.
+    // Jellyfin ships one statically-linked libffmpegJNI.so, so unlike
+    // nextlib it cannot collide with LibMPV's libav*.so files.
+    val media3 = "1.9.0"
+    implementation("androidx.media3:media3-exoplayer:$media3")
+    implementation("androidx.media3:media3-exoplayer-hls:$media3")
+    implementation("androidx.media3:media3-exoplayer-dash:$media3")
+    implementation("androidx.media3:media3-exoplayer-rtsp:$media3")
+    implementation("androidx.media3:media3-datasource:$media3")
+    implementation("androidx.media3:media3-common:$media3")
+    implementation("androidx.media3:media3-ui:$media3")
+    implementation("org.jellyfin.media3:media3-ffmpeg-decoder:1.9.0+1")
 }

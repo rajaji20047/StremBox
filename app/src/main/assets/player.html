@@ -1106,7 +1106,7 @@
       }
       #actions { flex-wrap: nowrap; overflow-x: auto; gap: 6px; justify-content: center; padding-inline: 8px; }
       #actions button { white-space: nowrap; flex-shrink: 0; padding: 6px 10px; font-size: 12.5px; }
-      #bar #playerName {
+      #bar #engine {
         display: flex !important;
         align-items: center !important;
         justify-content: center !important;
@@ -1130,7 +1130,7 @@
         text-shadow: 0 1px 4px rgba(0, 0, 0, 0.85) !important;
         white-space: nowrap !important;
       }
-      #bar #playerName svg {
+      #bar #engine svg {
         display: none !important;
       }
 
@@ -1325,7 +1325,7 @@
           ><button id="love" aria-label="I love this"></button>
         </div>
         <div class="tools">
-          <span id="playerName">MPV</span>
+          <button id="engine" aria-label="Switch player engine">MPV</button>
           <button id="decoder" aria-label="Switch HW SW decoder">HW</button>
           <button id="muteAudio" aria-label="Mute"></button>
           <button id="lock" aria-label="Lock screen"></button>
@@ -1706,6 +1706,7 @@
         if (typeof data === 'number') { if (window._syncVol) window._syncVol(data); return; }
         if (!data || !Number.isFinite(data.d) || data.d <= 0) {
           if (data) {
+            if (data.engine) state.engine = data.engine;
             if (data.decoderMode) state.decoderMode = data.decoderMode;
             if (typeof data.decoderHw === 'boolean') state.decoderHw = data.decoderHw;
             buffering(!!data.lost || data.wait !== false);
@@ -2070,6 +2071,13 @@
           epBtn.hidden = !list.length;
           epBtn.disabled = false;
           if (!epBtn.hidden && epBtn.textContent !== 'Episodes') label('episodes', 'Episodes', 'episodes');
+        }
+        const engBtn = $('engine');
+        if (engBtn) {
+          engBtn.hidden = false;
+          engBtn.disabled = false;
+          const engLabel = state.engine === 'exo' ? 'EXO' : 'MPV';
+          if (engBtn.textContent !== engLabel) engBtn.textContent = engLabel;
         }
         const decBtn = $('decoder');
         if (decBtn) {
@@ -2801,6 +2809,10 @@
             break;
           case 'audio':
             openPanel('audio');
+            break;
+          case 'engine':
+            send('engine', state.engine === 'exo' ? 0 : 1);
+            show();
             break;
           case 'decoder':
             send('decoder', state.decoderMode === 'SW' ? 1 : 0);

@@ -8,7 +8,31 @@ object PlayerPrefs {
     private const val PROGRESS_NAME = "strembox_progress"
     private const val LAST_LINK_NAME = "strembox_last_link"
 
+    const val ENGINE_AUTO = "auto"
+    const val ENGINE_MPV = "mpv"
+    const val ENGINE_EXO = "exo"
+
+    private const val KEY_ENGINE = "engine"
     private const val KEY_MPV_HW = "mpvHwDecode"
+    private const val KEY_EXO_HW = "exoHwDecode"
+
+    fun normalizeEngine(raw: String?): String = when (raw?.trim()?.lowercase()) {
+        ENGINE_MPV -> ENGINE_MPV
+        ENGINE_EXO -> ENGINE_EXO
+        // Old NEXT/VLC choices and anything unknown return to Auto,
+        // which is MPV first.
+        else -> ENGINE_AUTO
+    }
+
+    fun getEngine(ctx: Context): String = normalizeEngine(
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_ENGINE, ENGINE_AUTO),
+    )
+
+    fun setEngine(ctx: Context, engine: String) {
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString(KEY_ENGINE, normalizeEngine(engine)).apply()
+    }
 
     fun isMpvHwDecode(ctx: Context): Boolean =
         ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -19,16 +43,29 @@ object PlayerPrefs {
             .edit().putBoolean(KEY_MPV_HW, enabled).apply()
     }
 
+    fun isExoHwDecode(ctx: Context): Boolean =
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_EXO_HW, true)
+
+    fun setExoHwDecode(ctx: Context, enabled: Boolean) {
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_EXO_HW, enabled).apply()
+    }
+
     fun toJson(ctx: Context): String {
         return JSONObject()
+            .put(KEY_ENGINE, getEngine(ctx))
             .put(KEY_MPV_HW, isMpvHwDecode(ctx))
+            .put(KEY_EXO_HW, isExoHwDecode(ctx))
             .toString()
     }
 
     fun updateFromJson(ctx: Context, json: String) {
         try {
             val obj = JSONObject(json)
+            if (obj.has(KEY_ENGINE)) setEngine(ctx, obj.optString(KEY_ENGINE, ENGINE_AUTO))
             if (obj.has(KEY_MPV_HW)) setMpvHwDecode(ctx, obj.optBoolean(KEY_MPV_HW, true))
+            if (obj.has(KEY_EXO_HW)) setExoHwDecode(ctx, obj.optBoolean(KEY_EXO_HW, true))
         } catch (_: Throwable) {
         }
     }

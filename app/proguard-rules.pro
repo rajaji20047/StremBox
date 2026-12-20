@@ -10,3 +10,7 @@
 # App classes: JS bridges + player glue stay untouched under R8
 -keep class com.strembox.app.** { *; }
 -dontwarn is.xyz.mpv.**
+
+# DefaultRenderersFactory loads Jellyfin FFmpeg renderers by class name.
+-keep class androidx.media3.decoder.ffmpeg.** { *; }
+-dontwarn androidx.media3.decoder.ffmpeg.**
