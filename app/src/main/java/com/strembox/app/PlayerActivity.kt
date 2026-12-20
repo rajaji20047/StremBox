@@ -122,8 +122,15 @@ class PlayerActivity : AppCompatActivity() {
     private var episodeFetchGen = 0
 
     private var activeEngine = ENGINE_EXO
+    private var autoEngineMode = true
     private var engineGeneration = 0
     private val failedEngines = mutableSetOf<String>()
+    private var engineStartedAtMs = 0L
+    private var lastProgressAtMs = 0L
+    private var lastProgressPosMs = -1L
+    private var userPaused = false
+    private var wasPlayingBeforePause = false
+    private var vlcSeekApplied = false
     private var overlayReady = false
     private var formatMode = 0
     private var exoVideoW = 0
@@ -212,15 +219,13 @@ class PlayerActivity : AppCompatActivity() {
 
         val reqEngine = intent.getStringExtra(EXTRA_ENGINE).orEmpty().trim().lowercase()
         val savedEngine = PlayerPrefs.getEngine(this)
-        activeEngine = when (reqEngine) {
+        val wanted = if (reqEngine in listOf(ENGINE_AUTO, ENGINE_EXO, ENGINE_MPV, ENGINE_VLC)) reqEngine else savedEngine
+        autoEngineMode = wanted == ENGINE_AUTO
+        activeEngine = when (wanted) {
             ENGINE_MPV -> ENGINE_MPV
             ENGINE_VLC -> ENGINE_VLC
-            ENGINE_EXO, ENGINE_AUTO -> ENGINE_EXO
-            else -> when (savedEngine) {
-                PlayerPrefs.ENGINE_MPV -> ENGINE_MPV
-                PlayerPrefs.ENGINE_VLC -> ENGINE_VLC
-                else -> ENGINE_EXO
-            }
+            ENGINE_EXO -> ENGINE_EXO
+            else -> resolveAutoEngine(streamUrl, streamTitle)
         }
         pendingResumeMs = PlayerPrefs.getPositionMs(this, streamKey)
 
@@ -436,11 +441,33 @@ class PlayerActivity : AppCompatActivity() {
         return lastPositionMs
     }
 
+    // Auto rule: adaptive streams go to ExoPlayer; containers/codecs ExoPlayer
+    // commonly chokes on (MKV/HEVC/DTS/TrueHD...) go straight to LibMPV.
+    // Everything else starts on ExoPlayer, with fallback behind it.
+    private fun resolveAutoEngine(url: String, label: String): String {
+        val u = url.lowercase().substringBefore('?')
+        val t = (url + " " + label).lowercase()
+        if (u.endsWith(".m3u8") || u.endsWith(".mpd") || ".m3u8" in t || ".mpd" in t) return ENGINE_EXO
+        val mpvFirst = listOf(
+            ".mkv", ".avi", ".wmv", ".flv", ".ts", ".m2ts", ".vob", ".rmvb",
+            "hevc", "x265", "h265", "10bit", "10-bit", "dts", "truehd", "atmos",
+            "eac3", "e-ac3", "ddp", "ac3", "flac", "opus", "ass", "ssa",
+        ).any { it in t }
+        return if (mpvFirst) ENGINE_MPV else ENGINE_EXO
+    }
+
     private fun tryAutoFallback(failed: String, resumeMs: Long, gen: Int): Boolean {
         if (destroyed || gen != engineGeneration) return false
         if (!PlayerPrefs.isAutoFallback(this)) return false
         failedEngines.add(failed)
-        val candidates = listOf(ENGINE_EXO, ENGINE_MPV, ENGINE_VLC).filter { it !in failedEngines }
+        // Fall forward from the failed engine, never back into one that
+        // already failed on this source.
+        val order = when (failed) {
+            ENGINE_EXO -> listOf(ENGINE_MPV, ENGINE_VLC)
+            ENGINE_MPV -> listOf(ENGINE_VLC, ENGINE_EXO)
+            else -> listOf(ENGINE_MPV, ENGINE_EXO)
+        }
+        val candidates = order.filter { it !in failedEngines }
         val next = candidates.firstOrNull() ?: return false
         handler.post {
             if (destroyed || gen != engineGeneration) return@post
@@ -457,6 +484,10 @@ class PlayerActivity : AppCompatActivity() {
         activeEngine = engine
         isBuffering = true
         hasReportedStart = false
+        engineStartedAtMs = System.currentTimeMillis()
+        lastProgressAtMs = engineStartedAtMs
+        lastProgressPosMs = -1L
+        vlcSeekApplied = false
         evalJs("window._setEngine&&window._setEngine('$engine')")
         evalJs("UI.buffering(true)")
 
@@ -561,7 +592,15 @@ class PlayerActivity : AppCompatActivity() {
                         applyExoAspect()
                     }
                     if (playbackState == Player.STATE_ENDED) {
-                        saveProgressAndFinish()
+                        // A bogus early ENDED (bad source) must not close the
+                        // player as if the title finished.
+                        if (lastDurationMs <= 0L || lastPositionMs >= lastDurationMs - 5000L) {
+                            saveProgressAndFinish()
+                        } else if (!tryAutoFallback(ENGINE_EXO, lastPositionMs, gen)) {
+                            isBuffering = false
+                            evalJs("UI.buffering(false)")
+                            evalJs("window._showToast&&window._showToast('Playback stopped — try switching Engine or Source')")
+                        }
                         return
                     }
                     evalJs("UI.buffering($isBuffering)")
@@ -577,6 +616,12 @@ class PlayerActivity : AppCompatActivity() {
 
                 override fun onTracksChanged(tracks: Tracks) {
                     if (destroyed || gen != engineGeneration) return
+                    // Video track exists but no decoder supports it: black
+                    // screen with audio. Hand over to LibMPV instead.
+                    val videoGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO }
+                    if (videoGroups.isNotEmpty() && videoGroups.none { it.isSupported }) {
+                        if (tryAutoFallback(ENGINE_EXO, max(lastPositionMs, player.currentPosition), gen)) return
+                    }
                     refreshExoTracks()
                     sendState()
                 }
@@ -696,7 +741,9 @@ class PlayerActivity : AppCompatActivity() {
                                 if (destroyed || !mpvActive || gen != engineGeneration) return@post
                                 if (reachedEof || (lastDurationMs > 0 && lastPositionMs >= lastDurationMs - 3000L)) {
                                     saveProgressAndFinish()
-                                } else if (!hasReportedStart) {
+                                } else {
+                                    // Error before start OR mid-playback: both
+                                    // fall forward instead of sitting stuck.
                                     if (!tryAutoFallback(ENGINE_MPV, lastPositionMs, gen)) {
                                         isBuffering = false
                                         evalJs("UI.buffering(false)")
@@ -871,7 +918,8 @@ class PlayerActivity : AppCompatActivity() {
                     hasReportedStart = true
                     handler.post {
                         if (destroyed || gen != engineGeneration) return@post
-                        if (seekToMs > 1000L && vp.time < 2000L && vp.isSeekable) {
+                        if (!vlcSeekApplied && seekToMs > 1000L && vp.time < 2000L && vp.isSeekable) {
+                            vlcSeekApplied = true
                             vp.time = seekToMs
                         }
                         if (currentSpeed != 1.0f) vp.rate = currentSpeed
@@ -886,7 +934,14 @@ class PlayerActivity : AppCompatActivity() {
                     if (!destroyed && gen == engineGeneration) sendState()
                 }
                 VlcMediaPlayer.Event.EndReached -> handler.post {
-                    if (!destroyed && gen == engineGeneration) saveProgressAndFinish()
+                    if (destroyed || gen != engineGeneration) return@post
+                    if (lastDurationMs <= 0L || lastPositionMs >= lastDurationMs - 5000L) {
+                        saveProgressAndFinish()
+                    } else if (!tryAutoFallback(ENGINE_VLC, lastPositionMs, gen)) {
+                        isBuffering = false
+                        evalJs("UI.buffering(false)")
+                        evalJs("window._showToast&&window._showToast('Playback stopped — try another Source')")
+                    }
                 }
                 VlcMediaPlayer.Event.EncounteredError -> handler.post {
                     if (destroyed || gen != engineGeneration) return@post
@@ -1043,12 +1098,36 @@ class PlayerActivity : AppCompatActivity() {
             override fun run() {
                 if (!destroyed && overlayReady) {
                     sendState()
+                    checkStall()
                 }
                 handler.postDelayed(this, 500)
             }
         }
         tickRunnable = r
         handler.postDelayed(r, 300)
+    }
+
+    // A source that buffers forever (black screen, spinner) never raises an
+    // error event, so nothing used to rescue it. If position has not moved
+    // for a while and the user has not paused, fall forward an engine.
+    private fun checkStall() {
+        if (destroyed || userPaused || panelOpen) return
+        val now = System.currentTimeMillis()
+        if (lastPositionMs != lastProgressPosMs) {
+            lastProgressPosMs = lastPositionMs
+            lastProgressAtMs = now
+            return
+        }
+        if (!isBuffering && hasReportedStart) return
+        val limit = if (hasReportedStart) 20_000L else 25_000L
+        if (now - lastProgressAtMs < limit) return
+        lastProgressAtMs = now
+        val gen = engineGeneration
+        if (!tryAutoFallback(activeEngine, captureCurrentPosition(), gen)) {
+            isBuffering = false
+            evalJs("UI.buffering(false)")
+            evalJs("window._showToast&&window._showToast('Stream not responding — try switching Engine or Source')")
+        }
     }
 
     private fun buildAudioJson(): JSONArray {
@@ -1182,9 +1261,21 @@ class PlayerActivity : AppCompatActivity() {
         overlay.visibility = if (isInPictureInPictureMode) View.GONE else View.VISIBLE
     }
 
+    override fun onResume() {
+        super.onResume()
+        applyImmersive()
+        if (wasPlayingBeforePause && !userPaused) {
+            wasPlayingBeforePause = false
+            exoPlayer?.play()
+            if (mpvActive) try { MPVLib.setPropertyBoolean("pause", false) } catch (_: Throwable) {}
+            vlcPlayer?.play()
+        }
+    }
+
     override fun onPause() {
         super.onPause()
         if (!isInPictureInPictureMode) {
+            wasPlayingBeforePause = !userPaused && hasReportedStart
             exoPlayer?.pause()
             if (mpvActive) try { MPVLib.setPropertyBoolean("pause", true) } catch (_: Throwable) {}
             vlcPlayer?.pause()
@@ -1260,6 +1351,7 @@ class PlayerActivity : AppCompatActivity() {
             }
 
             "play" -> {
+                userPaused = false
                 exoPlayer?.play()
                 if (mpvActive) try { MPVLib.setPropertyBoolean("pause", false) } catch (_: Throwable) {}
                 vlcPlayer?.play()
@@ -1267,6 +1359,7 @@ class PlayerActivity : AppCompatActivity() {
             }
 
             "pause" -> {
+                userPaused = true
                 exoPlayer?.pause()
                 if (mpvActive) try { MPVLib.setPropertyBoolean("pause", true) } catch (_: Throwable) {}
                 vlcPlayer?.pause()
@@ -1315,7 +1408,8 @@ class PlayerActivity : AppCompatActivity() {
                     v == -998 -> { // Cycle engine live: ExoPlayer -> LibMPV -> LibVLC -> ExoPlayer
                         val next = nextEngineName(activeEngine)
                         val resume = captureCurrentPosition()
-                        failedEngines.clear()
+                        autoEngineMode = false
+                        failedEngines.remove(next)
                         evalJs("window._showToast&&window._showToast('Engine: ${engineDisplayName(next)}')")
                         startEngine(next, resume)
                     }
@@ -1500,7 +1594,30 @@ class PlayerActivity : AppCompatActivity() {
                 curEpId = nextEpId
                 streamKey = "series:$baseId|$nextEpId"
                 streamTitle = "$baseTitle · S$nextSeason E$nextEp"
-                streamUrl = firstUrl
+                // Same pick rule as Play: best direct link up to 4 GB,
+                // quality/Hindi/size ranked, CAM last.
+                var bestIdx = 0
+                var bestScore = Double.NEGATIVE_INFINITY
+                for (i in 0 until foundSources.length()) {
+                    val row = foundSources.optJSONArray(i) ?: continue
+                    val text = row.optString(0) + " " + row.optString(1)
+                    val sizeGb = Regex("(\d+(?:\.\d+)?)\s*(GB|MB)", RegexOption.IGNORE_CASE)
+                        .find(text)?.let { m ->
+                            val n = m.groupValues[1].toDoubleOrNull() ?: 0.0
+                            if (m.groupValues[2].equals("GB", true)) n else n / 1024.0
+                        } ?: 0.0
+                    if (sizeGb <= 0.0 || sizeGb > 4.0) continue
+                    var score = sizeGb
+                    val lt = text.lowercase()
+                    if ("2160p" in lt || "4k" in lt) score += 30
+                    else if ("1080p" in lt) score += 20
+                    else if ("720p" in lt) score += 10
+                    if ("hindi" in lt) score += 15
+                    if (Regex("\\b(cam|hdcam|hdts|telesync)\\b").containsMatchIn(lt)) score -= 100
+                    if (score > bestScore) { bestScore = score; bestIdx = i }
+                }
+                val bestRow = foundSources.optJSONArray(bestIdx)
+                streamUrl = bestRow?.optString(2)?.takeIf { it.isNotBlank() } ?: firstUrl
                 sourcesJson = foundSources.toString()
                 lastPositionMs = 0L
                 lastDurationMs = 0L
@@ -1509,7 +1626,9 @@ class PlayerActivity : AppCompatActivity() {
                 val safeEpTitle = nextEpTitle.replace("\\", "").replace("'", "").replace("\n", " ").take(42)
                 evalJs("UI.setup(${buildSetupConfig()})")
                 evalJs("window._showToast&&window._showToast('S$nextSeason E$nextEp · $safeEpTitle', 1800)")
-                startEngine(activeEngine, pendingResumeMs)
+                val epLabel = (bestRow?.optString(0) ?: "") + " " + (bestRow?.optString(1) ?: "")
+                val engine = if (autoEngineMode) resolveAutoEngine(streamUrl, epLabel) else activeEngine
+                startEngine(engine, pendingResumeMs)
             }
         }.start()
     }
@@ -1543,7 +1662,9 @@ class PlayerActivity : AppCompatActivity() {
             val resume = captureCurrentPosition()
             streamUrl = nextUrl
             failedEngines.clear()
-            startEngine(activeEngine, if (lastDurationMs > 0L) min(resume, lastDurationMs) else resume)
+            val label = row.optString(0) + " " + row.optString(1)
+            val engine = if (autoEngineMode) resolveAutoEngine(nextUrl, label) else activeEngine
+            startEngine(engine, if (lastDurationMs > 0L) min(resume, lastDurationMs) else resume)
         } catch (_: Throwable) {
         }
     }
