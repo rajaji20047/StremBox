@@ -127,8 +127,17 @@ class PlayerActivity : AppCompatActivity() {
     // loading/buffering starts so the screen never goes black mid-playback
     // (KING's order 2026-12-20). Captured periodically while playing.
     private var freezeBitmap: Bitmap? = null
+    // KING's rule (2026-12-21): poster only on the very first load.
+    // Once a real frame has been on screen, every later loading
+    // (buffering/seek/reconnect/switch) shows that stuck frame under
+    // the ring -- the poster must never come back, and never black.
+    private var freezeIsPoster = false
+    private var realFrameShown = false
+    private var posterLoadGen = 0
     private var lastFreezeCaptureAtMs = 0L
     private var freezeCaptureInFlight = false
+    private var mpvScreenshotInFlight = false
+    private var pixelCopyFallbackPending = false
     private var controlsVisible = true
 
     private val handler = Handler(Looper.getMainLooper())
@@ -590,6 +599,9 @@ class PlayerActivity : AppCompatActivity() {
     private fun stopPlayback() {
         playbackGeneration++
         captureCurrentPosition()
+        // Exact stuck frame before the surface is torn down, so the
+        // switch/reconnect loading sits on it, not poster/black.
+        captureFreezeNow()
         // Keep the last frame up so a source/episode switch or reconnect
         // never flashes black. No-op before the first frame and in
         // onDestroy (destroyed is already true there).
@@ -989,6 +1001,10 @@ class PlayerActivity : AppCompatActivity() {
                             mpvAudioTracks = tracks.first
                             mpvSubTracks = tracks.second
                             isBuffering = stillCaching
+                            // PLAYBACK_RESTART = a real frame is on
+                            // screen: poster is done, capture this
+                            // frame for any later loading.
+                            onRealFrameShown()
                             applyLivePreferences()
                             evalJs("UI.buffering($stillCaching)")
                             syncFreezeFrame()
@@ -1057,6 +1073,7 @@ class PlayerActivity : AppCompatActivity() {
                     isBuffering = value
                     handler.post {
                         if (!destroyed && mpvActiveGen == playbackGeneration) {
+                            if (value) captureFreezeNow()
                             evalJs("UI.buffering(${value && !userPaused})")
                             syncFreezeFrame()
                         }
@@ -1291,6 +1308,7 @@ class PlayerActivity : AppCompatActivity() {
                 when (playbackState) {
                     Player.STATE_BUFFERING -> {
                         isBuffering = true
+                        if (exoFirstFrameRendered) captureFreezeNow()
                         if (!userPaused) showFreezeFrame()
                     }
                     Player.STATE_READY -> {
@@ -1317,6 +1335,9 @@ class PlayerActivity : AppCompatActivity() {
                 if (destroyed || gen != playbackGeneration) return
                 exoFirstFrameRendered = true
                 exoTexture.alpha = 1f
+                // Real frame on screen: poster is done, capture
+                // this frame for any later loading.
+                onRealFrameShown()
                 if (!isBuffering) hideFreezeFrame()
                 applyExoAspect()
             }
@@ -1581,10 +1602,10 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     // ------------------------------------------------------------------
-    // Freeze frame: while playing, keep a recent frame; the moment
-    // loading/buffering starts (rebuffer, seek, source/episode switch,
-    // reconnect) show it under the ring instead of black.
-    // First load has no frame yet, so it stays black + ring as before.
+    // Freeze frame: poster only on the first load. After the first
+    // real frame, capture the exact stuck frame at every loading
+    // start (buffering, seek, pause, switch, reconnect) and show
+    // it under the ring -- never the poster again, never black.
     // ------------------------------------------------------------------
     private fun showFreezeFrame() {
         if (destroyed || !::freezeView.isInitialized) return
@@ -1592,7 +1613,17 @@ class PlayerActivity : AppCompatActivity() {
             freezeView.visibility = View.GONE
             return
         }
-        if (freezeBitmap != null) freezeView.visibility = View.VISIBLE
+        // While an exact-frame capture is in flight, the live
+        // surface still shows the stuck frame (the capture is
+        // queued ahead of any seek/stop), so keep a stale freeze
+        // off it; the capture shows itself when it lands.
+        if (mpvScreenshotInFlight && !isExoFamily(activeEngine)) {
+            freezeView.visibility = View.GONE
+            return
+        }
+        if (freezeBitmap != null && !(freezeIsPoster && realFrameShown)) {
+            freezeView.visibility = View.VISIBLE
+        }
     }
 
     private fun hideFreezeFrame() {
@@ -1642,18 +1673,132 @@ class PlayerActivity : AppCompatActivity() {
         }
         val old = freezeBitmap
         freezeBitmap = bmp
-        if (::freezeView.isInitialized) freezeView.setImageBitmap(bmp)
+        freezeIsPoster = false
+        realFrameShown = true
+        if (::freezeView.isInitialized) {
+            freezeView.scaleType = ImageView.ScaleType.FIT_CENTER
+            freezeView.setImageBitmap(bmp)
+        }
         if (old != null && old !== bmp) old.recycle()
+        syncFreezeFrame()
     }
 
+
+    // A real video frame is on screen now. Retire the poster for
+    // good (this title/episode) and capture the frame itself, so
+    // every later loading sits on the stuck frame. Until the
+    // capture lands, the live surface under the ring already shows
+    // that frame, so hiding the poster cannot flash black.
+    private fun onRealFrameShown() {
+        realFrameShown = true
+        if (freezeIsPoster) {
+            freezeIsPoster = false
+            val old = freezeBitmap
+            freezeBitmap = null
+            if (::freezeView.isInitialized) {
+                freezeView.setImageBitmap(null)
+                freezeView.visibility = View.GONE
+            }
+            old?.recycle()
+        }
+        captureFreezeNow()
+    }
+
+    // Capture the exact frame on screen right now. EXO/N-EXO read
+    // the TextureView directly. MPV uses libmpv's screenshot-to-file
+    // (video only), which works with controls up, paused, or
+    // buffering -- unlike window PixelCopy, which bakes the overlay
+    // in and can come back black from the child layer. The command
+    // is queued on the MPV executor before any seek/stop queued
+    // after it, so it grabs the frame before teardown.
+    private fun captureFreezeNow() {
+        if (destroyed || isInPictureInPictureMode) return
+        if (isExoFamily(activeEngine)) {
+            if (!exoFirstFrameRendered || !::exoTexture.isInitialized) return
+            if (!exoTexture.isAvailable || exoTexture.alpha < 1f) return
+            val w = videoContainer.width
+            val h = videoContainer.height
+            if (w <= 0 || h <= 0) return
+            val targetW = min(640, w)
+            val targetH = max(1, h * targetW / w)
+            lastFreezeCaptureAtMs = System.currentTimeMillis()
+            try {
+                exoTexture.getBitmap(targetW, targetH)?.let { setFreezeBitmap(it) }
+            } catch (_: Throwable) {
+            }
+            return
+        }
+        if (!mpvActive || !mpvFileLoaded || !realFrameShown) return
+        if (mpvScreenshotInFlight || mpv == null) return
+        mpvScreenshotInFlight = true
+        lastFreezeCaptureAtMs = System.currentTimeMillis()
+        val file = java.io.File(cacheDir, "freeze-frame.jpg")
+        try {
+            mpvExecutor.execute {
+                var bmp: Bitmap? = null
+                try {
+                    val m = mpv
+                    if (m != null && mpvActive) {
+                        m.command("screenshot-to-file", file.absolutePath, "video")
+                        if (file.exists() && file.length() > 0L) {
+                            val bounds = android.graphics.BitmapFactory.Options()
+                                .apply { inJustDecodeBounds = true }
+                            android.graphics.BitmapFactory.decodeFile(file.absolutePath, bounds)
+                            var sample = 1
+                            while (bounds.outWidth / (sample * 2) >= 640) sample *= 2
+                            bmp = android.graphics.BitmapFactory.decodeFile(
+                                file.absolutePath,
+                                android.graphics.BitmapFactory.Options()
+                                    .apply { inSampleSize = sample },
+                            )
+                        }
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    try { file.delete() } catch (_: Throwable) {}
+                    mpvScreenshotInFlight = false
+                    val captured = bmp?.takeUnless { isMostlyBlack(it) }
+                    if (bmp != null && captured == null) bmp.recycle()
+                    handler.post {
+                        if (destroyed) {
+                            captured?.recycle()
+                        } else if (captured != null) {
+                            setFreezeBitmap(captured)
+                        } else if (freezeBitmap == null) {
+                            // Screenshot gave nothing usable: fall
+                            // back to window PixelCopy (controls
+                            // hidden only) rather than ever
+                            // showing poster/black later.
+                            pixelCopyFallbackPending = true
+                            lastFreezeCaptureAtMs = 0L
+                            maybeCaptureFreezeFrame()
+                        }
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            mpvScreenshotInFlight = false
+        }
+    }
 
     // Called from the 500ms ticker; captures at most every 2s and only
     // while actually playing, scaled down so playback pays almost nothing.
     private fun maybeCaptureFreezeFrame() {
-        if (destroyed || !hasReportedStart || isBuffering || userPaused) return
-        if (isInPictureInPictureMode || freezeCaptureInFlight) return
+        if (destroyed || isInPictureInPictureMode || freezeCaptureInFlight) return
         val now = System.currentTimeMillis()
         if (now - lastFreezeCaptureAtMs < 2_000L) return
+        // No real freeze yet (poster already retired): keep retrying
+        // the exact-frame capture even while buffering/paused, so a
+        // later switch never falls back to poster or black.
+        if (freezeBitmap == null && realFrameShown &&
+            !pixelCopyFallbackPending
+        ) {
+            captureFreezeNow()
+            return
+        }
+        if ((!hasReportedStart || isBuffering || userPaused) &&
+            !pixelCopyFallbackPending
+        ) return
         val w = videoContainer.width
         val h = videoContainer.height
         if (w <= 0 || h <= 0) return
@@ -1673,7 +1818,18 @@ class PlayerActivity : AppCompatActivity() {
         // while controls/panels are hidden (the ring is already hidden
         // while playing); the frame may be a few seconds old if controls
         // stay up, which is fine.
-        if (controlsVisible || panelOpen) return
+        if (controlsVisible || panelOpen || isBuffering || userPaused) {
+            if (pixelCopyFallbackPending) {
+                // PixelCopy would bake the controls in; wait for
+                // them to hide, ticker retries.
+                pixelCopyFallbackPending = false
+                return
+            }
+            // Screenshot path captures video only, controls or not.
+            captureFreezeNow()
+            return
+        }
+        pixelCopyFallbackPending = false
         lastFreezeCaptureAtMs = now
         val bmp = try {
             Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
@@ -1697,11 +1853,18 @@ class PlayerActivity : AppCompatActivity() {
     }
 
 
-    // First load: show the poster under the ring instead of black,
-    // like normal online players. Replaced by real frames once playing.
-    private fun loadPosterFreeze() {
-        val url = streamPoster
+    // First load only: show the poster under the ring instead of
+    // black, like normal online players. Once a real frame has
+    // been shown the poster is retired and never comes back; a
+    // poster that arrives late (after the first frame) is dropped.
+    // A new episode is a new first load, so its thumbnail/poster
+    // may replace the previous episode's last frame.
+    private fun loadPosterFreeze(
+        url: String = streamPoster,
+        replaceExisting: Boolean = false,
+    ) {
         if (url.isBlank() || !url.startsWith("http")) return
+        val gen = ++posterLoadGen
         Thread {
             try {
                 val conn = (URL(url).openConnection() as HttpURLConnection).apply {
@@ -1713,12 +1876,20 @@ class PlayerActivity : AppCompatActivity() {
                     val bmp = android.graphics.BitmapFactory.decodeStream(input)
                     if (bmp != null) {
                         handler.post {
-                            if (!destroyed && freezeBitmap == null && !hasReportedStart) {
+                            val usable = !destroyed && gen == posterLoadGen &&
+                                !realFrameShown &&
+                                (replaceExisting || freezeBitmap == null)
+                            if (usable) {
+                                val old = freezeBitmap
                                 freezeBitmap = bmp
+                                freezeIsPoster = true
                                 if (::freezeView.isInitialized) {
+                                    freezeView.scaleType =
+                                        ImageView.ScaleType.CENTER_CROP
                                     freezeView.setImageBitmap(bmp)
                                     freezeView.visibility = View.VISIBLE
                                 }
+                                if (old != null && old !== bmp) old.recycle()
                             } else {
                                 bmp.recycle()
                             }
@@ -2071,6 +2242,7 @@ class PlayerActivity : AppCompatActivity() {
             }
 
             "pause" -> {
+                captureFreezeNow()
                 userPaused = true
                 evalJs("UI.buffering(false)")
                 hideFreezeFrame()
@@ -2096,6 +2268,7 @@ class PlayerActivity : AppCompatActivity() {
                     mpvFileLoaded && targetMs <= mpvCacheTimeMs &&
                         targetMs >= lastPositionMs - 32_000L
                 }
+                if (!inBuffer) captureFreezeNow()
                 isBuffering = !userPaused && !inBuffer
                 evalJs("UI.buffering(${isBuffering})")
                 if (isExoFamily(activeEngine)) {
@@ -2379,6 +2552,11 @@ class PlayerActivity : AppCompatActivity() {
                 mpvRetryAtPosMs = -1L
                 pendingResumeMs = PlayerPrefs.getPositionMs(this, streamKey)
                 userPaused = false
+                // New episode is a new first load: its poster may
+                // show until its first real frame, then the same
+                // stuck-frame rule takes over.
+                realFrameShown = false
+                loadPosterFreeze(nextThumb, replaceExisting = true)
                 val safeEpTitle = nextEpTitle.replace("\\", "").replace("'", "").replace("\n", " ").take(42)
                 evalJs("UI.setup(${buildSetupConfig()})")
                 evalJs("window._showToast&&window._showToast('S$nextSeason E$nextEp · $safeEpTitle', 1800)")
