@@ -820,11 +820,12 @@ class PlayerActivity : AppCompatActivity() {
         val m = MPV(applicationContext)
         m.setConfigDir(filesDir.path)
         m.setCacheDir(cacheDir.path)
-        m.setOptionString("vo", "gpu")
+        m.setOptionString("vo", "gpu-next")
         m.setOptionString("force-window", "no")
         // Keep libmpv alive after an end-file error so reconnect/fallback
         // retries can loadfile again on the same instance.
         m.setOptionString("idle", "yes")
+        m.command("apply-profile", "fast")
         m.setOptionString("hwdec", if (PlayerPrefs.isMpvHwDecode(this)) "auto" else "no")
         m.setOptionString("msg-level", "all=warn")
         m.setOptionString("ytdl", "no")
@@ -832,7 +833,7 @@ class PlayerActivity : AppCompatActivity() {
         m.setOptionString("tls-verify", "yes")
         m.setOptionString("tls-ca-file", "${filesDir.path}/cacert.pem")
         m.setOptionString("network-timeout", "60")
-        m.setOptionString("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_at_eof=1,reconnect_delay_max=10")
+        m.setOptionString("demuxer-lavf-o", "protocol_whitelist=[file,crypto,data,http,https,tcp,tls],reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_at_eof=1,reconnect_delay_max=10")
         // Fast stream open: trim lavf probe size/duration so large MKVs start quickly.
         m.setOptionString("demuxer-lavf-probesize", "1048576")
         m.setOptionString("demuxer-lavf-analyzeduration", "1.5")
@@ -842,8 +843,6 @@ class PlayerActivity : AppCompatActivity() {
         m.setOptionString("demuxer-max-bytes", "128MiB")
         m.setOptionString("demuxer-max-back-bytes", "32MiB")
         m.setOptionString("cache-pause", "yes")
-        m.setOptionString("cache-pause-initial", "yes")
-        m.setOptionString("cache-pause-wait", "2.5")
         m.setOptionString("sub-auto", "fuzzy")
         m.setOptionString("user-agent", DEFAULT_UA)
         m.setPropertyBoolean("keep-open", true)
@@ -1005,7 +1004,7 @@ class PlayerActivity : AppCompatActivity() {
                         m.attachSurface(surface)
                         mpvSurfaceAttached = true
                         m.setPropertyString("force-window", "yes")
-                        m.setPropertyString("vo", "gpu")
+                        m.setPropertyString("vo", "gpu-next")
                     }
                     if (mpvSurfaceAttached) {
                         if (w > 0 && h > 0) m.setPropertyString("android-surface-size", "${w}x${h}")
