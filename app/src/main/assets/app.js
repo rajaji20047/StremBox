@@ -83,6 +83,35 @@ let toastTimer = null;
 let streamChoices = [];
 let streamEngineOverride = '';
 let progressMap = {};
+let lastLinksMap = {};
+
+function refreshLastLinks() {
+  if (!native?.getAllLastLinks) return;
+  try {
+    lastLinksMap = JSON.parse(native.getAllLastLinks() || '{}') || {};
+  } catch (_) {
+    lastLinksMap = {};
+  }
+}
+
+function getLastLink(pk) {
+  if (!pk) return null;
+  if (lastLinksMap[pk]?.url) return lastLinksMap[pk];
+  if (native?.getLastLink) {
+    try {
+      const raw = native.getLastLink(pk);
+      if (raw) {
+        const obj = JSON.parse(raw);
+        if (obj?.url) {
+          lastLinksMap[pk] = obj;
+          return obj;
+        }
+      }
+    } catch (_) {}
+  }
+  if (progressMap[pk]?.url) return { url: progressMap[pk].url, label: progressMap[pk].label || '' };
+  return null;
+}
 
 function syncPrefsFromNative() {
   if (!native?.getPrefs) return;
@@ -456,7 +485,10 @@ function startHeroRotation() {
 }
 
 function cwLeftLabel(v) {
-  const left = Math.max(0, Math.round((Number(v?.d) || 0) - (Number(v?.t) || 0)));
+  const d = Number(v?.d) || 0;
+  const t = Number(v?.t) || 0;
+  if (d <= 0) return t >= 3 ? `${Math.floor(t / 60)}m watched` : 'Resume';
+  const left = Math.max(0, Math.round(d - t));
   if (!left) return '';
   if (left >= 3600) return `${Math.floor(left / 3600)}h ${Math.round((left % 3600) / 60)}m left`;
   if (left >= 60) return `${Math.round(left / 60)}m left`;
@@ -467,13 +499,14 @@ function cwEntry(pk) {
   const v = progressMap[pk] || {};
   const baseKey = pk.includes('|') ? pk.split('|')[0] : pk;
   const item = getItem(baseKey);
+  const rawName = (item && item.name && item.name !== item.id) ? item.name : '';
   return {
     pk,
     v,
     baseKey,
     item,
-    title: v.title || item?.name || 'Resume',
-    img: item?.background || v.poster || item?.poster || '',
+    title: v.title || rawName || 'Resume',
+    img: v.poster || item?.background || item?.poster || '',
     left: cwLeftLabel(v),
     pct: Math.round((Number(v.p) || 0) * 100),
   };
@@ -482,9 +515,9 @@ function cwEntry(pk) {
 function renderContinueRow() {
   refreshProgress();
   const entries = Object.entries(progressMap)
-    .filter(([, v]) => v && v.p > 0.01 && v.p < 0.96)
+    .filter(([, v]) => v && (v.p > 0.001 || (Number(v.t) || 0) >= 3 || v.started) && (Number(v.p) || 0) < 0.96)
     .sort((a, b) => (b[1].at || 0) - (a[1].at || 0))
-    .slice(0, 12);
+    .slice(0, 30);
   if (!entries.length) return '';
   const cards = entries.map(([pk]) => {
     const e = cwEntry(pk);
@@ -500,16 +533,24 @@ function renderContinueRow() {
 }
 
 function playContinue(pk, manual = false) {
+  refreshProgress();
+  const v = progressMap[pk] || {};
   if (pk.includes('|')) {
     const [baseKey, epId] = pk.split('|');
     const item = getItem(baseKey);
-    if (manual) openStreamPicker('series', epId, item?.name || epId, pk, item?.id || '');
-    else autoPlay('series', epId, item?.name || epId, pk, item?.id || '');
+    const id = item?.id || baseKey.slice(baseKey.indexOf(':') + 1);
+    const title = v.title || item?.name || epId;
+    if (manual) openStreamPicker('series', epId, title, pk, id);
+    else autoPlay('series', epId, title, pk, id);
   } else {
     const item = getItem(pk);
-    if (!item) return;
-    if (manual) openStreamPicker(item.type || 'movie', item.id, item.name, pk, item.id);
-    else autoPlay(item.type || 'movie', item.id, item.name, pk, item.id);
+    const colon = pk.indexOf(':');
+    const type = item?.type || (colon > 0 ? pk.slice(0, colon) : 'movie');
+    const id = item?.id || (colon > 0 ? pk.slice(colon + 1) : pk);
+    if (!id) return;
+    const title = v.title || item?.name || id;
+    if (manual) openStreamPicker(type, id, title, pk, id);
+    else autoPlay(type, id, title, pk, id);
   }
 }
 
@@ -1116,17 +1157,19 @@ function isWebStream(e) {
   return !s.url && !s.infoHash && !!s.externalUrl;
 }
 
-function renderStreamCardHtml(e, i) {
+function renderStreamCardHtml(e, i, lastUrl = '') {
   const s = e.stream;
   const kind = s.url ? 'DIRECT' : (s.ytId ? 'YT' : (s.externalUrl ? 'WEB' : 'MAGNET'));
   const title = s.name || e.addonName || 'Stream';
   const desc = String(s.title || s.description || s.behaviorHints?.filename || '').trim();
+  const isLast = !!(lastUrl && s.url && s.url === lastUrl);
+  const lastBadge = isLast ? '<span class="streamKind last">LAST</span>' : '';
   const badges = Stremio.streamFormatBadges(s).map((b) => `<span class="streamKind ${b.cls}">${b.label}</span>`).join('');
-  return `<div class="streamItem">
+  return `<div class="streamItem${isLast ? ' isLast' : ''}">
     <button type="button" class="streamPick" data-do="pickStream" data-key="${i}">
       <div class="streamHead">
         <span class="streamName">${html(title)}</span>
-        <span class="streamBadges">${badges}<span class="streamKind ${kind.toLowerCase()}">${kind}</span></span>
+        <span class="streamBadges">${lastBadge}${badges}<span class="streamKind ${kind.toLowerCase()}">${kind}</span></span>
       </div>
       ${desc ? `<div class="streamDesc">${html(desc)}</div>` : ''}
     </button>
@@ -1214,16 +1257,23 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   if (ctrl.signal.aborted || !sheetLayer.isConnected) return;
   if (activeStreamAbort === ctrl) activeStreamAbort = null;
 
+  const lastInfo = getLastLink(playKey);
+  const lastUrl = lastInfo?.url || '';
   let best = -1;
-  let bestScore = -Infinity;
-  entries.forEach((e, i) => {
-    const st = e.stream;
-    if (!st.url || !/^https?:\/\//i.test(st.url)) return;
-    const size = streamSizeBytes(st);
-    if (!size || size > AUTO_PLAY_MAX_BYTES) return;
-    const score = autoPlayScore(st);
-    if (score > bestScore) { bestScore = score; best = i; }
-  });
+  if (lastUrl) {
+    best = entries.findIndex((e) => e.stream?.url === lastUrl && /^https?:\/\//i.test(e.stream.url));
+  }
+  if (best < 0) {
+    let bestScore = -Infinity;
+    entries.forEach((e, i) => {
+      const st = e.stream;
+      if (!st.url || !/^https?:\/\//i.test(st.url)) return;
+      const size = streamSizeBytes(st);
+      if (!size || size > AUTO_PLAY_MAX_BYTES) return;
+      const score = autoPlayScore(st);
+      if (score > bestScore) { bestScore = score; best = i; }
+    });
+  }
 
   if (best < 0) {
     pop(true);
@@ -1298,35 +1348,50 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
   let abortCtrl = null;
 
   syncPrefsFromNative();
-  streamEngineOverride = S.engine || 'auto';
+  const lastUrl = getLastLink(playKey)?.url || '';
+  streamEngineOverride = ['auto', 'exo', 'mpv', 'vlc'].includes(S.engine) ? S.engine : 'auto';
   const sheetLayer = openSheet(
     displayTitle,
-    `<div class="streamBody"><div class="streamLoading">${spin}<small>Loading streams from ${eligible.length} addon${eligible.length === 1 ? '' : 's'}…</small></div></div>`,
+    `<div class="streamEngineBar" role="group" aria-label="Player engine">
+      <button type="button" class="engChip${streamEngineOverride === 'auto' ? ' on' : ''}" data-eng="auto">Auto</button>
+      <button type="button" class="engChip${streamEngineOverride === 'exo' ? ' on' : ''}" data-eng="exo">ExoPlayer</button>
+      <button type="button" class="engChip${streamEngineOverride === 'mpv' ? ' on' : ''}" data-eng="mpv">LibMPV</button>
+      <button type="button" class="engChip${streamEngineOverride === 'vlc' ? ' on' : ''}" data-eng="vlc">LibVLC</button>
+    </div>
+    <div class="streamScroll" id="streamContent"><div class="streamLoading">${spin}<small>Loading streams from ${eligible.length} addon${eligible.length === 1 ? '' : 's'}…</small></div></div>`,
     'streamSheet',
     // Refresh sits beside the title, before Close.
     `<button type="button" class="streamRefresh spinning" id="streamRefreshBtn" aria-label="Refresh links" title="Refresh links">${icon('refresh', 19)}</button>`,
   );
-  const body = $('.sheetBody', sheetLayer);
+  const content = $('#streamContent', sheetLayer);
   // Refresh reloads links live inside this same box — it never closes/reopens.
   $('#streamRefreshBtn', sheetLayer).addEventListener('click', () => loadStreams(true));
+
+  // Wire dedicated engine chips once so progressive loads never drop taps or flicker!
+  const engBar = $('.streamEngineBar', sheetLayer);
+  $$('[data-eng]', engBar).forEach((b) => {
+    b.addEventListener('click', () => {
+      const next = b.dataset.eng;
+      if (!['auto', 'exo', 'mpv', 'vlc'].includes(next)) return;
+      streamEngineOverride = next;
+      S.engine = next;
+      save();
+      $$('[data-eng]', engBar).forEach((x) => x.classList.toggle('on', x === b));
+      notify('Player: ' + b.textContent);
+    });
+  });
+
   streamChoices = [];
   let seenKeys = new Set();
   let errors = [];
   let doneCount = 0;
 
   const paintSheet = () => {
-    if (!sheetLayer.isConnected || activeStreamAbort !== abortCtrl) return;
+    if (!sheetLayer.isConnected || !content || activeStreamAbort !== abortCtrl) return;
     const stillLoading = doneCount < eligible.length;
 
     const refBtn = $('#streamRefreshBtn', sheetLayer);
     if (refBtn) refBtn.classList.toggle('spinning', stillLoading);
-    const engBar = `<div class="streamEngineBar">
-      <small>Engine:</small>
-      <button type="button" class="engChip${streamEngineOverride === 'auto' ? ' on' : ''}" data-eng="auto">Auto</button>
-      <button type="button" class="engChip${streamEngineOverride === 'exo' ? ' on' : ''}" data-eng="exo">ExoPlayer</button>
-      <button type="button" class="engChip${streamEngineOverride === 'mpv' ? ' on' : ''}" data-eng="mpv">LibMPV</button>
-      <button type="button" class="engChip${streamEngineOverride === 'vlc' ? ' on' : ''}" data-eng="vlc">LibVLC</button>
-    </div>`;
 
     const progressHtml = stillLoading
       ? `<div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;font-size:12px;color:var(--dim);">${spin}<span>Loaded ${doneCount}/${eligible.length} addon${eligible.length === 1 ? '' : 's'}…</span></div>`
@@ -1345,9 +1410,9 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
 
     if (!visible.length) {
       if (stillLoading) {
-        body.innerHTML = `${engBar}${progressHtml}<div class="streamLoading">${spin}<small>Fetching links…</small></div>`;
+        content.innerHTML = `${progressHtml}<div class="streamLoading">${spin}<small>Fetching links…</small></div>`;
       } else {
-        body.innerHTML = `${engBar}<div class="addonEmpty">
+        content.innerHTML = `<div class="addonEmpty">
           <p>No streams found.</p>
           ${errors.length ? `<small class="streamErr">${html(errors.join(' · '))}</small>` : '<small>Try another title or add more streaming addons.</small>'}
           <div class="streamEmptyActs">
@@ -1357,17 +1422,10 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
         </div>`;
       }
     } else {
-      body.innerHTML = `${engBar}${progressHtml}${warnHtml}<div class="streamList">${visible.map(({ e, i }) => renderStreamCardHtml(e, i)).join('')}</div>`;
+      content.innerHTML = `${progressHtml}${warnHtml}<div class="streamList">${visible.map(({ e, i }) => renderStreamCardHtml(e, i, lastUrl)).join('')}</div>`;
     }
 
-    $$('[data-eng]', body).forEach((b) => {
-      b.addEventListener('click', () => {
-        streamEngineOverride = b.dataset.eng;
-        $$('[data-eng]', body).forEach((x) => x.classList.toggle('on', x === b));
-        notify('Player: ' + b.textContent);
-      });
-    });
-    const retryBtn = $('#streamRetryBtn', body);
+    const retryBtn = $('#streamRetryBtn', content);
     if (retryBtn) retryBtn.addEventListener('click', () => loadStreams(true));
   };
 
@@ -1460,10 +1518,23 @@ function launchStream(idx) {
     }
   }
   pop(true);
-  const eng = streamEngineOverride || 'auto';
+  const eng = streamEngineOverride || S.engine || 'auto';
+  const baseKey = entry.playKey && entry.playKey.includes('|') ? entry.playKey.split('|')[0] : entry.playKey;
+  const item = getItem(baseKey);
+  const prevProg = progressMap[entry.playKey] || {};
+  const poster = item?.background || item?.poster || prevProg.poster || '';
+  const srcLabel = String(s.name || entry.addonName || 'Stream').replace(/\s+/g, ' ').trim().slice(0, 80);
+  if (item && item.id) {
+    rememberItem(item);
+    save();
+  }
   const episodesJson = buildSeriesLaunchPayload(entry);
   if (native?.playStream) {
-    native.playStream(entry.playKey, !isDirect, targetUrl, entry.displayTitle, JSON.stringify(directRows), eng, entry.imdbId || '', episodesJson);
+    if (isDirect && native.recordLaunch) {
+      native.recordLaunch(entry.playKey, entry.displayTitle, poster, targetUrl, srcLabel);
+      lastLinksMap[entry.playKey] = { url: targetUrl, label: srcLabel, at: Date.now() };
+    }
+    native.playStream(entry.playKey, !isDirect, targetUrl, entry.displayTitle, JSON.stringify(directRows), eng, entry.imdbId || '', episodesJson, poster);
   } else {
     window.open(targetUrl, '_blank', 'noopener,noreferrer');
   }
@@ -1584,7 +1655,7 @@ function openSettings() {
 
     <h2 class="sub">About</h2>
     <div class="group">
-      ${btn('aboutApp', 'StremBox info', '<img src="logo.png" alt="" style="width:26px;height:26px;object-fit:contain;flex-shrink:0;">' + '<span class="flex">Check for updates<small>Version 1.0.1 &middot; ARM64 &middot; ExoPlayer + LibMPV + LibVLC</small></span>' + icon('right', 16), 'setting')}
+      ${btn('aboutApp', 'StremBox info', '<img src="logo.png" alt="" style="width:26px;height:26px;object-fit:contain;flex-shrink:0;">' + '<span class="flex">Check for updates<small>Version 1.0.1 &middot; ARM64/v7 &middot; ExoPlayer + LibMPV + LibVLC</small></span>' + icon('right', 16), 'setting')}
     </div>
     <div style="text-align:center;padding:22px 0 8px;">
       <img src="logo.png" alt="StremBox" style="width:72px;height:72px;object-fit:contain;display:block;margin:0 auto;">
@@ -1968,7 +2039,7 @@ document.addEventListener('click', async (e) => {
           const tag = String(rel.tag_name || '').replace(/^v/i, '');
           const isNewer = tag && tag !== '1.0.1';
           updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">${isNewer ? 'Update available: v' + html(tag) : 'Version 1.0.1 · Up to date'}</p>
-            <small style="color:var(--dim);${isNewer ? 'margin-bottom:12px;' : ''}">ARM64 · ExoPlayer + LibMPV + LibVLC</small>
+            <small style="color:var(--dim);${isNewer ? 'margin-bottom:12px;' : ''}">ARM64/v7 · ExoPlayer + LibMPV + LibVLC</small>
             ${isNewer ? `<button type="button" class="cta primary full" data-do="openRelease" data-key="${html(rel.html_url || '')}">Download Update</button>` : ''}`;
         } else {
           throw new Error('HTTP ' + res.status);
@@ -1976,7 +2047,7 @@ document.addEventListener('click', async (e) => {
       } catch (_) {
         if (!sheetLayer.isConnected) break;
         updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">Version 1.0.1</p>
-          <small style="color:var(--dim);">Could not check updates right now. ARM64 · ExoPlayer + LibMPV + LibVLC.</small>`;
+          <small style="color:var(--dim);">Could not check updates right now. ARM64/v7 · ExoPlayer + LibMPV + LibVLC.</small>`;
       }
       break;
     }
@@ -2147,6 +2218,7 @@ window.handleAndroidBack = () => {
 
 window.onAppResume = () => {
   refreshProgress();
+  refreshLastLinks();
   if (tab === 'home' && homeRows.length) renderHomeShell(false);
   else if (tab === 'mine') renderLibrary();
 };
@@ -2155,5 +2227,6 @@ window.onAppResume = () => {
 applyMotionPref();
 syncPrefsFromNative();
 refreshProgress();
+refreshLastLinks();
 renderDock();
 loadHomeCatalogs(false);

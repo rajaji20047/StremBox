@@ -1104,39 +1104,27 @@
       #actions button { white-space: nowrap; flex-shrink: 0; padding: 6px 10px; font-size: 12.5px; }
       #bar #engine {
         box-sizing: border-box !important;
-        /* Older top-bar rules pin every right-side button to icon width
-           (4.65vw / 37px / 31px); the engine pill must size to its text. */
         width: auto !important;
         min-width: max-content !important;
         flex: 0 0 auto !important;
-        min-height: 36px !important;
-        height: 36px !important;
-        padding: 0 14px !important;
-        /* Clear air before the volume button: pill never touches it. */
+        min-height: 34px !important;
+        height: 34px !important;
+        padding: 0 4px !important;
         margin-right: 10px !important;
-        border-radius: 999px !important;
-        background: rgba(255, 255, 255, 0.14) !important;
-        border: 1px solid rgba(255, 255, 255, 0.2) !important;
-        font-size: 13px !important;
+        border-radius: 0 !important;
+        background: transparent !important;
+        border: 0 !important;
+        box-shadow: none !important;
+        font-size: 13.5px !important;
         line-height: 1 !important;
         letter-spacing: 0.01em !important;
         font-weight: 700 !important;
-        gap: 6px !important;
         color: #fff !important;
+        text-shadow: 0 1px 4px rgba(0, 0, 0, 0.85) !important;
         white-space: nowrap !important;
       }
       #bar #engine svg {
-        width: 18px !important;
-        height: 18px !important;
-        min-width: 0 !important;
-        min-height: 0 !important;
-        flex: none !important;
-        display: block !important;
-      }
-      #bar #engine span {
-        display: block !important;
-        line-height: 1 !important;
-        padding-top: 1px !important;
+        display: none !important;
       }
 
       /* ===== Unified Panel Layout (same clean card UI & padding for ALL player buttons) ===== */
@@ -1698,10 +1686,6 @@
               window._streamSrcHash = String(h);
               let picked = parsed.findIndex((r) => r && r[3] === 1);
               if (picked < 0) picked = 0;
-              try {
-                const saved = JSON.parse(localStorage.getItem('bb_src_idx') || 'null');
-                if (saved && saved.h === window._streamSrcHash && saved.i >= 0 && saved.i < parsed.length) picked = saved.i;
-              } catch (_) {}
               window._streamSrcIdx = picked;
             }
           } catch (_) {}
@@ -2008,7 +1992,7 @@
           const engLabel = _curEng === 'mpv' ? 'LibMPV' : (_curEng === 'vlc' ? 'LibVLC' : 'ExoPlayer');
           engBtn.hidden = false;
           engBtn.disabled = false;
-          if (engBtn.textContent !== engLabel) engBtn.innerHTML = icon('quality') + '<span>' + engLabel + '</span>';
+          if (engBtn.textContent !== engLabel) engBtn.textContent = engLabel;
         }
         const audioTracks = available('audio');
         $('audio').hidden = !audioTracks.length;

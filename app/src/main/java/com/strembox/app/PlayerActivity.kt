@@ -70,6 +70,7 @@ class PlayerActivity : AppCompatActivity() {
         const val EXTRA_SOURCES = "sources"
         const val EXTRA_ENGINE = "engine"
         const val EXTRA_IMDB = "imdb"
+        const val EXTRA_POSTER = "poster"
         const val EXTRA_EPISODES_TOKEN = "episodes_token"
 
         private val launchEpisodesCache = LinkedHashMap<String, String>()
@@ -112,6 +113,7 @@ class PlayerActivity : AppCompatActivity() {
     private var streamTitle = ""
     private var sourcesJson = "[]"
     private var imdbId = ""
+    private var streamPoster = ""
     private var seriesId = ""
     private var seriesName = ""
     private var curSeason = 0
@@ -203,6 +205,7 @@ class PlayerActivity : AppCompatActivity() {
         streamTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty()
         sourcesJson = intent.getStringExtra(EXTRA_SOURCES).orEmpty().ifBlank { "[]" }
         imdbId = intent.getStringExtra(EXTRA_IMDB).orEmpty()
+        streamPoster = intent.getStringExtra(EXTRA_POSTER).orEmpty()
         parseEpisodesData(getLaunchEpisodes(intent.getStringExtra(EXTRA_EPISODES_TOKEN).orEmpty()))
 
         if (streamUrl.isBlank()) {
@@ -1154,10 +1157,52 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
-    private fun saveProgressAndFinish() {
-        if (lastDurationMs > 0) {
-            PlayerPrefs.saveProgress(this, streamKey, lastPositionMs, lastDurationMs, streamTitle)
+    private fun activeSourceLabel(): String {
+        return try {
+            val arr = JSONArray(sourcesJson)
+            for (i in 0 until arr.length()) {
+                val r = arr.optJSONArray(i) ?: continue
+                if (r.optString(2) == streamUrl) return r.optString(0)
+            }
+            ""
+        } catch (_: Throwable) {
+            ""
         }
+    }
+
+    private fun markActiveSourceInJson(activeUrl: String) {
+        try {
+            val arr = JSONArray(sourcesJson)
+            for (i in 0 until arr.length()) {
+                val r = arr.optJSONArray(i) ?: continue
+                val url = r.optString(2)
+                if (url == activeUrl) {
+                    if (r.length() >= 4) r.put(3, 1) else r.put(1)
+                } else if (r.length() >= 4) {
+                    r.put(3, 0)
+                }
+            }
+            sourcesJson = arr.toString()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun saveCurrentProgress() {
+        captureCurrentPosition()
+        PlayerPrefs.saveProgress(
+            this,
+            streamKey,
+            lastPositionMs,
+            lastDurationMs,
+            streamTitle,
+            streamPoster,
+            streamUrl,
+            activeSourceLabel(),
+        )
+    }
+
+    private fun saveProgressAndFinish() {
+        saveCurrentProgress()
         finish()
     }
 
@@ -1185,12 +1230,10 @@ class PlayerActivity : AppCompatActivity() {
     override fun onPause() {
         super.onPause()
         if (!isInPictureInPictureMode) {
+            saveCurrentProgress()
             exoPlayer?.pause()
             if (mpvActive) try { MPVLib.setPropertyBoolean("pause", true) } catch (_: Throwable) {}
             vlcPlayer?.pause()
-            if (lastDurationMs > 0) {
-                PlayerPrefs.saveProgress(this, streamKey, lastPositionMs, lastDurationMs, streamTitle)
-            }
         }
     }
 
@@ -1421,10 +1464,7 @@ class PlayerActivity : AppCompatActivity() {
             return
         }
 
-        captureCurrentPosition()
-        if (lastDurationMs > 0L) {
-            PlayerPrefs.saveProgress(this, streamKey, lastPositionMs, lastDurationMs, streamTitle)
-        }
+        saveCurrentProgress()
 
         val reqGen = ++episodeFetchGen
         stopEngines()
@@ -1435,6 +1475,12 @@ class PlayerActivity : AppCompatActivity() {
         val addonsSnapshot = JSONArray(streamAddons.toString())
         val baseId = seriesId.ifBlank { imdbId }
         val baseTitle = seriesName.ifBlank { streamTitle }
+        val nextKey = "series:$baseId|$nextEpId"
+        val nextThumb = row.optString(7, "").ifBlank { streamPoster }
+        val rememberedUrl = try {
+            val ll = PlayerPrefs.getLastLinkJson(this, nextKey)
+            if (ll.isNotBlank()) JSONObject(ll).optString("url", "") else ""
+        } catch (_: Throwable) { "" }
         val encodedEp = URLEncoder.encode(nextEpId, "UTF-8")
         val fallbackEp = if (baseId.isNotBlank()) "$baseId:$nextSeason:$nextEp" else ""
 
@@ -1474,10 +1520,7 @@ class PlayerActivity : AppCompatActivity() {
                             val lbl = s.optString("name", adName).replace(Regex("\\s+"), " ").trim().take(80)
                             val sub = s.optString("title", s.optString("description", adName)).replace(Regex("\\s+"), " ").trim().take(120)
                             val srcRow = JSONArray().put(lbl).put(sub).put(directUrl)
-                            if (firstUrl.isBlank()) {
-                                firstUrl = directUrl
-                                srcRow.put(1)
-                            }
+                            if (firstUrl.isBlank()) firstUrl = directUrl
                             foundSources.put(srcRow)
                             if (foundSources.length() >= 60) break
                         }
@@ -1487,9 +1530,12 @@ class PlayerActivity : AppCompatActivity() {
                 }
             }
 
+            // Prefer remembered last-used link if present for this episode!
+            val chosenUrl = if (rememberedUrl.isNotBlank() && seenUrls.contains(rememberedUrl)) rememberedUrl else firstUrl
+
             handler.post {
                 if (destroyed || reqGen != episodeFetchGen) return@post
-                if (firstUrl.isBlank()) {
+                if (chosenUrl.isBlank()) {
                     isBuffering = false
                     evalJs("UI.buffering(false)")
                     evalJs("window._showToast&&window._showToast('No direct streams found for S$nextSeason E$nextEp', 2600)")
@@ -1498,10 +1544,13 @@ class PlayerActivity : AppCompatActivity() {
                 curSeason = nextSeason
                 curEpisode = nextEp
                 curEpId = nextEpId
-                streamKey = "series:$baseId|$nextEpId"
+                streamKey = nextKey
                 streamTitle = "$baseTitle · S$nextSeason E$nextEp"
-                streamUrl = firstUrl
+                streamPoster = nextThumb
+                streamUrl = chosenUrl
                 sourcesJson = foundSources.toString()
+                markActiveSourceInJson(chosenUrl)
+                PlayerPrefs.recordLaunch(this, streamKey, streamTitle, streamPoster, streamUrl, activeSourceLabel())
                 lastPositionMs = 0L
                 lastDurationMs = 0L
                 failedEngines.clear()
@@ -1542,6 +1591,9 @@ class PlayerActivity : AppCompatActivity() {
             if (nextUrl.isBlank()) return
             val resume = captureCurrentPosition()
             streamUrl = nextUrl
+            markActiveSourceInJson(nextUrl)
+            PlayerPrefs.saveLastLink(this, streamKey, streamUrl, row.optString(0))
+            saveCurrentProgress()
             failedEngines.clear()
             startEngine(activeEngine, if (lastDurationMs > 0L) min(resume, lastDurationMs) else resume)
         } catch (_: Throwable) {

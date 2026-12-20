@@ -399,11 +399,11 @@
         overflow: hidden;
       }
       .layer.veil .sheet {
-        width: 100%; max-width: 600px; max-height: 86vh;
+        width: 100%; max-width: 640px; max-height: 88vh;
         display: flex; flex-direction: column;
         background: #17171a;
         border-radius: 20px 20px 0 0;
-        padding: 0 var(--gap) calc(var(--bt) + 20px);
+        padding: 0 var(--gap) 0;
         overflow: hidden;
         border-top: 1px solid rgba(255,255,255,.08);
       }
@@ -425,9 +425,19 @@
       .layer.veil .sheetHead .round { width: 34px; height: 34px; border-radius: 99px; background: rgba(255,255,255,.1); flex-shrink: 0; }
       .layer.veil .sheetBody {
         flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden;
-        padding: 12px 0 6px;
+        padding: 12px 0 calc(var(--bt) + 20px);
         -webkit-overflow-scrolling: touch;
       }
+      .layer.veil.streamSheet .sheetBody {
+        display: flex; flex-direction: column; overflow: hidden; padding: 0;
+      }
+      .streamScroll {
+        flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden;
+        padding: 10px 0 calc(var(--bt) + 22px);
+        -webkit-overflow-scrolling: touch;
+      }
+      .streamKind.last { background: #f5a623; color: #111; }
+      .streamItem.isLast { border-color: rgba(245, 166, 35, 0.55) !important; }
 
       /* ===== Search Bar ===== */
       .searchBar {
@@ -478,10 +488,9 @@
       .streamRefresh { width: 34px; height: 34px; padding: 0; border-radius: 50%; display: grid; place-items: center; background: #242429; color: #fff; border: 1px solid rgba(255,255,255,.1); flex-shrink: 0; }
       .streamRefresh svg { display: block; }
       .streamRefresh.spinning svg { animation: rotate .8s linear infinite; }
-      .streamEngineBar { display: flex; align-items: center; gap: 5px; margin-bottom: 10px; flex-wrap: nowrap; max-width: 100%; overflow-x: auto; overflow-y: hidden; padding-bottom: 2px; scrollbar-width: none; -webkit-overflow-scrolling: touch; overscroll-behavior-x: contain; touch-action: pan-x pan-y; }
+      .streamEngineBar { display: flex; align-items: center; gap: 6px; margin: 0; padding: 10px 0; border-bottom: 1px solid rgba(255,255,255,.07); flex-wrap: nowrap; flex-shrink: 0; max-width: 100%; overflow: hidden; }
       .streamEngineBar::-webkit-scrollbar { display: none; }
-      .streamEngineBar small { color: var(--dim); font-size: 11px; margin-right: 2px; flex: 0 0 auto; white-space: nowrap; font-weight: 600; }
-      .engChip { padding: 5px 11px; border-radius: 99px; font-size: 11.5px; font-weight: 700; line-height: 1.3; background: #242429; color: rgba(255,255,255,.8); border: 1px solid rgba(255,255,255,.09); white-space: nowrap; flex: 0 0 auto; }
+      .engChip { flex: 1; min-width: 0; height: 32px; padding: 0 6px; border-radius: 99px; font-size: 11.5px; font-weight: 700; line-height: 1; background: #242429; color: rgba(255,255,255,.8); border: 1px solid rgba(255,255,255,.09); white-space: nowrap; text-align: center; justify-content: center; }
       .engChip.on { background: var(--red); color: #fff; border-color: var(--red); }
 
       /* ===== Details Page (Reference Screenshot Layout) ===== */

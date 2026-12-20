@@ -139,6 +139,7 @@ class MainActivity : AppCompatActivity() {
             preferredEngine: String,
             imdbId: String,
             episodesJson: String,
+            poster: String,
         ) {
             if (url.isBlank()) return
             runOnUiThread {
@@ -146,6 +147,7 @@ class MainActivity : AppCompatActivity() {
                     openExternalUrl(url)
                     return@runOnUiThread
                 }
+                PlayerPrefs.recordLaunch(this@MainActivity, key, title, poster, url)
                 val epToken = if (episodesJson.isNotBlank()) {
                     PlayerActivity.storeLaunchEpisodes(key, episodesJson)
                 } else {
@@ -158,6 +160,7 @@ class MainActivity : AppCompatActivity() {
                     putExtra(PlayerActivity.EXTRA_SOURCES, sourcesJson)
                     putExtra(PlayerActivity.EXTRA_ENGINE, preferredEngine)
                     putExtra(PlayerActivity.EXTRA_IMDB, imdbId)
+                    putExtra(PlayerActivity.EXTRA_POSTER, poster)
                     if (epToken.isNotBlank()) putExtra(PlayerActivity.EXTRA_EPISODES_TOKEN, epToken)
                 }
                 startActivity(intent)
@@ -187,6 +190,17 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun recordLaunch(key: String, title: String, poster: String, url: String, label: String) {
+            PlayerPrefs.recordLaunch(this@MainActivity, key, title, poster, url, label)
+        }
+
+        @JavascriptInterface
+        fun getLastLink(key: String): String = PlayerPrefs.getLastLinkJson(this@MainActivity, key)
+
+        @JavascriptInterface
+        fun getAllLastLinks(): String = PlayerPrefs.getAllLastLinksJson(this@MainActivity)
+
+        @JavascriptInterface
         fun clearCache() {
             runOnUiThread {
                 webView.clearCache(true)
@@ -203,6 +217,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun getAppVersion(): String = "1.0.0"
+        fun getAppVersion(): String = try {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.0.1"
+        } catch (_: Throwable) {
+            "1.0.1"
+        }
     }
 }
