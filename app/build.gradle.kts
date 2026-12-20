@@ -11,8 +11,8 @@ android {
         applicationId = "com.strembox.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.0.3"
+        versionCode = 5
+        versionName = "1.0.4"
 
     }
 
@@ -69,7 +69,7 @@ android {
 
     packaging {
         jniLibs {
-            useLegacyPackaging = false
+            useLegacyPackaging = true
             // Ensures AGP keeps the NDK r27.1 libc++_shared.so extracted from libmpv-0.4.1
             // (placed in generated jniLibs, which takes priority over AAR dependencies).
             pickFirsts += listOf("**/libc++_shared.so")
