@@ -594,6 +594,9 @@ class PlayerActivity : AppCompatActivity() {
         stopEngines()
         val gen = engineGeneration
         activeEngine = engine
+        // Seek bar must show the resume point we are connecting at, not
+        // the previous engine's stale position (full bar + 00:00 bug).
+        lastPositionMs = safeSeek
         userPaused = false
         isBuffering = true
         hasReportedStart = false
@@ -1098,7 +1101,7 @@ class PlayerActivity : AppCompatActivity() {
         override fun eventProperty(property: String, value: Double) {
             if (destroyed || !mpvActive || mpvActiveGen != engineGeneration) return
             when (property) {
-                "time-pos" -> if (value >= 0.0) {
+                "time-pos" -> if (value >= 0.0 && mpvFileLoaded) {
                     // Position moving is not buffering-complete;
                     // paused-for-cache alone decides the ring.
                     lastPositionMs = (value * 1000.0).toLong()
