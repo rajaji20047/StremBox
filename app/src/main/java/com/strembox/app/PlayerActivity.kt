@@ -928,10 +928,13 @@ class PlayerActivity : AppCompatActivity() {
         // cache-secs / readahead / cache-pause options. Those extra
         // options made MPV stall and rebuffer on device even though the
         // same stream played fine in EXO (phone-proven 2026-12-20).
-        // 256 MiB forward still holds about a minute of a 20 GB remux
-        // (~22 Mbps = ~165 MB/min); 32 MiB back is about 10 seconds.
+        // Forward cap is Nuvio's exact 64 MiB: the bigger 256 MiB cap
+        // made MPV rebuffer on device (memory/readahead pressure) even
+        // though EXO played the same stream fine. 32 MiB back is about
+        // 10 seconds. A 20 GB remux still streams: cache size is not a
+        // file-size limit, range requests feed it continuously.
         m.setOptionString("demuxer-lavf-o", "protocol_whitelist=[file,crypto,data,http,https,tcp,tls]")
-        m.setOptionString("demuxer-max-bytes", "256MiB")
+        m.setOptionString("demuxer-max-bytes", "64MiB")
         m.setOptionString("demuxer-max-back-bytes", "32MiB")
         m.setOptionString("sub-auto", "fuzzy")
         m.setOptionString("user-agent", DEFAULT_UA)
