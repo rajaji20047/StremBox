@@ -13,8 +13,8 @@ android {
         applicationId = "com.strembox.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 14
-        versionName = "1.1.3"
+        versionCode = 15
+        versionName = "1.2.0"
 
     }
 
@@ -99,8 +99,11 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.webkit:webkit:1.12.1")
 
-    // Primary engine: AndroidX Media3 ExoPlayer (MP4, MKV, WebM, HLS, DASH, RTSP)
-    val media3 = "1.5.1"
+    // Primary engine: Next Player engine = Media3 + nextlib FFmpeg
+    // extension decoders (AC3/EAC3/DTS/TrueHD audio, FFmpeg video
+    // fallback) via NextRenderersFactory. UI stays StremBox's own.
+    val media3 = "1.9.3"
+    implementation("io.github.anilbeesetti:nextlib-media3ext:1.9.3-0.12.0")
     implementation("androidx.media3:media3-exoplayer:$media3")
     implementation("androidx.media3:media3-exoplayer-hls:$media3")
     implementation("androidx.media3:media3-exoplayer-dash:$media3")

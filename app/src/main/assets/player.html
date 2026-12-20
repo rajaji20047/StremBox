@@ -2071,7 +2071,7 @@
         const engBtn = $('engine');
         if (engBtn) {
           const _curEng = state.engine || prefs.engine;
-          const engLabel = _curEng === 'mpv' ? 'MPV' : (_curEng === 'vlc' ? 'VLC' : 'EXO');
+          const engLabel = _curEng === 'mpv' ? 'MPV' : (_curEng === 'vlc' ? 'VLC' : 'NEXT');
           engBtn.hidden = false;
           engBtn.disabled = false;
           if (engBtn.textContent !== engLabel) engBtn.textContent = engLabel;
@@ -2236,9 +2236,9 @@
         } else if (id==='format'){
           formats.forEach((name,i)=>row(name,(state.formatMode||0)===i,()=>send('format',i)));
         } else if (id==='engine'){
-          const cur = state.engine || prefs.engine || 'exo';
+          const cur = state.engine || prefs.engine || 'next';
           const items = [
-            ['exo', 'EXO', -997],
+            ['next', 'NEXT', -997],
             ['mpv', 'MPV', -996],
             ['vlc', 'VLC', -995],
           ];

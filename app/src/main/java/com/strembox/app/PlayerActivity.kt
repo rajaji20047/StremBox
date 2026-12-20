@@ -47,6 +47,7 @@ import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -109,7 +110,7 @@ class PlayerActivity : AppCompatActivity() {
         }
 
         private const val ENGINE_AUTO = "auto"
-        private const val ENGINE_EXO = "exo"
+        private const val ENGINE_EXO = "next"
         private const val ENGINE_MPV = "mpv"
         private const val ENGINE_VLC = "vlc"
     }
@@ -291,7 +292,8 @@ class PlayerActivity : AppCompatActivity() {
 
         val reqEngine = intent.getStringExtra(EXTRA_ENGINE).orEmpty().trim().lowercase()
         val savedEngine = PlayerPrefs.getEngine(this)
-        val wanted = if (reqEngine in listOf(ENGINE_AUTO, ENGINE_EXO, ENGINE_MPV, ENGINE_VLC)) reqEngine else savedEngine
+        val reqClean = if (reqEngine == "exo") ENGINE_EXO else reqEngine
+        val wanted = if (reqClean in listOf(ENGINE_AUTO, ENGINE_EXO, ENGINE_MPV, ENGINE_VLC)) reqClean else savedEngine
         autoEngineMode = wanted == ENGINE_AUTO
         activeEngine = when (wanted) {
             ENGINE_MPV -> ENGINE_MPV
@@ -522,7 +524,7 @@ class PlayerActivity : AppCompatActivity() {
     private fun engineDisplayName(engine: String): String = when (engine) {
         ENGINE_MPV -> "MPV"
         ENGINE_VLC -> "VLC"
-        else -> "EXO"
+        else -> "NEXT"
     }
 
     private fun nextEngineName(current: String): String = when (current) {
@@ -813,8 +815,12 @@ class PlayerActivity : AppCompatActivity() {
             .setConstantBitrateSeekingAlwaysEnabled(true)
         val mediaSourceFactory = DefaultMediaSourceFactory(dsFactory, extractors)
             .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(10))
-        val renderers = DefaultRenderersFactory(this)
+        // Next Player engine: nextlib FFmpeg audio/video extension
+        // renderers on top of Media3, decoder fallback on so hardware
+        // decoding stays first and FFmpeg covers AC3/DTS/TrueHD etc.
+        val renderers = NextRenderersFactory(this)
             .setEnableDecoderFallback(true)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
             .setAllowedVideoJoiningTimeMs(5_000)
 
         val player = ExoPlayer.Builder(this, renderers)
@@ -925,7 +931,15 @@ class PlayerActivity : AppCompatActivity() {
         // retries can loadfile again on the same instance.
         m.setOptionString("idle", "yes")
         m.command("apply-profile", "fast")
-        m.setOptionString("hwdec", if (PlayerPrefs.isMpvHwDecode(this)) "auto" else "no")
+        // mpvEx hwdec chain: HW+ -> HW(copy) -> SW, all codecs.
+        m.setOptionString(
+            "hwdec",
+            if (PlayerPrefs.isMpvHwDecode(this)) "mediacodec,mediacodec-copy,no" else "no",
+        )
+        m.setOptionString("hwdec-codecs", "all")
+        // mpvEx precise seeking.
+        m.setOptionString("hr-seek", "yes")
+        m.setOptionString("hr-seek-framedrop", "no")
         m.setOptionString("msg-level", "all=warn")
         m.setOptionString("ytdl", "no")
         // Real CA bundle ships in the library, so TLS verify can stay on.
@@ -1194,7 +1208,7 @@ class PlayerActivity : AppCompatActivity() {
                             val u = mpvPendingUrl
                             mpvPendingUrl = ""
                             applyMpvHeadersLocked(m)
-                            m.setPropertyString("hwdec", if (PlayerPrefs.isMpvHwDecode(this@PlayerActivity)) "auto" else "no")
+                            m.setPropertyString("hwdec", if (PlayerPrefs.isMpvHwDecode(this@PlayerActivity)) "mediacodec,mediacodec-copy,no" else "no")
                             m.setPropertyBoolean("pause", false)
                             m.setPropertyBoolean("mute", exoMuted)
                             m.setPropertyString("aid", "auto")
@@ -1365,6 +1379,8 @@ class PlayerActivity : AppCompatActivity() {
             "--http-reconnect",
             "--http-forward-cookies",
             "--adaptive-logic=predictive",
+            "--clock-jitter=0",
+            "--no-video-title-show",
             "--http-user-agent=$ua",
         )
         val vlc = LibVLC(this, opts)
@@ -1387,6 +1403,7 @@ class PlayerActivity : AppCompatActivity() {
             // No avcodec-skip-*=0 either: 0 disables frame skipping and
             // makes SW decode stall instead of dropping late frames.
             addOption(":http-reconnect")
+            addOption(":input-fast-seek")
             addOption(":http-user-agent=$ua")
             if (ref.isNotBlank()) addOption(":http-referrer=$ref")
         }
@@ -2181,7 +2198,7 @@ class PlayerActivity : AppCompatActivity() {
                             isBuffering = false
                             evalJs("UI.buffering(false)")
                             hideFreezeFrame()
-                            evalJs("window._showToast&&window._showToast('Not seekable in EXO — switch to MPV / VLC', 2200)")
+                            evalJs("window._showToast&&window._showToast('Not seekable in NEXT — switch to MPV / VLC', 2200)")
                             sendState()
                             return
                         }

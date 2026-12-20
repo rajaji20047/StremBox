@@ -9,7 +9,7 @@ object PlayerPrefs {
     private const val LAST_LINK_NAME = "strembox_last_link"
 
     const val ENGINE_AUTO = "auto"
-    const val ENGINE_EXO = "exo"
+    const val ENGINE_EXO = "next"
     const val ENGINE_MPV = "mpv"
     const val ENGINE_VLC = "vlc"
 
@@ -18,12 +18,16 @@ object PlayerPrefs {
     private const val KEY_MPV_HW = "mpvHwDecode"
     private const val KEY_VLC_HW = "vlcHwDecode"
 
-    fun getEngine(ctx: Context): String =
-        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    fun getEngine(ctx: Context): String {
+        val saved = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_ENGINE, ENGINE_AUTO) ?: ENGINE_AUTO
+        // EXO engine replaced by NEXT (Next Player engine) in 1.2.0.
+        return if (saved == "exo") ENGINE_EXO else saved
+    }
 
     fun setEngine(ctx: Context, engine: String) {
         val clean = when (engine) {
+            "exo" -> ENGINE_EXO
             ENGINE_EXO, ENGINE_MPV, ENGINE_VLC -> engine
             else -> ENGINE_AUTO
         }

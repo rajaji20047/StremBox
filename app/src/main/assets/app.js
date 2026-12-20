@@ -46,7 +46,8 @@ function loadState() {
         if (!s.metaMap || typeof s.metaMap !== 'object') s.metaMap = {};
         if (!s.lastSeason || typeof s.lastSeason !== 'object') s.lastSeason = {};
         if (!s.lastEpisode || typeof s.lastEpisode !== 'object') s.lastEpisode = {};
-        if (!['auto', 'exo', 'mpv', 'vlc'].includes(s.engine)) s.engine = 'auto';
+        if (s.engine === 'exo') s.engine = 'next'; // EXO replaced by NEXT in 1.2.0
+        if (!['auto', 'next', 'mpv', 'vlc'].includes(s.engine)) s.engine = 'auto';
         if (typeof s.autoFallback !== 'boolean') s.autoFallback = true;
         if (typeof s.mpvHwDecode !== 'boolean') s.mpvHwDecode = true;
         if (typeof s.vlcHwDecode !== 'boolean') s.vlcHwDecode = true;
@@ -66,7 +67,7 @@ function loadState() {
     metaMap: {},    // cached minimal item summaries by `${type}:${id}`
     lastSeason: {}, // remembered selected season per `series:<id>`
     lastEpisode: {}, // remembered last played episode per `series:<id>`
-    engine: 'auto', // 'auto' | 'exo' | 'mpv' | 'vlc'
+    engine: 'auto', // 'auto' | 'next' | 'mpv' | 'vlc'
     autoFallback: true,
     mpvHwDecode: true,
     vlcHwDecode: true,
@@ -1470,7 +1471,7 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
 
   syncPrefsFromNative();
   const lastUrl = getLastLink(playKey)?.url || '';
-  streamEngineOverride = ['auto', 'exo', 'mpv', 'vlc'].includes(S.engine) ? S.engine : 'auto';
+  streamEngineOverride = ['auto', 'next', 'mpv', 'vlc'].includes(S.engine) ? S.engine : 'auto';
   let activeAddonFilter = '';
   const sheetLayer = openSheet(
     displayTitle,
@@ -1766,7 +1767,7 @@ function openSettings() {
         <small style="display:block;color:rgba(255,255,255,.55);font-size:12.5px;margin-top:2px;">Choose the primary engine for direct streams.</small>
         <div class="segGroup">
           <button type="button" class="segBtn${S.engine === 'auto' ? ' on' : ''}" data-set-eng="auto">Auto</button>
-          <button type="button" class="segBtn${S.engine === 'exo' ? ' on' : ''}" data-set-eng="exo">EXO</button>
+          <button type="button" class="segBtn${S.engine === 'next' ? ' on' : ''}" data-set-eng="next">NEXT</button>
           <button type="button" class="segBtn${S.engine === 'mpv' ? ' on' : ''}" data-set-eng="mpv">MPV</button>
           <button type="button" class="segBtn${S.engine === 'vlc' ? ' on' : ''}" data-set-eng="vlc">VLC</button>
         </div>
@@ -1806,7 +1807,7 @@ function openSettings() {
 
     <h2 class="sub">About</h2>
     <div class="group">
-      ${btn('aboutApp', 'StremBox info', '<img src="logo.png" alt="" style="width:26px;height:26px;object-fit:contain;flex-shrink:0;">' + '<span class="flex">Check for updates<small>Version 1.1.3 &middot; ARM64/v7</small></span>' + icon('right', 16), 'setting')}
+      ${btn('aboutApp', 'StremBox info', '<img src="logo.png" alt="" style="width:26px;height:26px;object-fit:contain;flex-shrink:0;">' + '<span class="flex">Check for updates<small>Version 1.2.0 &middot; ARM64/v7</small></span>' + icon('right', 16), 'setting')}
     </div>
     <div style="text-align:center;padding:22px 0 8px;">
       <img src="logo.png" alt="StremBox" style="width:72px;height:72px;object-fit:contain;display:block;margin:0 auto;">
@@ -2187,13 +2188,13 @@ document.addEventListener('click', async (e) => {
         });
         if (!sheetLayer.isConnected) break;
         if (res.status === 404) {
-          updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">Version 1.1.3 · Up to date</p>
+          updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">Version 1.2.0 · Up to date</p>
             <small style="color:var(--dim);">No new update available.</small>`;
         } else if (res.ok) {
           const rel = await res.json();
           const tag = String(rel.tag_name || '').replace(/^v/i, '');
-          const isNewer = tag && tag !== '1.1.3';
-          updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">${isNewer ? 'Update available: v' + html(tag) : 'Version 1.1.3 · Up to date'}</p>
+          const isNewer = tag && tag !== '1.2.0';
+          updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">${isNewer ? 'Update available: v' + html(tag) : 'Version 1.2.0 · Up to date'}</p>
             <small style="color:var(--dim);${isNewer ? 'margin-bottom:12px;' : ''}">ARM64/v7</small>
             ${isNewer ? `<button type="button" class="cta primary full" data-do="openRelease" data-key="${html(rel.html_url || '')}">Download Update</button>` : ''}`;
         } else {
@@ -2201,7 +2202,7 @@ document.addEventListener('click', async (e) => {
         }
       } catch (_) {
         if (!sheetLayer.isConnected) break;
-        updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">Version 1.1.3</p>
+        updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">Version 1.2.0</p>
           <small style="color:var(--dim);">Could not check updates right now.</small>`;
       }
       break;
