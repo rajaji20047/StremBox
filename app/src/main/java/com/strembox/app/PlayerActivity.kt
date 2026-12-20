@@ -13,6 +13,8 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Rational
 import android.view.KeyEvent
+import android.view.Surface
+import android.view.SurfaceControl
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.TextureView
@@ -179,6 +181,12 @@ class PlayerActivity : AppCompatActivity() {
     @Volatile private var mpvStartTimeApplied = false
     private var vlcPendingSeekMs = 0L
     @Volatile private var mpvPendingUrl = ""
+    // Nuvio renders libmpv into a SurfaceControl child layer of the
+    // SurfaceView (API 29+), not the holder surface directly.
+    private var mpvLayer: SurfaceControl? = null
+    private var mpvLayerSurface: Surface? = null
+    // Last useful libmpv log lines, for the failure toast (Nuvio MpvErrorLog).
+    @Volatile private var mpvLastErrorLog: String? = null
 
     private fun mpvExec(block: (MPV) -> Unit) {
         try {
@@ -324,12 +332,34 @@ class PlayerActivity : AppCompatActivity() {
                 object : SurfaceHolder.Callback {
                     override fun surfaceCreated(holder: SurfaceHolder) {
                         mpvSurfaceReady = true
-                        if (mpvActive && activeEngine == ENGINE_MPV && holder.surface?.isValid == true) {
-                            attachMpvSurfaceAndLoad(holder.surface, width, height)
+                        val output = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            val frame = holder.surfaceFrame
+                            val layer = SurfaceControl.Builder()
+                                .setName("MPV video")
+                                .setParent(surfaceControl)
+                                .setBufferSize(frame.width(), frame.height())
+                                .build()
+                            val surf = Surface(layer)
+                            SurfaceControl.Transaction().use {
+                                it.setLayer(layer, 1).setVisibility(layer, true).apply()
+                            }
+                            mpvLayer = layer
+                            mpvLayerSurface = surf
+                            surf
+                        } else {
+                            holder.surface
+                        }
+                        if (mpvActive && activeEngine == ENGINE_MPV && output?.isValid == true) {
+                            attachMpvSurfaceAndLoad(output, width, height)
                         }
                     }
 
                     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            mpvLayer?.let { layer ->
+                                SurfaceControl.Transaction().use { it.setBufferSize(layer, width, height).apply() }
+                            }
+                        }
                         if (mpvActive && activeEngine == ENGINE_MPV && mpvSurfaceAttached && width > 0 && height > 0) {
                             mpvExec { it.setPropertyString("android-surface-size", "${width}x${height}") }
                             applyMpvAspect()
@@ -338,17 +368,30 @@ class PlayerActivity : AppCompatActivity() {
 
                     override fun surfaceDestroyed(holder: SurfaceHolder) {
                         mpvSurfaceReady = false
-                        // Nuvio order: vo=null + force-window=no, then detach.
+                        val oldLayer = mpvLayer
+                        val oldSurface = mpvLayerSurface
+                        mpvLayer = null
+                        mpvLayerSurface = null
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && oldLayer != null) {
+                            SurfaceControl.Transaction().use { it.reparent(oldLayer, null).apply() }
+                        }
+                        // Nuvio order: vo=null + force-window=no, then detach;
+                        // the layer/surface are released only after detach.
                         mpvExec { m ->
-                            if (mpvSurfaceAttached) {
-                                mpvSurfaceAttached = false
-                                try {
-                                    if (mpvActive) m.setPropertyBoolean("pause", true)
-                                    m.setPropertyString("vo", "null")
-                                    m.setPropertyString("force-window", "no")
-                                } finally {
-                                    m.detachSurface()
+                            try {
+                                if (mpvSurfaceAttached) {
+                                    mpvSurfaceAttached = false
+                                    try {
+                                        if (mpvActive) m.setPropertyBoolean("pause", true)
+                                        m.setPropertyString("vo", "null")
+                                        m.setPropertyString("force-window", "no")
+                                    } finally {
+                                        m.detachSurface()
+                                    }
                                 }
+                            } finally {
+                                oldSurface?.release()
+                                oldLayer?.release()
                             }
                         }
                     }
@@ -630,7 +673,12 @@ class PlayerActivity : AppCompatActivity() {
         } else if (!tryAutoFallback(engine, lastPositionMs, gen)) {
             isBuffering = false
             evalJs("UI.buffering(false)")
-            evalJs("window._showToast&&window._showToast('${engineDisplayName(engine)} stopped — try switching Engine or Source')")
+            val why = if (engine == ENGINE_MPV) {
+                mpvLastErrorLog?.replace("'", "")?.take(90)?.let { ": $it" } ?: ""
+            } else {
+                ""
+            }
+            evalJs("window._showToast&&window._showToast('${engineDisplayName(engine)} stopped$why — try switching Engine or Source')")
         }
     }
 
@@ -845,29 +893,80 @@ class PlayerActivity : AppCompatActivity() {
         m.setOptionString("cache-pause", "yes")
         m.setOptionString("sub-auto", "fuzzy")
         m.setOptionString("user-agent", DEFAULT_UA)
+        // Remaining Nuvio initOptions (initOptions in PlayerEngine.android.kt).
+        m.setOptionString("vd-lavc-film-grain", "cpu")
+        m.setOptionString("sub-use-margins", "yes")
+        m.setOptionString("sub-ass-force-margins", "no")
+        m.setOptionString("sub-margin-y", "24")
+        m.setOptionString("sub-margin-x", "24")
+        m.setOptionString("sub-ass-override", "no")
+        m.setOptionString("volume-max", "200")
         m.setPropertyBoolean("keep-open", true)
+        m.setPropertyBoolean("input-default-bindings", true)
         m.setPropertyBoolean("audio-fallback-to-null", true)
-        m.observeProperty("time-pos", MPV.mpvFormat.MPV_FORMAT_DOUBLE)
-        m.observeProperty("duration", MPV.mpvFormat.MPV_FORMAT_DOUBLE)
-        m.observeProperty("pause", MPV.mpvFormat.MPV_FORMAT_FLAG)
-        m.observeProperty("paused-for-cache", MPV.mpvFormat.MPV_FORMAT_FLAG)
-        m.observeProperty("eof-reached", MPV.mpvFormat.MPV_FORMAT_FLAG)
+        // Nuvio observeProperties, minus the subtitle-overlay ones
+        // (sid/sub-text feed its Compose overlay, which StremBox lacks).
+        val props = mapOf(
+            "pause" to MPV.mpvFormat.MPV_FORMAT_FLAG,
+            "paused-for-cache" to MPV.mpvFormat.MPV_FORMAT_FLAG,
+            "core-idle" to MPV.mpvFormat.MPV_FORMAT_FLAG,
+            "eof-reached" to MPV.mpvFormat.MPV_FORMAT_FLAG,
+            "seeking" to MPV.mpvFormat.MPV_FORMAT_FLAG,
+            "cache-buffering-state" to MPV.mpvFormat.MPV_FORMAT_INT64,
+            "duration" to MPV.mpvFormat.MPV_FORMAT_DOUBLE,
+            "time-pos" to MPV.mpvFormat.MPV_FORMAT_DOUBLE,
+            "demuxer-cache-time" to MPV.mpvFormat.MPV_FORMAT_DOUBLE,
+            "speed" to MPV.mpvFormat.MPV_FORMAT_DOUBLE,
+            "video-params/w" to MPV.mpvFormat.MPV_FORMAT_INT64,
+            "video-params/h" to MPV.mpvFormat.MPV_FORMAT_INT64,
+            "video-out-params/w" to MPV.mpvFormat.MPV_FORMAT_INT64,
+            "video-out-params/h" to MPV.mpvFormat.MPV_FORMAT_INT64,
+            "track-list" to MPV.mpvFormat.MPV_FORMAT_NODE,
+            "video-codec" to MPV.mpvFormat.MPV_FORMAT_STRING,
+            "audio-codec" to MPV.mpvFormat.MPV_FORMAT_STRING,
+            "hwdec-current" to MPV.mpvFormat.MPV_FORMAT_STRING,
+            "video-params" to MPV.mpvFormat.MPV_FORMAT_NODE,
+            "audio-params" to MPV.mpvFormat.MPV_FORMAT_NODE,
+        )
+        props.forEach { (name, format) -> m.observeProperty(name, format) }
         m.addObserver(mpvObserver)
+        m.addLogObserver(mpvLogObserver)
         mpv = m
         return m
+    }
+
+    // Nuvio MpvErrorLog, trimmed: keep the last error/warning lines that
+    // name a cause, so a failed load can say why instead of just "stopped".
+    private val mpvLogObserver = object : MPV.LogObserver {
+        override fun logMessage(prefix: String, level: Int, text: String) {
+            if (level > MPV.mpvLogLevel.MPV_LOG_LEVEL_WARN) return
+            val body = text.replace(Regex("https?://\\S+"), "").trim().take(200)
+            if (body.isEmpty() || body.contains("ytdl_hook", ignoreCase = true)) return
+            mpvLastErrorLog = if (prefix.isBlank()) body else "[${prefix.trim()}] $body"
+            android.util.Log.w("StremBoxMPV", "mpv_log level=$level prefix=$prefix $body")
+        }
     }
 
     private val mpvObserver = object : MPV.EventObserver {
         override fun eventProperty(property: String) {}
         override fun eventProperty(property: String, value: Long) {}
-        override fun eventProperty(property: String, value: String) {}
-        override fun eventProperty(property: String, value: MPVNode) {}
+        override fun eventProperty(property: String, value: String) {
+            if (property == "video-codec" || property == "audio-codec" || property == "hwdec-current") {
+                android.util.Log.i("StremBoxMPV", "$property=$value")
+            }
+        }
+        override fun eventProperty(property: String, value: MPVNode) {
+            // Track list can change after FILE_LOADED (late audio/subtitle
+            // tracks); Nuvio refreshes its lists from this property.
+            if (property == "track-list" && mpvActive && mpvFileLoaded) refreshMpvTracks()
+        }
 
         override fun event(eventId: Int, data: MPVNode) {
             val gen = mpvActiveGen
             if (destroyed || !mpvActive || gen != engineGeneration) return
             when (eventId) {
                 MPV.mpvEvent.MPV_EVENT_START_FILE -> {
+                    mpvLastErrorLog = null
                     isBuffering = true
                     handler.post {
                         if (!destroyed && gen == engineGeneration) evalJs("UI.buffering(true)")
@@ -938,6 +1037,13 @@ class PlayerActivity : AppCompatActivity() {
                     }
                 }
                 MPV.mpvEvent.MPV_EVENT_END_FILE -> {
+                    // Nuvio reads reason/file_error out of the END_FILE node.
+                    val endReason = runCatching { data["reason"]?.asString() }.getOrNull()
+                    val fileError = runCatching { data["file_error"]?.asString() }.getOrNull()
+                    if (endReason.equals("error", ignoreCase = true) && !fileError.isNullOrBlank()) {
+                        mpvLastErrorLog = fileError
+                    }
+                    android.util.Log.w("StremBoxMPV", "END_FILE reason=$endReason fileError=$fileError log=$mpvLastErrorLog")
                     mpvExec { m ->
                         val eof = m.getPropertyBoolean("eof-reached") == true
                         handler.post { handleStreamEnd(ENGINE_MPV, gen, eof) }
@@ -980,18 +1086,34 @@ class PlayerActivity : AppCompatActivity() {
 
     // Runs inside mpvExecutor only.
     private fun applyMpvHeadersLocked(m: MPV) {
+        // Nuvio applyRequestHeadersNow: only User-Agent is split out into
+        // its dedicated property; everything else (Referer included) goes
+        // sorted into http-header-fields with backslash/comma escaped.
         val hdrs = parseStreamHeaders(streamHeadersJson)
-        val ua = hdrs.entries.firstOrNull { it.key.equals("user-agent", true) }?.value ?: DEFAULT_UA
-        val ref = hdrs.entries.firstOrNull { it.key.equals("referer", true) || it.key.equals("referrer", true) }?.value.orEmpty()
-        m.setPropertyString("user-agent", ua)
-        m.setPropertyString("referrer", ref)
-        val fields = hdrs.entries
-            .filter { !it.key.equals("user-agent", true) && !it.key.equals("referer", true) && !it.key.equals("referrer", true) }
+        var ua: String? = null
+        val other = LinkedHashMap<String, String>()
+        hdrs.forEach { (rawKey, rawValue) ->
+            val key = rawKey.trim()
+            val value = rawValue.trim()
+            if (key.isEmpty() || value.isEmpty()) return@forEach
+            if (key.equals("User-Agent", ignoreCase = true)) ua = value else other[key] = value
+        }
+        m.setPropertyString("user-agent", ua ?: DEFAULT_UA)
+        val fields = other.entries
+            .sortedWith(compareBy({ it.key.lowercase(Locale.ROOT) }, { it.value }))
             .joinToString(",") { (key, value) ->
                 "$key: $value".replace("\\", "\\\\").replace(",", "\\,")
             }
         m.setPropertyString("http-header-fields", fields)
     }
+
+    // Nuvio toMpvSource: file: URIs become plain paths for libmpv.
+    private fun String.toMpvSource(): String =
+        if (!startsWith("file:", ignoreCase = true)) {
+            this
+        } else {
+            runCatching { java.io.File(java.net.URI(this)).absolutePath }.getOrDefault(this)
+        }
 
     private fun attachMpvSurfaceAndLoad(surface: android.view.Surface, w: Int, h: Int) {
         val gen = engineGeneration
@@ -1022,10 +1144,14 @@ class PlayerActivity : AppCompatActivity() {
                             mpvStartTimeApplied = startSec > 0.0
                             if (startSec > 0.0) {
                                 val startOption = String.format(Locale.US, "start=+%.3f", startSec)
-                                m.command("loadfile", u, "replace", "-1", startOption)
+                                m.command("loadfile", u.toMpvSource(), "replace", "-1", startOption)
                             } else {
-                                m.command("loadfile", u, "replace")
+                                m.command("loadfile", u.toMpvSource(), "replace")
                             }
+                            // Nuvio sets pause on both sides of loadfile:
+                            // the library constructor starts paused, and a
+                            // load can re-apply that state.
+                            m.setPropertyBoolean("pause", false)
                         }
                     }
                 } catch (t: Throwable) {
@@ -1058,8 +1184,9 @@ class PlayerActivity : AppCompatActivity() {
         mpvActive = true
         mpvActiveGen = gen
 
-        if (mpvSurfaceReady && mpvSurface.holder.surface?.isValid == true) {
-            attachMpvSurfaceAndLoad(mpvSurface.holder.surface, mpvSurface.width, mpvSurface.height)
+        val output = mpvLayerSurface ?: mpvSurface.holder.surface
+        if (mpvSurfaceReady && output?.isValid == true) {
+            attachMpvSurfaceAndLoad(output, mpvSurface.width, mpvSurface.height)
         }
         // If the surface is not ready yet, surfaceCreated attaches and loads.
     }
@@ -1687,6 +1814,7 @@ class PlayerActivity : AppCompatActivity() {
             mpvExecutor.execute {
                 try {
                     mpv?.removeObserver(mpvObserver)
+                    mpv?.removeLogObserver(mpvLogObserver)
                     mpv?.close()
                 } catch (_: Throwable) {
                 }
