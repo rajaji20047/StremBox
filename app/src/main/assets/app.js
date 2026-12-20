@@ -1278,9 +1278,7 @@ function renderStreamCardHtml(e, i, lastUrl = '') {
       </div>
       ${desc ? `<div class="streamDesc">${html(desc)}</div>` : ''}
     </button>
-    <div class="streamFoot">
-      <button type="button" class="streamExtBtn" data-do="extStream" data-key="${i}">${icon('play', 12, true)}<span>External</span></button>
-    </div>
+    <button type="button" class="streamCopy" data-do="extStream" data-key="${i}">External</button>
   </div>`;
 }
 
@@ -1454,36 +1452,46 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
   syncPrefsFromNative();
   const lastUrl = getLastLink(playKey)?.url || '';
   streamEngineOverride = ['auto', 'exo', 'mpv', 'vlc'].includes(S.engine) ? S.engine : 'auto';
+  let activeAddonFilter = '';
   const sheetLayer = openSheet(
     displayTitle,
-    `<div class="streamEngineBar" role="group" aria-label="Player engine">
-      <button type="button" class="engChip${streamEngineOverride === 'auto' ? ' on' : ''}" data-eng="auto">Auto</button>
-      <button type="button" class="engChip${streamEngineOverride === 'exo' ? ' on' : ''}" data-eng="exo">ExoPlayer</button>
-      <button type="button" class="engChip${streamEngineOverride === 'mpv' ? ' on' : ''}" data-eng="mpv">LibMPV</button>
-      <button type="button" class="engChip${streamEngineOverride === 'vlc' ? ' on' : ''}" data-eng="vlc">LibVLC</button>
+    `<div class="streamAddonBar" id="streamAddonBar" role="group" aria-label="Filter by addon">
+      <button type="button" class="addonFilterChip on" data-addon-filter="">All</button>
     </div>
     <div class="streamScroll" id="streamContent"><div class="streamLoading">${spin}<small>Loading streams from ${eligible.length} addon${eligible.length === 1 ? '' : 's'}…</small></div></div>`,
     'streamSheet',
     // Refresh sits beside the title, before Close.
     `<button type="button" class="streamRefresh spinning" id="streamRefreshBtn" aria-label="Refresh links" title="Refresh links">${icon('refresh', 19)}</button>`,
   );
+  const addonBar = $('#streamAddonBar', sheetLayer);
   const content = $('#streamContent', sheetLayer);
   // Refresh reloads links live inside this same box — it never closes/reopens.
   $('#streamRefreshBtn', sheetLayer).addEventListener('click', () => loadStreams(true));
 
-  // Wire dedicated engine chips once so progressive loads never drop taps or flicker!
-  const engBar = $('.streamEngineBar', sheetLayer);
-  $$('[data-eng]', engBar).forEach((b) => {
-    b.addEventListener('click', () => {
-      const next = b.dataset.eng;
-      if (!['auto', 'exo', 'mpv', 'vlc'].includes(next)) return;
-      streamEngineOverride = next;
-      S.engine = next;
-      save();
-      $$('[data-eng]', engBar).forEach((x) => x.classList.toggle('on', x === b));
-      notify('Player: ' + b.textContent);
-    });
-  });
+  const renderAddonChips = (visibleEntries) => {
+    if (!addonBar) return;
+    const names = [];
+    for (const { e } of visibleEntries) {
+      const nm = String(e.addonName || '').trim();
+      if (nm && !names.includes(nm)) names.push(nm);
+    }
+    if (activeAddonFilter && !names.includes(activeAddonFilter)) activeAddonFilter = '';
+    const chipsHtml = [
+      `<button type="button" class="addonFilterChip${!activeAddonFilter ? ' on' : ''}" data-addon-filter="">All</button>`,
+      ...names.map((nm) => `<button type="button" class="addonFilterChip${activeAddonFilter === nm ? ' on' : ''}" data-addon-filter="${html(nm)}">${html(nm)}</button>`),
+    ].join('');
+    if (addonBar.dataset.sig !== `${activeAddonFilter}|${names.join('\u0001')}`) {
+      addonBar.dataset.sig = `${activeAddonFilter}|${names.join('\u0001')}`;
+      addonBar.innerHTML = chipsHtml;
+      $$('[data-addon-filter]', addonBar).forEach((b) => {
+        b.addEventListener('click', () => {
+          activeAddonFilter = b.dataset.addonFilter || '';
+          paintSheet();
+        });
+      });
+    }
+    addonBar.hidden = names.length <= 0;
+  };
 
   streamChoices = [];
   let seenKeys = new Set();
@@ -1507,17 +1515,21 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
 
     // Hide WEB links whenever a playable link exists; if WEB is all there is,
     // show them (at the bottom) instead of an empty box. Original indexes are
-    // kept so pick/copy still point at the right stream.
+    // kept so pick/external still point at the right stream.
     const indexed = streamChoices.map((e, i) => ({ e, i }));
     const playable = indexed.filter(({ e }) => !isWebStream(e));
-    const visible = playable.length || stillLoading ? playable : indexed;
+    const visibleAll = playable.length || stillLoading ? playable : indexed;
+    renderAddonChips(visibleAll);
+    const visible = activeAddonFilter
+      ? visibleAll.filter(({ e }) => String(e.addonName || '').trim() === activeAddonFilter)
+      : visibleAll;
 
     if (!visible.length) {
       if (stillLoading) {
         content.innerHTML = `${progressHtml}<div class="streamLoading">${spin}<small>Fetching links…</small></div>`;
       } else {
         content.innerHTML = `<div class="addonEmpty">
-          <p>No streams found.</p>
+          <p>No streams found${activeAddonFilter ? ' for ' + html(activeAddonFilter) : ''}.</p>
           ${errors.length ? `<small class="streamErr">${html(errors.join(' · '))}</small>` : '<small>Try another title or add more streaming addons.</small>'}
           <div class="streamEmptyActs">
             <button type="button" class="cta primary full" id="streamRetryBtn">Retry</button>
