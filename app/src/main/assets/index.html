@@ -197,6 +197,9 @@
         box-sizing: border-box;
       }
       .rowTitle > svg { margin-left: auto; opacity: .72; flex-shrink: 0; }
+      /* .row > h2 zeroes padding; a title that IS the h2 (Continue Watching)
+         must keep the same side padding as catalog row titles. */
+      .row > h2.rowTitle { padding: 2px var(--gap) 10px; }
       .rowHeadMeta {
         font-size: 11.5px; color: var(--dim); font-weight: 600;
         white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
