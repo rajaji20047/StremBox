@@ -3,6 +3,7 @@ package com.strembox.app
 import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Matrix
 import android.media.AudioManager
@@ -13,6 +14,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Rational
 import android.view.KeyEvent
+import android.view.PixelCopy
 import android.view.Surface
 import android.view.SurfaceControl
 import android.view.SurfaceHolder
@@ -28,6 +30,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
+import android.widget.ImageView
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
@@ -116,7 +119,16 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var exoTexture: TextureView
     private lateinit var mpvSurface: SurfaceView
     private lateinit var vlcLayout: VLCVideoLayout
+    private lateinit var freezeView: ImageView
     private lateinit var overlay: WebView
+
+    // Last captured video frame, shown under the buffering ring whenever
+    // loading/buffering starts so the screen never goes black mid-playback
+    // (KING's order 2026-12-20). Captured periodically while playing.
+    private var freezeBitmap: Bitmap? = null
+    private var lastFreezeCaptureAtMs = 0L
+    private var freezeCaptureInFlight = false
+    private var controlsVisible = true
 
     private val handler = Handler(Looper.getMainLooper())
     private var tickRunnable: Runnable? = null
@@ -433,6 +445,18 @@ class PlayerActivity : AppCompatActivity() {
             webViewClient = WebViewClient()
         }
 
+        // Freeze frame sits above the video but below the overlay WebView,
+        // so the buffering ring and controls always draw over it.
+        freezeView = ImageView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            setBackgroundColor(Color.BLACK)
+            visibility = View.GONE
+        }
+
         root.addView(
             videoContainer,
             FrameLayout.LayoutParams(
@@ -440,6 +464,7 @@ class PlayerActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
             ),
         )
+        root.addView(freezeView)
         root.addView(overlay)
         setContentView(root)
         overlay.loadUrl("file:///android_asset/player.html")
@@ -574,6 +599,7 @@ class PlayerActivity : AppCompatActivity() {
         hasReportedStart = false
         evalJs("window._setEngine&&window._setEngine('$engine')")
         evalJs("UI.buffering(true)")
+        showFreezeFrame()
 
         when (engine) {
             ENGINE_MPV -> startMpv(safeSeek, gen)
@@ -586,6 +612,10 @@ class PlayerActivity : AppCompatActivity() {
     private fun stopEngines() {
         engineGeneration++
         captureCurrentPosition()
+        // Views are about to go alpha=0/GONE; keep the last frame up so
+        // the switch never flashes black. No-op before the first frame
+        // and in onDestroy (destroyed is already true there).
+        showFreezeFrame()
 
         val exo = exoPlayer
         exoPlayer = null
@@ -665,6 +695,7 @@ class PlayerActivity : AppCompatActivity() {
             mpvRetryAtPosMs = lastPositionMs
             isBuffering = true
             evalJs("UI.buffering(true)")
+            showFreezeFrame()
             evalJs("window._showToast&&window._showToast('Reconnecting…')")
             val resume = lastPositionMs
             handler.postDelayed({
@@ -673,6 +704,7 @@ class PlayerActivity : AppCompatActivity() {
         } else if (!tryAutoFallback(engine, lastPositionMs, gen)) {
             isBuffering = false
             evalJs("UI.buffering(false)")
+            hideFreezeFrame()
             val why = if (engine == ENGINE_MPV) {
                 mpvLastErrorLog?.replace("'", "")?.take(90)?.let { ": $it" } ?: ""
             } else {
@@ -709,6 +741,7 @@ class PlayerActivity : AppCompatActivity() {
     private fun onPlaybackReadyCommon(gen: Int) {
         if (destroyed || gen != engineGeneration) return
         hasReportedStart = true
+        if (!isBuffering) hideFreezeFrame()
         applyLivePreferences()
         sendState()
     }
@@ -792,8 +825,10 @@ class PlayerActivity : AppCompatActivity() {
                 override fun onPlaybackStateChanged(playbackState: Int) {
                     if (destroyed || gen != engineGeneration) return
                     isBuffering = playbackState == Player.STATE_BUFFERING
+                    if (isBuffering) showFreezeFrame()
                     if (playbackState == Player.STATE_READY) {
                         exoTexture.alpha = 1f
+                        hideFreezeFrame()
                         refreshExoTracks()
                         onPlaybackReadyCommon(gen)
                     }
@@ -833,6 +868,7 @@ class PlayerActivity : AppCompatActivity() {
                     if (reason == Player.DISCONTINUITY_REASON_SEEK && player.playbackState == Player.STATE_READY && isBuffering) {
                         isBuffering = false
                         evalJs("UI.buffering(false)")
+                        hideFreezeFrame()
                         sendState()
                     }
                 }
@@ -843,6 +879,7 @@ class PlayerActivity : AppCompatActivity() {
                     if (!tryAutoFallback(ENGINE_EXO, resume, gen)) {
                         isBuffering = false
                         evalJs("UI.buffering(false)")
+                        hideFreezeFrame()
                         evalJs("window._showToast&&window._showToast('Playback error — try switching Engine or Source')")
                     }
                 }
@@ -969,7 +1006,10 @@ class PlayerActivity : AppCompatActivity() {
                     mpvLastErrorLog = null
                     isBuffering = true
                     handler.post {
-                        if (!destroyed && gen == engineGeneration) evalJs("UI.buffering(true)")
+                        if (!destroyed && gen == engineGeneration) {
+                            evalJs("UI.buffering(true)")
+                            showFreezeFrame()
+                        }
                     }
                 }
                 MPV.mpvEvent.MPV_EVENT_FILE_LOADED -> {
@@ -1000,6 +1040,7 @@ class PlayerActivity : AppCompatActivity() {
                             mpvSubTracks = tracks.second
                             isBuffering = didFallbackSeek || stillCaching
                             evalJs("UI.buffering($isBuffering)")
+                            syncFreezeFrame()
                             onPlaybackReadyCommon(gen)
                         }
                     }
@@ -1018,6 +1059,7 @@ class PlayerActivity : AppCompatActivity() {
                                     if (!destroyed && gen == engineGeneration) {
                                         isBuffering = true
                                         evalJs("UI.buffering(true)")
+                                        showFreezeFrame()
                                     }
                                 }
                                 return@mpvExec
@@ -1032,6 +1074,7 @@ class PlayerActivity : AppCompatActivity() {
                             isBuffering = stillCaching
                             applyLivePreferences()
                             evalJs("UI.buffering($stillCaching)")
+                            syncFreezeFrame()
                             sendState()
                         }
                     }
@@ -1077,7 +1120,10 @@ class PlayerActivity : AppCompatActivity() {
                 "paused-for-cache" -> {
                     isBuffering = value
                     handler.post {
-                        if (!destroyed && mpvActiveGen == engineGeneration) evalJs("UI.buffering($value)")
+                        if (!destroyed && mpvActiveGen == engineGeneration) {
+                            evalJs("UI.buffering($value)")
+                            syncFreezeFrame()
+                        }
                     }
                 }
             }
@@ -1165,6 +1211,7 @@ class PlayerActivity : AppCompatActivity() {
                         if (!tryAutoFallback(ENGINE_MPV, mpvPendingSeekMs, gen)) {
                             isBuffering = false
                             evalJs("UI.buffering(false)")
+                            hideFreezeFrame()
                         }
                     }
                 }
@@ -1327,14 +1374,20 @@ class PlayerActivity : AppCompatActivity() {
                 VlcMediaPlayer.Event.Opening -> {
                     isBuffering = true
                     handler.post {
-                        if (!destroyed && gen == engineGeneration) evalJs("UI.buffering(true)")
+                        if (!destroyed && gen == engineGeneration) {
+                            evalJs("UI.buffering(true)")
+                            showFreezeFrame()
+                        }
                     }
                 }
                 VlcMediaPlayer.Event.Buffering -> {
                     val pct = ev.buffering
                     isBuffering = pct < 99.5f
                     handler.post {
-                        if (!destroyed && gen == engineGeneration) evalJs("UI.buffering($isBuffering)")
+                        if (!destroyed && gen == engineGeneration) {
+                            evalJs("UI.buffering($isBuffering)")
+                            syncFreezeFrame()
+                        }
                     }
                 }
                 VlcMediaPlayer.Event.Playing -> {
@@ -1367,6 +1420,7 @@ class PlayerActivity : AppCompatActivity() {
                         }
                         refreshVlcTracks()
                         evalJs("UI.buffering($isBuffering)")
+                        syncFreezeFrame()
                         onPlaybackReadyCommon(gen)
                     }
                 }
@@ -1386,6 +1440,7 @@ class PlayerActivity : AppCompatActivity() {
                         activeEngine = ENGINE_VLC
                         isBuffering = true
                         evalJs("UI.buffering(true)")
+                        showFreezeFrame()
                         startVlc(lastPositionMs, swGen, forceSw = true)
                         return@post
                     }
@@ -1394,6 +1449,7 @@ class PlayerActivity : AppCompatActivity() {
                         mpvRetryAtPosMs = lastPositionMs
                         isBuffering = true
                         evalJs("UI.buffering(true)")
+                        showFreezeFrame()
                         evalJs("window._showToast&&window._showToast('Reconnecting…')")
                         val resume = lastPositionMs
                         handler.postDelayed({
@@ -1404,6 +1460,7 @@ class PlayerActivity : AppCompatActivity() {
                     if (!tryAutoFallback(ENGINE_VLC, lastPositionMs, gen)) {
                         isBuffering = false
                         evalJs("UI.buffering(false)")
+                        hideFreezeFrame()
                         evalJs("window._showToast&&window._showToast('VLC error — try another Source')")
                     }
                 }
@@ -1584,9 +1641,120 @@ class PlayerActivity : AppCompatActivity() {
         return super.onKeyDown(keyCode, event)
     }
 
+    // ------------------------------------------------------------------
+    // Freeze frame: while playing, keep a recent frame; the moment
+    // loading/buffering starts (rebuffer, seek, engine/source/episode
+    // switch, reconnect) show it under the ring instead of black.
+    // First load has no frame yet, so it stays black + ring as before.
+    // ------------------------------------------------------------------
+    private fun showFreezeFrame() {
+        if (destroyed || !::freezeView.isInitialized) return
+        if (isInPictureInPictureMode) {
+            freezeView.visibility = View.GONE
+            return
+        }
+        if (freezeBitmap != null) freezeView.visibility = View.VISIBLE
+    }
+
+    private fun hideFreezeFrame() {
+        if (::freezeView.isInitialized) freezeView.visibility = View.GONE
+    }
+
+    private fun syncFreezeFrame() {
+        val loading = isBuffering || (!hasReportedStart && !userPaused)
+        if (loading) showFreezeFrame() else hideFreezeFrame()
+    }
+
+    private fun setFreezeBitmap(bmp: Bitmap) {
+        if (destroyed) {
+            bmp.recycle()
+            return
+        }
+        val old = freezeBitmap
+        freezeBitmap = bmp
+        if (::freezeView.isInitialized) freezeView.setImageBitmap(bmp)
+        if (old != null && old !== bmp) old.recycle()
+    }
+
+    private fun findTextureView(view: View): TextureView? {
+        if (view is TextureView) return view
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                findTextureView(view.getChildAt(i))?.let { return it }
+            }
+        }
+        return null
+    }
+
+    // Called from the 500ms ticker; captures at most every 2s and only
+    // while actually playing, scaled down so playback pays almost nothing.
+    private fun maybeCaptureFreezeFrame() {
+        if (destroyed || !hasReportedStart || isBuffering || userPaused) return
+        if (isInPictureInPictureMode || freezeCaptureInFlight) return
+        val now = System.currentTimeMillis()
+        if (now - lastFreezeCaptureAtMs < 2_000L) return
+        val w = videoContainer.width
+        val h = videoContainer.height
+        if (w <= 0 || h <= 0) return
+        val targetW = min(640, w)
+        val targetH = max(1, h * targetW / w)
+        when (activeEngine) {
+            ENGINE_EXO -> {
+                if (!exoTexture.isAvailable || exoTexture.alpha < 1f) return
+                lastFreezeCaptureAtMs = now
+                try {
+                    exoTexture.getBitmap(targetW, targetH)?.let { setFreezeBitmap(it) }
+                } catch (_: Throwable) {
+                }
+            }
+            ENGINE_VLC -> {
+                if (vlcLayout.alpha < 1f) return
+                val tex = findTextureView(vlcLayout) ?: return
+                if (!tex.isAvailable) return
+                lastFreezeCaptureAtMs = now
+                try {
+                    tex.getBitmap(targetW, targetH)?.let { setFreezeBitmap(it) }
+                } catch (_: Throwable) {
+                }
+            }
+            else -> {
+                // MPV renders into a SurfaceControl child layer, so only a
+                // window PixelCopy sees it. That also sees the overlay, so
+                // capture only while controls/panels are hidden (the ring
+                // is already hidden while playing); the frame may be a few
+                // seconds old if controls stay up, which is fine.
+                if (controlsVisible || panelOpen) return
+                lastFreezeCaptureAtMs = now
+                val bmp = try {
+                    Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+                } catch (_: Throwable) {
+                    return
+                }
+                freezeCaptureInFlight = true
+                try {
+                    PixelCopy.request(window, bmp, { result ->
+                        freezeCaptureInFlight = false
+                        if (destroyed || result != PixelCopy.SUCCESS) {
+                            bmp.recycle()
+                        } else {
+                            setFreezeBitmap(bmp)
+                        }
+                    }, handler)
+                } catch (_: Throwable) {
+                    freezeCaptureInFlight = false
+                    bmp.recycle()
+                }
+            }
+        }
+    }
+
     private fun startTicker() {
         val r = object : Runnable {
             override fun run() {
+                if (!destroyed) {
+                    maybeCaptureFreezeFrame()
+                    syncFreezeFrame()
+                }
                 if (!destroyed && overlayReady) {
                     sendState()
                     // Save resume point every 10s while playing, so a crash
@@ -1782,6 +1950,8 @@ class PlayerActivity : AppCompatActivity() {
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         overlay.visibility = if (isInPictureInPictureMode) View.GONE else View.VISIBLE
+        // PiP window shows only the video; never the freeze frame.
+        if (isInPictureInPictureMode) hideFreezeFrame() else syncFreezeFrame()
     }
 
     override fun onResume() {
@@ -1808,6 +1978,9 @@ class PlayerActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         destroyed = true
+        if (::freezeView.isInitialized) freezeView.setImageBitmap(null)
+        freezeBitmap?.recycle()
+        freezeBitmap = null
         episodeFetchGen++
         tickRunnable?.let { handler.removeCallbacks(it) }
         stopEngines()
@@ -1878,6 +2051,10 @@ class PlayerActivity : AppCompatActivity() {
 
             "back" -> saveProgressAndFinish()
 
+            "controls" -> {
+                controlsVisible = value >= 0.5
+            }
+
             "menu" -> {
                 panelOpen = value >= 0.5
                 if (::backCallback.isInitialized) {
@@ -1888,6 +2065,7 @@ class PlayerActivity : AppCompatActivity() {
             "play" -> {
                 userPaused = false
                 evalJs("UI.buffering(${isBuffering || !hasReportedStart})")
+                syncFreezeFrame()
                 exoPlayer?.play()
                 if (mpvActive) mpvExec { it.setPropertyBoolean("pause", false) }
                 vlcPlayer?.play()
@@ -1897,6 +2075,7 @@ class PlayerActivity : AppCompatActivity() {
             "pause" -> {
                 userPaused = true
                 evalJs("UI.buffering(false)")
+                hideFreezeFrame()
                 exoPlayer?.pause()
                 if (mpvActive) mpvExec { it.setPropertyBoolean("pause", true) }
                 vlcPlayer?.pause()
@@ -1911,6 +2090,7 @@ class PlayerActivity : AppCompatActivity() {
                         if (!p.isCurrentMediaItemSeekable) {
                             isBuffering = false
                             evalJs("UI.buffering(false)")
+                            hideFreezeFrame()
                             evalJs("window._showToast&&window._showToast('Not seekable in EXO — switch to MPV / VLC', 2200)")
                             sendState()
                             return
@@ -1942,6 +2122,7 @@ class PlayerActivity : AppCompatActivity() {
                         }
                     }
                 }
+                showFreezeFrame()
                 lastPositionMs = targetMs
                 sendState()
             }
@@ -2098,6 +2279,7 @@ class PlayerActivity : AppCompatActivity() {
         stopEngines()
         isBuffering = true
         evalJs("UI.buffering(true)")
+        showFreezeFrame()
         evalJs("window._showToast&&window._showToast('Loading S$nextSeason E$nextEp…', 2500)")
 
         val addonsSnapshot = JSONArray(streamAddons.toString())
@@ -2169,6 +2351,7 @@ class PlayerActivity : AppCompatActivity() {
                 if (chosenUrl.isBlank()) {
                     isBuffering = false
                     evalJs("UI.buffering(false)")
+                    hideFreezeFrame()
                     evalJs("window._showToast&&window._showToast('No direct streams found for S$nextSeason E$nextEp', 2600)")
                     return@post
                 }

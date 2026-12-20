@@ -1471,6 +1471,7 @@
         if (!drag && $('modal').hidden && !touched) {
           document.body.classList.remove('show');
           $('controls').setAttribute('aria-hidden', 'true');
+          send('controls', 0);
           if(offerRating&&state.d&&$('classification').textContent&&$('modal').hidden){
             offerRating=false;
             document.body.classList.add('notice');
@@ -1485,6 +1486,7 @@
         document.body.classList.remove('notice');
         document.body.classList.add('show');
         $('controls').removeAttribute('aria-hidden');
+        send('controls', 1);
         if (state.d && !state.paused && !prefs.accessible) hideTimer = setTimeout(hide, 3000);
         tick();
       }
