@@ -1218,7 +1218,7 @@ function renderEpisodes(layer, meta, selectedSeason = null) {
     .sort((a, b) => Number(a.episode ?? a.number ?? 0) - Number(b.episode ?? b.number ?? 0));
 
   const seasonBtns = seasons.length > 1
-    ? `<div style="display:flex;gap:8px;overflow-x:auto;padding-bottom:8px;">${seasons.map((sn) => `<button type="button" class="pill${sn === curSeason ? ' sel' : ''}" data-season="${sn}">${sn === 0 ? 'Specials' : 'Season ' + sn}</button>`).join('')}</div>`
+    ? `<div class="seasonPills">${seasons.map((sn) => `<button type="button" class="pill${sn === curSeason ? ' sel' : ''}" data-season="${sn}">${sn === 0 ? 'Specials' : 'Season ' + sn}</button>`).join('')}</div>`
     : `<h2 class="sub">Season ${curSeason}</h2>`;
 
   box.innerHTML = `${seasonBtns}<div>${list.map((ep) => {
@@ -1240,6 +1240,15 @@ function renderEpisodes(layer, meta, selectedSeason = null) {
 
   $$('[data-season]', box).forEach((b) => {
     b.addEventListener('click', () => renderEpisodes(layer, meta, Number(b.dataset.season)));
+  });
+
+  // Always keep the selected/remembered season pill centered & visible in the horizontal row.
+  requestAnimationFrame(() => {
+    const bar = $('.seasonPills', box);
+    const act = $('.pill.sel', box);
+    if (bar && act) {
+      bar.scrollLeft = Math.max(0, act.offsetLeft - (bar.clientWidth - act.offsetWidth) / 2);
+    }
   });
 }
 
