@@ -14,3 +14,7 @@
 # DefaultRenderersFactory loads Jellyfin FFmpeg renderers by class name.
 -keep class androidx.media3.decoder.ffmpeg.** { *; }
 -dontwarn androidx.media3.decoder.ffmpeg.**
+
+# EXN (NextLib) FFmpeg renderers + native methods.
+-keep class io.github.anilbeesetti.nextlib.** { *; }
+-dontwarn io.github.anilbeesetti.nextlib.**

@@ -48,7 +48,13 @@ import androidx.media3.common.text.CueGroup
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.audio.AudioRendererEventListener
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.video.VideoRendererEventListener
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.analytics.AnalyticsListener
@@ -287,10 +293,10 @@ class PlayerActivity : AppCompatActivity() {
         pendingResumeMs = PlayerPrefs.getPositionMs(this, streamKey)
         val savedEngine = PlayerPrefs.getEngine(this)
         autoEngineMode = savedEngine == PlayerPrefs.ENGINE_AUTO
-        activeEngine = if (savedEngine == PlayerPrefs.ENGINE_EXO) {
-            PlayerPrefs.ENGINE_EXO
-        } else {
+        activeEngine = if (savedEngine == PlayerPrefs.ENGINE_AUTO) {
             PlayerPrefs.ENGINE_MPV
+        } else {
+            savedEngine
         }
         preferredEngine = activeEngine
 
@@ -525,7 +531,7 @@ class PlayerActivity : AppCompatActivity() {
 
 
     private fun captureCurrentPosition(): Long {
-        if (activeEngine == PlayerPrefs.ENGINE_EXO) {
+        if (isExoFamily(activeEngine)) {
             exoPlayer?.let { player ->
                 if (player.currentPosition > 0L) lastPositionMs = player.currentPosition
                 if (player.duration > 0L) lastDurationMs = player.duration
@@ -536,8 +542,16 @@ class PlayerActivity : AppCompatActivity() {
         return lastPositionMs
     }
 
-    private fun engineDisplayName(engine: String): String =
-        if (engine == PlayerPrefs.ENGINE_EXO) "EXO" else "MPV"
+    // EXO and EXN are both Media3 ExoPlayer; EXO uses Jellyfin's
+    // FFmpeg audio decoder, EXN uses NextLib's FFmpeg renderers.
+    private fun isExoFamily(engine: String): Boolean =
+        engine == PlayerPrefs.ENGINE_EXO || engine == PlayerPrefs.ENGINE_EXN
+
+    private fun engineDisplayName(engine: String): String = when (engine) {
+        PlayerPrefs.ENGINE_EXO -> "EXO"
+        PlayerPrefs.ENGINE_EXN -> "EXN"
+        else -> "MPV"
+    }
 
     private fun resolveStartEngine(): String =
         if (autoEngineMode) PlayerPrefs.ENGINE_MPV else preferredEngine
@@ -563,8 +577,8 @@ class PlayerActivity : AppCompatActivity() {
         evalJs("UI.buffering(${!userPaused})")
         showFreezeFrame()
         activeEngine = engine
-        if (engine == PlayerPrefs.ENGINE_EXO) {
-            startExo(safeSeek, gen)
+        if (isExoFamily(engine)) {
+            startExo(safeSeek, gen, engine)
         } else {
             startMpv(safeSeek, gen)
         }
@@ -693,12 +707,15 @@ class PlayerActivity : AppCompatActivity() {
         // Auto is MPV first. A manual pick sticks across source/episode
         // changes, but a failed engine still hands over at the same
         // position instead of leaving a dead player.
-        val next = if (engine == PlayerPrefs.ENGINE_MPV) {
-            PlayerPrefs.ENGINE_EXO
-        } else {
-            PlayerPrefs.ENGINE_MPV
+        val candidates = when (engine) {
+            PlayerPrefs.ENGINE_MPV ->
+                listOf(PlayerPrefs.ENGINE_EXO, PlayerPrefs.ENGINE_EXN)
+            PlayerPrefs.ENGINE_EXO ->
+                listOf(PlayerPrefs.ENGINE_MPV, PlayerPrefs.ENGINE_EXN)
+            else ->
+                listOf(PlayerPrefs.ENGINE_MPV, PlayerPrefs.ENGINE_EXO)
         }
-        if (next in failedEngines) return false
+        val next = candidates.firstOrNull { it !in failedEngines } ?: return false
         failedEngines.add(engine)
         mpvRetryCount = 0
         mpvRetryAtPosMs = -1L
@@ -711,19 +728,25 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun tryCodecFallback(resumeMs: Long, gen: Int): Boolean {
         if (destroyed || gen != playbackGeneration) return false
-        if (PlayerPrefs.ENGINE_MPV in failedEngines) return false
-        failedEngines.add(PlayerPrefs.ENGINE_EXO)
+        val from = activeEngine
+        val candidates = listOf(
+            PlayerPrefs.ENGINE_MPV,
+            PlayerPrefs.ENGINE_EXO,
+            PlayerPrefs.ENGINE_EXN,
+        ).filter { it != from && it !in failedEngines }
+        val next = candidates.firstOrNull() ?: return false
+        failedEngines.add(from)
         mpvRetryCount = 0
         mpvRetryAtPosMs = -1L
         evalJs(
-            "window._showToast&&window._showToast('EXO cannot decode this — switching to MPV')",
+            "window._showToast&&window._showToast('${engineDisplayName(from)} cannot decode this — switching to ${engineDisplayName(next)}')",
         )
-        startPlayback(resumeMs, PlayerPrefs.ENGINE_MPV)
+        startPlayback(resumeMs, next)
         return true
     }
 
     private fun applyLivePreferences() {
-        if (activeEngine == PlayerPrefs.ENGINE_EXO) {
+        if (isExoFamily(activeEngine)) {
             exoPlayer?.let { player ->
                 player.setPlaybackSpeed(currentSpeed)
                 player.volume = if (muted) 0f else 1f
@@ -746,7 +769,7 @@ class PlayerActivity : AppCompatActivity() {
         if (destroyed || gen != playbackGeneration) return
         hasReportedStart = true
         if (!isBuffering &&
-            (activeEngine != PlayerPrefs.ENGINE_EXO || exoFirstFrameRendered)
+            (!isExoFamily(activeEngine) || exoFirstFrameRendered)
         ) hideFreezeFrame()
         applyLivePreferences()
         sendState()
@@ -1145,7 +1168,7 @@ class PlayerActivity : AppCompatActivity() {
         // If the surface is not ready yet, surfaceCreated attaches and loads.
     }
 
-    private fun startExo(seekToMs: Long, gen: Int) {
+    private fun startExo(seekToMs: Long, gen: Int, engine: String) {
         exoTexture.alpha = 0f
         exoTexture.visibility = View.VISIBLE
         mpvSurface.visibility = View.GONE
@@ -1207,10 +1230,17 @@ class PlayerActivity : AppCompatActivity() {
                 )
             }
         }
-        val renderers = DefaultRenderersFactory(this)
+        // EXO: Jellyfin FFmpeg renderer, loaded by class name.
+        // EXN: NextLib FFmpeg audio+video renderers (renamed native
+        // libs, no clash with MPV); Jellyfin's are removed inside
+        // ExnRenderersFactory so EXN is purely NextLib.
+        val renderers = if (engine == PlayerPrefs.ENGINE_EXN) {
+            ExnRenderersFactory(this)
+        } else {
+            DefaultRenderersFactory(this)
+        }
             .setMediaCodecSelector(codecSelector)
             .setEnableDecoderFallback(true)
-            // Jellyfin FFmpeg renderer is loaded by class name here.
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
             .setAllowedVideoJoiningTimeMs(5_000)
 
@@ -1266,7 +1296,7 @@ class PlayerActivity : AppCompatActivity() {
                     }
                     Player.STATE_ENDED -> {
                         captureCurrentPosition()
-                        handleStreamEnd(PlayerPrefs.ENGINE_EXO, gen, eofReached = true)
+                        handleStreamEnd(engine, gen, eofReached = true)
                         return
                     }
                 }
@@ -1327,9 +1357,9 @@ class PlayerActivity : AppCompatActivity() {
 
             override fun onPlayerError(error: PlaybackException) {
                 if (destroyed || gen != playbackGeneration) return
-                android.util.Log.w("StremBoxEXO", "EXO error", error)
+                android.util.Log.w("StremBoxEXO", "${engineDisplayName(engine)} error", error)
                 captureCurrentPosition()
-                handleStreamEnd(PlayerPrefs.ENGINE_EXO, gen, failed = true)
+                handleStreamEnd(engine, gen, failed = true)
             }
         })
 
@@ -1564,7 +1594,7 @@ class PlayerActivity : AppCompatActivity() {
         // Poster/last frame stays until a real frame is on screen,
         // including a paused switch; only the ring is pause-gated.
         val loading = isBuffering || !hasReportedStart ||
-            (activeEngine == PlayerPrefs.ENGINE_EXO && !exoFirstFrameRendered)
+            (isExoFamily(activeEngine) && !exoFirstFrameRendered)
         if (loading) showFreezeFrame() else hideFreezeFrame()
     }
 
@@ -1620,7 +1650,7 @@ class PlayerActivity : AppCompatActivity() {
         if (w <= 0 || h <= 0) return
         val targetW = min(640, w)
         val targetH = max(1, h * targetW / w)
-        if (activeEngine == PlayerPrefs.ENGINE_EXO) {
+        if (isExoFamily(activeEngine)) {
             if (!exoTexture.isAvailable || exoTexture.alpha < 1f) return
             lastFreezeCaptureAtMs = now
             try {
@@ -1696,7 +1726,7 @@ class PlayerActivity : AppCompatActivity() {
         val r = object : Runnable {
             override fun run() {
                 if (!destroyed) {
-                    if (activeEngine == PlayerPrefs.ENGINE_EXO) {
+                    if (isExoFamily(activeEngine)) {
                         exoPlayer?.let { player ->
                             if (player.currentPosition > 0L) {
                                 lastPositionMs = player.currentPosition
@@ -1734,7 +1764,7 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun buildAudioJson(): JSONArray {
         val arr = JSONArray()
-        if (activeEngine == PlayerPrefs.ENGINE_EXO) {
+        if (isExoFamily(activeEngine)) {
             for (c in exoAudioTracks) {
                 arr.put(JSONObject().put("name", c.label).put("on", c.selected))
             }
@@ -1749,7 +1779,7 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun buildSubJson(): JSONArray {
         val arr = JSONArray()
-        if (activeEngine == PlayerPrefs.ENGINE_EXO) {
+        if (isExoFamily(activeEngine)) {
             for (c in exoSubTracks) {
                 arr.put(JSONObject().put("name", c.label).put("on", c.selected))
             }
@@ -1783,7 +1813,7 @@ class PlayerActivity : AppCompatActivity() {
             .put("engine", activeEngine)
             .put(
                 "decoderHw",
-                if (activeEngine == PlayerPrefs.ENGINE_EXO) {
+                if (isExoFamily(activeEngine)) {
                     PlayerPrefs.isExoHwDecode(this)
                 } else {
                     PlayerPrefs.isMpvHwDecode(this)
@@ -1791,7 +1821,7 @@ class PlayerActivity : AppCompatActivity() {
             )
             .put(
                 "decoderMode",
-                if (activeEngine == PlayerPrefs.ENGINE_EXO) {
+                if (isExoFamily(activeEngine)) {
                     exoDecoderMode
                 } else when (mpvHwdecCurrent?.lowercase()) {
                     "mediacodec" -> "HW+"
@@ -1892,7 +1922,7 @@ class PlayerActivity : AppCompatActivity() {
         overlay.visibility = if (isInPictureInPictureMode) View.GONE else View.VISIBLE
         if (::exoSubtitleView.isInitialized) {
             exoSubtitleView.visibility = if (
-                isInPictureInPictureMode || activeEngine != PlayerPrefs.ENGINE_EXO
+                isInPictureInPictureMode || !isExoFamily(activeEngine)
             ) View.GONE else View.VISIBLE
         }
         // PiP window shows only the video; never the freeze frame.
@@ -1904,7 +1934,7 @@ class PlayerActivity : AppCompatActivity() {
         applyImmersive()
         if (wasPlayingBeforePause && !userPaused) {
             wasPlayingBeforePause = false
-            if (activeEngine == PlayerPrefs.ENGINE_EXO) {
+            if (isExoFamily(activeEngine)) {
                 exoPlayer?.play()
             } else if (mpvActive) {
                 mpvExec { it.setPropertyBoolean("pause", false) }
@@ -1918,7 +1948,7 @@ class PlayerActivity : AppCompatActivity() {
             wasPlayingBeforePause = !userPaused &&
                 (hasReportedStart || mpvActive || exoPlayer != null)
             saveCurrentProgress()
-            if (activeEngine == PlayerPrefs.ENGINE_EXO) {
+            if (isExoFamily(activeEngine)) {
                 exoPlayer?.pause()
             } else if (mpvActive) {
                 mpvExec { it.setPropertyBoolean("pause", true) }
@@ -2023,7 +2053,7 @@ class PlayerActivity : AppCompatActivity() {
                 userPaused = false
                 evalJs("UI.buffering(${isBuffering || !hasReportedStart})")
                 syncFreezeFrame()
-                if (activeEngine == PlayerPrefs.ENGINE_EXO) {
+                if (isExoFamily(activeEngine)) {
                     exoPlayer?.play()
                 } else if (mpvActive) {
                     mpvExec { it.setPropertyBoolean("pause", false) }
@@ -2035,7 +2065,7 @@ class PlayerActivity : AppCompatActivity() {
                 userPaused = true
                 evalJs("UI.buffering(false)")
                 hideFreezeFrame()
-                if (activeEngine == PlayerPrefs.ENGINE_EXO) {
+                if (isExoFamily(activeEngine)) {
                     exoPlayer?.pause()
                 } else if (mpvActive) {
                     mpvExec { it.setPropertyBoolean("pause", true) }
@@ -2047,7 +2077,7 @@ class PlayerActivity : AppCompatActivity() {
                 val targetMs = max(0L, (value * 1000.0).toLong())
                 isBuffering = !userPaused
                 evalJs("UI.buffering(${!userPaused})")
-                if (activeEngine == PlayerPrefs.ENGINE_EXO) {
+                if (isExoFamily(activeEngine)) {
                     exoPlayer?.seekTo(targetMs)
                 } else if (mpvActive && mpvFileLoaded) {
                     val seekSec = value.toString()
@@ -2063,10 +2093,10 @@ class PlayerActivity : AppCompatActivity() {
             "engine" -> {
                 // Top-bar tap is a manual pick: it sticks across source
                 // and episode changes for this player session.
-                val next = if (value >= 0.5) {
-                    PlayerPrefs.ENGINE_EXO
-                } else {
-                    PlayerPrefs.ENGINE_MPV
+                val next = when (value.roundToInt()) {
+                    1 -> PlayerPrefs.ENGINE_EXO
+                    2 -> PlayerPrefs.ENGINE_EXN
+                    else -> PlayerPrefs.ENGINE_MPV
                 }
                 if (next != activeEngine) {
                     val resume = captureCurrentPosition()
@@ -2086,7 +2116,7 @@ class PlayerActivity : AppCompatActivity() {
                 // Top-bar HW/SW switch: save the choice and restart the
                 // same engine at the same position.
                 val hw = value >= 0.5
-                if (activeEngine == PlayerPrefs.ENGINE_EXO) {
+                if (isExoFamily(activeEngine)) {
                     PlayerPrefs.setExoHwDecode(this, hw)
                 } else {
                     PlayerPrefs.setMpvHwDecode(this, hw)
@@ -2139,7 +2169,7 @@ class PlayerActivity : AppCompatActivity() {
 
             "audio" -> {
                 val idx = value.roundToInt()
-                if (activeEngine == PlayerPrefs.ENGINE_EXO) {
+                if (isExoFamily(activeEngine)) {
                     val choice = exoAudioTracks.getOrNull(idx) ?: return
                     exoPlayer?.let { player ->
                         player.trackSelectionParameters = player.trackSelectionParameters
@@ -2163,7 +2193,7 @@ class PlayerActivity : AppCompatActivity() {
 
             "subs" -> {
                 val idx = value.roundToInt()
-                if (activeEngine == PlayerPrefs.ENGINE_EXO) {
+                if (isExoFamily(activeEngine)) {
                     exoPlayer?.let { player ->
                         val builder = player.trackSelectionParameters.buildUpon()
                         if (idx < 0) {
@@ -2374,5 +2404,50 @@ class PlayerActivity : AppCompatActivity() {
             startPlayback(if (lastDurationMs > 0L) min(resume, lastDurationMs) else resume)
         } catch (_: Throwable) {
         }
+    }
+}
+
+/**
+ * EXN renderers: NextLib FFmpeg audio+video renderers only.
+ * Extension mode ON also makes DefaultRenderersFactory load
+ * Jellyfin's FFmpeg renderers by class name; remove those so EXN
+ * is purely NextLib and EXO stays purely Jellyfin.
+ */
+@UnstableApi
+private class ExnRenderersFactory(context: Context) : NextRenderersFactory(context) {
+
+    override fun buildAudioRenderers(
+        context: Context,
+        extensionRendererMode: Int,
+        mediaCodecSelector: MediaCodecSelector,
+        enableDecoderFallback: Boolean,
+        audioSink: AudioSink,
+        eventHandler: Handler,
+        eventListener: AudioRendererEventListener,
+        out: ArrayList<Renderer>,
+    ) {
+        super.buildAudioRenderers(
+            context, extensionRendererMode, mediaCodecSelector,
+            enableDecoderFallback, audioSink, eventHandler, eventListener, out,
+        )
+        out.removeAll { it.javaClass.name.startsWith("androidx.media3.decoder.ffmpeg.") }
+    }
+
+    override fun buildVideoRenderers(
+        context: Context,
+        extensionRendererMode: Int,
+        mediaCodecSelector: MediaCodecSelector,
+        enableDecoderFallback: Boolean,
+        eventHandler: Handler,
+        eventListener: VideoRendererEventListener,
+        allowedVideoJoiningTimeMs: Long,
+        out: ArrayList<Renderer>,
+    ) {
+        super.buildVideoRenderers(
+            context, extensionRendererMode, mediaCodecSelector,
+            enableDecoderFallback, eventHandler, eventListener,
+            allowedVideoJoiningTimeMs, out,
+        )
+        out.removeAll { it.javaClass.name.startsWith("androidx.media3.decoder.ffmpeg.") }
     }
 }

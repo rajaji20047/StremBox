@@ -11,8 +11,8 @@ android {
         applicationId = "com.strembox.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 18
-        versionName = "1.3.1"
+        versionCode = 19
+        versionName = "1.3.2"
 
     }
 
@@ -89,10 +89,16 @@ dependencies {
     // ASS/SSA styled subs, big remuxes). Same library Nuvio Android uses.
     implementation("io.github.abdallahmehiz:mpv-android-lib:0.2.2")
 
-    // Second player: Media3 ExoPlayer 1.9.0 + Jellyfin FFmpeg decoder.
-    // Jellyfin ships one statically-linked libffmpegJNI.so, so unlike
-    // nextlib it cannot collide with LibMPV's libav*.so files.
-    val media3 = "1.9.0"
+    // Second player: Media3 ExoPlayer + Jellyfin FFmpeg decoder.
+    // Jellyfin ships one statically-linked libffmpegJNI.so, so it
+    // cannot collide with LibMPV's libav*.so files.
+    // Third player "EXN": NextLib FFmpeg renderers, vendored in
+    // app/libs/nextlib-exn.aar with its FFmpeg libs renamed
+    // (libavcodec.so -> libxncodec.so etc., SONAME/DT_NEEDED patched
+    // in place) so they cannot collide with LibMPV either.
+    // Media3 1.9.3 is NextLib's version; Jellyfin's 1.9.0 decoder
+    // references were verified present in 1.9.3.
+    val media3 = "1.9.3"
     implementation("androidx.media3:media3-exoplayer:$media3")
     implementation("androidx.media3:media3-exoplayer-hls:$media3")
     implementation("androidx.media3:media3-exoplayer-dash:$media3")
@@ -101,4 +107,5 @@ dependencies {
     implementation("androidx.media3:media3-common:$media3")
     implementation("androidx.media3:media3-ui:$media3")
     implementation("org.jellyfin.media3:media3-ffmpeg-decoder:1.9.0+1")
+    implementation(files("libs/nextlib-exn.aar"))
 }

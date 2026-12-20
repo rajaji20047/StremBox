@@ -11,6 +11,7 @@ object PlayerPrefs {
     const val ENGINE_AUTO = "auto"
     const val ENGINE_MPV = "mpv"
     const val ENGINE_EXO = "exo"
+    const val ENGINE_EXN = "exn"
 
     private const val KEY_ENGINE = "engine"
     private const val KEY_MPV_HW = "mpvHwDecode"
@@ -19,6 +20,7 @@ object PlayerPrefs {
     fun normalizeEngine(raw: String?): String = when (raw?.trim()?.lowercase()) {
         ENGINE_MPV -> ENGINE_MPV
         ENGINE_EXO -> ENGINE_EXO
+        ENGINE_EXN -> ENGINE_EXN
         // Old NEXT/VLC choices and anything unknown return to Auto,
         // which is MPV first.
         else -> ENGINE_AUTO

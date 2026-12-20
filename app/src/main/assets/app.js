@@ -46,10 +46,10 @@ function loadState() {
         if (!s.metaMap || typeof s.metaMap !== 'object') s.metaMap = {};
         if (!s.lastSeason || typeof s.lastSeason !== 'object') s.lastSeason = {};
         if (!s.lastEpisode || typeof s.lastEpisode !== 'object') s.lastEpisode = {};
-        // MPV is first priority; EXO is the second engine. Old NEXT/VLC
-        // choices return to Auto (MPV first, EXO on failure).
+        // MPV first, EXO second, EXN third. Old NEXT/VLC choices
+        // return to Auto (MPV first, then EXO, then EXN).
         delete s.autoFallback;
-        if (!['auto', 'mpv', 'exo'].includes(s.engine)) s.engine = 'auto';
+        if (!['auto', 'mpv', 'exo', 'exn'].includes(s.engine)) s.engine = 'auto';
         Object.keys(s).forEach((k) => {
           if (k.endsWith('HwDecode') && k !== 'mpvHwDecode' && k !== 'exoHwDecode') delete s[k];
         });
@@ -124,7 +124,7 @@ function syncPrefsFromNative() {
   if (!native?.getPrefs) return;
   try {
     const p = JSON.parse(native.getPrefs() || '{}');
-    if (['auto', 'mpv', 'exo'].includes(p.engine)) S.engine = p.engine;
+    if (['auto', 'mpv', 'exo', 'exn'].includes(p.engine)) S.engine = p.engine;
     if (typeof p.mpvHwDecode === 'boolean') S.mpvHwDecode = p.mpvHwDecode;
     if (typeof p.exoHwDecode === 'boolean') S.exoHwDecode = p.exoHwDecode;
   } catch (_) {}
@@ -134,7 +134,7 @@ function savePrefsToNative() {
   if (!native?.savePrefs) return;
   try {
     native.savePrefs(JSON.stringify({
-      engine: ['auto', 'mpv', 'exo'].includes(S.engine) ? S.engine : 'auto',
+      engine: ['auto', 'mpv', 'exo', 'exn'].includes(S.engine) ? S.engine : 'auto',
       mpvHwDecode: !!S.mpvHwDecode,
       exoHwDecode: !!S.exoHwDecode,
     }));
@@ -1761,8 +1761,8 @@ function openSettings() {
     <div class="group">
       <button type="button" class="setting" id="playerEngine">
         ${icon('play', 22)}
-        <span class="flex">Player<small id="playerEngineSub">${{ auto: 'Auto plays MPV first; on error it switches to EXO.', mpv: 'MPV first; on error it switches to EXO.', exo: 'EXO first; on error it switches to MPV.' }[S.engine] || 'Auto plays MPV first; on error it switches to EXO.'}</small></span>
-        <strong id="playerEngineValue">${{ auto: 'Auto', mpv: 'MPV', exo: 'EXO' }[S.engine] || 'Auto'}</strong>
+        <span class="flex">Player<small id="playerEngineSub">${{ auto: 'Auto plays MPV first; on error EXO, then EXN.', mpv: 'MPV first; on error EXO, then EXN.', exo: 'EXO first; on error MPV, then EXN.', exn: 'EXN first; on error MPV, then EXO.' }[S.engine] || 'Auto plays MPV first; on error EXO, then EXN.'}</small></span>
+        <strong id="playerEngineValue">${{ auto: 'Auto', mpv: 'MPV', exo: 'EXO', exn: 'EXN' }[S.engine] || 'Auto'}</strong>
       </button>
       <button type="button" class="setting" id="tgMpvHw" role="switch" aria-checked="${!!S.mpvHwDecode}">
         ${icon('handset', 22)}
@@ -1771,7 +1771,7 @@ function openSettings() {
       </button>
       <button type="button" class="setting" id="tgExoHw" role="switch" aria-checked="${!!S.exoHwDecode}">
         ${icon('handset', 22)}
-        <span class="flex">EXO hardware decoding<small>Video HW first; AC3/DTS audio uses FFmpeg.</small></span>
+        <span class="flex">EXO / EXN hardware decoding<small>Video HW first; AC3/DTS audio uses FFmpeg.</small></span>
         <i class="switch${S.exoHwDecode ? ' yes' : ''}"></i>
       </button>
     </div>
@@ -1794,7 +1794,7 @@ function openSettings() {
 
     <h2 class="sub">About</h2>
     <div class="group">
-      ${btn('aboutApp', 'StremBox info', '<img src="logo.png" alt="" style="width:26px;height:26px;object-fit:contain;flex-shrink:0;">' + '<span class="flex">Check for updates<small>Version 1.3.1 &middot; ARM64/v7</small></span>' + icon('right', 16), 'setting')}
+      ${btn('aboutApp', 'StremBox info', '<img src="logo.png" alt="" style="width:26px;height:26px;object-fit:contain;flex-shrink:0;">' + '<span class="flex">Check for updates<small>Version 1.3.2 &middot; ARM64/v7</small></span>' + icon('right', 16), 'setting')}
     </div>
     <div style="text-align:center;padding:22px 0 8px;">
       <img src="logo.png" alt="StremBox" style="width:72px;height:72px;object-fit:contain;display:block;margin:0 auto;">
@@ -1818,14 +1818,15 @@ function openSettings() {
   const engineBtn = $('#playerEngine', layer);
   if (engineBtn) {
     engineBtn.addEventListener('click', () => {
-      const order = ['auto', 'mpv', 'exo'];
+      const order = ['auto', 'mpv', 'exo', 'exn'];
       S.engine = order[(order.indexOf(S.engine) + 1) % order.length] || 'auto';
       save();
-      $('#playerEngineValue', layer).textContent = { auto: 'Auto', mpv: 'MPV', exo: 'EXO' }[S.engine];
+      $('#playerEngineValue', layer).textContent = { auto: 'Auto', mpv: 'MPV', exo: 'EXO', exn: 'EXN' }[S.engine];
       $('#playerEngineSub', layer).textContent = {
-        auto: 'Auto plays MPV first; on error it switches to EXO.',
-        mpv: 'MPV first; on error it switches to EXO.',
-        exo: 'EXO first; on error it switches to MPV.',
+        auto: 'Auto plays MPV first; on error EXO, then EXN.',
+        mpv: 'MPV first; on error EXO, then EXN.',
+        exo: 'EXO first; on error MPV, then EXN.',
+        exn: 'EXN first; on error MPV, then EXO.',
       }[S.engine];
     });
   }
@@ -2180,13 +2181,13 @@ document.addEventListener('click', async (e) => {
         });
         if (!sheetLayer.isConnected) break;
         if (res.status === 404) {
-          updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">Version 1.3.1 · Up to date</p>
+          updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">Version 1.3.2 · Up to date</p>
             <small style="color:var(--dim);">No new update available.</small>`;
         } else if (res.ok) {
           const rel = await res.json();
           const tag = String(rel.tag_name || '').replace(/^v/i, '');
-          const isNewer = tag && tag !== '1.3.1';
-          updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">${isNewer ? 'Update available: v' + html(tag) : 'Version 1.3.1 · Up to date'}</p>
+          const isNewer = tag && tag !== '1.3.2';
+          updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">${isNewer ? 'Update available: v' + html(tag) : 'Version 1.3.2 · Up to date'}</p>
             <small style="color:var(--dim);${isNewer ? 'margin-bottom:12px;' : ''}">ARM64/v7</small>
             ${isNewer ? `<button type="button" class="cta primary full" data-do="openRelease" data-key="${html(rel.html_url || '')}">Download Update</button>` : ''}`;
         } else {
@@ -2194,7 +2195,7 @@ document.addEventListener('click', async (e) => {
         }
       } catch (_) {
         if (!sheetLayer.isConnected) break;
-        updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">Version 1.3.1</p>
+        updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">Version 1.3.2</p>
           <small style="color:var(--dim);">Could not check updates right now.</small>`;
       }
       break;
