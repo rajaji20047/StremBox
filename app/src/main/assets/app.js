@@ -1278,7 +1278,9 @@ function renderStreamCardHtml(e, i, lastUrl = '') {
       </div>
       ${desc ? `<div class="streamDesc">${html(desc)}</div>` : ''}
     </button>
-    <button type="button" class="streamCopy" data-do="copyStream" data-key="${i}">Copy</button>
+    <div class="streamFoot">
+      <button type="button" class="streamExtBtn" data-do="extStream" data-key="${i}">${icon('play', 12, true)}<span>External</span></button>
+    </div>
   </div>`;
 }
 
@@ -1615,10 +1617,15 @@ function launchStream(idx) {
       if (!e.stream?.url || !/^(https?|rtsp):\/\//i.test(e.stream.url)) continue;
       const lbl = String(e.stream.name || e.addonName || 'Source').replace(/\s+/g, ' ').trim().slice(0, 80);
       const sub = String(e.stream.title || e.stream.description || e.addonName || '').replace(/\s+/g, ' ').trim().slice(0, 120);
-      directRows.push(e === entry ? [lbl, sub, e.stream.url, 1] : [lbl, sub, e.stream.url]);
+      const hdrs = e.stream.behaviorHints?.proxyHeaders?.request;
+      const row = [lbl, sub, e.stream.url, e === entry ? 1 : 0];
+      if (hdrs && typeof hdrs === 'object' && Object.keys(hdrs).length) row.push(hdrs);
+      directRows.push(row);
       if (directRows.length >= 60) break;
     }
   }
+  const activeHeaders = s.behaviorHints?.proxyHeaders?.request;
+  const headersJson = activeHeaders && typeof activeHeaders === 'object' ? JSON.stringify(activeHeaders) : '';
   pop(true);
   const eng = streamEngineOverride || S.engine || 'auto';
   const baseKey = entry.playKey && entry.playKey.includes('|') ? entry.playKey.split('|')[0] : entry.playKey;
@@ -1647,7 +1654,7 @@ function launchStream(idx) {
       native.recordLaunch(entry.playKey, entry.displayTitle, poster, targetUrl, srcLabel);
       lastLinksMap[entry.playKey] = { url: targetUrl, label: srcLabel, at: Date.now() };
     }
-    native.playStream(entry.playKey, !isDirect, targetUrl, entry.displayTitle, JSON.stringify(directRows), eng, entry.imdbId || '', episodesJson, poster);
+    native.playStream(entry.playKey, !isDirect, targetUrl, entry.displayTitle, JSON.stringify(directRows), eng, entry.imdbId || '', episodesJson, poster, headersJson);
   } else {
     window.open(targetUrl, '_blank', 'noopener,noreferrer');
   }
@@ -2267,6 +2274,16 @@ document.addEventListener('click', async (e) => {
     case 'pickStream':
       launchStream(k);
       break;
+    case 'extStream': {
+      const entry = streamChoices[Number(k)];
+      if (!entry) break;
+      const url = streamActionUrl(entry);
+      if (!url) { notify('Invalid stream link'); break; }
+      if (native?.openExternalVideo) native.openExternalVideo(url, entry.displayTitle || 'Video');
+      else if (native?.openExternal) native.openExternal(url);
+      else window.open(url, '_blank', 'noopener,noreferrer');
+      break;
+    }
     case 'copyStream': {
       const entry = streamChoices[Number(k)];
       if (!entry) break;

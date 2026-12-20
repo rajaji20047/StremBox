@@ -44,6 +44,8 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.extractor.DefaultExtractorsFactory
 import dev.jdtech.mpv.MPVLib
 import org.json.JSONArray
 import org.json.JSONObject
@@ -71,7 +73,11 @@ class PlayerActivity : AppCompatActivity() {
         const val EXTRA_ENGINE = "engine"
         const val EXTRA_IMDB = "imdb"
         const val EXTRA_POSTER = "poster"
+        const val EXTRA_HEADERS = "headers"
         const val EXTRA_EPISODES_TOKEN = "episodes_token"
+
+        private const val DEFAULT_UA =
+            "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
 
         private val launchEpisodesCache = LinkedHashMap<String, String>()
 
@@ -114,6 +120,8 @@ class PlayerActivity : AppCompatActivity() {
     private var sourcesJson = "[]"
     private var imdbId = ""
     private var streamPoster = ""
+    private var streamHeadersJson = ""
+    private var vlcTriedSwFallback = false
     private var seriesId = ""
     private var seriesName = ""
     private var curSeason = 0
@@ -217,6 +225,7 @@ class PlayerActivity : AppCompatActivity() {
         sourcesJson = intent.getStringExtra(EXTRA_SOURCES).orEmpty().ifBlank { "[]" }
         imdbId = intent.getStringExtra(EXTRA_IMDB).orEmpty()
         streamPoster = intent.getStringExtra(EXTRA_POSTER).orEmpty()
+        streamHeadersJson = intent.getStringExtra(EXTRA_HEADERS).orEmpty()
         parseEpisodesData(getLaunchEpisodes(intent.getStringExtra(EXTRA_EPISODES_TOKEN).orEmpty()))
 
         if (streamUrl.isBlank()) {
@@ -574,6 +583,22 @@ class PlayerActivity : AppCompatActivity() {
         sendState()
     }
 
+    private fun parseStreamHeaders(json: String): Map<String, String> {
+        if (json.isBlank()) return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        try {
+            val obj = JSONObject(json)
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = obj.optString(k, "").trim()
+                if (k.isNotBlank() && v.isNotBlank()) out[k] = v
+            }
+        } catch (_: Throwable) {
+        }
+        return out
+    }
+
     private fun startExo(seekToMs: Long, gen: Int) {
         exoTexture.alpha = 0f
         exoTexture.visibility = View.VISIBLE
@@ -583,25 +608,37 @@ class PlayerActivity : AppCompatActivity() {
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
                 15_000, // minBufferMs
-                50_000, // maxBufferMs
+                60_000, // maxBufferMs
                 1_000,  // bufferForPlaybackMs (fast start on big files)
                 2_000,  // bufferForPlaybackAfterRebufferMs
             )
             .setBackBuffer(15_000, true)
             .build()
 
+        val hdrs = parseStreamHeaders(streamHeadersJson)
+        val ua = hdrs.entries.firstOrNull { it.key.equals("user-agent", true) }?.value ?: DEFAULT_UA
+        val extraHdrs = hdrs.filterKeys { !it.equals("user-agent", true) }
+
         val httpFactory = DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(10_000)
-            .setReadTimeoutMs(25_000)
-            .setUserAgent("StremBox/1.0 ExoPlayer")
+            .setConnectTimeoutMs(15_000)
+            .setReadTimeoutMs(35_000)
+            .setUserAgent(ua)
+        if (extraHdrs.isNotEmpty()) {
+            httpFactory.setDefaultRequestProperties(extraHdrs)
+        }
 
         val dsFactory = DefaultDataSource.Factory(this, httpFactory)
-        val renderers = DefaultRenderersFactory(this).setEnableDecoderFallback(true)
+        val extractors = DefaultExtractorsFactory().setConstantBitrateSeekingEnabled(true)
+        val mediaSourceFactory = DefaultMediaSourceFactory(dsFactory, extractors)
+            .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(6))
+        val renderers = DefaultRenderersFactory(this)
+            .setEnableDecoderFallback(true)
+            .setAllowedVideoJoiningTimeMs(5_000)
 
         val player = ExoPlayer.Builder(this, renderers)
             .setLoadControl(loadControl)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(dsFactory))
+            .setMediaSourceFactory(mediaSourceFactory)
             .build()
 
         exoPlayer = player
@@ -681,7 +718,9 @@ class PlayerActivity : AppCompatActivity() {
         MPVLib.setOptionString("hwdec-codecs", "all")
         // libmpv-0.4.1 uses mbedtls without Android system CA store — disable strict TLS verify so HTTPS streams play.
         MPVLib.setOptionString("tls-verify", "no")
-        MPVLib.setOptionString("network-timeout", "25")
+        MPVLib.setOptionString("network-timeout", "30")
+        MPVLib.setOptionString("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5")
+        MPVLib.setOptionString("hls-bitrate", "max")
         MPVLib.setOptionString("cache", "yes")
         MPVLib.setOptionString("cache-secs", "25")
         MPVLib.setOptionString("demuxer-readahead-secs", "15")
@@ -692,13 +731,28 @@ class PlayerActivity : AppCompatActivity() {
         MPVLib.setOptionString("cache-pause-wait", "1.5")
         MPVLib.setOptionString("sub-auto", "fuzzy")
         MPVLib.setOptionString("keep-open", "yes")
-        MPVLib.setOptionString("user-agent", "StremBox/1.0 LibMPV")
+        MPVLib.setOptionString("user-agent", DEFAULT_UA)
         MPVLib.init()
         MPVLib.observeProperty("time-pos", MPVLib.MPV_FORMAT_DOUBLE)
         MPVLib.observeProperty("duration", MPVLib.MPV_FORMAT_DOUBLE)
         MPVLib.observeProperty("pause", MPVLib.MPV_FORMAT_FLAG)
         MPVLib.observeProperty("paused-for-cache", MPVLib.MPV_FORMAT_FLAG)
         mpvInitialized = true
+    }
+
+    private fun applyMpvHeaders() {
+        try {
+            val hdrs = parseStreamHeaders(streamHeadersJson)
+            val ua = hdrs.entries.firstOrNull { it.key.equals("user-agent", true) }?.value ?: DEFAULT_UA
+            val ref = hdrs.entries.firstOrNull { it.key.equals("referer", true) || it.key.equals("referrer", true) }?.value.orEmpty()
+            MPVLib.setPropertyString("user-agent", ua)
+            MPVLib.setPropertyString("referrer", ref)
+            val fields = hdrs.entries
+                .filter { !it.key.equals("user-agent", true) && !it.key.equals("referer", true) && !it.key.equals("referrer", true) }
+                .joinToString(",") { "${it.key}: ${it.value}" }
+            MPVLib.setPropertyString("http-header-fields", fields)
+        } catch (_: Throwable) {
+        }
     }
 
     private fun attachMpvSurfaceAndLoad(surface: android.view.Surface, w: Int, h: Int) {
@@ -715,6 +769,7 @@ class PlayerActivity : AppCompatActivity() {
             if (mpvPendingUrl.isNotBlank()) {
                 val u = mpvPendingUrl
                 mpvPendingUrl = ""
+                applyMpvHeaders()
                 MPVLib.command(arrayOf("loadfile", u, "replace"))
             }
         }
@@ -917,20 +972,31 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
-    private fun startVlc(seekToMs: Long, gen: Int) {
+    private fun startVlc(seekToMs: Long, gen: Int, forceSw: Boolean = false) {
         exoTexture.visibility = View.GONE
         mpvSurface.visibility = View.GONE
         vlcLayout.alpha = 0f
         vlcLayout.visibility = View.VISIBLE
         vlcPendingSeekMs = seekToMs
+        vlcTriedSwFallback = forceSw
+
+        val hdrs = parseStreamHeaders(streamHeadersJson)
+        val ua = hdrs.entries.firstOrNull { it.key.equals("user-agent", true) }?.value ?: DEFAULT_UA
+        val ref = hdrs.entries.firstOrNull { it.key.equals("referer", true) || it.key.equals("referrer", true) }?.value.orEmpty()
+        val useHw = !forceSw && PlayerPrefs.isVlcHwDecode(this@PlayerActivity)
 
         val opts = arrayListOf(
             "--drop-late-frames",
             "--skip-frames",
-            "--network-caching=3000",
+            "--network-caching=3500",
             "--file-caching=2000",
             "--live-caching=1500",
             "--http-reconnect",
+            "--http-forward-cookies",
+            "--adaptive-logic=highest",
+            "--clock-jitter=0",
+            "--clock-synchro=0",
+            "--http-user-agent=$ua",
         )
         val vlc = LibVLC(this, opts)
         val vp = VlcMediaPlayer(vlc)
@@ -942,10 +1008,12 @@ class PlayerActivity : AppCompatActivity() {
         applyVlcAspect()
 
         val media = Media(vlc, Uri.parse(streamUrl)).apply {
-            setHWDecoderEnabled(PlayerPrefs.isVlcHwDecode(this@PlayerActivity), false)
-            addOption(":network-caching=3000")
+            setHWDecoderEnabled(useHw, false)
+            addOption(":network-caching=3500")
             addOption(":live-caching=1500")
             addOption(":http-reconnect")
+            addOption(":http-user-agent=$ua")
+            if (ref.isNotBlank()) addOption(":http-referrer=$ref")
         }
         vp.media = media
         media.release()
@@ -990,6 +1058,17 @@ class PlayerActivity : AppCompatActivity() {
                 }
                 VlcMediaPlayer.Event.EncounteredError -> handler.post {
                     if (destroyed || gen != engineGeneration) return@post
+                    // Retry VLC once in software decoding before abandoning (fixes HEVC/10-bit/HDR MKV crashes).
+                    if (!hasReportedStart && !vlcTriedSwFallback && PlayerPrefs.isVlcHwDecode(this@PlayerActivity)) {
+                        evalJs("window._showToast&&window._showToast('Retrying LibVLC (SW decode)…')")
+                        stopEngines()
+                        val swGen = engineGeneration
+                        activeEngine = ENGINE_VLC
+                        isBuffering = true
+                        evalJs("UI.buffering(true)")
+                        startVlc(lastPositionMs, swGen, forceSw = true)
+                        return@post
+                    }
                     if (!tryAutoFallback(ENGINE_VLC, lastPositionMs, gen)) {
                         isBuffering = false
                         evalJs("UI.buffering(false)")
@@ -1657,7 +1736,10 @@ class PlayerActivity : AppCompatActivity() {
                             if (!seenUrls.add(directUrl)) continue
                             val lbl = s.optString("name", adName).replace(Regex("\\s+"), " ").trim().take(80)
                             val sub = s.optString("title", s.optString("description", adName)).replace(Regex("\\s+"), " ").trim().take(120)
-                            val srcRow = JSONArray().put(lbl).put(sub).put(directUrl)
+                            val srcRow = JSONArray().put(lbl).put(sub).put(directUrl).put(0)
+                            s.optJSONObject("behaviorHints")?.optJSONObject("proxyHeaders")?.optJSONObject("request")?.let {
+                                if (it.length() > 0) srcRow.put(it)
+                            }
                             if (firstUrl.isBlank()) firstUrl = directUrl
                             foundSources.put(srcRow)
                             if (foundSources.length() >= 60) break
@@ -1688,6 +1770,12 @@ class PlayerActivity : AppCompatActivity() {
                 streamUrl = chosenUrl
                 sourcesJson = foundSources.toString()
                 markActiveSourceInJson(chosenUrl)
+                streamHeadersJson = try {
+                    val arr = JSONArray(sourcesJson)
+                    (0 until arr.length()).mapNotNull { arr.optJSONArray(it) }
+                        .firstOrNull { it.optString(2) == chosenUrl }
+                        ?.optJSONObject(4)?.toString().orEmpty()
+                } catch (_: Throwable) { "" }
                 PlayerPrefs.recordLaunch(this, streamKey, streamTitle, streamPoster, streamUrl, activeSourceLabel())
                 lastPositionMs = 0L
                 lastDurationMs = 0L
@@ -1729,6 +1817,7 @@ class PlayerActivity : AppCompatActivity() {
             if (nextUrl.isBlank()) return
             val resume = captureCurrentPosition()
             streamUrl = nextUrl
+            streamHeadersJson = row.optJSONObject(4)?.toString().orEmpty()
             markActiveSourceInJson(nextUrl)
             PlayerPrefs.saveLastLink(this, streamKey, streamUrl, row.optString(0))
             saveCurrentProgress()

@@ -439,6 +439,18 @@
       .streamKind.last { background: #f5a623; color: #111; }
       .streamKind.fmt.lang { background: rgba(11, 236, 211, 0.18); color: #7ffaf0; border: 1px solid rgba(11, 236, 211, 0.3); }
       .streamItem.isLast { border-color: rgba(245, 166, 35, 0.55) !important; }
+      .streamItem { flex-direction: column !important; align-items: stretch !important; }
+      .streamPick { width: 100%; padding: 12px 13px 10px !important; }
+      .streamFoot {
+        display: flex; align-items: center; justify-content: flex-end;
+        padding: 6px 10px 8px; border-top: 1px solid rgba(255,255,255,.07);
+      }
+      .streamExtBtn {
+        height: 28px; padding: 0 12px; border-radius: 99px;
+        background: rgba(255,255,255,.11); color: #fff;
+        border: 1px solid rgba(255,255,255,.16);
+        font-size: 11.5px; font-weight: 700; gap: 5px;
+      }
 
       /* ===== Search Bar ===== */
       .searchBar {

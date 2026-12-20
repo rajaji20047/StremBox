@@ -130,6 +130,26 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun openExternalVideo(rawUrl: String, title: String) {
+        val uri = Uri.parse(rawUrl)
+        val isStream = rawUrl.startsWith("http://", true) ||
+            rawUrl.startsWith("https://", true) ||
+            rawUrl.startsWith("rtsp://", true)
+        if (isStream) {
+            try {
+                val intent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, "video/*")
+                    putExtra("title", title)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(Intent.createChooser(intent, "Open with player"))
+                return
+            } catch (_: Throwable) {
+            }
+        }
+        openExternalUrl(rawUrl)
+    }
+
     inner class Bridge {
 
         @JavascriptInterface
@@ -143,11 +163,12 @@ class MainActivity : AppCompatActivity() {
             imdbId: String,
             episodesJson: String,
             poster: String,
+            headersJson: String,
         ) {
             if (url.isBlank()) return
             runOnUiThread {
                 if (isExternal) {
-                    openExternalUrl(url)
+                    openExternalVideo(url, title)
                     return@runOnUiThread
                 }
                 PlayerPrefs.recordLaunch(this@MainActivity, key, title, poster, url)
@@ -164,10 +185,17 @@ class MainActivity : AppCompatActivity() {
                     putExtra(PlayerActivity.EXTRA_ENGINE, preferredEngine)
                     putExtra(PlayerActivity.EXTRA_IMDB, imdbId)
                     putExtra(PlayerActivity.EXTRA_POSTER, poster)
+                    if (headersJson.isNotBlank()) putExtra(PlayerActivity.EXTRA_HEADERS, headersJson)
                     if (epToken.isNotBlank()) putExtra(PlayerActivity.EXTRA_EPISODES_TOKEN, epToken)
                 }
                 startActivity(intent)
             }
+        }
+
+        @JavascriptInterface
+        fun openExternalVideo(url: String, title: String) {
+            if (url.isBlank()) return
+            runOnUiThread { openExternalVideo(url, title) }
         }
 
         @JavascriptInterface
