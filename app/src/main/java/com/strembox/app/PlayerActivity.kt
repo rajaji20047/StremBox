@@ -559,20 +559,12 @@ class PlayerActivity : AppCompatActivity() {
         return lastPositionMs
     }
 
-    // Auto rule: adaptive streams go to ExoPlayer; containers/codecs ExoPlayer
-    // commonly chokes on (MKV/HEVC/DTS/TrueHD...) go straight to LibMPV.
-    // Everything else starts on ExoPlayer, with fallback behind it.
-    private fun resolveAutoEngine(url: String, label: String): String {
-        val u = url.lowercase().substringBefore('?')
-        val t = (url + " " + label).lowercase()
-        if (u.endsWith(".m3u8") || u.endsWith(".mpd") || ".m3u8" in t || ".mpd" in t) return ENGINE_EXO
-        val mpvFirst = listOf(
-            ".mkv", ".avi", ".wmv", ".flv", ".ts", ".m2ts", ".vob", ".rmvb",
-            "hevc", "x265", "h265", "10bit", "10-bit", "dts", "truehd", "atmos",
-            "eac3", "e-ac3", "ddp", "ac3", "flac", "opus", "ass", "ssa",
-        ).any { it in t }
-        return if (mpvFirst) ENGINE_MPV else ENGINE_EXO
-    }
+    // Auto rule (KING 2026-12-20): MPV is the first-priority engine for
+    // every content type, HLS/DASH included -- mpvEx and Nuvio play
+    // adaptive streams through libmpv as their only/primary engine.
+    // NEXT and VLC are fallback only, reached on MPV failure.
+    @Suppress("UNUSED_PARAMETER")
+    private fun resolveAutoEngine(url: String, label: String): String = ENGINE_MPV
 
     private fun tryAutoFallback(failed: String, resumeMs: Long, gen: Int): Boolean {
         if (destroyed || gen != engineGeneration) return false
@@ -581,8 +573,8 @@ class PlayerActivity : AppCompatActivity() {
         // Fall forward from the failed engine, never back into one that
         // already failed on this source.
         val order = when (failed) {
+            ENGINE_MPV -> listOf(ENGINE_EXO, ENGINE_VLC)
             ENGINE_EXO -> listOf(ENGINE_MPV, ENGINE_VLC)
-            ENGINE_MPV -> listOf(ENGINE_VLC, ENGINE_EXO)
             else -> listOf(ENGINE_MPV, ENGINE_EXO)
         }
         val candidates = order.filter { it !in failedEngines }

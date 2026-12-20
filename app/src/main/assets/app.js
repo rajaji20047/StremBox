@@ -1774,7 +1774,7 @@ function openSettings() {
       </div>
       <button type="button" class="setting" id="tgFallback" role="switch" aria-checked="${!!S.autoFallback}">
         ${icon('sliders', 22)}
-        <span class="flex">Auto-fallback engines<small>Auto picks by format; on error or stall it switches engine.</small></span>
+        <span class="flex">Auto-fallback engines<small>Auto plays MPV first; on error it switches to NEXT, then VLC.</small></span>
         <i class="switch${S.autoFallback ? ' yes' : ''}"></i>
       </button>
       <button type="button" class="setting" id="tgMpvHw" role="switch" aria-checked="${!!S.mpvHwDecode}">
