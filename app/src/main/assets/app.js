@@ -44,6 +44,10 @@ function loadState() {
         if (!Array.isArray(s.catalogPrefs.hidden)) s.catalogPrefs.hidden = [];
         if (!s.catalogPrefs.layout || typeof s.catalogPrefs.layout !== 'object') s.catalogPrefs.layout = {};
         if (!s.metaMap || typeof s.metaMap !== 'object') s.metaMap = {};
+        if (!['auto', 'exo', 'mpv', 'vlc'].includes(s.engine)) s.engine = 'auto';
+        if (typeof s.autoFallback !== 'boolean') s.autoFallback = true;
+        if (typeof s.mpvHwDecode !== 'boolean') s.mpvHwDecode = true;
+        if (typeof s.vlcHwDecode !== 'boolean') s.vlcHwDecode = true;
         return s;
       }
     }
@@ -927,6 +931,7 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
   const abortCtrl = new AbortController();
   activeStreamAbort = abortCtrl;
 
+  syncPrefsFromNative();
   streamEngineOverride = S.engine || 'auto';
   const sheetLayer = openSheet(
     displayTitle,
@@ -981,6 +986,7 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
       b.addEventListener('click', () => {
         streamEngineOverride = b.dataset.eng;
         $$('[data-eng]', body).forEach((x) => x.classList.toggle('on', x === b));
+        notify('Player: ' + b.textContent);
       });
     });
     const refBtn = $('#streamRefreshBtn', body);
@@ -1070,7 +1076,7 @@ function launchStream(idx) {
     }
   }
   pop(true);
-  const eng = streamEngineOverride === 'auto' ? '' : streamEngineOverride;
+  const eng = streamEngineOverride || 'auto';
   if (native?.playStream) {
     native.playStream(entry.playKey, !isDirect, targetUrl, entry.displayTitle, JSON.stringify(directRows), eng, entry.imdbId || '');
   } else {

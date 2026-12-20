@@ -1584,7 +1584,14 @@
       }
       function update(data) {
         if (typeof data === 'number') { if (window._syncVol) window._syncVol(data); return; }
-        if (!data || !Number.isFinite(data.d) || data.d <= 0) return;
+        if (data && typeof data.engine === 'string' && data.engine) {
+          prefs.engine = data.engine;
+          state.engine = data.engine;
+        }
+        if (!data || !Number.isFinite(data.d) || data.d <= 0) {
+          if (data && data.engine) syncActions();
+          return;
+        }
         if (!state.d && data.lost) return;
         const first = !state.d;
         sourcePacket=data;
@@ -2604,10 +2611,17 @@
           case 'audio':
             openPanel('audio');
             break;
-          case 'engine':
-            window._showToast('Switching engine…');
+          case 'engine': {
+            const cur = state.engine || prefs.engine || 'exo';
+            const next = cur === 'exo' ? 'mpv' : (cur === 'mpv' ? 'vlc' : 'exo');
+            const name = next === 'mpv' ? 'LibMPV' : (next === 'vlc' ? 'LibVLC' : 'ExoPlayer');
+            state.engine = next;
+            prefs.engine = next;
+            syncActions();
+            if (window._showToast) window._showToast('Engine: ' + name, 1600);
             send('vote', -998);
             break;
+          }
           case 'return':
             if (previousPane) openPanel(previousPane);
             break;
@@ -2653,6 +2667,12 @@
           zt.classList.remove('on');
           document.body.classList.remove('center-popup');
         }, ms);
+      };
+      window._setEngine = (eng) => {
+        if (!eng) return;
+        state.engine = eng;
+        prefs.engine = eng;
+        syncActions();
       };
       window._syncVol = (pct) => {
           const v = Math.max(0, Math.min(100, Math.round(+pct)));
