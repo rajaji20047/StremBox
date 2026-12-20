@@ -159,6 +159,7 @@ class PlayerActivity : AppCompatActivity() {
     private var mpvPaused = false
     private var mpvFileLoaded = false
     private var mpvPendingSeekMs = 0L
+    private var mpvStartTimeApplied = false
     private var vlcPendingSeekMs = 0L
     private var mpvPendingUrl = ""
     private var libVlc: LibVLC? = null
@@ -505,6 +506,7 @@ class PlayerActivity : AppCompatActivity() {
         mpvFileLoaded = false
         mpvPendingUrl = ""
         mpvPendingSeekMs = 0L
+        mpvStartTimeApplied = false
         if (hadMpv && mpvInitialized) {
             // Strict upstream teardown order: removeObserver -> stop -> vo=null -> detachSurface (ONCE).
             // Never call MPVLib.destroy() until onDestroy() — recreating the singleton C handle races & crashes!
@@ -721,15 +723,18 @@ class PlayerActivity : AppCompatActivity() {
         MPVLib.setOptionString("tls-verify", "no")
         MPVLib.setOptionString("network-timeout", "30")
         MPVLib.setOptionString("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5")
-        MPVLib.setOptionString("hls-bitrate", "max")
+        // Fast stream open: trim lavf probe size/duration so large MKVs start quickly.
+        MPVLib.setOptionString("demuxer-lavf-probesize", "1048576")
+        MPVLib.setOptionString("demuxer-lavf-analyzeduration", "1.5")
         MPVLib.setOptionString("cache", "yes")
-        MPVLib.setOptionString("cache-secs", "25")
-        MPVLib.setOptionString("demuxer-readahead-secs", "15")
-        // Keep RAM bounded (64+16 MiB) so low-memory killer never terminates PlayerActivity on 4K streams.
-        MPVLib.setOptionString("demuxer-max-bytes", "64MiB")
-        MPVLib.setOptionString("demuxer-max-back-bytes", "16MiB")
+        MPVLib.setOptionString("cache-secs", "15")
+        MPVLib.setOptionString("demuxer-readahead-secs", "10")
+        // Keep RAM/data bounded (32+8 MiB) while buffering smoothly before start & on underruns.
+        MPVLib.setOptionString("demuxer-max-bytes", "32MiB")
+        MPVLib.setOptionString("demuxer-max-back-bytes", "8MiB")
         MPVLib.setOptionString("cache-pause", "yes")
-        MPVLib.setOptionString("cache-pause-wait", "1.5")
+        MPVLib.setOptionString("cache-pause-initial", "yes")
+        MPVLib.setOptionString("cache-pause-wait", "0.8")
         MPVLib.setOptionString("sub-auto", "fuzzy")
         MPVLib.setOptionString("keep-open", "yes")
         MPVLib.setOptionString("user-agent", DEFAULT_UA)
@@ -771,6 +776,10 @@ class PlayerActivity : AppCompatActivity() {
                 val u = mpvPendingUrl
                 mpvPendingUrl = ""
                 applyMpvHeaders()
+                // Jump straight to resume position via HTTP range request instead of downloading from 0:00.
+                val startSec = if (mpvPendingSeekMs > 2000L) mpvPendingSeekMs / 1000L else 0L
+                mpvStartTimeApplied = startSec > 0L
+                try { MPVLib.setPropertyString("start", if (startSec > 0L) startSec.toString() else "none") } catch (_: Throwable) {}
                 MPVLib.command(arrayOf("loadfile", u, "replace"))
             }
         }
@@ -784,6 +793,7 @@ class PlayerActivity : AppCompatActivity() {
         mpvPaused = false
         mpvFileLoaded = false
         mpvPendingSeekMs = seekToMs
+        mpvStartTimeApplied = false
         mpvPendingUrl = streamUrl
 
         try {
@@ -812,36 +822,60 @@ class PlayerActivity : AppCompatActivity() {
                         }
                         MPVLib.MPV_EVENT_FILE_LOADED -> {
                             mpvFileLoaded = true
-                            isBuffering = false
                             hasReportedStart = true
                             handler.post {
                                 if (destroyed || !mpvActive || gen != engineGeneration) return@post
+                                var didFallbackSeek = false
                                 if (mpvPendingSeekMs > 1000L) {
-                                    val sec = mpvPendingSeekMs / 1000.0
+                                    val target = mpvPendingSeekMs
                                     mpvPendingSeekMs = 0L
-                                    try { MPVLib.command(arrayOf("seek", sec.toString(), "absolute")) } catch (_: Throwable) {}
+                                    val curMs = try { ((MPVLib.getPropertyDouble("time-pos") ?: 0.0) * 1000.0).toLong() } catch (_: Throwable) { 0L }
+                                    val alreadyAtTarget = mpvStartTimeApplied && curMs >= (target - 8000L).coerceAtLeast(1000L)
+                                    if (alreadyAtTarget) {
+                                        lastPositionMs = curMs.coerceAtLeast(target)
+                                    } else {
+                                        didFallbackSeek = true
+                                        isBuffering = true
+                                        evalJs("UI.buffering(true)")
+                                        try { MPVLib.command(arrayOf("seek", (target / 1000.0).toString(), "absolute")) } catch (_: Throwable) {}
+                                    }
                                 }
                                 if (currentSpeed != 1.0f) {
                                     try { MPVLib.setPropertyDouble("speed", currentSpeed.toDouble()) } catch (_: Throwable) {}
                                 }
                                 try { MPVLib.setPropertyBoolean("mute", exoMuted) } catch (_: Throwable) {}
                                 refreshMpvTracks()
-                                evalJs("UI.buffering(false)")
+                                val stillCaching = try { MPVLib.getPropertyBoolean("paused-for-cache") == true } catch (_: Throwable) { false }
+                                if (!didFallbackSeek && !stillCaching) {
+                                    isBuffering = false
+                                    evalJs("UI.buffering(false)")
+                                } else {
+                                    isBuffering = true
+                                    evalJs("UI.buffering(true)")
+                                }
                                 onPlaybackReadyCommon(gen)
                             }
                         }
                         MPVLib.MPV_EVENT_PLAYBACK_RESTART -> {
-                            isBuffering = false
                             handler.post {
                                 if (destroyed || !mpvActive || gen != engineGeneration) return@post
                                 if (mpvPendingSeekMs > 1000L) {
-                                    val sec = mpvPendingSeekMs / 1000.0
+                                    val target = mpvPendingSeekMs
                                     mpvPendingSeekMs = 0L
-                                    try { MPVLib.command(arrayOf("seek", sec.toString(), "absolute")) } catch (_: Throwable) {}
+                                    val curMs = try { ((MPVLib.getPropertyDouble("time-pos") ?: 0.0) * 1000.0).toLong() } catch (_: Throwable) { 0L }
+                                    val alreadyAtTarget = mpvStartTimeApplied && curMs >= (target - 8000L).coerceAtLeast(1000L)
+                                    if (!alreadyAtTarget) {
+                                        try { MPVLib.command(arrayOf("seek", (target / 1000.0).toString(), "absolute")) } catch (_: Throwable) {}
+                                        isBuffering = true
+                                        evalJs("UI.buffering(true)")
+                                        return@post
+                                    }
                                 }
+                                val stillCaching = try { MPVLib.getPropertyBoolean("paused-for-cache") == true } catch (_: Throwable) { false }
+                                isBuffering = stillCaching
                                 refreshMpvTracks()
                                 applyLivePreferences()
-                                evalJs("UI.buffering(false)")
+                                evalJs("UI.buffering($stillCaching)")
                                 sendState()
                             }
                         }
