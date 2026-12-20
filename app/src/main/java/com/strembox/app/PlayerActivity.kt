@@ -1442,7 +1442,7 @@ class PlayerActivity : AppCompatActivity() {
             .put("t", posMs / 1000.0)
             .put("d", if (durMs > 0) durMs / 1000.0 else 0.0)
             .put("paused", paused)
-            .put("wait", isBuffering || !hasReportedStart)
+            .put("wait", (isBuffering || !hasReportedStart) && !userPaused)
             .put("lost", false)
             .put("rate", currentSpeed.toDouble())
             .put("allowRate", true)
