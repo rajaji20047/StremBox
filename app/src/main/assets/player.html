@@ -2080,7 +2080,7 @@
         if (decBtn) {
           const _eng = state.engine || prefs.engine;
           decBtn.hidden = !(_eng === 'mpv' || _eng === 'vlc');
-          const decLabel = state.decoderHw === false ? 'SW' : 'HW';
+          const decLabel = state.decoderMode || (state.decoderHw === false ? 'SW' : 'HW');
           if (decBtn.textContent !== decLabel) decBtn.textContent = decLabel;
         }
         const audioTracks = available('audio');

@@ -196,6 +196,7 @@ class PlayerActivity : AppCompatActivity() {
     private var vlcPendingSeekMs = 0L
     private var vlcLastSeenPosMs = -1L
     private var engineStartedAtMs = 0L
+    @Volatile private var mpvHwdecCurrent: String? = null
     private var vlcPosStuckSinceMs = 0L
     @Volatile private var mpvPendingUrl = ""
     // Nuvio renders libmpv into a SurfaceControl child layer of the
@@ -1018,6 +1019,10 @@ class PlayerActivity : AppCompatActivity() {
         override fun eventProperty(property: String, value: String) {
             if (property == "video-codec" || property == "audio-codec" || property == "hwdec-current") {
                 android.util.Log.i("StremBoxMPV", "$property=$value")
+            }
+            if (property == "hwdec-current") {
+                mpvHwdecCurrent = value
+                handler.post { sendState() }
             }
         }
         override fun eventProperty(property: String, value: MPVNode) {
@@ -1969,6 +1974,20 @@ class PlayerActivity : AppCompatActivity() {
                     ENGINE_MPV -> PlayerPrefs.isMpvHwDecode(this)
                     ENGINE_VLC -> PlayerPrefs.isVlcHwDecode(this) && !vlcForceSwActive
                     else -> true
+                },
+            )
+            .put(
+                "decoderMode",
+                when (activeEngine) {
+                    ENGINE_MPV -> when (mpvHwdecCurrent?.lowercase()) {
+                        "mediacodec" -> "HW+"
+                        "mediacodec-copy" -> "HW"
+                        "no", "" -> "SW"
+                        null -> if (PlayerPrefs.isMpvHwDecode(this)) "HW+" else "SW"
+                        else -> "HW"
+                    }
+                    ENGINE_VLC -> if (vlcForceSwActive || !PlayerPrefs.isVlcHwDecode(this)) "SW" else "HW"
+                    else -> "HW"
                 },
             )
             .put("audio", buildAudioJson())
