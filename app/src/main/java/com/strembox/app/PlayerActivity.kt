@@ -139,6 +139,8 @@ class PlayerActivity : AppCompatActivity() {
     private var userPaused = false
     private var wasPlayingBeforePause = false
     private var lastProgressSaveAtMs = 0L
+    private var mpvRetryCount = 0
+    private var mpvRetryAtPosMs = -1L
     private var overlayReady = false
     private var formatMode = 0
     private var exoVideoW = 0
@@ -582,6 +584,19 @@ class PlayerActivity : AppCompatActivity() {
             lastPositionMs >= lastDurationMs - 30_000L
         if (realEnd) {
             saveProgressAndFinish()
+        } else if (engine == ENGINE_MPV && mpvRetryCount < 5) {
+            // Stream dropped mid-playback: reload the same file on LibMPV at
+            // the same position instead of stopping. Only after 5 failed
+            // reconnects does the engine fallback take over.
+            mpvRetryCount++
+            mpvRetryAtPosMs = lastPositionMs
+            isBuffering = true
+            evalJs("UI.buffering(true)")
+            evalJs("window._showToast&&window._showToast('Reconnecting…')")
+            val resume = lastPositionMs
+            handler.postDelayed({
+                if (!destroyed && gen == engineGeneration) startEngine(ENGINE_MPV, resume)
+            }, 1500L * mpvRetryCount)
         } else if (!tryAutoFallback(engine, lastPositionMs, gen)) {
             isBuffering = false
             evalJs("UI.buffering(false)")
@@ -778,7 +793,7 @@ class PlayerActivity : AppCompatActivity() {
         // libmpv-0.4.1 uses mbedtls without Android system CA store — disable strict TLS verify so HTTPS streams play.
         MPVLib.setOptionString("tls-verify", "no")
         MPVLib.setOptionString("network-timeout", "60")
-        MPVLib.setOptionString("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5")
+        MPVLib.setOptionString("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_at_eof=1,reconnect_delay_max=10")
         // Fast stream open: trim lavf probe size/duration so large MKVs start quickly.
         MPVLib.setOptionString("demuxer-lavf-probesize", "1048576")
         MPVLib.setOptionString("demuxer-lavf-analyzeduration", "1.5")
@@ -953,6 +968,12 @@ class PlayerActivity : AppCompatActivity() {
                             // Position moving is not buffering-complete;
                             // paused-for-cache alone decides the ring.
                             lastPositionMs = (value * 1000.0).toLong()
+                            if (mpvRetryCount > 0 && mpvRetryAtPosMs >= 0L &&
+                                lastPositionMs > mpvRetryAtPosMs + 30_000L
+                            ) {
+                                mpvRetryCount = 0
+                                mpvRetryAtPosMs = -1L
+                            }
                         }
                         "duration" -> if (value > 0.0) lastDurationMs = (value * 1000.0).toLong()
                     }
