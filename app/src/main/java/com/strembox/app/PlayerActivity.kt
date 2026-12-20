@@ -294,6 +294,7 @@ class PlayerActivity : AppCompatActivity() {
                         if (mpvInitialized && mpvActive && activeEngine == ENGINE_MPV && mpvSurfaceAttached && width > 0 && height > 0) {
                             try {
                                 MPVLib.setPropertyString("android-surface-size", "${width}x${height}")
+                                applyMpvAspect()
                             } catch (_: Throwable) {
                             }
                         }
@@ -533,6 +534,46 @@ class PlayerActivity : AppCompatActivity() {
         vlcSubIds = emptyList()
     }
 
+    private fun handleStreamEnd(engine: String, gen: Int) {
+        if (destroyed || gen != engineGeneration) return
+        captureCurrentPosition()
+        val realEnd = hasReportedStart && lastDurationMs > 10_000L && lastPositionMs >= lastDurationMs - 5_000L
+        if (realEnd) {
+            saveProgressAndFinish()
+        } else if (!tryAutoFallback(engine, lastPositionMs, gen)) {
+            isBuffering = false
+            evalJs("UI.buffering(false)")
+            evalJs("window._showToast&&window._showToast('${engineDisplayName(engine)} stopped — try switching Engine or Source')")
+        }
+    }
+
+    private fun applyLivePreferences() {
+        when (activeEngine) {
+            ENGINE_EXO -> exoPlayer?.let {
+                it.setPlaybackSpeed(currentSpeed)
+                it.volume = if (exoMuted) 0f else 1f
+                applyExoAspect()
+            }
+            ENGINE_MPV -> if (mpvActive) {
+                try { MPVLib.setPropertyDouble("speed", currentSpeed.toDouble()) } catch (_: Throwable) {}
+                try { MPVLib.setPropertyBoolean("mute", exoMuted) } catch (_: Throwable) {}
+                applyMpvAspect()
+            }
+            else -> vlcPlayer?.let {
+                try { it.rate = currentSpeed } catch (_: Throwable) {}
+                try { it.volume = if (exoMuted) 0 else 100 } catch (_: Throwable) {}
+                applyVlcAspect()
+            }
+        }
+    }
+
+    private fun onPlaybackReadyCommon(gen: Int) {
+        if (destroyed || gen != engineGeneration) return
+        hasReportedStart = true
+        applyLivePreferences()
+        sendState()
+    }
+
     private fun startExo(seekToMs: Long, gen: Int) {
         exoTexture.alpha = 0f
         exoTexture.visibility = View.VISIBLE
@@ -576,13 +617,12 @@ class PlayerActivity : AppCompatActivity() {
                     if (destroyed || gen != engineGeneration) return
                     isBuffering = playbackState == Player.STATE_BUFFERING
                     if (playbackState == Player.STATE_READY) {
-                        hasReportedStart = true
                         exoTexture.alpha = 1f
                         refreshExoTracks()
-                        applyExoAspect()
+                        onPlaybackReadyCommon(gen)
                     }
                     if (playbackState == Player.STATE_ENDED) {
-                        saveProgressAndFinish()
+                        handleStreamEnd(ENGINE_EXO, gen)
                         return
                     }
                     evalJs("UI.buffering($isBuffering)")
@@ -730,9 +770,8 @@ class PlayerActivity : AppCompatActivity() {
                                 }
                                 try { MPVLib.setPropertyBoolean("mute", exoMuted) } catch (_: Throwable) {}
                                 refreshMpvTracks()
-                                applyMpvAspect()
                                 evalJs("UI.buffering(false)")
-                                sendState()
+                                onPlaybackReadyCommon(gen)
                             }
                         }
                         MPVLib.MPV_EVENT_PLAYBACK_RESTART -> {
@@ -745,22 +784,13 @@ class PlayerActivity : AppCompatActivity() {
                                     try { MPVLib.command(arrayOf("seek", sec.toString(), "absolute")) } catch (_: Throwable) {}
                                 }
                                 refreshMpvTracks()
+                                applyLivePreferences()
                                 evalJs("UI.buffering(false)")
                                 sendState()
                             }
                         }
                         MPVLib.MPV_EVENT_END_FILE -> {
-                            handler.post {
-                                if (destroyed || !mpvActive || gen != engineGeneration) return@post
-                                val realEnd = hasReportedStart && lastDurationMs > 10_000L && lastPositionMs >= lastDurationMs - 5_000L
-                                if (realEnd) {
-                                    saveProgressAndFinish()
-                                } else if (!tryAutoFallback(ENGINE_MPV, lastPositionMs, gen)) {
-                                    isBuffering = false
-                                    evalJs("UI.buffering(false)")
-                                    evalJs("window._showToast&&window._showToast('LibMPV stopped — try switching Engine or Source')")
-                                }
-                            }
+                            handler.post { handleStreamEnd(ENGINE_MPV, gen) }
                         }
                     }
                 }
@@ -937,19 +967,16 @@ class PlayerActivity : AppCompatActivity() {
                             lastPositionMs = vlcPendingSeekMs
                             vlcPendingSeekMs = 0L
                         }
-                        if (currentSpeed != 1.0f) vp.rate = currentSpeed
-                        vp.volume = if (exoMuted) 0 else 100
                         refreshVlcTracks()
-                        applyVlcAspect()
                         evalJs("UI.buffering(false)")
-                        sendState()
+                        onPlaybackReadyCommon(gen)
                     }
                 }
                 VlcMediaPlayer.Event.Paused -> handler.post {
                     if (!destroyed && gen == engineGeneration) sendState()
                 }
                 VlcMediaPlayer.Event.EndReached -> handler.post {
-                    if (!destroyed && gen == engineGeneration) saveProgressAndFinish()
+                    handleStreamEnd(ENGINE_VLC, gen)
                 }
                 VlcMediaPlayer.Event.EncounteredError -> handler.post {
                     if (destroyed || gen != engineGeneration) return@post
@@ -1189,12 +1216,12 @@ class PlayerActivity : AppCompatActivity() {
                 val p = exoPlayer
                 posMs = max(0L, p?.currentPosition ?: lastPositionMs)
                 durMs = max(0L, p?.duration?.takeIf { it != C.TIME_UNSET } ?: lastDurationMs)
-                paused = !(p?.isPlaying ?: false) && !(p?.playWhenReady ?: false)
+                paused = userPaused && !(p?.isPlaying ?: false)
             }
             ENGINE_MPV -> {
                 posMs = max(0L, lastPositionMs)
                 durMs = max(0L, lastDurationMs)
-                paused = mpvPaused
+                paused = userPaused && mpvPaused
             }
             else -> {
                 val vp = vlcPlayer
@@ -1308,6 +1335,7 @@ class PlayerActivity : AppCompatActivity() {
     override fun onPause() {
         super.onPause()
         if (!isInPictureInPictureMode) {
+            userPaused = true
             saveCurrentProgress()
             exoPlayer?.pause()
             if (mpvActive) try { MPVLib.setPropertyBoolean("pause", true) } catch (_: Throwable) {}
@@ -1404,8 +1432,21 @@ class PlayerActivity : AppCompatActivity() {
                 val targetMs = max(0L, (value * 1000.0).toLong())
                 when (activeEngine) {
                     ENGINE_EXO -> exoPlayer?.seekTo(targetMs)
-                    ENGINE_MPV -> if (mpvActive) try { MPVLib.command(arrayOf("seek", value.toString(), "absolute")) } catch (_: Throwable) {}
-                    else -> vlcPlayer?.let { if (it.isSeekable) it.time = targetMs }
+                    ENGINE_MPV -> {
+                        if (mpvActive && mpvFileLoaded) {
+                            try { MPVLib.command(arrayOf("seek", value.toString(), "absolute")) } catch (_: Throwable) {}
+                        } else {
+                            mpvPendingSeekMs = targetMs
+                        }
+                    }
+                    else -> {
+                        val vp = vlcPlayer
+                        if (vp != null && vp.isSeekable) {
+                            vp.time = targetMs
+                        } else {
+                            vlcPendingSeekMs = targetMs
+                        }
+                    }
                 }
                 lastPositionMs = targetMs
                 sendState()
@@ -1414,17 +1455,13 @@ class PlayerActivity : AppCompatActivity() {
             "rate" -> {
                 val sp = value.toFloat().coerceIn(0.25f, 3.0f)
                 currentSpeed = sp
-                exoPlayer?.setPlaybackSpeed(sp)
-                if (mpvActive) try { MPVLib.setPropertyDouble("speed", sp.toDouble()) } catch (_: Throwable) {}
-                vlcPlayer?.rate = sp
+                applyLivePreferences()
                 sendState()
             }
 
             "mute" -> {
                 exoMuted = value >= 0.5
-                exoPlayer?.volume = if (exoMuted) 0f else 1f
-                if (mpvActive) try { MPVLib.setPropertyBoolean("mute", exoMuted) } catch (_: Throwable) {}
-                vlcPlayer?.volume = if (exoMuted) 0 else 100
+                applyLivePreferences()
                 sendState()
             }
 
@@ -1453,11 +1490,7 @@ class PlayerActivity : AppCompatActivity() {
 
             "format" -> {
                 formatMode = value.roundToInt().coerceIn(0, 4)
-                when (activeEngine) {
-                    ENGINE_EXO -> applyExoAspect()
-                    ENGINE_MPV -> applyMpvAspect()
-                    else -> applyVlcAspect()
-                }
+                applyLivePreferences()
                 sendState()
             }
 
