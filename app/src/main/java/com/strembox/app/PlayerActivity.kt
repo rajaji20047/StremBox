@@ -192,6 +192,7 @@ class PlayerActivity : AppCompatActivity() {
     @Volatile private var mpvStartTimeApplied = false
     private var playbackStartedAtMs = 0L
     @Volatile private var mpvHwdecCurrent: String? = null
+    @Volatile private var mpvCacheTimeMs = 0L
     @Volatile private var mpvPendingUrl = ""
     // Nuvio renders libmpv into a SurfaceControl child layer of the
     // SurfaceView (API 29+), not the holder surface directly.
@@ -549,7 +550,7 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun engineDisplayName(engine: String): String = when (engine) {
         PlayerPrefs.ENGINE_EXO -> "EXO"
-        PlayerPrefs.ENGINE_EXN -> "EXN"
+        PlayerPrefs.ENGINE_EXN -> "N-EXO"
         else -> "MPV"
     }
 
@@ -684,7 +685,7 @@ class PlayerActivity : AppCompatActivity() {
             val resume = lastPositionMs
             handler.postDelayed({
                 if (!destroyed && gen == playbackGeneration) startPlayback(resume, engine)
-            }, 1500L * mpvRetryCount)
+            }, 700L * mpvRetryCount)
         } else if (!tryAutoFallback(engine, lastPositionMs, gen)) {
             playbackStopped = true
             isBuffering = false
@@ -816,6 +817,13 @@ class PlayerActivity : AppCompatActivity() {
         // mpvEx precise seeking.
         m.setOptionString("hr-seek", "yes")
         m.setOptionString("hr-seek-framedrop", "no")
+        // Smooth playback: drop late frames (decoder + VO) instead of
+        // stuttering to catch up; SW decode uses all cores.
+        m.setOptionString("framedrop", "decoder+vo")
+        m.setOptionString("vd-lavc-threads", "0")
+        // Seek inside the demuxer cache stays instant even when the
+        // server does not advertise range support well.
+        m.setOptionString("demuxer-seekable-cache", "yes")
         m.setOptionString("msg-level", "all=warn")
         m.setOptionString("ytdl", "no")
         // Real CA bundle ships in the library, so TLS verify can stay on.
@@ -1022,6 +1030,7 @@ class PlayerActivity : AppCompatActivity() {
                     }
                 }
                 "duration" -> if (value > 0.0) lastDurationMs = (value * 1000.0).toLong()
+                "demuxer-cache-time" -> if (value > 0.0) mpvCacheTimeMs = (value * 1000.0).toLong()
             }
         }
 
@@ -1179,8 +1188,8 @@ class PlayerActivity : AppCompatActivity() {
         exoDecoderMode = if (PlayerPrefs.isExoHwDecode(this)) "HW" else "SW"
 
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(15_000, 50_000, 1_500, 3_000)
-            .setBackBuffer(30_000, true)
+            .setBufferDurationsMs(20_000, 60_000, 1_000, 2_000)
+            .setBackBuffer(60_000, true)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
@@ -1190,7 +1199,7 @@ class PlayerActivity : AppCompatActivity() {
         val extraHdrs = hdrs.filterKeys { !it.equals("user-agent", true) }
         val httpFactory = DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(20_000)
+            .setConnectTimeoutMs(12_000)
             .setReadTimeoutMs(60_000)
             .setUserAgent(ua)
         if (extraHdrs.isNotEmpty()) httpFactory.setDefaultRequestProperties(extraHdrs)
@@ -1199,7 +1208,7 @@ class PlayerActivity : AppCompatActivity() {
             .setConstantBitrateSeekingEnabled(true)
             .setConstantBitrateSeekingAlwaysEnabled(true)
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory, extractors)
-            .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(6))
+            .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(4))
 
         val exoHw = PlayerPrefs.isExoHwDecode(this)
         val ffmpegAudioMimes = setOf(
@@ -2075,8 +2084,20 @@ class PlayerActivity : AppCompatActivity() {
 
             "seek" -> {
                 val targetMs = max(0L, (value * 1000.0).toLong())
-                isBuffering = !userPaused
-                evalJs("UI.buffering(${!userPaused})")
+                // Jump inside already-buffered media is instant in
+                // normal players: no ring, no freeze frame over it.
+                val inBuffer = if (isExoFamily(activeEngine)) {
+                    val player = exoPlayer
+                    player != null &&
+                        player.playbackState == Player.STATE_READY &&
+                        targetMs <= player.bufferedPosition &&
+                        targetMs >= player.currentPosition - 60_000L
+                } else {
+                    mpvFileLoaded && targetMs <= mpvCacheTimeMs &&
+                        targetMs >= lastPositionMs - 32_000L
+                }
+                isBuffering = !userPaused && !inBuffer
+                evalJs("UI.buffering(${isBuffering})")
                 if (isExoFamily(activeEngine)) {
                     exoPlayer?.seekTo(targetMs)
                 } else if (mpvActive && mpvFileLoaded) {
@@ -2085,7 +2106,7 @@ class PlayerActivity : AppCompatActivity() {
                 } else {
                     mpvPendingSeekMs = targetMs
                 }
-                if (!userPaused) showFreezeFrame()
+                if (isBuffering) showFreezeFrame() else hideFreezeFrame()
                 lastPositionMs = targetMs
                 sendState()
             }

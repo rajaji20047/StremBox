@@ -1874,7 +1874,7 @@
         clearTimeout(burst);
         const destination=clock;
         // Ring only when playing; a paused seek must not spin it.
-        if(quick)burst=setTimeout(()=>{ if(!state.paused)buffering(true); send('seek',destination); },95);
+        if(quick)burst=setTimeout(()=>{ if(!state.paused)buffering(true); send('seek',destination); },50);
         else { if(!state.paused)buffering(true); send('seek', destination); }
         tick();
         show();
@@ -2083,7 +2083,7 @@
         if (engBtn) {
           engBtn.hidden = false;
           engBtn.disabled = false;
-          const engLabel = { exo: 'EXO', exn: 'EXN' }[state.engine] || 'MPV';
+          const engLabel = { exo: 'EXO', exn: 'N-EXO' }[state.engine] || 'MPV';
           if (engBtn.textContent !== engLabel) engBtn.textContent = engLabel;
         }
         const decBtn = $('decoder');
