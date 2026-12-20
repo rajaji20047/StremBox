@@ -1159,10 +1159,12 @@ class PlayerActivity : AppCompatActivity() {
                     val reason = (t.message ?: t.javaClass.simpleName).replace("'", "").take(48)
                     handler.post {
                         if (destroyed || gen != engineGeneration) return@post
+                        // Always show why LibMPV failed, even when the
+                        // fallback engine takes over silently.
+                        evalJs("window._showToast&&window._showToast('LibMPV: $reason')")
                         if (!tryAutoFallback(ENGINE_MPV, mpvPendingSeekMs, gen)) {
                             isBuffering = false
                             evalJs("UI.buffering(false)")
-                            evalJs("window._showToast&&window._showToast('LibMPV: $reason')")
                         }
                     }
                 }

@@ -3,6 +3,8 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val mpvAarOnly by configurations.creating
+
 android {
     namespace = "com.strembox.app"
     compileSdk = 36
@@ -11,8 +13,8 @@ android {
         applicationId = "com.strembox.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 8
-        versionName = "1.0.7"
+        versionCode = 9
+        versionName = "1.0.8"
 
     }
 
@@ -70,10 +72,20 @@ android {
         freeCompilerArgs += "-Xskip-metadata-version-check"
     }
 
+    sourceSets {
+        getByName("main") {
+            // libmpv's own libc++_shared.so, extracted below. Generated
+            // jniLibs take priority over AAR dependencies, so this wins
+            // over LibVLC's much older libc++ (911 KB vs libmpv's 9.4 MB).
+            // With pickFirsts alone the winner depended on dependency
+            // order, and libmpv failed to load against VLC's libc++.
+            jniLibs.srcDir(layout.buildDirectory.dir("generated/mpvCxx"))
+        }
+    }
+
     packaging {
         jniLibs {
             useLegacyPackaging = true
-            // Both the libmpv and LibVLC AARs ship libc++_shared.so.
             pickFirsts += listOf("**/libc++_shared.so")
         }
         resources {
@@ -101,7 +113,21 @@ dependencies {
     // Same library Nuvio Android uses; replaces dev.jdtech.mpv:libmpv,
     // which force-closed mid-playback on device.
     implementation("io.github.abdallahmehiz:mpv-android-lib:0.2.2")
+    mpvAarOnly("io.github.abdallahmehiz:mpv-android-lib-android:0.2.2@aar")
 
     // Fallback engine 2: LibVLC (AC3, EAC3, DTS, TrueHD, MKV, AVI, remuxes)
     implementation("org.videolan.android:libvlc-all:3.6.0")
 }
+
+
+val extractMpvLibcxx by tasks.registering(Copy::class) {
+    val aar = mpvAarOnly.singleFile
+    from(zipTree(aar)) {
+        include("jni/arm64-v8a/libc++_shared.so", "jni/armeabi-v7a/libc++_shared.so")
+        eachFile { path = path.removePrefix("jni/") }
+        includeEmptyDirs = false
+    }
+    into(layout.buildDirectory.dir("generated/mpvCxx"))
+}
+
+tasks.named("preBuild") { dependsOn(extractMpvLibcxx) }
