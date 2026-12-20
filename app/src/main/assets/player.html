@@ -1864,8 +1864,8 @@
         hold = at + 420;
         clearTimeout(burst);
         const destination=clock;
-        if(quick)burst=setTimeout(()=>send('seek',destination),95);
-        else send('seek', destination);
+        if(quick)burst=setTimeout(()=>{ buffering(true); send('seek',destination); },95);
+        else { buffering(true); send('seek', destination); }
         tick();
         show();
       }
@@ -2940,7 +2940,7 @@
         waitStart=lastGrowth=performance.now();
         waitTimer=setTimeout(()=>{
           if(waiting && !document.body.classList.contains('starting')) $('buffer').hidden=false;
-        },pending.quality?320:120);
+        },pending.quality?320:0);
         if(!prefs.local)offerTimer=offerReload(false);
       }
       window.UI = { setup, starting, update, feedback, buffering, sidecars, subtitles, art, back, directory, onlineSubtitle };

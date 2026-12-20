@@ -798,7 +798,17 @@ class PlayerActivity : AppCompatActivity() {
                 override fun eventProperty(property: String, value: Double) {
                     if (destroyed || !mpvActive || gen != engineGeneration) return
                     when (property) {
-                        "time-pos" -> if (value >= 0.0) lastPositionMs = (value * 1000.0).toLong()
+                        "time-pos" -> if (value >= 0.0) {
+                            val newMs = (value * 1000.0).toLong()
+                            val moved = newMs != lastPositionMs
+                            lastPositionMs = newMs
+                            if (isBuffering && hasReportedStart && !mpvPaused && moved && !userPaused) {
+                                isBuffering = false
+                                handler.post {
+                                    if (!destroyed && gen == engineGeneration) evalJs("UI.buffering(false)")
+                                }
+                            }
+                        }
                         "duration" -> if (value > 0.0) lastDurationMs = (value * 1000.0).toLong()
                     }
                 }
@@ -1000,7 +1010,16 @@ class PlayerActivity : AppCompatActivity() {
                             }
                         }
                     } else {
-                        if (vp.time > 0) lastPositionMs = vp.time
+                        if (vp.time > 0) {
+                            val moved = vp.time != lastPositionMs
+                            lastPositionMs = vp.time
+                            if (isBuffering && hasReportedStart && vp.isPlaying && moved && !userPaused) {
+                                isBuffering = false
+                                handler.post {
+                                    if (!destroyed && gen == engineGeneration) evalJs("UI.buffering(false)")
+                                }
+                            }
+                        }
                         if (vp.length > 0) lastDurationMs = vp.length
                     }
                 }
@@ -1430,6 +1449,8 @@ class PlayerActivity : AppCompatActivity() {
 
             "seek" -> {
                 val targetMs = max(0L, (value * 1000.0).toLong())
+                isBuffering = true
+                evalJs("UI.buffering(true)")
                 when (activeEngine) {
                     ENGINE_EXO -> exoPlayer?.seekTo(targetMs)
                     ENGINE_MPV -> {
