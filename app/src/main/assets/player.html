@@ -1104,11 +1104,16 @@
       #actions button { white-space: nowrap; flex-shrink: 0; padding: 6px 10px; font-size: 12.5px; }
       #bar #engine {
         box-sizing: border-box !important;
-        min-width: 0 !important;
+        /* Older top-bar rules pin every right-side button to icon width
+           (4.65vw / 37px / 31px); the engine pill must size to its text. */
+        width: auto !important;
+        min-width: max-content !important;
+        flex: 0 0 auto !important;
         min-height: 36px !important;
         height: 36px !important;
         padding: 0 14px !important;
-        margin-right: 2px !important;
+        /* Clear air before the volume button: pill never touches it. */
+        margin-right: 10px !important;
         border-radius: 999px !important;
         background: rgba(255, 255, 255, 0.14) !important;
         border: 1px solid rgba(255, 255, 255, 0.2) !important;
@@ -1121,8 +1126,10 @@
         white-space: nowrap !important;
       }
       #bar #engine svg {
-        width: 16px !important;
-        height: 16px !important;
+        width: 18px !important;
+        height: 18px !important;
+        min-width: 0 !important;
+        min-height: 0 !important;
         flex: none !important;
         display: block !important;
       }
