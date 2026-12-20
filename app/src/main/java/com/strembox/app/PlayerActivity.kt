@@ -192,6 +192,8 @@ class PlayerActivity : AppCompatActivity() {
     @Volatile private var mpvPendingSeekMs = 0L
     @Volatile private var mpvStartTimeApplied = false
     private var vlcPendingSeekMs = 0L
+    private var vlcLastSeenPosMs = -1L
+    private var vlcPosStuckSinceMs = 0L
     @Volatile private var mpvPendingUrl = ""
     // Nuvio renders libmpv into a SurfaceControl child layer of the
     // SurfaceView (API 29+), not the holder surface directly.
@@ -1785,6 +1787,29 @@ class PlayerActivity : AppCompatActivity() {
                 if (!destroyed) {
                     maybeCaptureFreezeFrame()
                     syncFreezeFrame()
+                    // VLC sometimes stalls without a Buffering event, so
+                    // the ring never spun. If VLC says playing but the
+                    // position has not moved for 1.5s, it is buffering.
+                    if (activeEngine == ENGINE_VLC && hasReportedStart && !userPaused) {
+                        val vp = vlcPlayer
+                        val pos = vp?.time ?: -1L
+                        val nowMs = System.currentTimeMillis()
+                        if (vp != null && vp.isPlaying && pos >= 0L) {
+                            if (pos != vlcLastSeenPosMs) {
+                                vlcLastSeenPosMs = pos
+                                vlcPosStuckSinceMs = nowMs
+                                if (isBuffering && vlcPendingSeekMs <= 1000L) {
+                                    isBuffering = false
+                                    evalJs("UI.buffering(false)")
+                                    syncFreezeFrame()
+                                }
+                            } else if (!isBuffering && nowMs - vlcPosStuckSinceMs >= 1_500L) {
+                                isBuffering = true
+                                evalJs("UI.buffering(true)")
+                                showFreezeFrame()
+                            }
+                        }
+                    }
                 }
                 if (!destroyed && overlayReady) {
                     sendState()
