@@ -1738,7 +1738,10 @@ class PlayerActivity : AppCompatActivity() {
                         }
                         if (target != activeEngine) {
                             val resume = captureCurrentPosition()
-                            failedEngines.clear()
+                            // Manual pick sticks: source/episode change must
+                            // keep this engine, not re-resolve back to Exo.
+                            autoEngineMode = false
+                            failedEngines.remove(target)
                             evalJs("window._showToast&&window._showToast('Engine: ${engineDisplayName(target)}')")
                             startEngine(target, resume)
                         }
