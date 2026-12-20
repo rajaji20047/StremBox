@@ -985,17 +985,20 @@ class PlayerActivity : AppCompatActivity() {
         val ua = hdrs.entries.firstOrNull { it.key.equals("user-agent", true) }?.value ?: DEFAULT_UA
         val ref = hdrs.entries.firstOrNull { it.key.equals("referer", true) || it.key.equals("referrer", true) }?.value.orEmpty()
         val useHw = !forceSw && PlayerPrefs.isVlcHwDecode(this@PlayerActivity)
+        val startSec = if (seekToMs > 2000L) seekToMs / 1000L else 0L
 
         val opts = arrayListOf(
             "--no-skip-frames",
             "--no-drop-late-frames",
             "--avcodec-threads=0",
-            "--network-caching=4500",
-            "--file-caching=2500",
-            "--live-caching=2000",
+            // Keep startup buffer compact (1.8s) and cap VLC prefetch (default 16 MiB) to save MBs & start fast.
+            "--network-caching=1800",
+            "--file-caching=1000",
+            "--live-caching=1000",
+            "--prefetch-buffer-size=4096",
             "--http-reconnect",
             "--http-forward-cookies",
-            "--adaptive-logic=highest",
+            "--adaptive-logic=predictive",
             "--http-user-agent=$ua",
         )
         val vlc = LibVLC(this, opts)
@@ -1009,9 +1012,10 @@ class PlayerActivity : AppCompatActivity() {
 
         val media = Media(vlc, Uri.parse(streamUrl)).apply {
             setHWDecoderEnabled(useHw, false)
-            addOption(":network-caching=4500")
-            addOption(":file-caching=2500")
-            addOption(":live-caching=2000")
+            addOption(":network-caching=1800")
+            addOption(":file-caching=1000")
+            addOption(":live-caching=1000")
+            if (startSec > 0L) addOption(":start-time=$startSec")
             addOption(":avcodec-skip-frame=0")
             addOption(":avcodec-skip-idct=0")
             addOption(":avcodec-hurry-up=0")
@@ -1043,10 +1047,18 @@ class PlayerActivity : AppCompatActivity() {
                     hasReportedStart = true
                     handler.post {
                         if (destroyed || gen != engineGeneration) return@post
-                        if (vlcPendingSeekMs > 1000L && vp.isSeekable) {
-                            vp.time = vlcPendingSeekMs
-                            lastPositionMs = vlcPendingSeekMs
-                            vlcPendingSeekMs = 0L
+                        // If :start-time already jumped close to target, skip re-seeking (avoids double-buffer).
+                        if (vlcPendingSeekMs > 1000L) {
+                            val cur = vp.time
+                            val alreadyAtTarget = startSec > 0L && cur >= (vlcPendingSeekMs - 8000L).coerceAtLeast(1000L)
+                            if (alreadyAtTarget) {
+                                lastPositionMs = cur.coerceAtLeast(vlcPendingSeekMs)
+                                vlcPendingSeekMs = 0L
+                            } else if (vp.isSeekable) {
+                                vp.time = vlcPendingSeekMs
+                                lastPositionMs = vlcPendingSeekMs
+                                vlcPendingSeekMs = 0L
+                            }
                         }
                         // Delay reveal slightly so initial non-keyframe (P/B) macroblocks never flash on black.
                         if (vlcLayout.alpha < 1f && vlcPendingSeekMs == 0L) {
@@ -1054,7 +1066,7 @@ class PlayerActivity : AppCompatActivity() {
                                 if (!destroyed && gen == engineGeneration && activeEngine == ENGINE_VLC) {
                                     vlcLayout.animate().alpha(1f).setDuration(140).start()
                                 }
-                            }, 260)
+                            }, 200)
                         }
                         refreshVlcTracks()
                         evalJs("UI.buffering(false)")
@@ -1090,19 +1102,25 @@ class PlayerActivity : AppCompatActivity() {
                 VlcMediaPlayer.Event.TimeChanged -> {
                     if (vlcPendingSeekMs > 1000L && vp.isSeekable && vp.length > 0L) {
                         val target = vlcPendingSeekMs
+                        val cur = vp.time
+                        val alreadyAtTarget = startSec > 0L && cur >= (target - 8000L).coerceAtLeast(1000L)
                         vlcPendingSeekMs = 0L
                         handler.post {
                             if (!destroyed && gen == engineGeneration) {
-                                try {
-                                    vp.time = target
-                                    lastPositionMs = target
-                                } catch (_: Throwable) {}
+                                if (alreadyAtTarget) {
+                                    lastPositionMs = cur.coerceAtLeast(target)
+                                } else {
+                                    try {
+                                        vp.time = target
+                                        lastPositionMs = target
+                                    } catch (_: Throwable) {}
+                                }
                                 if (vlcLayout.alpha < 1f) {
                                     handler.postDelayed({
                                         if (!destroyed && gen == engineGeneration && activeEngine == ENGINE_VLC) {
                                             vlcLayout.animate().alpha(1f).setDuration(140).start()
                                         }
-                                    }, 320)
+                                    }, if (alreadyAtTarget) 180L else 300L)
                                 }
                             }
                         }
