@@ -193,6 +193,7 @@ class PlayerActivity : AppCompatActivity() {
     @Volatile private var mpvStartTimeApplied = false
     private var vlcPendingSeekMs = 0L
     private var vlcLastSeenPosMs = -1L
+    private var engineStartedAtMs = 0L
     private var vlcPosStuckSinceMs = 0L
     @Volatile private var mpvPendingUrl = ""
     // Nuvio renders libmpv into a SurfaceControl child layer of the
@@ -602,6 +603,7 @@ class PlayerActivity : AppCompatActivity() {
         userPaused = false
         isBuffering = true
         hasReportedStart = false
+        engineStartedAtMs = System.currentTimeMillis()
         evalJs("window._setEngine&&window._setEngine('$engine')")
         evalJs("UI.buffering(true)")
         showFreezeFrame()
@@ -687,7 +689,11 @@ class PlayerActivity : AppCompatActivity() {
         // made a mid-stream drop look like a finished title and closed the
         // player to home with no toast. Trust only the last tracked
         // position, and for mpv the eof-reached flag.
+        // An end event in the first seconds after a switch/seek is a
+        // stale position/duration mismatch, not a finished title --
+        // VLC auto-closed to home on it. Real end needs real play time.
         val realEnd = hasReportedStart && lastDurationMs > 60_000L &&
+            System.currentTimeMillis() - engineStartedAtMs > 10_000L &&
             (eofReached || lastPositionMs >= lastDurationMs - 3_000L) &&
             lastPositionMs >= lastDurationMs - 30_000L
         if (realEnd) {
