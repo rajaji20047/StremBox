@@ -540,13 +540,18 @@ class PlayerActivity : AppCompatActivity() {
         mpvPendingSeekMs = seekToMs
 
         try {
-            MPVLib.create(this)
+            MPVLib.create(this.applicationContext)
             mpvActive = true
+            MPVLib.setOptionString("force-window", "no")
             MPVLib.setOptionString("vo", "gpu")
             MPVLib.setOptionString("gpu-context", "android")
             MPVLib.setOptionString("opengl-es", "yes")
             MPVLib.setOptionString("ao", "audiotrack")
             MPVLib.setOptionString("hwdec", if (PlayerPrefs.isMpvHwDecode(this)) "auto-safe" else "no")
+            // libmpv-0.4.1 uses mbedtls without Android system CA store — disable strict TLS verify so HTTPS streams play!
+            MPVLib.setOptionString("tls-verify", "no")
+            MPVLib.setOptionString("network-timeout", "20")
+            MPVLib.setOptionString("demuxer-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5")
             MPVLib.setOptionString("cache", "yes")
             MPVLib.setOptionString("demuxer-max-bytes", "128MiB")
             MPVLib.setOptionString("demuxer-max-back-bytes", "32MiB")
@@ -658,12 +663,14 @@ class PlayerActivity : AppCompatActivity() {
             } else {
                 mpvPendingUrl = streamUrl
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            android.util.Log.e("StremBoxMPV", "LibMPV init/play failed", t)
             mpvActive = false
+            val reason = (t.message ?: t.javaClass.simpleName).replace("'", "").take(48)
             if (!tryAutoFallback(ENGINE_MPV, seekToMs)) {
                 isBuffering = false
                 evalJs("UI.buffering(false)")
-                evalJs("window._showToast&&window._showToast('LibMPV error — try switching Engine or Source')")
+                evalJs("window._showToast&&window._showToast('LibMPV: $reason')")
             }
         }
     }

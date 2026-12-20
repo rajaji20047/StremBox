@@ -64,12 +64,40 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = false
+            // Ensures AGP keeps the NDK r27.1 libc++_shared.so extracted from libmpv-0.4.1
+            // (placed in generated jniLibs, which takes priority over AAR dependencies).
             pickFirsts += listOf("**/libc++_shared.so")
         }
         resources {
             excludes += listOf("/META-INF/{AL2.0,LGPL2.1}")
         }
     }
+
+    sourceSets {
+        getByName("main") {
+            jniLibs.srcDir(layout.buildDirectory.dir("generated/mpvCxx"))
+        }
+    }
+}
+
+val mpvAarOnly by configurations.creating {
+    isTransitive = false
+}
+
+val extractMpvLibcxx by tasks.registering(Copy::class) {
+    val outDir = layout.buildDirectory.dir("generated/mpvCxx/arm64-v8a")
+    from({
+        zipTree(mpvAarOnly.singleFile)
+    }) {
+        include("jni/arm64-v8a/libc++_shared.so")
+        eachFile { path = name }
+        includeEmptyDirs = false
+    }
+    into(outDir)
+}
+
+tasks.named("preBuild").configure {
+    dependsOn(extractMpvLibcxx)
 }
 
 dependencies {
@@ -89,6 +117,7 @@ dependencies {
 
     // Fallback engine 1: LibMPV (FFmpeg + libass — AC3/EAC3/DTS/TrueHD, ASS/SSA styled subs, big remuxes)
     implementation("dev.jdtech.mpv:libmpv:0.4.1")
+    mpvAarOnly("dev.jdtech.mpv:libmpv:0.4.1@aar")
 
     // Fallback engine 2: LibVLC (AC3, EAC3, DTS, TrueHD, MKV, AVI, remuxes)
     implementation("org.videolan.android:libvlc-all:3.6.0")
