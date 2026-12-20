@@ -213,6 +213,18 @@ const Stremio = (() => {
     return extra.some((e) => e && e.name === 'search');
   }
 
+  function hasGenreExtra(cat) {
+    if (Array.isArray(cat?.extraSupported) && cat.extraSupported.includes('genre')) return true;
+    const extra = Array.isArray(cat?.extra) ? cat.extra : [];
+    return extra.some((e) => e && e.name === 'genre');
+  }
+
+  function getGenreOptions(cat) {
+    const extra = Array.isArray(cat?.extra) ? cat.extra : [];
+    const found = extra.find((e) => e && e.name === 'genre');
+    return Array.isArray(found?.options) ? found.options.filter(Boolean).map(String) : [];
+  }
+
   function buildCatalogUrl(addon, type, catalogId, extraObj) {
     const parts = [];
     if (extraObj) {
@@ -388,6 +400,8 @@ const Stremio = (() => {
     addonSupports,
     isExtraRequired,
     hasSearchExtra,
+    hasGenreExtra,
+    getGenreOptions,
     sanitizeStream,
     buildStreamUrlCandidates,
     fetchManifest,

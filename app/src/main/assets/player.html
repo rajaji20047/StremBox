@@ -8,7 +8,7 @@
     />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+      content="default-src 'none'; img-src data: https: http:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
     />
     <title>Player</title>
     <style>
@@ -134,7 +134,7 @@
       }
       .tools {
         height: 100%;
-        max-width: 33%;
+        max-width: 48%;
         gap: 1vw;
       }
       #caption {
@@ -1102,6 +1102,24 @@
       }
       #actions { flex-wrap: nowrap; overflow-x: auto; gap: 6px; justify-content: center; padding-inline: 8px; }
       #actions button { white-space: nowrap; flex-shrink: 0; padding: 6px 10px; font-size: 12.5px; }
+      #bar #engine {
+        min-width: 0 !important;
+        min-height: 30px !important;
+        height: 30px !important;
+        padding: 0 10px !important;
+        margin-right: 4px !important;
+        border-radius: 999px !important;
+        background: rgba(255, 255, 255, 0.14) !important;
+        border: 1px solid rgba(255, 255, 255, 0.2) !important;
+        font-size: clamp(10.5px, 1.3vw, 13px) !important;
+        font-weight: 700 !important;
+        gap: 4px !important;
+        color: #fff !important;
+      }
+      #bar #engine svg {
+        width: 13px !important;
+        height: 13px !important;
+      }
 
       /* ===== Unified Panel Layout (same clean card UI & padding for ALL player buttons) ===== */
       #modal {
@@ -1210,6 +1228,7 @@
           ><button id="love" aria-label="I love this"></button>
         </div>
         <div class="tools">
+          <button id="engine" aria-label="Switch player engine"></button>
           <button id="muteAudio" aria-label="Mute"></button>
           <button id="lock" aria-label="Lock screen"></button>
         </div>
@@ -1238,8 +1257,8 @@
           ></span>
         </div>
         <div id="actions">
-          <button id="tempo" hidden></button><button id="episodes"></button
-          ><button id="quality"></button><button id="sources" hidden></button><button id="audio" hidden></button><button id="engine"></button><button id="tracks"></button><button id="next"></button>
+          <button id="tempo" hidden></button><button id="episodes" hidden></button
+          ><button id="quality"></button><button id="sources" hidden></button><button id="audio" hidden></button><button id="tracks"></button><button id="next" hidden></button>
         </div>
       </div>
     </div>
@@ -1949,6 +1968,12 @@
           _srcBtn.disabled = false;
           if (hasSrc && _srcBtn.textContent !== 'Sources') label('sources', 'Sources', 'episodes');
         }
+        const epBtn = $('episodes');
+        if (epBtn) {
+          epBtn.hidden = !list.length;
+          epBtn.disabled = false;
+          if (!epBtn.hidden && epBtn.textContent !== 'Episodes') label('episodes', 'Episodes', 'episodes');
+        }
         const engBtn = $('engine');
         if (engBtn) {
           const _curEng = state.engine || prefs.engine;
@@ -2501,6 +2526,11 @@
           card.setAttribute('aria-label',title+(i===idx?', current episode':''));
           const scene=make('span','scene',null,card);
           const img=make('img','',null,scene);img.alt='';img.id='episode-image-'+i;
+          if(entry[7]&&/^https?:\/\//i.test(entry[7])){
+            img.onload=()=>img.classList.add('live');
+            img.loading='lazy';
+            img.src=entry[7];
+          }
           if(i!==idx)make('i','',null,scene).innerHTML=icon('play');
           const pct=i===idx&&state.d?current()*100/state.d:entry[5]||0;
           make('b','',null,make('span','played',null,card)).style.width=clamp(pct,0,100)+'%';
@@ -2509,12 +2539,12 @@
             new Date(entry[3]+'T12:00:00').toLocaleDateString('en',{year:'numeric',month:'short',day:'numeric'}):'';
           make('small','',i===idx?'Now playing':pct>=95?'Watched':pct>0?Math.floor(pct)+'% watched':air||'Episode '+entry[1],card);
           if(entry[4])make('span','description',entry[4],card);
-          if(observer)observer.observe(card);
+          if(observer&&!(entry[7]&&/^https?:\/\//i.test(entry[7])))observer.observe(card);
           scrolled.push(card);
         });
         const currentCard=gallery.querySelector('.on');
-        if(currentCard)gallery.scrollLeft=Math.max(0,currentCard.offsetLeft-scrolled[0].offsetLeft);
-        if(!observer)scrolled.forEach(el=>{if(el.offsetLeft-gallery.scrollLeft<innerWidth)send('art',Number(el.dataset.index));});
+        if(currentCard&&scrolled.length)gallery.scrollLeft=Math.max(0,currentCard.offsetLeft-scrolled[0].offsetLeft);
+        if(!observer)scrolled.forEach(el=>{const e=list[Number(el.dataset.index)];if(e&&!(e[7]&&/^https?:\/\//i.test(e[7]))&&el.offsetLeft-gallery.scrollLeft<innerWidth)send('art',Number(el.dataset.index));});
       }
       function back() {
         if(locked)toggleLock(false);

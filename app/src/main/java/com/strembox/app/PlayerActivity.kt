@@ -51,6 +51,11 @@ import org.videolan.libvlc.LibVLC
 import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer as VlcMediaPlayer
 import org.videolan.libvlc.util.VLCVideoLayout
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -65,6 +70,26 @@ class PlayerActivity : AppCompatActivity() {
         const val EXTRA_SOURCES = "sources"
         const val EXTRA_ENGINE = "engine"
         const val EXTRA_IMDB = "imdb"
+        const val EXTRA_EPISODES_TOKEN = "episodes_token"
+
+        private val launchEpisodesCache = LinkedHashMap<String, String>()
+
+        fun storeLaunchEpisodes(key: String, json: String): String {
+            synchronized(launchEpisodesCache) {
+                if (launchEpisodesCache.size >= 4) {
+                    val oldest = launchEpisodesCache.keys.firstOrNull()
+                    if (oldest != null) launchEpisodesCache.remove(oldest)
+                }
+                val token = "${System.currentTimeMillis()}_${key.hashCode()}"
+                launchEpisodesCache[token] = json
+                return token
+            }
+        }
+
+        private fun getLaunchEpisodes(token: String): String {
+            if (token.isBlank()) return ""
+            return synchronized(launchEpisodesCache) { launchEpisodesCache[token].orEmpty() }
+        }
 
         private const val ENGINE_AUTO = "auto"
         private const val ENGINE_EXO = "exo"
@@ -87,6 +112,14 @@ class PlayerActivity : AppCompatActivity() {
     private var streamTitle = ""
     private var sourcesJson = "[]"
     private var imdbId = ""
+    private var seriesId = ""
+    private var seriesName = ""
+    private var curSeason = 0
+    private var curEpisode = 0
+    private var curEpId = ""
+    private var episodesArray = JSONArray()
+    private var streamAddons = JSONArray()
+    private var episodeFetchGen = 0
 
     private var activeEngine = ENGINE_EXO
     private var engineGeneration = 0
@@ -170,6 +203,7 @@ class PlayerActivity : AppCompatActivity() {
         streamTitle = intent.getStringExtra(EXTRA_TITLE).orEmpty()
         sourcesJson = intent.getStringExtra(EXTRA_SOURCES).orEmpty().ifBlank { "[]" }
         imdbId = intent.getStringExtra(EXTRA_IMDB).orEmpty()
+        parseEpisodesData(getLaunchEpisodes(intent.getStringExtra(EXTRA_EPISODES_TOKEN).orEmpty()))
 
         if (streamUrl.isBlank()) {
             finish()
@@ -1161,6 +1195,7 @@ class PlayerActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         destroyed = true
+        episodeFetchGen++
         tickRunnable?.let { handler.removeCallbacks(it) }
         stopEngines()
         if (::overlay.isInitialized) overlay.destroy()
@@ -1175,20 +1210,40 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
+    private fun buildSetupConfig(): JSONObject = JSONObject()
+        .put("title", streamTitle)
+        .put("android", true)
+        .put("local", true)
+        .put("managed", episodesArray.length() > 0)
+        .put("online", false)
+        .put("captionFiles", false)
+        .put("rating", sourcesJson)
+        .put("engine", activeEngine)
+        .put("volume", getSystemVolumePct())
+        .put("s", curSeason)
+        .put("e", curEpisode)
+        .put("episodes", episodesArray)
+
+    private fun parseEpisodesData(raw: String) {
+        if (raw.isBlank()) return
+        try {
+            val obj = JSONObject(raw)
+            seriesId = obj.optString("seriesId", imdbId)
+            seriesName = obj.optString("seriesName", streamTitle)
+            curSeason = obj.optInt("s", 0)
+            curEpisode = obj.optInt("e", 0)
+            curEpId = obj.optString("epId", "")
+            episodesArray = obj.optJSONArray("episodes") ?: JSONArray()
+            streamAddons = obj.optJSONArray("streamAddons") ?: JSONArray()
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun handleCommand(cmd: String, value: Double) {
         when (cmd) {
             "ready" -> {
                 overlayReady = true
-                val cfg = JSONObject()
-                    .put("title", streamTitle)
-                    .put("android", true)
-                    .put("local", true)
-                    .put("online", false)
-                    .put("captionFiles", false)
-                    .put("rating", sourcesJson)
-                    .put("engine", activeEngine)
-                    .put("volume", getSystemVolumePct())
-                evalJs("UI.setup($cfg)")
+                evalJs("UI.setup(${buildSetupConfig()})")
                 evalJs("UI.update(${getSystemVolumePct()})")
                 evalJs("UI.buffering($isBuffering)")
                 sendState()
@@ -1344,6 +1399,137 @@ class PlayerActivity : AppCompatActivity() {
                 failedEngines.clear()
                 startEngine(activeEngine, resume)
             }
+
+            "episode" -> switchEpisode(value.roundToInt())
+        }
+    }
+
+    private fun switchEpisode(epIdx: Int) {
+        if (epIdx < 0 || epIdx >= episodesArray.length()) return
+        val row = episodesArray.optJSONArray(epIdx) ?: return
+        val nextSeason = row.optInt(0, 1)
+        val nextEp = row.optInt(1, 0)
+        val nextEpTitle = row.optString(2, "Episode $nextEp")
+        val nextEpId = row.optString(6, "")
+        if (nextEpId.isBlank()) {
+            evalJs("window._showToast&&window._showToast('Episode ID unavailable')")
+            return
+        }
+        if (streamAddons.length() == 0) {
+            evalJs("window._showToast&&window._showToast('No streaming addons available')")
+            return
+        }
+
+        captureCurrentPosition()
+        if (lastDurationMs > 0L) {
+            PlayerPrefs.saveProgress(this, streamKey, lastPositionMs, lastDurationMs, streamTitle)
+        }
+
+        val reqGen = ++episodeFetchGen
+        stopEngines()
+        isBuffering = true
+        evalJs("UI.buffering(true)")
+        evalJs("window._showToast&&window._showToast('Loading S$nextSeason E$nextEp…', 2500)")
+
+        val addonsSnapshot = JSONArray(streamAddons.toString())
+        val baseId = seriesId.ifBlank { imdbId }
+        val baseTitle = seriesName.ifBlank { streamTitle }
+        val encodedEp = URLEncoder.encode(nextEpId, "UTF-8")
+        val fallbackEp = if (baseId.isNotBlank()) "$baseId:$nextSeason:$nextEp" else ""
+
+        Thread {
+            val foundSources = JSONArray()
+            val seenUrls = HashSet<String>()
+            var firstUrl = ""
+
+            for (i in 0 until addonsSnapshot.length()) {
+                if (destroyed || reqGen != episodeFetchGen) return@Thread
+                val ad = addonsSnapshot.optJSONObject(i) ?: continue
+                val adName = ad.optString("name", "Addon")
+                val baseUrl = ad.optString("baseUrl", "").trimEnd('/')
+                if (baseUrl.isBlank()) continue
+
+                val candidates = linkedSetOf(
+                    "$baseUrl/stream/series/$nextEpId.json",
+                    "$baseUrl/stream/series/$encodedEp.json",
+                )
+                if (fallbackEp.isNotBlank()) {
+                    candidates.add("$baseUrl/stream/series/$fallbackEp.json")
+                }
+
+                for (urlStr in candidates) {
+                    if (destroyed || reqGen != episodeFetchGen) return@Thread
+                    val jsonStr = httpGetString(urlStr) ?: continue
+                    try {
+                        val streams = JSONObject(jsonStr).optJSONArray("streams") ?: continue
+                        if (streams.length() == 0) continue
+                        for (j in 0 until streams.length()) {
+                            val s = streams.optJSONObject(j) ?: continue
+                            val directUrl = s.optString("url", "").trim()
+                            if (!directUrl.startsWith("http://") && !directUrl.startsWith("https://") && !directUrl.startsWith("rtsp://")) {
+                                continue
+                            }
+                            if (!seenUrls.add(directUrl)) continue
+                            val lbl = s.optString("name", adName).replace(Regex("\\s+"), " ").trim().take(80)
+                            val sub = s.optString("title", s.optString("description", adName)).replace(Regex("\\s+"), " ").trim().take(120)
+                            val srcRow = JSONArray().put(lbl).put(sub).put(directUrl)
+                            if (firstUrl.isBlank()) {
+                                firstUrl = directUrl
+                                srcRow.put(1)
+                            }
+                            foundSources.put(srcRow)
+                            if (foundSources.length() >= 60) break
+                        }
+                        if (foundSources.length() > 0) break
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+
+            handler.post {
+                if (destroyed || reqGen != episodeFetchGen) return@post
+                if (firstUrl.isBlank()) {
+                    isBuffering = false
+                    evalJs("UI.buffering(false)")
+                    evalJs("window._showToast&&window._showToast('No direct streams found for S$nextSeason E$nextEp', 2600)")
+                    return@post
+                }
+                curSeason = nextSeason
+                curEpisode = nextEp
+                curEpId = nextEpId
+                streamKey = "series:$baseId|$nextEpId"
+                streamTitle = "$baseTitle · S$nextSeason E$nextEp"
+                streamUrl = firstUrl
+                sourcesJson = foundSources.toString()
+                lastPositionMs = 0L
+                lastDurationMs = 0L
+                failedEngines.clear()
+                pendingResumeMs = PlayerPrefs.getPositionMs(this, streamKey)
+                val safeEpTitle = nextEpTitle.replace("\\", "").replace("'", "").replace("\n", " ").take(42)
+                evalJs("UI.setup(${buildSetupConfig()})")
+                evalJs("window._showToast&&window._showToast('S$nextSeason E$nextEp · $safeEpTitle', 1800)")
+                startEngine(activeEngine, pendingResumeMs)
+            }
+        }.start()
+    }
+
+    private fun httpGetString(urlStr: String): String? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 8000
+                readTimeout = 12000
+                requestMethod = "GET"
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("User-Agent", "StremBox/1.0")
+                instanceFollowRedirects = true
+            }
+            if (conn.responseCode !in 200..299) return null
+            BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try { conn?.disconnect() } catch (_: Throwable) {}
         }
     }
 

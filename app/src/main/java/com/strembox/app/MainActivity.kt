@@ -137,12 +137,18 @@ class MainActivity : AppCompatActivity() {
             sourcesJson: String,
             preferredEngine: String,
             imdbId: String,
+            episodesJson: String,
         ) {
             if (url.isBlank()) return
             runOnUiThread {
                 if (isExternal) {
                     openExternalUrl(url)
                     return@runOnUiThread
+                }
+                val epToken = if (episodesJson.isNotBlank()) {
+                    PlayerActivity.storeLaunchEpisodes(key, episodesJson)
+                } else {
+                    ""
                 }
                 val intent = Intent(this@MainActivity, PlayerActivity::class.java).apply {
                     putExtra(PlayerActivity.EXTRA_KEY, key)
@@ -151,6 +157,7 @@ class MainActivity : AppCompatActivity() {
                     putExtra(PlayerActivity.EXTRA_SOURCES, sourcesJson)
                     putExtra(PlayerActivity.EXTRA_ENGINE, preferredEngine)
                     putExtra(PlayerActivity.EXTRA_IMDB, imdbId)
+                    if (epToken.isNotBlank()) putExtra(PlayerActivity.EXTRA_EPISODES_TOKEN, epToken)
                 }
                 startActivity(intent)
             }

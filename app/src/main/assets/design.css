@@ -14,7 +14,7 @@
   --gap: clamp(15px, 4.5vw, 30px);
   --top: env(safe-area-inset-top, 0px);
   --bt: env(safe-area-inset-bottom, 0px);
-  --dock: calc(62px + var(--bt));
+  --dock: calc(50px + var(--bt));
   --poster: clamp(99px, 28.3vw, 148px);
   --ease: cubic-bezier(0.18, 0.84, 0.22, 1);
   --height: 100vh;
@@ -220,17 +220,19 @@ small,
 #dock button {
   flex: 1;
   flex-direction: column;
-  gap: 4px;
-  font-size: 11px;
+  gap: 2px;
+  font-size: 10.5px;
   font-weight: 580;
   letter-spacing: 0.01px;
-  line-height: 1.15;
+  line-height: 1.1;
   color: #a6a5ad;
   transition:
     color 0.2s,
     transform 0.18s var(--ease);
 }
 #dock .ic {
+  width: 21px;
+  height: 21px;
   stroke-width: 1.8;
 }
 #dock .on {

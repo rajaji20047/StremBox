@@ -72,7 +72,9 @@ function loadState() {
 let S = loadState();
 let tab = 'home';
 let mode = ''; // '' | 'movie' | 'series'
+let selectedGenre = ''; // '' | genre name
 let homeRows = []; // [{ key, title, addonName, type, catalogId, items }]
+const seriesEpisodesMap = new Map(); // 'series:<id>' -> { seriesId, seriesName, background, videos }
 let heroItems = [];
 let heroIdx = 0;
 let heroTimer = null;
@@ -476,10 +478,63 @@ function renderContinueRow() {
   return `<section class="row"><h2 class="rowTitle">Continue Watching</h2><div class="rail land">${cards}</div></section>`;
 }
 
+const DEFAULT_GENRES = [
+  'Action', 'Adventure', 'Animation', 'Biography', 'Comedy', 'Crime',
+  'Documentary', 'Drama', 'Family', 'Fantasy', 'History', 'Horror',
+  'Mystery', 'Romance', 'Sci-Fi', 'Sport', 'Thriller', 'War', 'Western',
+];
+
+function collectAvailableGenres() {
+  const found = new Map();
+  const add = (g) => {
+    const clean = String(g || '').trim();
+    if (!clean || clean.length > 32) return;
+    const key = clean.toLowerCase();
+    if (!found.has(key)) found.set(key, clean);
+  };
+  for (const e of getCatalogEntries()) {
+    for (const g of Stremio.getGenreOptions(e.cat)) add(g);
+  }
+  for (const r of homeRows) {
+    for (const m of r.items) {
+      if (Array.isArray(m.genres)) for (const g of m.genres) add(g);
+    }
+  }
+  for (const g of DEFAULT_GENRES) add(g);
+  return [...found.values()].sort((a, b) => a.localeCompare(b));
+}
+
+function openCategoriesSheet() {
+  const genres = collectAvailableGenres();
+  const itemsHtml = [
+    `<button type="button" class="catOpt allBtn${!selectedGenre ? ' on' : ''}" data-genre-pick="">All Categories</button>`,
+    ...genres.map((g) => `<button type="button" class="catOpt${selectedGenre.toLowerCase() === g.toLowerCase() ? ' on' : ''}" data-genre-pick="${html(g)}"><span>${html(g)}</span>${selectedGenre.toLowerCase() === g.toLowerCase() ? icon('tick', 16) : ''}</button>`),
+  ].join('');
+  const layer = openSheet('Categories', `<div class="catGrid">${itemsHtml}</div>`);
+  $$('[data-genre-pick]', layer).forEach((b) => {
+    b.addEventListener('click', () => {
+      selectedGenre = b.dataset.genrePick || '';
+      pop(true);
+      loadHomeCatalogs(false);
+    });
+  });
+}
+
 function renderHomeShell(loading = false) {
-  const filters = mode
-    ? tool('close', 'mode', 'All titles', '', 'pill cl', 17) + pill('mode', mode === 'movie' ? 'Movies' : 'TV Shows', mode, true)
+  const hasFilter = !!(mode || selectedGenre);
+  const catLabel = selectedGenre || 'Categories';
+  const catChip = btn(
+    'categories',
+    catLabel,
+    `<span>${html(catLabel)}</span>${icon('down', 14)}`,
+    'pill' + (selectedGenre ? ' sel' : ''),
+    '',
+    `aria-haspopup="dialog"`,
+  );
+  const modeChips = mode
+    ? pill('mode', mode === 'movie' ? 'Movies' : 'TV Shows', mode, true)
     : pill('mode', 'TV Shows', 'series') + pill('mode', 'Movies', 'movie');
+  const filters = (hasFilter ? tool('close', 'clearHomeFilters', 'Clear filters', '', 'pill cl', 15) : '') + modeChips + catChip;
 
   const chipsRow = `<div class="chips">${filters}</div>`;
   const bodyHtml = loading
@@ -541,15 +596,22 @@ async function loadHomeCatalogs(force = false) {
 
   const results = await Promise.allSettled(
     entries.map(async ({ addon, cat }) => {
-      const items = await Stremio.fetchCatalog(addon, cat.type, cat.id, null, !force);
+      const canGenre = selectedGenre && Stremio.hasGenreExtra(cat);
+      const extraObj = canGenre ? { genre: selectedGenre } : null;
+      let items = await Stremio.fetchCatalog(addon, cat.type, cat.id, extraObj, !force);
+      if (selectedGenre && !canGenre) {
+        const gLow = selectedGenre.toLowerCase();
+        items = items.filter((m) => Array.isArray(m.genres) && m.genres.some((g) => String(g).toLowerCase() === gLow));
+      }
       const niceName = cat.name || cat.id;
       return {
         key: `${addon.id}|${cat.type}|${cat.id}`,
-        title: niceName,
+        title: selectedGenre ? `${niceName} · ${selectedGenre}` : niceName,
         addonName: addon.name,
         addonUrl: addon.url,
         type: cat.type,
         catalogId: cat.id,
+        genre: canGenre ? selectedGenre : '',
         items,
       };
     }),
@@ -815,6 +877,14 @@ async function openDetail(key) {
   if (!layer.isConnected || !meta) return;
   rememberItem(meta);
   currentMeta = meta;
+  if (meta.type === 'series' && Array.isArray(meta.videos) && meta.videos.length) {
+    seriesEpisodesMap.set(`series:${meta.id}`, {
+      seriesId: meta.id,
+      seriesName: meta.name || meta.id,
+      background: meta.background || meta.poster || '',
+      videos: meta.videos.filter((v) => v && v.id),
+    });
+  }
 
   const topImg = $('.artTop > img:first-child', layer);
   const bg = meta.background || cover;
@@ -1077,10 +1147,66 @@ function launchStream(idx) {
   }
   pop(true);
   const eng = streamEngineOverride || 'auto';
+  const episodesJson = buildSeriesLaunchPayload(entry);
   if (native?.playStream) {
-    native.playStream(entry.playKey, !isDirect, targetUrl, entry.displayTitle, JSON.stringify(directRows), eng, entry.imdbId || '');
+    native.playStream(entry.playKey, !isDirect, targetUrl, entry.displayTitle, JSON.stringify(directRows), eng, entry.imdbId || '', episodesJson);
   } else {
     window.open(targetUrl, '_blank', 'noopener,noreferrer');
+  }
+}
+
+function buildSeriesLaunchPayload(entry) {
+  try {
+    if (!entry?.playKey || !entry.playKey.includes('|')) return '';
+    const [baseKey, epId] = entry.playKey.split('|');
+    const cached = seriesEpisodesMap.get(baseKey);
+    if (!cached || !Array.isArray(cached.videos) || !cached.videos.length) return '';
+
+    const sorted = [...cached.videos].sort((a, b) => {
+      const sa = Number(a.season ?? 1), sb = Number(b.season ?? 1);
+      if (sa !== sb) return sa - sb;
+      return Number(a.episode ?? a.number ?? 0) - Number(b.episode ?? b.number ?? 0);
+    });
+    const curVid = sorted.find((v) => v.id === epId) || sorted[0];
+    const curS = Number(curVid?.season ?? 1);
+    const curE = Number(curVid?.episode ?? curVid?.number ?? 0);
+
+    // Cap list safely around current episode so very long anime series stay snappy
+    let list = sorted;
+    if (sorted.length > 200) {
+      const curPos = Math.max(0, sorted.findIndex((v) => v.id === epId));
+      const start = Math.max(0, curPos - 80);
+      list = sorted.slice(start, start + 200);
+    }
+
+    const episodes = list.map((v) => {
+      const sn = Number(v.season ?? 1);
+      const en = Number(v.episode ?? v.number ?? 0);
+      const ttl = String(v.title || v.name || ('Episode ' + en)).slice(0, 80);
+      const rel = v.released ? String(v.released).slice(0, 10) : '';
+      const ov = v.overview ? String(v.overview).slice(0, 120) : '';
+      const prog = progressForKey(`${baseKey}|${v.id}`);
+      const pct = prog ? Math.round(prog.p * 100) : 0;
+      const thumb = v.thumbnail || cached.background || '';
+      return [sn, en, ttl, rel, ov, pct, String(v.id), thumb];
+    });
+
+    const streamAddons = S.addons
+      .filter((a) => Stremio.addonSupports(a, 'stream', 'series', epId))
+      .map((a) => ({ name: a.name || '', baseUrl: a.baseUrl || '' }))
+      .filter((a) => a.baseUrl);
+
+    return JSON.stringify({
+      seriesId: cached.seriesId,
+      seriesName: cached.seriesName,
+      s: curS,
+      e: curE,
+      epId,
+      episodes,
+      streamAddons,
+    });
+  } catch (_) {
+    return '';
   }
 }
 
@@ -1408,7 +1534,9 @@ async function openCatalogPage(rowKey) {
       try {
         const addon = S.addons.find((a) => a.url === row.addonUrl);
         if (!addon) return;
-        const next = await Stremio.fetchCatalog(addon, row.type, row.catalogId, { skip }, false);
+        const extra = { skip };
+        if (row.genre) extra.genre = row.genre;
+        const next = await Stremio.fetchCatalog(addon, row.type, row.catalogId, extra, false);
         if (!next.length) {
           moreBtn.textContent = 'No more titles';
           return;
@@ -1450,6 +1578,14 @@ document.addEventListener('click', async (e) => {
       break;
     case 'mode':
       mode = (mode === k || !k) ? '' : k;
+      loadHomeCatalogs(false);
+      break;
+    case 'categories':
+      openCategoriesSheet();
+      break;
+    case 'clearHomeFilters':
+      mode = '';
+      selectedGenre = '';
       loadHomeCatalogs(false);
       break;
     case 'refreshHome':
