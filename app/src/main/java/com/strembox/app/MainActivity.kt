@@ -136,16 +136,37 @@ class MainActivity : AppCompatActivity() {
             rawUrl.startsWith("https://", true) ||
             rawUrl.startsWith("rtsp://", true)
         if (isStream) {
-            try {
-                val intent = Intent(Intent.ACTION_VIEW).apply {
-                    setDataAndType(uri, "video/*")
-                    putExtra("title", title)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                startActivity(Intent.createChooser(intent, "Open with player"))
-                return
-            } catch (_: Throwable) {
+            // 1) Video players only (MX Player, VLC, ...).
+            val videoIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "video/*")
+                putExtra("title", title)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
+            if (videoIntent.resolveActivity(packageManager) != null) {
+                try {
+                    startActivity(Intent.createChooser(videoIntent, "Open with player"))
+                    return
+                } catch (_: Throwable) {
+                }
+            }
+            // 2) Any app that can open the link (browser, downloader...).
+            val anyIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+                putExtra("title", title)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            if (anyIntent.resolveActivity(packageManager) != null) {
+                try {
+                    startActivity(Intent.createChooser(anyIntent, "Open with"))
+                    return
+                } catch (_: Throwable) {
+                }
+            }
+            Toast.makeText(
+                this,
+                "No external player found — install MX Player or VLC",
+                Toast.LENGTH_LONG,
+            ).show()
+            return
         }
         openExternalUrl(rawUrl)
     }
