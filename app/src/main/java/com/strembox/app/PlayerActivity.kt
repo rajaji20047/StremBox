@@ -138,6 +138,7 @@ class PlayerActivity : AppCompatActivity() {
     private val failedEngines = mutableSetOf<String>()
     private var userPaused = false
     private var wasPlayingBeforePause = false
+    private var lastProgressSaveAtMs = 0L
     private var overlayReady = false
     private var formatMode = 0
     private var exoVideoW = 0
@@ -1351,6 +1352,15 @@ class PlayerActivity : AppCompatActivity() {
             override fun run() {
                 if (!destroyed && overlayReady) {
                     sendState()
+                    // Save resume point every 10s while playing, so a crash
+                    // or force-stop does not lose the whole session.
+                    val now = System.currentTimeMillis()
+                    if (hasReportedStart && !userPaused && lastPositionMs > 3000L &&
+                        now - lastProgressSaveAtMs >= 10_000L
+                    ) {
+                        lastProgressSaveAtMs = now
+                        saveCurrentProgress()
+                    }
                 }
                 handler.postDelayed(this, 500)
             }
