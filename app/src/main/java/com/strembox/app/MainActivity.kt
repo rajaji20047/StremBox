@@ -163,7 +163,7 @@ class MainActivity : AppCompatActivity() {
             }
             Toast.makeText(
                 this,
-                "No external player found — install MX Player or VLC",
+                "No app found to play this link",
                 Toast.LENGTH_LONG,
             ).show()
             return
