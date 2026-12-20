@@ -131,12 +131,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openExternalVideo(rawUrl: String, title: String) {
-        val uri = Uri.parse(rawUrl)
-        val isStream = rawUrl.startsWith("http://", true) ||
-            rawUrl.startsWith("https://", true) ||
-            rawUrl.startsWith("rtsp://", true)
-        if (isStream) {
-            // 1) Video players only (MX Player, VLC, ...).
+        // Whole path guarded: a malformed stream URL or a chooser the
+        // system rejects must toast, never crash the app.
+        try {
+            val uri = Uri.parse(rawUrl.trim())
+            val isStream = rawUrl.startsWith("http://", true) ||
+                rawUrl.startsWith("https://", true) ||
+                rawUrl.startsWith("rtsp://", true)
+            if (!isStream || uri.scheme.isNullOrBlank()) {
+                openExternalUrl(rawUrl)
+                return
+            }
+            // 1) Video players only (any playable app the system finds).
             val videoIntent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, "video/*")
                 putExtra("title", title)
@@ -166,9 +172,16 @@ class MainActivity : AppCompatActivity() {
                 "No app found to play this link",
                 Toast.LENGTH_LONG,
             ).show()
-            return
+        } catch (_: Throwable) {
+            try {
+                Toast.makeText(
+                    this,
+                    "Could not open external player",
+                    Toast.LENGTH_LONG,
+                ).show()
+            } catch (_: Throwable) {
+            }
         }
-        openExternalUrl(rawUrl)
     }
 
     inner class Bridge {
