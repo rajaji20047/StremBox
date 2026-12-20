@@ -49,8 +49,8 @@ jobs:
       - name: Rename APK artifacts
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/arm64-v8a/release/app-arm64-v8a-release.apk dist/StremBox-arm64-v8a.apk
-          cp app/build/outputs/apk/armeabi-v7a/release/app-armeabi-v7a-release.apk dist/StremBox-armeabi-v7a.apk
+          cp app/build/outputs/apk/release/app-arm64-v8a-release.apk dist/StremBox-arm64-v8a.apk
+          cp app/build/outputs/apk/release/app-armeabi-v7a-release.apk dist/StremBox-armeabi-v7a.apk
           ls -lh dist/
 
       - name: Upload arm64 APK Artifact
