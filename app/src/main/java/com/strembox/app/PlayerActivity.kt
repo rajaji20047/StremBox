@@ -190,6 +190,12 @@ class PlayerActivity : AppCompatActivity() {
     @Volatile private var ijkActive = false
     private var ijkVideoW = 0
     private var ijkVideoH = 0
+    private var ijkPendingSeekMs = 0L
+    private var ijkForceSw = false
+    private var ijkRenderingStarted = false
+    private var ijkLastSeenPosMs = -1L
+    private var ijkLastMoveAtMs = 0L
+    private var ijkStallRingShown = false
     private var ijkAudioTracks: List<MpvTrackChoice> = emptyList()
     private var ijkSubTracks: List<MpvTrackChoice> = emptyList()
 
@@ -379,7 +385,9 @@ class PlayerActivity : AppCompatActivity() {
                             try { ijkPlayer?.setSurface(holder.surface) } catch (_: Throwable) {}
                         }
                     }
-                    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
+                    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                        if (ijkActive) applyIjkAspect()
+                    }
                     override fun surfaceDestroyed(holder: SurfaceHolder) {
                         if (ijkActive) {
                             try { ijkPlayer?.setSurface(null) } catch (_: Throwable) {}
@@ -1108,12 +1116,21 @@ class PlayerActivity : AppCompatActivity() {
         ijkActive = true
         ijkVideoW = 0
         ijkVideoH = 0
+        ijkPendingSeekMs = seekToMs
+        ijkRenderingStarted = false
+        ijkLastSeenPosMs = -1L
+        ijkLastMoveAtMs = System.currentTimeMillis()
+        ijkStallRingShown = false
         try {
             IjkMediaPlayer.loadLibrariesOnce(null)
             val player = IjkMediaPlayer()
             ijkPlayer = player
-            val hw = PlayerPrefs.isIjkHwDecode(this)
+            val hw = PlayerPrefs.isIjkHwDecode(this) && !ijkForceSw
             player.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "mediacodec", if (hw) 1L else 0L)
+            player.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "mediacodec-all-videos", if (hw) 1L else 0L)
+            player.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "enable-accurate-seek", 1L)
+            player.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "packet-buffering", 1L)
+            player.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "max-buffer-size", 15L * 1024 * 1024)
             player.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "mediacodec-auto-rotate", 1L)
             player.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "mediacodec-handle-resolution-change", 1L)
             player.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "framedrop", 1L)
@@ -1133,16 +1150,21 @@ class PlayerActivity : AppCompatActivity() {
                 try {
                     val dur = player.duration
                     if (dur > 0) lastDurationMs = dur
-                    if (seekToMs > 1000L) player.seekTo(seekToMs)
+                    if (ijkPendingSeekMs > 1000L) player.seekTo(ijkPendingSeekMs)
+                    ijkPendingSeekMs = 0L
                     player.setSpeed(currentSpeed)
                     player.setVolume(if (muted) 0f else 1f, if (muted) 0f else 1f)
                     if (!userPaused) player.start()
                 } catch (_: Throwable) {
                 }
                 hasReportedStart = true
-                isBuffering = false
-                evalJs("UI.buffering(false)")
-                hideFreezeFrame()
+                // Keep poster/last frame + ring until the first real
+                // frame renders; prepared alone can still be black.
+                if (userPaused) {
+                    isBuffering = false
+                    evalJs("UI.buffering(false)")
+                    hideFreezeFrame()
+                }
                 refreshIjkTracks()
                 sendState()
             }
@@ -1156,21 +1178,33 @@ class PlayerActivity : AppCompatActivity() {
                                 showFreezeFrame()
                             }
                         }
-                        IMediaPlayer.MEDIA_INFO_BUFFERING_END,
                         IMediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START -> {
+                            ijkRenderingStarted = true
                             isBuffering = false
+                            ijkStallRingShown = false
                             evalJs("UI.buffering(false)")
                             hideFreezeFrame()
+                            sendState()
+                        }
+                        IMediaPlayer.MEDIA_INFO_BUFFERING_END -> {
+                            if (ijkRenderingStarted) {
+                                isBuffering = false
+                                ijkStallRingShown = false
+                                evalJs("UI.buffering(false)")
+                                hideFreezeFrame()
+                            }
                         }
                     }
                 }
                 true
             }
             player.setOnSeekCompleteListener {
-                if (!destroyed && gen == playbackGeneration && ijkActive && !userPaused) {
-                    isBuffering = false
-                    evalJs("UI.buffering(false)")
-                    hideFreezeFrame()
+                if (!destroyed && gen == playbackGeneration && ijkActive) {
+                    if (!userPaused && ijkRenderingStarted) {
+                        isBuffering = false
+                        evalJs("UI.buffering(false)")
+                        hideFreezeFrame()
+                    }
                     sendState()
                 }
             }
@@ -1184,7 +1218,17 @@ class PlayerActivity : AppCompatActivity() {
             }
             player.setOnErrorListener { _, what, extra ->
                 android.util.Log.w("StremBoxIJK", "error what=$what extra=$extra")
-                if (!destroyed && gen == playbackGeneration && ijkActive) handleStreamEnd(gen, false)
+                if (!destroyed && gen == playbackGeneration && ijkActive) {
+                    if (PlayerPrefs.isIjkHwDecode(this) && !ijkForceSw) {
+                        // Hardware decode failed: retry once on SW at
+                        // the same position, like a normal player.
+                        ijkForceSw = true
+                        evalJs("window._showToast&&window._showToast('Decoder: SW')")
+                        startPlayback(lastPositionMs, PlayerPrefs.ENGINE_IJK)
+                    } else {
+                        handleStreamEnd(gen, false)
+                    }
+                }
                 true
             }
             val surface = ijkSurface.holder.surface
@@ -1436,6 +1480,26 @@ class PlayerActivity : AppCompatActivity() {
                                 }
                             }
                             if (dur > 0L) lastDurationMs = dur
+                            // Silent stall: playing but position stuck
+                            // with no buffering event -> ring on frame.
+                            val nowMs = System.currentTimeMillis()
+                            if (pos != ijkLastSeenPosMs) {
+                                ijkLastSeenPosMs = pos
+                                ijkLastMoveAtMs = nowMs
+                                if (ijkStallRingShown && !userPaused) {
+                                    ijkStallRingShown = false
+                                    isBuffering = false
+                                    evalJs("UI.buffering(false)")
+                                    hideFreezeFrame()
+                                }
+                            } else if (!userPaused && ijkRenderingStarted && !isBuffering &&
+                                nowMs - ijkLastMoveAtMs > 2000L
+                            ) {
+                                ijkStallRingShown = true
+                                isBuffering = true
+                                evalJs("UI.buffering(true)")
+                                showFreezeFrame()
+                            }
                         } catch (_: Throwable) {
                         }
                     }
@@ -1500,13 +1564,13 @@ class PlayerActivity : AppCompatActivity() {
             .put("engine", activeEngine)
             .put(
                 "decoderHw",
-                if (activeEngine == PlayerPrefs.ENGINE_IJK) PlayerPrefs.isIjkHwDecode(this)
+                if (activeEngine == PlayerPrefs.ENGINE_IJK) PlayerPrefs.isIjkHwDecode(this) && !ijkForceSw
                 else PlayerPrefs.isMpvHwDecode(this),
             )
             .put(
                 "decoderMode",
                 if (activeEngine == PlayerPrefs.ENGINE_IJK) {
-                    if (PlayerPrefs.isIjkHwDecode(this)) "HW" else "SW"
+                    if (PlayerPrefs.isIjkHwDecode(this) && !ijkForceSw) "HW" else "SW"
                 } else when (mpvHwdecCurrent?.lowercase()) {
                     "mediacodec" -> "HW+"
                     "mediacodec-copy" -> "HW"
@@ -1740,6 +1804,8 @@ class PlayerActivity : AppCompatActivity() {
                 if (activeEngine == PlayerPrefs.ENGINE_IJK) {
                     if (hasReportedStart) {
                         try { ijkPlayer?.seekTo(targetMs) } catch (_: Throwable) {}
+                    } else {
+                        ijkPendingSeekMs = targetMs
                     }
                 } else if (mpvActive && mpvFileLoaded) {
                     val seekSec = value.toString()
@@ -1773,6 +1839,7 @@ class PlayerActivity : AppCompatActivity() {
                 val hw = value >= 0.5
                 if (activeEngine == PlayerPrefs.ENGINE_IJK) {
                     PlayerPrefs.setIjkHwDecode(this, hw)
+                    ijkForceSw = false
                 } else {
                     PlayerPrefs.setMpvHwDecode(this, hw)
                 }
@@ -2037,6 +2104,7 @@ class PlayerActivity : AppCompatActivity() {
             mpvRetryCount = 0
             mpvRetryAtPosMs = -1L
             failedEngines.clear()
+            ijkForceSw = false
             startPlayback(
                 if (lastDurationMs > 0L) min(resume, lastDurationMs) else resume,
                 if (autoEngineMode) PlayerPrefs.ENGINE_MPV else activeEngine,
