@@ -1114,8 +1114,7 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
   if (activeStreamAbort) {
     try { activeStreamAbort.abort(); } catch (_) {}
   }
-  const abortCtrl = new AbortController();
-  activeStreamAbort = abortCtrl;
+  let abortCtrl = null;
 
   syncPrefsFromNative();
   streamEngineOverride = S.engine || 'auto';
@@ -1127,13 +1126,11 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
     `<button type="button" class="streamRefresh spinning" id="streamRefreshBtn" aria-label="Refresh links" title="Refresh links">${icon('refresh', 19)}</button>`,
   );
   const body = $('.sheetBody', sheetLayer);
-  $('#streamRefreshBtn', sheetLayer).addEventListener('click', () => {
-    pop(true);
-    openStreamPicker(mediaType, stremioId, displayTitle, playKey, imdbId, true);
-  });
+  // Refresh reloads links live inside this same box — it never closes/reopens.
+  $('#streamRefreshBtn', sheetLayer).addEventListener('click', () => loadStreams(true));
   streamChoices = [];
-  const seenKeys = new Set();
-  const errors = [];
+  let seenKeys = new Set();
+  let errors = [];
   let doneCount = 0;
 
   const paintSheet = () => {
@@ -1190,19 +1187,14 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
       });
     });
     const retryBtn = $('#streamRetryBtn', body);
-    if (retryBtn) {
-      retryBtn.addEventListener('click', () => {
-        pop(true);
-        openStreamPicker(mediaType, stremioId, displayTitle, playKey, imdbId, true);
-      });
-    }
+    if (retryBtn) retryBtn.addEventListener('click', () => loadStreams(true));
   };
 
   // Abort pending addon fetches immediately if user closes the sheet
   const obs = new MutationObserver(() => {
     if (!sheetLayer.isConnected) {
       obs.disconnect();
-      if (activeStreamAbort === abortCtrl) {
+      if (abortCtrl && activeStreamAbort === abortCtrl) {
         activeStreamAbort = null;
         try { abortCtrl.abort(); } catch (_) {}
       }
@@ -1210,37 +1202,55 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
   });
   obs.observe($('#layers'), { childList: true });
 
-  paintSheet();
-
-  // Fire all addons concurrently and render progressively as each responds!
-  await Promise.all(
-    eligible.map(async (addon) => {
-      try {
-        const r = await Stremio.fetchStreamsFromAddon(addon, mediaType, stremioId, {
-          force,
-          signal: abortCtrl.signal,
-          imdbId,
-        });
-        if (!abortCtrl.signal.aborted && activeStreamAbort === abortCtrl) {
-          for (const s of r.streams) {
-            const dk = streamDedupKey(s);
-            if (!dk || seenKeys.has(dk)) continue;
-            seenKeys.add(dk);
-            streamChoices.push({ stream: s, addonName: r.addonName, playKey, displayTitle, imdbId });
+  // One load pass over all addons, rendering progressively as each responds.
+  // Refresh runs this again in place: previous fetches abort, the box, title
+  // and chosen engine stay exactly as they are.
+  const loadStreams = async (forceFetch) => {
+    if (abortCtrl) {
+      try { abortCtrl.abort(); } catch (_) {}
+    }
+    const ctrl = new AbortController();
+    abortCtrl = ctrl;
+    activeStreamAbort = ctrl;
+    streamChoices = [];
+    seenKeys = new Set();
+    errors = [];
+    doneCount = 0;
+    paintSheet();
+    await Promise.all(
+      eligible.map(async (addon) => {
+        try {
+          const r = await Stremio.fetchStreamsFromAddon(addon, mediaType, stremioId, {
+            force: forceFetch,
+            signal: ctrl.signal,
+            imdbId,
+          });
+          if (!ctrl.signal.aborted && activeStreamAbort === ctrl) {
+            for (const s of r.streams) {
+              const dk = streamDedupKey(s);
+              if (!dk || seenKeys.has(dk)) continue;
+              seenKeys.add(dk);
+              streamChoices.push({ stream: s, addonName: r.addonName, playKey, displayTitle, imdbId });
+            }
+          }
+        } catch (e) {
+          if (!ctrl.signal.aborted) {
+            errors.push(e?.message || `${addon.name}: failed`);
+          }
+        } finally {
+          if (activeStreamAbort === ctrl) {
+            doneCount++;
+            paintSheet();
           }
         }
-      } catch (e) {
-        if (!abortCtrl.signal.aborted) {
-          errors.push(e?.message || `${addon.name}: failed`);
-        }
-      } finally {
-        doneCount++;
-        paintSheet();
-      }
-    }),
-  );
-  obs.disconnect();
-  if (activeStreamAbort === abortCtrl) activeStreamAbort = null;
+      }),
+    );
+    if (activeStreamAbort === ctrl) activeStreamAbort = null;
+  };
+
+  // The observer stays for the sheet's whole life so closing during a live
+  // refresh also aborts its fetches; it disconnects itself on removal.
+  await loadStreams(force);
 }
 
 function streamActionUrl(e) {
