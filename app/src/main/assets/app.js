@@ -46,12 +46,11 @@ function loadState() {
         if (!s.metaMap || typeof s.metaMap !== 'object') s.metaMap = {};
         if (!s.lastSeason || typeof s.lastSeason !== 'object') s.lastSeason = {};
         if (!s.lastEpisode || typeof s.lastEpisode !== 'object') s.lastEpisode = {};
-        // Player choice: auto (MPV first, IJK fallback) / mpv / ijk.
-        if (!['auto', 'mpv', 'ijk'].includes(s.engine)) s.engine = 'auto';
+        // Old saved player-choice keys are ignored; MPV is the only player.
+        delete s.engine;
         delete s.autoFallback;
-        Object.keys(s).forEach((k) => { if (k.endsWith('HwDecode') && k !== 'mpvHwDecode' && k !== 'ijkHwDecode') delete s[k]; });
+        Object.keys(s).forEach((k) => { if (k.endsWith('HwDecode') && k !== 'mpvHwDecode') delete s[k]; });
         if (typeof s.mpvHwDecode !== 'boolean') s.mpvHwDecode = true;
-        if (typeof s.ijkHwDecode !== 'boolean') s.ijkHwDecode = true;
         return s;
       }
     }
@@ -69,8 +68,6 @@ function loadState() {
     lastSeason: {}, // remembered selected season per `series:<id>`
     lastEpisode: {}, // remembered last played episode per `series:<id>`
     mpvHwDecode: true,
-    ijkHwDecode: true,
-    engine: 'auto',
   };
 }
 
@@ -122,8 +119,6 @@ function syncPrefsFromNative() {
   try {
     const p = JSON.parse(native.getPrefs() || '{}');
     if (typeof p.mpvHwDecode === 'boolean') S.mpvHwDecode = p.mpvHwDecode;
-    if (typeof p.ijkHwDecode === 'boolean') S.ijkHwDecode = p.ijkHwDecode;
-    if (['auto', 'mpv', 'ijk'].includes(p.engine)) S.engine = p.engine;
   } catch (_) {}
 }
 
@@ -132,8 +127,6 @@ function savePrefsToNative() {
   try {
     native.savePrefs(JSON.stringify({
       mpvHwDecode: !!S.mpvHwDecode,
-      ijkHwDecode: !!S.ijkHwDecode,
-      engine: S.engine || 'auto',
     }));
   } catch (_) {}
 }
@@ -1756,20 +1749,10 @@ function openSettings() {
 
     <h2 class="sub">Playback</h2>
     <div class="group">
-      <button type="button" class="setting" id="tgEngine">
-        ${icon('handset', 22)}
-        <span class="flex">Player<small>Auto plays MPV first; on error it switches to IJK.</small></span>
-        <b id="engineName">${S.engine === 'ijk' ? 'IJK' : S.engine === 'mpv' ? 'MPV' : 'Auto'}</b>
-      </button>
       <button type="button" class="setting" id="tgMpvHw" role="switch" aria-checked="${!!S.mpvHwDecode}">
         ${icon('handset', 22)}
         <span class="flex">MPV hardware decoding<small>Auto HW+ / HW / SW; turn off only if video glitches.</small></span>
         <i class="switch${S.mpvHwDecode ? ' yes' : ''}"></i>
-      </button>
-      <button type="button" class="setting" id="tgIjkHw" role="switch" aria-checked="${!!S.ijkHwDecode}">
-        ${icon('handset', 22)}
-        <span class="flex">IJK hardware decoding<small>MediaCodec HW; turn off only if video glitches.</small></span>
-        <i class="switch${S.ijkHwDecode ? ' yes' : ''}"></i>
       </button>
     </div>
 
@@ -1791,7 +1774,7 @@ function openSettings() {
 
     <h2 class="sub">About</h2>
     <div class="group">
-      ${btn('aboutApp', 'StremBox info', '<img src="logo.png" alt="" style="width:26px;height:26px;object-fit:contain;flex-shrink:0;">' + '<span class="flex">Check for updates<small>Version 1.3.0 &middot; ARM64/v7</small></span>' + icon('right', 16), 'setting')}
+      ${btn('aboutApp', 'StremBox info', '<img src="logo.png" alt="" style="width:26px;height:26px;object-fit:contain;flex-shrink:0;">' + '<span class="flex">Check for updates<small>Version 1.3.1 &middot; ARM64/v7</small></span>' + icon('right', 16), 'setting')}
     </div>
     <div style="text-align:center;padding:22px 0 8px;">
       <img src="logo.png" alt="StremBox" style="width:72px;height:72px;object-fit:contain;display:block;margin:0 auto;">
@@ -1812,16 +1795,7 @@ function openSettings() {
       if (onChange) onChange(!!S[key]);
     });
   };
-  wireSwitch('#tgMpvHw', 'mpvHwDecode', () => savePrefsToNative());
-  wireSwitch('#tgIjkHw', 'ijkHwDecode', () => savePrefsToNative());
-  const engEl = $('#tgEngine', layer);
-  if (engEl) engEl.addEventListener('click', () => {
-    S.engine = S.engine === 'auto' ? 'mpv' : S.engine === 'mpv' ? 'ijk' : 'auto';
-    save();
-    savePrefsToNative();
-    const n = $('#engineName', layer);
-    if (n) n.textContent = S.engine === 'ijk' ? 'IJK' : S.engine === 'mpv' ? 'MPV' : 'Auto';
-  });
+  wireSwitch('#tgMpvHw', 'mpvHwDecode');
   wireSwitch('#tgMotion', 'reduceMotion', (on) => notify(on ? 'Reduced motion enabled' : 'Animations enabled'));
   wireSwitch('#tgHistory', 'pauseHistory', (on) => notify(on ? 'History paused' : 'History resumed'));
 }
@@ -2171,13 +2145,13 @@ document.addEventListener('click', async (e) => {
         });
         if (!sheetLayer.isConnected) break;
         if (res.status === 404) {
-          updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">Version 1.3.0 · Up to date</p>
+          updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">Version 1.3.1 · Up to date</p>
             <small style="color:var(--dim);">No new update available.</small>`;
         } else if (res.ok) {
           const rel = await res.json();
           const tag = String(rel.tag_name || '').replace(/^v/i, '');
-          const isNewer = tag && tag !== '1.3.0';
-          updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">${isNewer ? 'Update available: v' + html(tag) : 'Version 1.3.0 · Up to date'}</p>
+          const isNewer = tag && tag !== '1.3.1';
+          updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">${isNewer ? 'Update available: v' + html(tag) : 'Version 1.3.1 · Up to date'}</p>
             <small style="color:var(--dim);${isNewer ? 'margin-bottom:12px;' : ''}">ARM64/v7</small>
             ${isNewer ? `<button type="button" class="cta primary full" data-do="openRelease" data-key="${html(rel.html_url || '')}">Download Update</button>` : ''}`;
         } else {
@@ -2185,7 +2159,7 @@ document.addEventListener('click', async (e) => {
         }
       } catch (_) {
         if (!sheetLayer.isConnected) break;
-        updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">Version 1.3.0</p>
+        updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">Version 1.3.1</p>
           <small style="color:var(--dim);">Could not check updates right now.</small>`;
       }
       break;

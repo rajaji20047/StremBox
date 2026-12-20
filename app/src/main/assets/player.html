@@ -1325,7 +1325,7 @@
           ><button id="love" aria-label="I love this"></button>
         </div>
         <div class="tools">
-          <button id="playerName" aria-label="Switch player MPV IJK">MPV</button>
+          <span id="playerName">MPV</span>
           <button id="decoder" aria-label="Switch HW SW decoder">HW</button>
           <button id="muteAudio" aria-label="Mute"></button>
           <button id="lock" aria-label="Lock screen"></button>
@@ -1708,7 +1708,6 @@
           if (data) {
             if (data.decoderMode) state.decoderMode = data.decoderMode;
             if (typeof data.decoderHw === 'boolean') state.decoderHw = data.decoderHw;
-            if (data.engine) { state.engine = data.engine; const pn = $('playerName'); if (pn) pn.textContent = data.engine === 'ijk' ? 'IJK' : 'MPV'; }
             buffering(!!data.lost || data.wait !== false);
             syncActions();
           }
@@ -2072,8 +2071,6 @@
           epBtn.disabled = false;
           if (!epBtn.hidden && epBtn.textContent !== 'Episodes') label('episodes', 'Episodes', 'episodes');
         }
-        const pnBtn = $('playerName');
-        if (pnBtn) pnBtn.textContent = state.engine === 'ijk' ? 'IJK' : 'MPV';
         const decBtn = $('decoder');
         if (decBtn) {
           decBtn.hidden = false;
@@ -2807,10 +2804,6 @@
             break;
           case 'decoder':
             send('decoder', state.decoderMode === 'SW' ? 1 : 0);
-            show();
-            break;
-          case 'playerName':
-            send('engine', state.engine === 'ijk' ? 0 : 1);
             show();
             break;
           case 'return':

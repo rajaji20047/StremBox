@@ -1,6 +1,4 @@
 -keep class is.xyz.mpv.** { *; }
--keep class tv.danmaku.ijk.** { *; }
--dontwarn tv.danmaku.ijk.**
 -keepattributes *Annotation*
 -keepclassmembers class com.strembox.app.MainActivity$Bridge {
     @android.webkit.JavascriptInterface <methods>;

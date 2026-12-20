@@ -34,11 +34,7 @@ import androidx.core.view.WindowCompat
 import `is`.xyz.mpv.MPV
 import `is`.xyz.mpv.MPVNode
 import `is`.xyz.mpv.Utils
-import android.net.Uri
 import org.json.JSONArray
-import tv.danmaku.ijk.media.player.IMediaPlayer
-import tv.danmaku.ijk.media.player.IjkMediaPlayer
-import tv.danmaku.ijk.media.player.misc.ITrackInfo
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -90,7 +86,6 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var root: FrameLayout
     private lateinit var videoContainer: FrameLayout
     private lateinit var mpvSurface: SurfaceView
-    private lateinit var ijkSurface: SurfaceView
     private lateinit var freezeView: ImageView
     private lateinit var overlay: WebView
 
@@ -180,25 +175,6 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
-    // Engine state: MPV is first priority; IJK is the second/fallback
-    // engine. Auto = MPV first, IJK on failure; a manual pick in the
-    // player sticks across source/episode changes for this session.
-    private var activeEngine = PlayerPrefs.ENGINE_MPV
-    private var autoEngineMode = true
-    private val failedEngines = mutableSetOf<String>()
-    private var ijkPlayer: IjkMediaPlayer? = null
-    @Volatile private var ijkActive = false
-    private var ijkVideoW = 0
-    private var ijkVideoH = 0
-    private var ijkPendingSeekMs = 0L
-    private var ijkForceSw = false
-    private var ijkRenderingStarted = false
-    private var ijkLastSeenPosMs = -1L
-    private var ijkLastMoveAtMs = 0L
-    private var ijkStallRingShown = false
-    private var ijkAudioTracks: List<MpvTrackChoice> = emptyList()
-    private var ijkSubTracks: List<MpvTrackChoice> = emptyList()
-
     private var mpvAudioTracks: List<MpvTrackChoice> = emptyList()
     private var mpvSubTracks: List<MpvTrackChoice> = emptyList()
 
@@ -259,9 +235,6 @@ class PlayerActivity : AppCompatActivity() {
         }
 
         pendingResumeMs = PlayerPrefs.getPositionMs(this, streamKey)
-        val prefEngine = PlayerPrefs.getEngine(this)
-        autoEngineMode = prefEngine == PlayerPrefs.ENGINE_AUTO
-        activeEngine = if (prefEngine == PlayerPrefs.ENGINE_IJK) PlayerPrefs.ENGINE_IJK else PlayerPrefs.ENGINE_MPV
 
         buildViews()
         loadPosterFreeze()
@@ -371,32 +344,6 @@ class PlayerActivity : AppCompatActivity() {
             )
         }
         videoContainer.addView(mpvSurface)
-        ijkSurface = SurfaceView(this).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                android.view.Gravity.CENTER,
-            )
-            visibility = View.GONE
-            holder.addCallback(
-                object : SurfaceHolder.Callback {
-                    override fun surfaceCreated(holder: SurfaceHolder) {
-                        if (ijkActive) {
-                            try { ijkPlayer?.setSurface(holder.surface) } catch (_: Throwable) {}
-                        }
-                    }
-                    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                        if (ijkActive) applyIjkAspect()
-                    }
-                    override fun surfaceDestroyed(holder: SurfaceHolder) {
-                        if (ijkActive) {
-                            try { ijkPlayer?.setSurface(null) } catch (_: Throwable) {}
-                        }
-                    }
-                },
-            )
-        }
-        videoContainer.addView(ijkSurface)
 
         overlay = WebView(this).apply {
             setBackgroundColor(Color.TRANSPARENT)
@@ -499,10 +446,9 @@ class PlayerActivity : AppCompatActivity() {
     }
 
 
-    private fun startPlayback(seekToMs: Long, engine: String = activeEngine) {
+    private fun startPlayback(seekToMs: Long) {
         val safeSeek = if (lastDurationMs > 0L && seekToMs > lastDurationMs - 2000L) 0L else max(0L, seekToMs)
         stopPlayback()
-        activeEngine = engine
         val gen = playbackGeneration
         // Seek bar must show the resume point we are connecting at, not
         // a stale position from the previous source (full bar + 00:00 bug).
@@ -513,7 +459,7 @@ class PlayerActivity : AppCompatActivity() {
         playbackStartedAtMs = System.currentTimeMillis()
         evalJs("UI.buffering(true)")
         showFreezeFrame()
-        if (engine == PlayerPrefs.ENGINE_IJK) startIjk(safeSeek, gen) else startMpv(safeSeek, gen)
+        startMpv(safeSeek, gen)
         sendState()
     }
 
@@ -555,21 +501,6 @@ class PlayerActivity : AppCompatActivity() {
 
         mpvAudioTracks = emptyList()
         mpvSubTracks = emptyList()
-        if (ijkActive || ijkPlayer != null) {
-            ijkActive = false
-            val p = ijkPlayer
-            ijkPlayer = null
-            try { p?.setOnPreparedListener(null) } catch (_: Throwable) {}
-            try { p?.setOnErrorListener(null) } catch (_: Throwable) {}
-            try { p?.setOnCompletionListener(null) } catch (_: Throwable) {}
-            try { p?.setOnInfoListener(null) } catch (_: Throwable) {}
-            try { p?.stop() } catch (_: Throwable) {}
-            try { p?.setSurface(null) } catch (_: Throwable) {}
-            try { p?.release() } catch (_: Throwable) {}
-        }
-        ijkAudioTracks = emptyList()
-        ijkSubTracks = emptyList()
-        if (::ijkSurface.isInitialized) ijkSurface.visibility = View.GONE
     }
 
 
@@ -588,14 +519,6 @@ class PlayerActivity : AppCompatActivity() {
             lastPositionMs >= lastDurationMs - 30_000L
         if (realEnd) {
             saveProgressAndFinish()
-        } else if (!hasReportedStart && autoEngineMode && failedEngines.isEmpty()) {
-            // Engine never started (bad link/codec for it): fall back to
-            // the other engine at the same position instead of retrying
-            // a dead start five times. MPV first, IJK second.
-            failedEngines.add(activeEngine)
-            val other = if (activeEngine == PlayerPrefs.ENGINE_MPV) PlayerPrefs.ENGINE_IJK else PlayerPrefs.ENGINE_MPV
-            evalJs("window._showToast&&window._showToast('${activeEngine.uppercase()} failed — switching to ${other.uppercase()}')")
-            startPlayback(lastPositionMs, other)
         } else if (mpvRetryCount < 5) {
             // Stream dropped mid-playback: reload the same file at the
             // same position instead of stopping.
@@ -613,22 +536,13 @@ class PlayerActivity : AppCompatActivity() {
             isBuffering = false
             evalJs("UI.buffering(false)")
             hideFreezeFrame()
-            val why = if (activeEngine == PlayerPrefs.ENGINE_MPV) {
-                mpvLastErrorLog?.replace("'", "")?.take(90)?.let { ": $it" } ?: ""
-            } else ""
-            evalJs("window._showToast&&window._showToast('${activeEngine.uppercase()} stopped$why — try another Source')")
+            val why = mpvLastErrorLog?.replace("'", "")?.take(90)?.let { ": $it" } ?: ""
+            evalJs("window._showToast&&window._showToast('MPV stopped$why — try another Source')")
         }
     }
 
 
     private fun applyLivePreferences() {
-        if (activeEngine == PlayerPrefs.ENGINE_IJK) {
-            val p = ijkPlayer ?: return
-            try { p.setSpeed(currentSpeed) } catch (_: Throwable) {}
-            try { p.setVolume(if (muted) 0f else 1f, if (muted) 0f else 1f) } catch (_: Throwable) {}
-            applyIjkAspect()
-            return
-        }
         if (!mpvActive) return
         val speed = currentSpeed.toDouble()
         val isMuted = muted
@@ -1104,198 +1018,6 @@ class PlayerActivity : AppCompatActivity() {
     }
 
 
-
-    // ------------------------------------------------------------------
-    // IJK engine (second/fallback). Normal online-player behaviour:
-    // headers/UA, seek, buffering ring on last frame, tracks, speed,
-    // aspect, resume and reconnect all mirror the MPV path.
-    // ------------------------------------------------------------------
-    private fun startIjk(seekToMs: Long, gen: Int) {
-        mpvSurface.visibility = View.GONE
-        ijkSurface.visibility = View.VISIBLE
-        ijkActive = true
-        ijkVideoW = 0
-        ijkVideoH = 0
-        ijkPendingSeekMs = seekToMs
-        ijkRenderingStarted = false
-        ijkLastSeenPosMs = -1L
-        ijkLastMoveAtMs = System.currentTimeMillis()
-        ijkStallRingShown = false
-        try {
-            IjkMediaPlayer.loadLibrariesOnce(null)
-            val player = IjkMediaPlayer()
-            ijkPlayer = player
-            val hw = PlayerPrefs.isIjkHwDecode(this) && !ijkForceSw
-            player.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "mediacodec", if (hw) 1L else 0L)
-            player.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "mediacodec-all-videos", if (hw) 1L else 0L)
-            player.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "enable-accurate-seek", 1L)
-            player.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "packet-buffering", 1L)
-            player.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "max-buffer-size", 15L * 1024 * 1024)
-            player.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "mediacodec-auto-rotate", 1L)
-            player.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "mediacodec-handle-resolution-change", 1L)
-            player.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "framedrop", 1L)
-            player.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "start-on-prepared", 0L)
-            player.setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT, "reconnect", 1L)
-            player.setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT, "timeout", 15_000_000L)
-            val hdrs = parseStreamHeaders(streamHeadersJson)
-            val ua = hdrs.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value ?: DEFAULT_UA
-            player.setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT, "user_agent", ua)
-            val other = hdrs.filterKeys { !it.equals("User-Agent", true) }
-            if (other.isNotEmpty()) {
-                val headerStr = other.entries.joinToString("\r\n") { "${it.key}: ${it.value}" } + "\r\n"
-                player.setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT, "headers", headerStr)
-            }
-            player.setOnPreparedListener {
-                if (destroyed || gen != playbackGeneration || !ijkActive) return@setOnPreparedListener
-                try {
-                    val dur = player.duration
-                    if (dur > 0) lastDurationMs = dur
-                    if (ijkPendingSeekMs > 1000L) player.seekTo(ijkPendingSeekMs)
-                    ijkPendingSeekMs = 0L
-                    player.setSpeed(currentSpeed)
-                    player.setVolume(if (muted) 0f else 1f, if (muted) 0f else 1f)
-                    if (!userPaused) player.start()
-                } catch (_: Throwable) {
-                }
-                hasReportedStart = true
-                // Keep poster/last frame + ring until the first real
-                // frame renders; prepared alone can still be black.
-                if (userPaused) {
-                    isBuffering = false
-                    evalJs("UI.buffering(false)")
-                    hideFreezeFrame()
-                }
-                refreshIjkTracks()
-                sendState()
-            }
-            player.setOnInfoListener { _, what, _ ->
-                if (!destroyed && gen == playbackGeneration && ijkActive) {
-                    when (what) {
-                        IMediaPlayer.MEDIA_INFO_BUFFERING_START -> {
-                            isBuffering = true
-                            if (!userPaused) {
-                                evalJs("UI.buffering(true)")
-                                showFreezeFrame()
-                            }
-                        }
-                        IMediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START -> {
-                            ijkRenderingStarted = true
-                            isBuffering = false
-                            ijkStallRingShown = false
-                            evalJs("UI.buffering(false)")
-                            hideFreezeFrame()
-                            sendState()
-                        }
-                        IMediaPlayer.MEDIA_INFO_BUFFERING_END -> {
-                            if (ijkRenderingStarted) {
-                                isBuffering = false
-                                ijkStallRingShown = false
-                                evalJs("UI.buffering(false)")
-                                hideFreezeFrame()
-                            }
-                        }
-                    }
-                }
-                true
-            }
-            player.setOnSeekCompleteListener {
-                if (!destroyed && gen == playbackGeneration && ijkActive) {
-                    if (!userPaused && ijkRenderingStarted) {
-                        isBuffering = false
-                        evalJs("UI.buffering(false)")
-                        hideFreezeFrame()
-                    }
-                    sendState()
-                }
-            }
-            player.setOnVideoSizeChangedListener { _, w, h, _, _ ->
-                ijkVideoW = w
-                ijkVideoH = h
-                handler.post { applyIjkAspect() }
-            }
-            player.setOnCompletionListener {
-                if (!destroyed && gen == playbackGeneration && ijkActive) handleStreamEnd(gen, true)
-            }
-            player.setOnErrorListener { _, what, extra ->
-                android.util.Log.w("StremBoxIJK", "error what=$what extra=$extra")
-                if (!destroyed && gen == playbackGeneration && ijkActive) {
-                    if (PlayerPrefs.isIjkHwDecode(this) && !ijkForceSw) {
-                        // Hardware decode failed: retry once on SW at
-                        // the same position, like a normal player.
-                        ijkForceSw = true
-                        evalJs("window._showToast&&window._showToast('Decoder: SW')")
-                        startPlayback(lastPositionMs, PlayerPrefs.ENGINE_IJK)
-                    } else {
-                        handleStreamEnd(gen, false)
-                    }
-                }
-                true
-            }
-            val surface = ijkSurface.holder.surface
-            if (surface?.isValid == true) player.setSurface(surface)
-            val headerMap = HashMap<String, String>()
-            hdrs.forEach { (k, v) -> headerMap[k] = v }
-            if (!headerMap.keys.any { it.equals("User-Agent", true) }) headerMap["User-Agent"] = DEFAULT_UA
-            player.setDataSource(this, Uri.parse(streamUrl), headerMap)
-            player.prepareAsync()
-        } catch (t: Throwable) {
-            android.util.Log.e("StremBoxIJK", "IJK init/play failed", t)
-            handler.post { if (!destroyed && gen == playbackGeneration) handleStreamEnd(gen, false) }
-        }
-    }
-
-    private fun refreshIjkTracks() {
-        val player = ijkPlayer ?: return
-        try {
-            val infos = player.trackInfo ?: return
-            val audio = mutableListOf<MpvTrackChoice>()
-            val subs = mutableListOf<MpvTrackChoice>()
-            val selAudio = try { player.getSelectedTrack(ITrackInfo.MEDIA_TRACK_TYPE_AUDIO) } catch (_: Throwable) { -1 }
-            val selSub = try { player.getSelectedTrack(ITrackInfo.MEDIA_TRACK_TYPE_SUBTITLE) } catch (_: Throwable) { -1 }
-            infos.forEachIndexed { idx, info ->
-                val lang = try { info.language.orEmpty().uppercase() } catch (_: Throwable) { "" }
-                when (info.trackType) {
-                    ITrackInfo.MEDIA_TRACK_TYPE_AUDIO ->
-                        audio.add(MpvTrackChoice(idx, lang.ifBlank { "Track ${audio.size + 1}" }, idx == selAudio))
-                    ITrackInfo.MEDIA_TRACK_TYPE_SUBTITLE, ITrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT ->
-                        subs.add(MpvTrackChoice(idx, lang.ifBlank { "Subtitle ${subs.size + 1}" }, idx == selSub))
-                }
-            }
-            ijkAudioTracks = audio
-            ijkSubTracks = subs
-        } catch (_: Throwable) {
-        }
-    }
-
-    private fun applyIjkAspect() {
-        if (!ijkActive || !::ijkSurface.isInitialized) return
-        val cw = videoContainer.width
-        val ch = videoContainer.height
-        if (cw <= 0 || ch <= 0) return
-        val mode = formatMode % 5
-        val lp = ijkSurface.layoutParams as FrameLayout.LayoutParams
-        lp.gravity = android.view.Gravity.CENTER
-        if (mode == 2 || ijkVideoW <= 0 || ijkVideoH <= 0) { // Stretch / unknown
-            lp.width = ViewGroup.LayoutParams.MATCH_PARENT
-            lp.height = ViewGroup.LayoutParams.MATCH_PARENT
-        } else {
-            val ratio = when (mode) {
-                3 -> 16f / 9f
-                4 -> 4f / 3f
-                else -> ijkVideoW.toFloat() / ijkVideoH.toFloat()
-            }
-            val containerRatio = cw.toFloat() / ch.toFloat()
-            if (mode == 1) { // Fill (crop): cover container
-                if (containerRatio > ratio) { lp.width = cw; lp.height = (cw / ratio).toInt() }
-                else { lp.height = ch; lp.width = (ch * ratio).toInt() }
-            } else { // Original / 16:9 / 4:3: fit inside
-                if (containerRatio > ratio) { lp.height = ch; lp.width = (ch * ratio).toInt() }
-                else { lp.width = cw; lp.height = (cw / ratio).toInt() }
-            }
-        }
-        ijkSurface.layoutParams = lp
-    }
-
     // ------------------------------------------------------------------
     // System Volume & Ticker
     // ------------------------------------------------------------------
@@ -1466,43 +1188,6 @@ class PlayerActivity : AppCompatActivity() {
         val r = object : Runnable {
             override fun run() {
                 if (!destroyed) {
-                    if (ijkActive && hasReportedStart) {
-                        try {
-                            val pos = ijkPlayer?.currentPosition ?: -1L
-                            val dur = ijkPlayer?.duration ?: -1L
-                            if (pos >= 0L) {
-                                lastPositionMs = pos
-                                if (mpvRetryCount > 0 && mpvRetryAtPosMs >= 0L &&
-                                    lastPositionMs > mpvRetryAtPosMs + 30_000L
-                                ) {
-                                    mpvRetryCount = 0
-                                    mpvRetryAtPosMs = -1L
-                                }
-                            }
-                            if (dur > 0L) lastDurationMs = dur
-                            // Silent stall: playing but position stuck
-                            // with no buffering event -> ring on frame.
-                            val nowMs = System.currentTimeMillis()
-                            if (pos != ijkLastSeenPosMs) {
-                                ijkLastSeenPosMs = pos
-                                ijkLastMoveAtMs = nowMs
-                                if (ijkStallRingShown && !userPaused) {
-                                    ijkStallRingShown = false
-                                    isBuffering = false
-                                    evalJs("UI.buffering(false)")
-                                    hideFreezeFrame()
-                                }
-                            } else if (!userPaused && ijkRenderingStarted && !isBuffering &&
-                                nowMs - ijkLastMoveAtMs > 2000L
-                            ) {
-                                ijkStallRingShown = true
-                                isBuffering = true
-                                evalJs("UI.buffering(true)")
-                                showFreezeFrame()
-                            }
-                        } catch (_: Throwable) {
-                        }
-                    }
                     maybeCaptureFreezeFrame()
                     syncFreezeFrame()
                 }
@@ -1527,7 +1212,7 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun buildAudioJson(): JSONArray {
         val arr = JSONArray()
-        for (c in if (activeEngine == PlayerPrefs.ENGINE_IJK) ijkAudioTracks else mpvAudioTracks) {
+        for (c in mpvAudioTracks) {
             arr.put(JSONObject().put("name", c.label).put("on", c.selected))
         }
         return arr
@@ -1536,7 +1221,7 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun buildSubJson(): JSONArray {
         val arr = JSONArray()
-        for (c in if (activeEngine == PlayerPrefs.ENGINE_IJK) ijkSubTracks else mpvSubTracks) {
+        for (c in mpvSubTracks) {
             arr.put(JSONObject().put("name", c.label).put("on", c.selected))
         }
         return arr
@@ -1561,17 +1246,10 @@ class PlayerActivity : AppCompatActivity() {
             .put("allowRate", true)
             .put("muted", muted)
             .put("formatMode", formatMode)
-            .put("engine", activeEngine)
-            .put(
-                "decoderHw",
-                if (activeEngine == PlayerPrefs.ENGINE_IJK) PlayerPrefs.isIjkHwDecode(this) && !ijkForceSw
-                else PlayerPrefs.isMpvHwDecode(this),
-            )
+            .put("decoderHw", PlayerPrefs.isMpvHwDecode(this))
             .put(
                 "decoderMode",
-                if (activeEngine == PlayerPrefs.ENGINE_IJK) {
-                    if (PlayerPrefs.isIjkHwDecode(this) && !ijkForceSw) "HW" else "SW"
-                } else when (mpvHwdecCurrent?.lowercase()) {
+                when (mpvHwdecCurrent?.lowercase()) {
                     "mediacodec" -> "HW+"
                     "mediacodec-copy" -> "HW"
                     "no" -> "SW"
@@ -1678,7 +1356,6 @@ class PlayerActivity : AppCompatActivity() {
         if (wasPlayingBeforePause && !userPaused) {
             wasPlayingBeforePause = false
             if (mpvActive) mpvExec { it.setPropertyBoolean("pause", false) }
-            if (ijkActive) try { ijkPlayer?.start() } catch (_: Throwable) {}
         }
     }
 
@@ -1686,10 +1363,9 @@ class PlayerActivity : AppCompatActivity() {
         super.onPause()
         if (!isInPictureInPictureMode) {
             wasPlayingBeforePause = !userPaused &&
-                (hasReportedStart || mpvActive || ijkActive)
+                (hasReportedStart || mpvActive)
             saveCurrentProgress()
             if (mpvActive) mpvExec { it.setPropertyBoolean("pause", true) }
-            if (ijkActive) try { ijkPlayer?.pause() } catch (_: Throwable) {}
         }
     }
 
@@ -1728,7 +1404,6 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun buildSetupConfig(): JSONObject = JSONObject()
-        .put("engine", activeEngine)
         .put("title", streamTitle)
         .put("android", true)
         .put("local", true)
@@ -1784,7 +1459,6 @@ class PlayerActivity : AppCompatActivity() {
                 evalJs("UI.buffering(${isBuffering || !hasReportedStart})")
                 syncFreezeFrame()
                 if (mpvActive) mpvExec { it.setPropertyBoolean("pause", false) }
-                if (ijkActive) try { ijkPlayer?.start() } catch (_: Throwable) {}
                 sendState()
             }
 
@@ -1793,7 +1467,6 @@ class PlayerActivity : AppCompatActivity() {
                 evalJs("UI.buffering(false)")
                 hideFreezeFrame()
                 if (mpvActive) mpvExec { it.setPropertyBoolean("pause", true) }
-                if (ijkActive) try { ijkPlayer?.pause() } catch (_: Throwable) {}
                 sendState()
             }
 
@@ -1801,13 +1474,7 @@ class PlayerActivity : AppCompatActivity() {
                 val targetMs = max(0L, (value * 1000.0).toLong())
                 isBuffering = !userPaused
                 evalJs("UI.buffering(${!userPaused})")
-                if (activeEngine == PlayerPrefs.ENGINE_IJK) {
-                    if (hasReportedStart) {
-                        try { ijkPlayer?.seekTo(targetMs) } catch (_: Throwable) {}
-                    } else {
-                        ijkPendingSeekMs = targetMs
-                    }
-                } else if (mpvActive && mpvFileLoaded) {
+                if (mpvActive && mpvFileLoaded) {
                     val seekSec = value.toString()
                     mpvExec { it.command("seek", seekSec, "absolute") }
                 } else {
@@ -1818,31 +1485,11 @@ class PlayerActivity : AppCompatActivity() {
                 sendState()
             }
 
-            "engine" -> {
-                // Top-bar engine name tap: manual MPV/IJK pick sticks
-                // across source/episode changes for this session.
-                val target = if (value >= 0.5) PlayerPrefs.ENGINE_IJK else PlayerPrefs.ENGINE_MPV
-                if (target != activeEngine) {
-                    autoEngineMode = false
-                    failedEngines.clear()
-                    val resume = captureCurrentPosition()
-                    mpvRetryCount = 0
-                    mpvRetryAtPosMs = -1L
-                    evalJs("window._showToast&&window._showToast('Player: ${target.uppercase()}')")
-                    startPlayback(resume, target)
-                }
-            }
-
             "decoder" -> {
-                // Top-bar HW/SW switch: save the choice and restart the
-                // active engine at the same position.
+                // Top-bar HW/SW switch: save the choice and restart MPV
+                // at the same position so the new decoder takes over.
                 val hw = value >= 0.5
-                if (activeEngine == PlayerPrefs.ENGINE_IJK) {
-                    PlayerPrefs.setIjkHwDecode(this, hw)
-                    ijkForceSw = false
-                } else {
-                    PlayerPrefs.setMpvHwDecode(this, hw)
-                }
+                PlayerPrefs.setMpvHwDecode(this, hw)
                 val resume = captureCurrentPosition()
                 mpvRetryCount = 0
                 mpvRetryAtPosMs = -1L
@@ -1889,39 +1536,22 @@ class PlayerActivity : AppCompatActivity() {
 
             "audio" -> {
                 val idx = value.roundToInt()
-                if (activeEngine == PlayerPrefs.ENGINE_IJK) {
-                    val choice = ijkAudioTracks.getOrNull(idx) ?: return
-                    try { ijkPlayer?.selectTrack(choice.id) } catch (_: Throwable) {}
-                    refreshIjkTracks()
-                } else {
-                    val choice = mpvAudioTracks.getOrNull(idx) ?: return
-                    if (mpvActive) mpvExec { it.setPropertyInt("aid", choice.id) }
-                    refreshMpvTracks()
-                }
+                val choice = mpvAudioTracks.getOrNull(idx) ?: return
+                if (mpvActive) mpvExec { it.setPropertyInt("aid", choice.id) }
+                refreshMpvTracks()
                 sendState()
             }
 
             "subs" -> {
                 val idx = value.roundToInt()
-                if (activeEngine == PlayerPrefs.ENGINE_IJK) {
-                    try {
-                        if (idx < 0) {
-                            val sel = ijkPlayer?.getSelectedTrack(ITrackInfo.MEDIA_TRACK_TYPE_SUBTITLE) ?: -1
-                            if (sel >= 0) ijkPlayer?.deselectTrack(sel)
-                        } else {
-                            ijkSubTracks.getOrNull(idx)?.let { ijkPlayer?.selectTrack(it.id) }
-                        }
-                    } catch (_: Throwable) {
-                    }
-                    refreshIjkTracks()
-                } else if (mpvActive) {
+                if (mpvActive) {
                     val subId = if (idx < 0) null else mpvSubTracks.getOrNull(idx)?.id
                     mpvExec { m ->
                         if (subId == null) m.setPropertyString("sid", "no")
                         else m.setPropertyInt("sid", subId)
                     }
-                    refreshMpvTracks()
                 }
+                refreshMpvTracks()
                 sendState()
             }
 
@@ -1929,11 +1559,7 @@ class PlayerActivity : AppCompatActivity() {
                 val resume = captureCurrentPosition()
                 mpvRetryCount = 0
                 mpvRetryAtPosMs = -1L
-                failedEngines.clear()
-                startPlayback(
-                    resume,
-                    if (autoEngineMode) PlayerPrefs.ENGINE_MPV else activeEngine,
-                )
+                startPlayback(resume)
             }
 
             "episode" -> switchEpisode(value.roundToInt())
@@ -2056,8 +1682,6 @@ class PlayerActivity : AppCompatActivity() {
                 PlayerPrefs.recordLaunch(this, streamKey, streamTitle, streamPoster, streamUrl, activeSourceLabel())
                 lastPositionMs = 0L
                 lastDurationMs = 0L
-                failedEngines.clear()
-                if (autoEngineMode) activeEngine = PlayerPrefs.ENGINE_MPV
                 mpvRetryCount = 0
                 mpvRetryAtPosMs = -1L
                 pendingResumeMs = PlayerPrefs.getPositionMs(this, streamKey)
@@ -2103,12 +1727,7 @@ class PlayerActivity : AppCompatActivity() {
             saveCurrentProgress()
             mpvRetryCount = 0
             mpvRetryAtPosMs = -1L
-            failedEngines.clear()
-            ijkForceSw = false
-            startPlayback(
-                if (lastDurationMs > 0L) min(resume, lastDurationMs) else resume,
-                if (autoEngineMode) PlayerPrefs.ENGINE_MPV else activeEngine,
-            )
+            startPlayback(if (lastDurationMs > 0L) min(resume, lastDurationMs) else resume)
         } catch (_: Throwable) {
         }
     }
