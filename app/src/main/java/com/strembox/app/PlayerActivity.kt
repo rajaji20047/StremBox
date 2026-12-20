@@ -43,6 +43,7 @@ import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.extractor.DefaultExtractorsFactory
@@ -632,7 +633,9 @@ class PlayerActivity : AppCompatActivity() {
         }
 
         val dsFactory = DefaultDataSource.Factory(this, httpFactory)
-        val extractors = DefaultExtractorsFactory().setConstantBitrateSeekingEnabled(true)
+        val extractors = DefaultExtractorsFactory()
+            .setConstantBitrateSeekingEnabled(true)
+            .setConstantBitrateSeekingAlwaysEnabled(true)
         val mediaSourceFactory = DefaultMediaSourceFactory(dsFactory, extractors)
             .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(6))
         val renderers = DefaultRenderersFactory(this)
@@ -646,6 +649,7 @@ class PlayerActivity : AppCompatActivity() {
 
         exoPlayer = player
         player.setVideoTextureView(exoTexture)
+        player.setSeekParameters(SeekParameters.CLOSEST_SYNC)
         player.setAudioAttributes(AudioAttributes.DEFAULT, true)
         player.setHandleAudioBecomingNoisy(true)
         player.setPlaybackSpeed(currentSpeed)
@@ -680,6 +684,19 @@ class PlayerActivity : AppCompatActivity() {
                     if (destroyed || gen != engineGeneration) return
                     refreshExoTracks()
                     sendState()
+                }
+
+                override fun onPositionDiscontinuity(
+                    oldPosition: Player.PositionInfo,
+                    newPosition: Player.PositionInfo,
+                    reason: Int,
+                ) {
+                    if (destroyed || gen != engineGeneration) return
+                    if (reason == Player.DISCONTINUITY_REASON_SEEK && player.playbackState == Player.STATE_READY && isBuffering) {
+                        isBuffering = false
+                        evalJs("UI.buffering(false)")
+                        sendState()
+                    }
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
@@ -1598,11 +1615,25 @@ class PlayerActivity : AppCompatActivity() {
 
             "seek" -> {
                 val targetMs = max(0L, (value * 1000.0).toLong())
-                isBuffering = true
-                evalJs("UI.buffering(true)")
                 when (activeEngine) {
-                    ENGINE_EXO -> exoPlayer?.seekTo(targetMs)
+                    ENGINE_EXO -> {
+                        val p = exoPlayer ?: return
+                        if (!p.isCurrentMediaItemSeekable) {
+                            isBuffering = false
+                            evalJs("UI.buffering(false)")
+                            evalJs("window._showToast&&window._showToast('Not seekable in ExoPlayer — switch to LibMPV / LibVLC', 2200)")
+                            sendState()
+                            return
+                        }
+                        if (kotlin.math.abs(p.currentPosition - targetMs) > 300L) {
+                            isBuffering = true
+                            evalJs("UI.buffering(true)")
+                        }
+                        p.seekTo(targetMs)
+                    }
                     ENGINE_MPV -> {
+                        isBuffering = true
+                        evalJs("UI.buffering(true)")
                         if (mpvActive && mpvFileLoaded) {
                             try { MPVLib.command(arrayOf("seek", value.toString(), "absolute")) } catch (_: Throwable) {}
                         } else {
@@ -1610,6 +1641,8 @@ class PlayerActivity : AppCompatActivity() {
                         }
                     }
                     else -> {
+                        isBuffering = true
+                        evalJs("UI.buffering(true)")
                         val vp = vlcPlayer
                         if (vp != null && vp.isSeekable) {
                             vp.time = targetMs
