@@ -237,6 +237,7 @@ class PlayerActivity : AppCompatActivity() {
         pendingResumeMs = PlayerPrefs.getPositionMs(this, streamKey)
 
         buildViews()
+        loadPosterFreeze()
         applyImmersive()
         startPlayback(pendingResumeMs)
         startTicker()
@@ -808,6 +809,21 @@ class PlayerActivity : AppCompatActivity() {
             if (destroyed || !mpvActive || mpvActiveGen != playbackGeneration) return
             when (property) {
                 "pause" -> mpvPaused = value
+                "seeking" -> if (!value && mpvFileLoaded && !userPaused) {
+                    // Seek landed: normal players drop the ring as soon
+                    // as frames flow again, not only on cache events.
+                    mpvExec { m ->
+                        if (m.getPropertyBoolean("paused-for-cache") != true) {
+                            handler.post {
+                                if (!destroyed && mpvActiveGen == playbackGeneration) {
+                                    isBuffering = false
+                                    evalJs("UI.buffering(false)")
+                                    hideFreezeFrame()
+                                }
+                            }
+                        }
+                    }
+                }
                 "paused-for-cache" -> {
                     isBuffering = value
                     handler.post {
@@ -1134,6 +1150,40 @@ class PlayerActivity : AppCompatActivity() {
     }
 
 
+    // First load: show the poster under the ring instead of black,
+    // like normal online players. Replaced by real frames once playing.
+    private fun loadPosterFreeze() {
+        val url = streamPoster
+        if (url.isBlank() || !url.startsWith("http")) return
+        Thread {
+            try {
+                val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 6000
+                    readTimeout = 8000
+                    setRequestProperty("User-Agent", DEFAULT_UA)
+                }
+                conn.inputStream.use { input ->
+                    val bmp = android.graphics.BitmapFactory.decodeStream(input)
+                    if (bmp != null) {
+                        handler.post {
+                            if (!destroyed && freezeBitmap == null && !hasReportedStart) {
+                                freezeBitmap = bmp
+                                if (::freezeView.isInitialized) {
+                                    freezeView.setImageBitmap(bmp)
+                                    freezeView.visibility = View.VISIBLE
+                                }
+                            } else {
+                                bmp.recycle()
+                            }
+                        }
+                    }
+                }
+                conn.disconnect()
+            } catch (_: Throwable) {
+            }
+        }.start()
+    }
+
     private fun startTicker() {
         val r = object : Runnable {
             override fun run() {
@@ -1182,7 +1232,7 @@ class PlayerActivity : AppCompatActivity() {
         if (!overlayReady) return
         val posMs = max(0L, lastPositionMs)
         val durMs = max(0L, lastDurationMs)
-        val paused = userPaused && mpvPaused
+        val paused = userPaused
         if (posMs > 0) lastPositionMs = posMs
         if (durMs > 0) lastDurationMs = durMs
 
