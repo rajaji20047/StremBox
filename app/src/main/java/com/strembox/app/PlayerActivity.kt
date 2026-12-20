@@ -1619,6 +1619,19 @@ class PlayerActivity : AppCompatActivity() {
                         evalJs("window._showToast&&window._showToast('Engine: ${engineDisplayName(next)}')")
                         startEngine(next, resume)
                     }
+                    v == -997 || v == -996 || v == -995 -> { // Direct engine selection from in-player panel (keeps fallback rules intact)
+                        val target = when (v) {
+                            -997 -> ENGINE_EXO
+                            -996 -> ENGINE_MPV
+                            else -> ENGINE_VLC
+                        }
+                        if (target != activeEngine) {
+                            val resume = captureCurrentPosition()
+                            failedEngines.clear()
+                            evalJs("window._showToast&&window._showToast('Engine: ${engineDisplayName(target)}')")
+                            startEngine(target, resume)
+                        }
+                    }
                     v < 0 -> switchSource(-1 - v)
                     else -> setSystemVolumePct(v)
                 }

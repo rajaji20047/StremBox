@@ -2180,6 +2180,7 @@
             (id==='tracks'&&!trackLabel()) || (id==='audio'&&!available('audio').length) || (id==='sources'&&!(window._streamSources&&window._streamSources.length)))return closeMenu();
         const title = {
           format:'Zoom / Aspect',
+          engine:'Player engine',
           sources:'Sources',
           audio:'Audio & language',
           tracks: trackLabel(),
@@ -2228,6 +2229,26 @@
           if(fresh&&!state.checking&&(state.hasMenu||hadLevels&&!hasQuality()))send('discover');
         } else if (id==='format'){
           formats.forEach((name,i)=>row(name,(state.formatMode||0)===i,()=>send('format',i)));
+        } else if (id==='engine'){
+          const cur = state.engine || prefs.engine || 'exo';
+          const items = [
+            ['exo', 'ExoPlayer', -997],
+            ['mpv', 'LibMPV', -996],
+            ['vlc', 'LibVLC', -995],
+          ];
+          items.forEach(([key, label, code]) => {
+            const active = cur === key;
+            const button = row(label, active, () => {
+              closeMenu();
+              if (active) return;
+              state.engine = key;
+              prefs.engine = key;
+              syncActions();
+              if (window._showToast) window._showToast('Engine: ' + label, 1600);
+              send('vote', code);
+            });
+            button.setAttribute('aria-pressed', String(active));
+          });
         } else if (id==='sources'){
           (window._streamSources||[]).forEach((srcRow,i)=>{
             const title = String(srcRow[0] || ('Source '+(i+1)));
@@ -2802,17 +2823,9 @@
           case 'audio':
             openPanel('audio');
             break;
-          case 'engine': {
-            const cur = state.engine || prefs.engine || 'exo';
-            const next = cur === 'exo' ? 'mpv' : (cur === 'mpv' ? 'vlc' : 'exo');
-            const name = next === 'mpv' ? 'LibMPV' : (next === 'vlc' ? 'LibVLC' : 'ExoPlayer');
-            state.engine = next;
-            prefs.engine = next;
-            syncActions();
-            if (window._showToast) window._showToast('Engine: ' + name, 1600);
-            send('vote', -998);
+          case 'engine':
+            openPanel('engine');
             break;
-          }
           case 'return':
             if (previousPane) openPanel(previousPane);
             break;
