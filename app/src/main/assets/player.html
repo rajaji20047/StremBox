@@ -1235,6 +1235,15 @@
       #modal #options .speeds { margin: 0 !important; height: auto !important; gap: 4px !important; }
       #modal #options #speedClose { position: relative !important; top: auto !important; bottom: auto !important; width: auto !important; min-height: 36px !important; padding: 4px 8px !important; margin-bottom: 6px !important; }
 
+      /* Center controls only: rounded clear-glass pills. No backdrop blur
+         over the video surface (glitch); translucent fill + bright rim. */
+      #center button {
+        border-radius: 999px;
+        padding: 14px;
+        background: rgba(255,255,255,.14);
+        border: 1px solid rgba(255,255,255,.30);
+        box-shadow: inset 0 1px 0 rgba(255,255,255,.35), 0 6px 20px rgba(0,0,0,.40);
+      }
         </style>
   </head>
   <body class="starting">
