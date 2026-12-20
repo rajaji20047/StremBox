@@ -141,6 +141,7 @@ class PlayerActivity : AppCompatActivity() {
     private var streamPoster = ""
     private var streamHeadersJson = ""
     private var vlcTriedSwFallback = false
+    private var vlcForceSwActive = false
     private var seriesId = ""
     private var seriesName = ""
     private var curSeason = 0
@@ -610,7 +611,7 @@ class PlayerActivity : AppCompatActivity() {
 
         when (engine) {
             ENGINE_MPV -> startMpv(safeSeek, gen)
-            ENGINE_VLC -> startVlc(safeSeek, gen)
+            ENGINE_VLC -> startVlc(safeSeek, gen, forceSw = vlcForceSwActive)
             else -> startExo(safeSeek, gen)
         }
         sendState()
@@ -1335,12 +1336,25 @@ class PlayerActivity : AppCompatActivity() {
         vlcLayout.visibility = View.VISIBLE
         vlcPendingSeekMs = seekToMs
         vlcTriedSwFallback = forceSw
+        vlcForceSwActive = forceSw
+        vlcLastSeenPosMs = -1L
+        vlcPosStuckSinceMs = System.currentTimeMillis()
+        // Defensive: never leak a previous VLC instance if startVlc is
+        // reached without stopEngines first.
+        vlcPlayer?.let { old ->
+            try { old.setEventListener(null) } catch (_: Throwable) {}
+            try { old.stop() } catch (_: Throwable) {}
+            try { old.detachViews() } catch (_: Throwable) {}
+            try { old.release() } catch (_: Throwable) {}
+        }
+        vlcPlayer = null
+        libVlc?.let { old -> try { old.release() } catch (_: Throwable) {} }
+        libVlc = null
 
         val hdrs = parseStreamHeaders(streamHeadersJson)
         val ua = hdrs.entries.firstOrNull { it.key.equals("user-agent", true) }?.value ?: DEFAULT_UA
         val ref = hdrs.entries.firstOrNull { it.key.equals("referer", true) || it.key.equals("referrer", true) }?.value.orEmpty()
         val useHw = !forceSw && PlayerPrefs.isVlcHwDecode(this@PlayerActivity)
-        val startSec = if (seekToMs > 2000L) seekToMs / 1000L else 0L
 
         val opts = arrayListOf(
             "--avcodec-threads=0",
@@ -1348,7 +1362,7 @@ class PlayerActivity : AppCompatActivity() {
             "--network-caching=30000",
             "--file-caching=10000",
             "--live-caching=10000",
-                        "--http-reconnect",
+            "--http-reconnect",
             "--http-forward-cookies",
             "--adaptive-logic=predictive",
             "--http-user-agent=$ua",
@@ -1367,9 +1381,11 @@ class PlayerActivity : AppCompatActivity() {
             addOption(":network-caching=30000")
             addOption(":file-caching=10000")
             addOption(":live-caching=10000")
-            if (startSec > 0L) addOption(":start-time=$startSec")
-            addOption(":avcodec-skip-frame=0")
-            addOption(":avcodec-skip-idct=0")
+            // No :start-time: it clips the timeline in libvlc (duration
+            // shrinks, absolute seek lands wrong / EndReached). Resume
+            // is applied as a pending seek once Playing/TimeChanged fire.
+            // No avcodec-skip-*=0 either: 0 disables frame skipping and
+            // makes SW decode stall instead of dropping late frames.
             addOption(":http-reconnect")
             addOption(":http-user-agent=$ua")
             if (ref.isNotBlank()) addOption(":http-referrer=$ref")
@@ -1394,7 +1410,7 @@ class PlayerActivity : AppCompatActivity() {
                     isBuffering = pct < 99.5f
                     handler.post {
                         if (!destroyed && gen == engineGeneration) {
-                            evalJs("UI.buffering($isBuffering)")
+                            evalJs("UI.buffering(${isBuffering && !userPaused})")
                             syncFreezeFrame()
                         }
                     }
@@ -1404,10 +1420,10 @@ class PlayerActivity : AppCompatActivity() {
                     isBuffering = vlcPendingSeekMs > 1000L
                     handler.post {
                         if (destroyed || gen != engineGeneration) return@post
-                        // If :start-time already jumped close to target, skip re-seeking (avoids double-buffer).
+                        // If already close to target, skip re-seeking (avoids double-buffer).
                         if (vlcPendingSeekMs > 1000L) {
                             val cur = vp.time
-                            val alreadyAtTarget = startSec > 0L && cur >= (vlcPendingSeekMs - 8000L).coerceAtLeast(1000L)
+                            val alreadyAtTarget = cur > 0L && cur >= (vlcPendingSeekMs - 8000L).coerceAtLeast(1000L)
                             if (alreadyAtTarget) {
                                 lastPositionMs = cur.coerceAtLeast(vlcPendingSeekMs)
                                 vlcPendingSeekMs = 0L
@@ -1444,13 +1460,17 @@ class PlayerActivity : AppCompatActivity() {
                     // Retry VLC once in software decoding before abandoning (fixes HEVC/10-bit/HDR MKV crashes).
                     if (!hasReportedStart && !vlcTriedSwFallback && PlayerPrefs.isVlcHwDecode(this@PlayerActivity)) {
                         evalJs("window._showToast&&window._showToast('Retrying VLC (SW decode)…')")
+                        val resumeMs = lastPositionMs
                         stopEngines()
                         val swGen = engineGeneration
                         activeEngine = ENGINE_VLC
+                        hasReportedStart = false
+                        engineStartedAtMs = System.currentTimeMillis()
+                        lastPositionMs = resumeMs
                         isBuffering = true
                         evalJs("UI.buffering(true)")
                         showFreezeFrame()
-                        startVlc(lastPositionMs, swGen, forceSw = true)
+                        startVlc(resumeMs, swGen, forceSw = true)
                         return@post
                     }
                     if (hasReportedStart && mpvRetryCount < 5) {
@@ -1478,7 +1498,7 @@ class PlayerActivity : AppCompatActivity() {
                     if (vlcPendingSeekMs > 1000L && vp.isSeekable && vp.length > 0L) {
                         val target = vlcPendingSeekMs
                         val cur = vp.time
-                        val alreadyAtTarget = startSec > 0L && cur >= (target - 8000L).coerceAtLeast(1000L)
+                        val alreadyAtTarget = cur > 0L && cur >= (target - 8000L).coerceAtLeast(1000L)
                         vlcPendingSeekMs = 0L
                         handler.post {
                             if (!destroyed && gen == engineGeneration) {
@@ -1516,6 +1536,8 @@ class PlayerActivity : AppCompatActivity() {
             }
         }
 
+        try { vp.rate = currentSpeed } catch (_: Throwable) {}
+        try { vp.volume = if (exoMuted) 0 else 100 } catch (_: Throwable) {}
         vp.play()
     }
 
@@ -1905,8 +1927,8 @@ class PlayerActivity : AppCompatActivity() {
             }
             else -> {
                 val vp = vlcPlayer
-                posMs = max(0L, vp?.time ?: lastPositionMs)
-                durMs = max(0L, vp?.length ?: lastDurationMs)
+                posMs = max(0L, vp?.time?.takeIf { it > 0L } ?: lastPositionMs)
+                durMs = max(0L, vp?.length?.takeIf { it > 0L } ?: lastDurationMs)
                 paused = userPaused && !(vp?.isPlaying ?: false)
             }
         }
@@ -1928,7 +1950,7 @@ class PlayerActivity : AppCompatActivity() {
                 "decoderHw",
                 when (activeEngine) {
                     ENGINE_MPV -> PlayerPrefs.isMpvHwDecode(this)
-                    ENGINE_VLC -> PlayerPrefs.isVlcHwDecode(this)
+                    ENGINE_VLC -> PlayerPrefs.isVlcHwDecode(this) && !vlcForceSwActive
                     else -> true
                 },
             )
@@ -2036,7 +2058,7 @@ class PlayerActivity : AppCompatActivity() {
     override fun onPause() {
         super.onPause()
         if (!isInPictureInPictureMode) {
-            wasPlayingBeforePause = !userPaused && hasReportedStart
+            wasPlayingBeforePause = !userPaused && (hasReportedStart || activeEngine == ENGINE_VLC)
             saveCurrentProgress()
             exoPlayer?.pause()
             if (mpvActive) mpvExec { it.setPropertyBoolean("pause", true) }
@@ -2180,8 +2202,8 @@ class PlayerActivity : AppCompatActivity() {
                         }
                     }
                     else -> {
-                        isBuffering = true
-                        evalJs("UI.buffering(true)")
+                        isBuffering = !userPaused
+                        evalJs("UI.buffering(${!userPaused})")
                         val vp = vlcPlayer
                         if (vp != null && vp.isSeekable) {
                             vp.time = targetMs
@@ -2190,7 +2212,7 @@ class PlayerActivity : AppCompatActivity() {
                         }
                     }
                 }
-                showFreezeFrame()
+                if (!userPaused) showFreezeFrame()
                 lastPositionMs = targetMs
                 sendState()
             }
@@ -2202,7 +2224,10 @@ class PlayerActivity : AppCompatActivity() {
                 val hw = value >= 0.5
                 when (activeEngine) {
                     ENGINE_MPV -> PlayerPrefs.setMpvHwDecode(this, hw)
-                    ENGINE_VLC -> PlayerPrefs.setVlcHwDecode(this, hw)
+                    ENGINE_VLC -> {
+                        PlayerPrefs.setVlcHwDecode(this, hw)
+                        if (hw) vlcForceSwActive = false
+                    }
                     else -> return
                 }
                 val resume = captureCurrentPosition()
@@ -2503,6 +2528,7 @@ class PlayerActivity : AppCompatActivity() {
             PlayerPrefs.saveLastLink(this, streamKey, streamUrl, row.optString(0))
             saveCurrentProgress()
             failedEngines.clear()
+            vlcForceSwActive = false
             val label = row.optString(0) + " " + row.optString(1)
             val engine = if (autoEngineMode) resolveAutoEngine(nextUrl, label) else activeEngine
             startEngine(engine, if (lastDurationMs > 0L) min(resume, lastDurationMs) else resume)
