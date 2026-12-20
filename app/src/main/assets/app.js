@@ -455,6 +455,30 @@ function startHeroRotation() {
   wireHeroCarousel();
 }
 
+function cwLeftLabel(v) {
+  const left = Math.max(0, Math.round((Number(v?.d) || 0) - (Number(v?.t) || 0)));
+  if (!left) return '';
+  if (left >= 3600) return `${Math.floor(left / 3600)}h ${Math.round((left % 3600) / 60)}m left`;
+  if (left >= 60) return `${Math.round(left / 60)}m left`;
+  return `${left}s left`;
+}
+
+function cwEntry(pk) {
+  const v = progressMap[pk] || {};
+  const baseKey = pk.includes('|') ? pk.split('|')[0] : pk;
+  const item = getItem(baseKey);
+  return {
+    pk,
+    v,
+    baseKey,
+    item,
+    title: v.title || item?.name || 'Resume',
+    img: item?.background || v.poster || item?.poster || '',
+    left: cwLeftLabel(v),
+    pct: Math.round((Number(v.p) || 0) * 100),
+  };
+}
+
 function renderContinueRow() {
   refreshProgress();
   const entries = Object.entries(progressMap)
@@ -462,21 +486,107 @@ function renderContinueRow() {
     .sort((a, b) => (b[1].at || 0) - (a[1].at || 0))
     .slice(0, 12);
   if (!entries.length) return '';
-  const cards = entries.map(([pk, v]) => {
-    const baseKey = pk.includes('|') ? pk.split('|')[0] : pk;
-    const item = getItem(baseKey);
-    const title = v.title || item?.name || 'Resume';
-    const img = item?.background || v.poster || item?.poster || '';
-    return btn(
+  const cards = entries.map(([pk]) => {
+    const e = cwEntry(pk);
+    return `<div class="cwItem">${btn(
       'playKey',
-      title,
-      `${img ? `<img alt="${html(title)}" loading="lazy" src="${html(img)}">` : ''}<span class="wideShade"></span><span class="wideTitle">${html(title)}</span><span class="progBar"><i style="width:${Math.round(v.p * 100)}%"></i></span>`,
-      'wideCard',
+      e.title,
+      `${e.img ? `<img class="cwImg" alt="${html(e.title)}" loading="lazy" src="${html(e.img)}">` : ''}<span class="wideShade"></span>${e.left ? `<span class="cwLeft">${html(e.left)}</span>` : ''}<span class="wideTitle">${html(e.title)}</span><span class="progBar"><i style="width:${e.pct}%"></i></span>`,
+      'wideCard cwCard',
       pk,
-    );
+    )}<button type="button" class="cwRemove" data-do="cwRemove" data-key="${html(pk)}" aria-label="Remove ${html(e.title)} from Continue Watching">${icon('close', 15)}</button></div>`;
   }).join('');
   return `<section class="row"><h2 class="rowTitle">Continue Watching</h2><div class="rail land">${cards}</div></section>`;
 }
+
+function playContinue(pk) {
+  if (pk.includes('|')) {
+    const [baseKey, epId] = pk.split('|');
+    const item = getItem(baseKey);
+    openStreamPicker('series', epId, item?.name || epId, pk, item?.id || '');
+  } else {
+    const item = getItem(pk);
+    if (item) openStreamPicker(item.type || 'movie', item.id, item.name, pk, item.id);
+  }
+}
+
+function clearContinue(pk) {
+  try { native?.clearProgress?.(pk); } catch (_) {}
+  delete progressMap[pk];
+}
+
+function rerenderContinue() {
+  if (tab === 'mine') renderLibrary();
+  else if (tab === 'home') renderHomeShell(false);
+}
+
+// Long-press menu, same layout as the reference screenshot.
+function openContinueMenu(pk) {
+  refreshProgress();
+  if (!progressMap[pk]) return;
+  const e = cwEntry(pk);
+  const typeLabel = (e.item?.type || e.baseKey.split(':')[0]) === 'series' ? 'Series' : 'Movie';
+  const row = (act, label, ico, cls = '') =>
+    `<button type="button" class="cwMenuRow ${cls}" data-do="${act}" data-key="${html(pk)}"><span>${label}</span>${icon(ico, 22)}</button>`;
+  const layer = document.createElement('div');
+  layer.className = 'layer cwMenuLayer';
+  layer.innerHTML = `
+    ${e.img ? `<img class="cwMenuBg" alt="" src="${html(e.img)}">` : ''}
+    <div class="cwMenuShade"></div>
+    <div class="cwMenu" role="dialog" aria-label="${html(e.title)}">
+      <div class="cwMenuCard">
+        ${e.img ? `<img class="cwImg" alt="${html(e.title)}" src="${html(e.img)}">` : ''}
+        <span class="wideShade"></span>
+        ${e.left ? `<span class="cwLeft cwLeftRight">${html(e.left)}</span>` : ''}
+        <span class="wideTitle">${html(e.title)}</span>
+        <span class="progBar"><i style="width:${e.pct}%"></i></span>
+      </div>
+      <h2 class="cwMenuTitle">${html(e.title)}</h2>
+      <p class="cwMenuType">${typeLabel}</p>
+      <div class="cwMenuList">
+        ${row('cwDetails', 'Go to details', 'info')}
+        ${row('cwPlay', 'Play manually', 'play')}
+        ${row('cwRestart', 'Start from beginning', 'refresh')}
+        ${row('cwWatched', 'Mark as watched', 'tick')}
+        ${row('cwRemove', 'Remove', 'trash', 'danger')}
+      </div>
+    </div>`;
+  layer.addEventListener('click', (ev) => {
+    if (ev.target === layer || ev.target.classList.contains('cwMenuShade') || ev.target.classList.contains('cwMenuBg')) pop();
+  });
+  $('#layers').appendChild(layer);
+}
+
+// Tap-hold on a Continue Watching card opens the menu; a plain tap still plays.
+let cwHoldTimer = null;
+let cwHoldStart = null;
+let cwSuppressClickUntil = 0;
+document.addEventListener('pointerdown', (e) => {
+  const card = e.target.closest?.('.cwCard');
+  if (!card) return;
+  cwHoldStart = { x: e.clientX, y: e.clientY };
+  clearTimeout(cwHoldTimer);
+  cwHoldTimer = setTimeout(() => {
+    cwSuppressClickUntil = Date.now() + 700;
+    openContinueMenu(card.dataset.key || '');
+  }, 480);
+});
+document.addEventListener('pointermove', (e) => {
+  if (!cwHoldStart) return;
+  if (Math.hypot(e.clientX - cwHoldStart.x, e.clientY - cwHoldStart.y) > 10) {
+    clearTimeout(cwHoldTimer);
+    cwHoldStart = null;
+  }
+});
+['pointerup', 'pointercancel'].forEach((ev) =>
+  document.addEventListener(ev, () => {
+    clearTimeout(cwHoldTimer);
+    cwHoldStart = null;
+  }),
+);
+document.addEventListener('contextmenu', (e) => {
+  if (e.target.closest?.('.cwCard')) e.preventDefault();
+});
 
 const DEFAULT_GENRES = [
   'Action', 'Adventure', 'Animation', 'Biography', 'Comedy', 'Crime',
@@ -1728,15 +1838,39 @@ document.addEventListener('click', async (e) => {
       openStreamPicker('series', epId, label, k, imdbId);
       break;
     }
-    case 'playKey': {
-      if (k.includes('|')) {
-        const [baseKey, epId] = k.split('|');
-        const item = getItem(baseKey);
-        openStreamPicker('series', epId, item?.name || epId, k, item?.id || '');
-      } else {
-        const item = getItem(k);
-        if (item) openStreamPicker(item.type || 'movie', item.id, item.name, k, item.id);
-      }
+    case 'playKey':
+      if (Date.now() < cwSuppressClickUntil) break;
+      playContinue(k);
+      break;
+    case 'cwRemove': {
+      if (b.closest('.cwMenuLayer')) pop(true);
+      clearContinue(k);
+      notify('Removed from Continue Watching');
+      rerenderContinue();
+      break;
+    }
+    case 'cwDetails': {
+      pop(true);
+      openDetail(k.includes('|') ? k.split('|')[0] : k);
+      break;
+    }
+    case 'cwPlay':
+      pop(true);
+      playContinue(k);
+      break;
+    case 'cwRestart':
+      pop(true);
+      clearContinue(k);
+      playContinue(k);
+      break;
+    case 'cwWatched': {
+      pop(true);
+      const baseKey = k.includes('|') ? k.split('|')[0] : k;
+      if (!S.watched.includes(baseKey)) S.watched.push(baseKey);
+      save();
+      clearContinue(k);
+      notify('Marked watched');
+      rerenderContinue();
       break;
     }
     case 'pickStream':
