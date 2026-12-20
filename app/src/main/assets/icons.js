@@ -45,6 +45,7 @@ const shapes = {
     '<path d="M2 18V5a1.5 1.5 0 0 1 1.5-1.5h5l3 3h9A1.5 1.5 0 0 1 22 8v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z"/>',
   link: '<path d="m9 15 6-6m-5-3 2-2a5.65 5.65 0 0 1 8 8l-2 2M6 10l-2 2a5.65 5.65 0 0 0 8 8l2-2"/>',
   edit: '<path d="m3 16 13-13q1-1 2 0l3 3q1 1 0 2L8 21H3zM14 5l5 5"/>',
+  refresh: '<path d="M20.5 12a8.5 8.5 0 1 1-2.5-6M20.5 3.5v5h-5"/>',
 };
 function icon(name, size = 24, on = false) {
   return `<svg class="ic i-${name}" width="${size}" height="${size}" viewBox="0 0 24 24" aria-hidden="true" fill="${on ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">${shapes[name]}</svg>`;

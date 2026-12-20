@@ -1018,13 +1018,15 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
     if (!sheetLayer.isConnected || activeStreamAbort !== abortCtrl) return;
     const stillLoading = doneCount < eligible.length;
 
-    const engBar = `<div class="streamEngineBar">
+    const engBar = `<div class="streamTopBar">
+      <button type="button" class="streamRefresh${stillLoading ? ' spinning' : ''}" id="streamRefreshBtn" aria-label="Refresh links" title="Refresh links">${icon('refresh', 19)}</button>
+    </div>
+    <div class="streamEngineBar">
       <small>Engine:</small>
       <button type="button" class="engChip${streamEngineOverride === 'auto' ? ' on' : ''}" data-eng="auto">Auto</button>
       <button type="button" class="engChip${streamEngineOverride === 'exo' ? ' on' : ''}" data-eng="exo">ExoPlayer</button>
       <button type="button" class="engChip${streamEngineOverride === 'mpv' ? ' on' : ''}" data-eng="mpv">LibMPV</button>
       <button type="button" class="engChip${streamEngineOverride === 'vlc' ? ' on' : ''}" data-eng="vlc">LibVLC</button>
-      <button type="button" class="engChip" id="streamRefreshBtn" style="margin-left:auto;">Refresh</button>
     </div>`;
 
     const progressHtml = stillLoading

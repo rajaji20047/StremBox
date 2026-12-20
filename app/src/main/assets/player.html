@@ -1103,22 +1103,33 @@
       #actions { flex-wrap: nowrap; overflow-x: auto; gap: 6px; justify-content: center; padding-inline: 8px; }
       #actions button { white-space: nowrap; flex-shrink: 0; padding: 6px 10px; font-size: 12.5px; }
       #bar #engine {
+        box-sizing: border-box !important;
         min-width: 0 !important;
-        min-height: 30px !important;
-        height: 30px !important;
-        padding: 0 10px !important;
-        margin-right: 4px !important;
+        min-height: 36px !important;
+        height: 36px !important;
+        padding: 0 14px !important;
+        margin-right: 2px !important;
         border-radius: 999px !important;
         background: rgba(255, 255, 255, 0.14) !important;
         border: 1px solid rgba(255, 255, 255, 0.2) !important;
-        font-size: clamp(10.5px, 1.3vw, 13px) !important;
+        font-size: 13px !important;
+        line-height: 1 !important;
+        letter-spacing: 0.01em !important;
         font-weight: 700 !important;
-        gap: 4px !important;
+        gap: 6px !important;
         color: #fff !important;
+        white-space: nowrap !important;
       }
       #bar #engine svg {
-        width: 13px !important;
-        height: 13px !important;
+        width: 16px !important;
+        height: 16px !important;
+        flex: none !important;
+        display: block !important;
+      }
+      #bar #engine span {
+        display: block !important;
+        line-height: 1 !important;
+        padding-top: 1px !important;
       }
 
       /* ===== Unified Panel Layout (same clean card UI & padding for ALL player buttons) ===== */
@@ -1980,7 +1991,7 @@
           const engLabel = _curEng === 'mpv' ? 'LibMPV' : (_curEng === 'vlc' ? 'LibVLC' : 'ExoPlayer');
           engBtn.hidden = false;
           engBtn.disabled = false;
-          if (engBtn.textContent !== engLabel) label('engine', engLabel, 'quality');
+          if (engBtn.textContent !== engLabel) engBtn.innerHTML = icon('quality') + '<span>' + engLabel + '</span>';
         }
         const audioTracks = available('audio');
         $('audio').hidden = !audioTracks.length;
