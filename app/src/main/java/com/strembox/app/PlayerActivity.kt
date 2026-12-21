@@ -172,6 +172,7 @@ class PlayerActivity : AppCompatActivity() {
     private var autoEngineMode = true
     private var playbackStopped = false
     private val failedEngines = mutableSetOf<String>()
+    private var triedZeroRestart = false
     private var userPaused = false
     private var wasPlayingBeforePause = false
     private var lastProgressSaveAtMs = 0L
@@ -321,6 +322,7 @@ class PlayerActivity : AppCompatActivity() {
         )
 
         super.onCreate(savedInstanceState)
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
 
         streamKey = intent.getStringExtra(EXTRA_KEY).orEmpty()
         streamUrl = intent.getStringExtra(EXTRA_URL).orEmpty()
@@ -516,7 +518,7 @@ class PlayerActivity : AppCompatActivity() {
                         // rebinding, EXO keeps rendering into the
                         // dead surface and landscape stays black.
                         if (isExoFamily(activeEngine)) {
-                            try { exoPlayer?.setVideoSurfaceView(exoSurface) } catch (_: Throwable) {}
+                            try { exoPlayer?.setVideoSurface(holder.surface) } catch (_: Throwable) {}
                         }
                         applyExoAspect()
                     }
@@ -644,6 +646,23 @@ class PlayerActivity : AppCompatActivity() {
         // surfaces must be resized/rebound for the new bounds.
         applyImmersive()
         if (!::root.isInitialized) return
+        // Fixed px boxes sized in portrait must not stick in
+        // landscape: reset to full container, then recompute
+        // aspect once the new bounds are laid out.
+        if (::exoSurface.isInitialized) {
+            exoSurface.layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER,
+            )
+        }
+        if (::fsSurface.isInitialized) {
+            fsSurface.layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER,
+            )
+        }
         root.post {
             applyExoAspect()
             applyFsAspect()
@@ -894,7 +913,22 @@ class PlayerActivity : AppCompatActivity() {
                 PlayerPrefs.ENGINE_MPV, PlayerPrefs.ENGINE_EXO, PlayerPrefs.ENGINE_EXN,
             )
         }
-        val next = candidates.firstOrNull { it !in failedEngines } ?: return false
+        val next = candidates.firstOrNull { it !in failedEngines }
+        if (next == null) {
+            // Every engine failed at the same resume point: the
+            // position itself is the problem, not the engines.
+            // Restart once from the beginning instead of leaving
+            // a dead player.
+            if (resumeMs > 3_000L && !triedZeroRestart) {
+                triedZeroRestart = true
+                failedEngines.clear()
+                mpvRetryCount = 0
+                evalJs("window._showToast&&window._showToast('Starting from beginning')")
+                startPlayback(0L, PlayerPrefs.ENGINE_MPV)
+                return true
+            }
+            return false
+        }
         failedEngines.add(engine)
         mpvRetryCount = 0
         mpvRetryAtPosMs = -1L
@@ -959,6 +993,7 @@ class PlayerActivity : AppCompatActivity() {
     private fun onPlaybackReadyCommon(gen: Int) {
         if (destroyed || gen != playbackGeneration) return
         hasReportedStart = true
+        triedZeroRestart = false
         if (!isBuffering && firstFrameRendered()) hideFreezeFrame()
         applyLivePreferences()
         sendState()
@@ -1352,12 +1387,13 @@ class PlayerActivity : AppCompatActivity() {
                             // load can re-apply that state. Preserve a
                             // user pause across switches/reconnects.
                             m.setPropertyBoolean("pause", userPaused)
-                        } else if (mpvFileLoaded) {
-                            // Surface recreated by rotation after the
-                            // file already loaded: pending url is
-                            // consumed, so just rebind VO and undo
-                            // the pause surfaceDestroyed applied,
-                            // else landscape stays frozen/black.
+                        } else {
+                            // Surface recreated by rotation: pending
+                            // url is consumed (file loaded or still
+                            // loading), so rebind VO and undo the
+                            // pause surfaceDestroyed applied, else
+                            // landscape stays frozen/black with no
+                            // error and no fallback.
                             m.setPropertyString("vo", "gpu-next")
                             m.setPropertyBoolean("pause", userPaused)
                         }

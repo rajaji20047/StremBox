@@ -164,8 +164,19 @@ object PlayerPrefs {
         val raw = ctx.getSharedPreferences(PROGRESS_NAME, Context.MODE_PRIVATE)
             .getString(key, null) ?: return 0L
         return try {
-            val sec = JSONObject(raw).optDouble("t", 0.0)
-            if (sec >= 3.0) (sec * 1000.0).toLong() else 0L
+            val obj = JSONObject(raw)
+            val sec = obj.optDouble("t", 0.0)
+            val dur = obj.optDouble("d", 0.0)
+            val pct = obj.optDouble("p", 0.0)
+            // A resume point at/past the end (or >=96%) handed to
+            // every engine makes all four fail at the same seek.
+            if (pct >= 0.96 || (dur > 60.0 && sec >= dur - 30.0)) {
+                0L
+            } else if (sec >= 3.0) {
+                (sec * 1000.0).toLong()
+            } else {
+                0L
+            }
         } catch (_: Throwable) {
             0L
         }
