@@ -96,6 +96,11 @@ class PlayerActivity : AppCompatActivity() {
         const val EXTRA_SOURCES = "sources"
         const val EXTRA_IMDB = "imdb"
         const val EXTRA_POSTER = "poster"
+        // Freeze bitmap kinds (see freezeBitmapKind).
+        private const val FREEZE_KIND_NATIVE = 0 // raw video frame (MPV screenshot)
+        private const val FREEZE_KIND_SURFACE = 1 // EXO surface box, already cropped
+        private const val FREEZE_KIND_WINDOW = 2 // whole window, borders included
+        private const val FREEZE_KIND_POSTER = 3
         const val EXTRA_HEADERS = "headers"
         const val EXTRA_EPISODES_TOKEN = "episodes_token"
         const val EXTRA_RESUME_MS = "resume_ms"
@@ -173,6 +178,24 @@ class PlayerActivity : AppCompatActivity() {
     // (buffering/seek/reconnect/switch) shows that stuck frame under
     // the ring -- the poster must never come back, and never black.
     private var freezeIsPoster = false
+    // What the freeze bitmap already contains, so it can be laid
+    // out on the exact same box the live video occupies under the
+    // manual format mode. Without this the freeze was FIT_CENTER
+    // in a full-screen view: in Fill the live surface is larger
+    // than the screen (cropped), but the loading frame shrank to
+    // fit inside it with black borders, then jumped back big.
+    private var freezeBitmapKind = FREEZE_KIND_NATIVE
+    private var freezeRotation = 0
+    private var freezeDisplayRatio = 0f
+    // Exact EXO surface box at capture time: reusing it (same
+    // format mode, same container) makes the loading frame
+    // pixel-identical to the live frame, no rounding drift.
+    private var freezeCaptureBoxW = 0
+    private var freezeCaptureBoxH = 0
+    private var freezeCaptureViewW = 0
+    private var freezeCaptureViewH = 0
+    private var freezeCaptureFormatMode = -1
+    private var lastKnownVideoRatio = 0f
     private var realFrameShown = false
     private var posterLoadGen = 0
     private var lastFreezeCaptureAtMs = 0L
@@ -245,6 +268,9 @@ class PlayerActivity : AppCompatActivity() {
     @Volatile private var mpvStartTimeApplied = false
     private var playbackStartedAtMs = 0L
     @Volatile private var mpvHwdecCurrent: String? = null
+    @Volatile private var mpvDisplayW = 0
+    @Volatile private var mpvDisplayH = 0
+    @Volatile private var mpvVideoRotation = 0
     @Volatile private var mpvCacheTimeMs = 0L
     @Volatile private var mpvPendingUrl = ""
     // Nuvio renders libmpv into a SurfaceControl child layer of the
@@ -315,6 +341,9 @@ class PlayerActivity : AppCompatActivity() {
     @Volatile private var mpv2PendingSeekMs = 0L
     @Volatile private var mpv2StartTimeApplied = false
     @Volatile private var mpv2HwdecCurrent: String? = null
+    @Volatile private var mpv2DisplayW = 0
+    @Volatile private var mpv2DisplayH = 0
+    @Volatile private var mpv2VideoRotation = 0
     @Volatile private var mpv2CacheTimeMs = 0L
     @Volatile private var mpv2PendingUrl = ""
     @Volatile private var mpv2LastErrorLog: String? = null
@@ -602,6 +631,7 @@ class PlayerActivity : AppCompatActivity() {
             // fixed layout box from the old orientation and would
             // stay portrait-sized in landscape without this.
             applyExoAspect()
+            applyFreezeAspect()
         }
         videoContainer.addView(exoSurface)
         videoContainer.addView(mpv2Surface)
@@ -642,8 +672,11 @@ class PlayerActivity : AppCompatActivity() {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER,
             )
-            scaleType = ImageView.ScaleType.CENTER_CROP
+            // Exact box is set by applyFreezeAspect(); the bitmap
+            // must fill that box, never re-fit inside the screen.
+            scaleType = ImageView.ScaleType.FIT_XY
             setBackgroundColor(Color.BLACK)
             visibility = View.GONE
         }
@@ -1247,6 +1280,9 @@ class PlayerActivity : AppCompatActivity() {
             "speed" to MPV.mpvFormat.MPV_FORMAT_DOUBLE,
             "video-params/w" to MPV.mpvFormat.MPV_FORMAT_INT64,
             "video-params/h" to MPV.mpvFormat.MPV_FORMAT_INT64,
+            "dwidth" to MPV.mpvFormat.MPV_FORMAT_INT64,
+            "dheight" to MPV.mpvFormat.MPV_FORMAT_INT64,
+            "video-params/rotate" to MPV.mpvFormat.MPV_FORMAT_INT64,
             "video-out-params/w" to MPV.mpvFormat.MPV_FORMAT_INT64,
             "video-out-params/h" to MPV.mpvFormat.MPV_FORMAT_INT64,
             "track-list" to MPV.mpvFormat.MPV_FORMAT_NODE,
@@ -1277,7 +1313,19 @@ class PlayerActivity : AppCompatActivity() {
 
     private val mpvObserver = object : MPV.EventObserver {
         override fun eventProperty(property: String) {}
-        override fun eventProperty(property: String, value: Long) {}
+        override fun eventProperty(property: String, value: Long) {
+            when (property) {
+                "dwidth" -> mpvDisplayW = value.toInt()
+                "dheight" -> mpvDisplayH = value.toInt()
+                "video-params/rotate" -> mpvVideoRotation = value.toInt()
+                else -> return
+            }
+            if (mpvDisplayW > 0 && mpvDisplayH > 0) {
+                lastKnownVideoRatio =
+                    mpvDisplayW.toFloat() / mpvDisplayH.toFloat()
+            }
+            handler.post { applyFreezeAspect() }
+        }
         override fun eventProperty(property: String, value: String) {
             if (property == "video-codec" || property == "audio-codec" || property == "hwdec-current") {
                 android.util.Log.i("StremBoxMPV", "$property=$value")
@@ -1859,7 +1907,17 @@ class PlayerActivity : AppCompatActivity() {
                 exoVideoW = videoSize.width
                 exoVideoH = videoSize.height
                 exoVideoRotation = videoSize.unappliedRotationDegrees
+                if (videoSize.width > 0 && videoSize.height > 0) {
+                    lastKnownVideoRatio = if (
+                        exoVideoRotation == 90 || exoVideoRotation == 270
+                    ) {
+                        videoSize.height.toFloat() / videoSize.width.toFloat()
+                    } else {
+                        videoSize.width.toFloat() / videoSize.height.toFloat()
+                    }
+                }
                 applyExoAspect()
+                applyFreezeAspect()
             }
 
             override fun onTracksChanged(tracks: Tracks) {
@@ -2037,6 +2095,9 @@ class PlayerActivity : AppCompatActivity() {
             "demuxer-cache-time" to MPVLib.MpvFormat.MPV_FORMAT_DOUBLE,
             "hwdec-current" to MPVLib.MpvFormat.MPV_FORMAT_STRING,
             "track-list/count" to MPVLib.MpvFormat.MPV_FORMAT_INT64,
+            "dwidth" to MPVLib.MpvFormat.MPV_FORMAT_INT64,
+            "dheight" to MPVLib.MpvFormat.MPV_FORMAT_INT64,
+            "video-params/rotate" to MPVLib.MpvFormat.MPV_FORMAT_INT64,
         )
         props.forEach { (name, format) -> m.observeProperty(name, format) }
         m.addObserver(mpv2Observer)
@@ -2175,7 +2236,19 @@ class PlayerActivity : AppCompatActivity() {
         override fun eventProperty(property: String, value: Long) {
             if (property == "track-list/count" && mpv2Active && mpv2FileLoaded) {
                 refreshMpv2Tracks()
+                return
             }
+            when (property) {
+                "dwidth" -> mpv2DisplayW = value.toInt()
+                "dheight" -> mpv2DisplayH = value.toInt()
+                "video-params/rotate" -> mpv2VideoRotation = value.toInt()
+                else -> return
+            }
+            if (mpv2DisplayW > 0 && mpv2DisplayH > 0) {
+                lastKnownVideoRatio =
+                    mpv2DisplayW.toFloat() / mpv2DisplayH.toFloat()
+            }
+            handler.post { applyFreezeAspect() }
         }
 
         override fun eventProperty(property: String, value: Double) {
@@ -2718,6 +2791,7 @@ class PlayerActivity : AppCompatActivity() {
             return
         }
         if (freezeBitmap != null && !(freezeIsPoster && realFrameShown)) {
+            applyFreezeAspect()
             freezeView.visibility = View.VISIBLE
         }
     }
@@ -2761,23 +2835,140 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
-    private fun setFreezeBitmap(bmp: Bitmap) {
+    private fun setFreezeBitmap(
+        bmp: Bitmap,
+        kind: Int = FREEZE_KIND_NATIVE,
+        rotation: Int = 0,
+        displayRatio: Float = 0f,
+        boxW: Int = 0,
+        boxH: Int = 0,
+        viewW: Int = 0,
+        viewH: Int = 0,
+        captureFormatMode: Int = -1,
+    ) {
         if (destroyed || isMostlyBlack(bmp)) {
             bmp.recycle()
             return
         }
         val old = freezeBitmap
         freezeBitmap = bmp
+        freezeBitmapKind = kind
+        freezeRotation = rotation
+        freezeDisplayRatio = displayRatio
+        freezeCaptureBoxW = boxW
+        freezeCaptureBoxH = boxH
+        freezeCaptureViewW = viewW
+        freezeCaptureViewH = viewH
+        freezeCaptureFormatMode = captureFormatMode
         freezeIsPoster = false
         realFrameShown = true
+        if (bmp.width > 0 && bmp.height > 0 && kind != FREEZE_KIND_WINDOW) {
+            lastKnownVideoRatio = when {
+                displayRatio > 0f -> displayRatio
+                rotation == 90 || rotation == 270 ->
+                    bmp.height.toFloat() / bmp.width.toFloat()
+                else -> bmp.width.toFloat() / bmp.height.toFloat()
+            }
+        }
         if (::freezeView.isInitialized) {
-            freezeView.scaleType = ImageView.ScaleType.FIT_CENTER
             freezeView.setImageBitmap(bmp)
+            applyFreezeAspect()
         }
         if (old != null && old !== bmp) old.recycle()
         syncFreezeFrame()
     }
 
+
+    // Lay the freeze/poster bitmap on the exact box the live
+    // video occupies under the manual format mode, so loading
+    // never changes the frame size KING set by hand:
+    // Original = fit inside, Fill = cover (box larger than the
+    // screen, root clips the overflow, same crop as live),
+    // Stretch = whole screen, 16:9/4:3 = that box fit inside.
+    // The bitmap fills its box (FIT_XY): a native frame in a
+    // Fill box crops exactly like panscan, in a 16:9 box it
+    // stretches exactly like video-aspect-override. A window
+    // capture already contains the borders/crop, so it stays
+    // full-screen; a poster is center-cropped into the box.
+    private fun applyFreezeAspect() {
+        if (!::freezeView.isInitialized || !::videoContainer.isInitialized) return
+        val bmp = freezeBitmap ?: return
+        val viewW = videoContainer.width
+        val viewH = videoContainer.height
+        if (viewW <= 0 || viewH <= 0 || bmp.width <= 0 || bmp.height <= 0) return
+        if (freezeBitmapKind == FREEZE_KIND_WINDOW) {
+            freezeView.rotation = 0f
+            freezeView.scaleType = ImageView.ScaleType.FIT_XY
+            setFreezeBox(viewW, viewH)
+            return
+        }
+        val rotated = freezeBitmapKind != FREEZE_KIND_POSTER &&
+            (freezeRotation == 90 || freezeRotation == 270)
+        // EXO capture with the same manual mode on the same
+        // container: reuse the live surface box pixel for pixel.
+        if (freezeBitmapKind == FREEZE_KIND_SURFACE &&
+            freezeCaptureBoxW > 0 && freezeCaptureBoxH > 0 &&
+            freezeCaptureViewW == viewW && freezeCaptureViewH == viewH &&
+            freezeCaptureFormatMode == formatMode % 5
+        ) {
+            freezeView.rotation = if (rotated) freezeRotation.toFloat() else 0f
+            freezeView.scaleType = ImageView.ScaleType.FIT_XY
+            setFreezeBox(freezeCaptureBoxW, freezeCaptureBoxH)
+            return
+        }
+        val visualRatio = when {
+            freezeBitmapKind == FREEZE_KIND_POSTER && lastKnownVideoRatio > 0f ->
+                lastKnownVideoRatio
+            freezeDisplayRatio > 0f -> freezeDisplayRatio
+            rotated -> bmp.height.toFloat() / bmp.width.toFloat()
+            else -> bmp.width.toFloat() / bmp.height.toFloat()
+        }
+        val viewRatio = viewW.toFloat() / viewH.toFloat()
+        var targetW = viewW
+        var targetH = viewH
+        when (formatMode % 5) {
+            0 -> { // Original: fit inside
+                if (visualRatio > viewRatio) targetH = (viewW / visualRatio).roundToInt()
+                else targetW = (viewH * visualRatio).roundToInt()
+            }
+            1 -> { // Fill: cover, crop overflow
+                if (visualRatio > viewRatio) targetW = (viewH * visualRatio).roundToInt()
+                else targetH = (viewW / visualRatio).roundToInt()
+            }
+            2 -> { // Stretch: whole container
+            }
+            3 -> { // 16:9
+                val target = 16f / 9f
+                if (target > viewRatio) targetH = (viewW / target).roundToInt()
+                else targetW = (viewH * target).roundToInt()
+            }
+            4 -> { // 4:3
+                val target = 4f / 3f
+                if (target > viewRatio) targetH = (viewW / target).roundToInt()
+                else targetW = (viewH * target).roundToInt()
+            }
+        }
+        // Rotated video: the layout box is swapped and the
+        // view rotated, mirroring the live surface exactly.
+        freezeView.rotation = if (rotated) freezeRotation.toFloat() else 0f
+        freezeView.scaleType = if (freezeBitmapKind == FREEZE_KIND_POSTER) {
+            ImageView.ScaleType.CENTER_CROP
+        } else {
+            ImageView.ScaleType.FIT_XY
+        }
+        if (rotated) setFreezeBox(targetH, targetW)
+        else setFreezeBox(targetW, targetH)
+    }
+
+    private fun setFreezeBox(w: Int, h: Int) {
+        val lp = freezeView.layoutParams as? FrameLayout.LayoutParams ?: return
+        if (lp.width != w || lp.height != h || lp.gravity != Gravity.CENTER) {
+            lp.width = w
+            lp.height = h
+            lp.gravity = Gravity.CENTER
+            freezeView.layoutParams = lp
+        }
+    }
 
     // A real video frame is on screen now. Retire the poster for
     // good (this title/episode) and capture the frame itself, so
@@ -2820,13 +3011,28 @@ class PlayerActivity : AppCompatActivity() {
         }
         freezeCaptureInFlight = true
         lastFreezeCaptureAtMs = System.currentTimeMillis()
+        val captureRotation = exoVideoRotation
+        val captureBoxW = exoSurface.width
+        val captureBoxH = exoSurface.height
+        val captureViewW = videoContainer.width
+        val captureViewH = videoContainer.height
+        val captureFormatMode = formatMode % 5
         try {
             PixelCopy.request(exoSurface, bmp, { result ->
                 freezeCaptureInFlight = false
                 if (destroyed || result != PixelCopy.SUCCESS) {
                     bmp.recycle()
                 } else {
-                    setFreezeBitmap(bmp)
+                    setFreezeBitmap(
+                        bmp,
+                        FREEZE_KIND_SURFACE,
+                        captureRotation,
+                        boxW = captureBoxW,
+                        boxH = captureBoxH,
+                        viewW = captureViewW,
+                        viewH = captureViewH,
+                        captureFormatMode = captureFormatMode,
+                    )
                 }
             }, handler)
         } catch (_: Throwable) {
@@ -2895,10 +3101,21 @@ class PlayerActivity : AppCompatActivity() {
                         }
                     } catch (_: Throwable) {
                     }
+                    val captureRotation = mpv2VideoRotation
+                    val captureRatio = if (mpv2DisplayW > 0 && mpv2DisplayH > 0) {
+                        mpv2DisplayW.toFloat() / mpv2DisplayH.toFloat()
+                    } else {
+                        0f
+                    }
                     decodeFreezeAsync(file) { captured ->
                         mpv2ScreenshotInFlight = false
                         if (destroyed) captured?.recycle()
-                        else if (captured != null) setFreezeBitmap(captured)
+                        else if (captured != null) setFreezeBitmap(
+                            captured,
+                            FREEZE_KIND_NATIVE,
+                            captureRotation,
+                            captureRatio,
+                        )
                     }
                 }
             } catch (_: Throwable) {
@@ -2924,12 +3141,23 @@ class PlayerActivity : AppCompatActivity() {
                     }
                 } catch (_: Throwable) {
                 }
+                val captureRotation = mpvVideoRotation
+                val captureRatio = if (mpvDisplayW > 0 && mpvDisplayH > 0) {
+                    mpvDisplayW.toFloat() / mpvDisplayH.toFloat()
+                } else {
+                    0f
+                }
                 decodeFreezeAsync(file) { captured ->
                     mpvScreenshotInFlight = false
                     if (destroyed) {
                         captured?.recycle()
                     } else if (captured != null) {
-                        setFreezeBitmap(captured)
+                        setFreezeBitmap(
+                            captured,
+                            FREEZE_KIND_NATIVE,
+                            captureRotation,
+                            captureRatio,
+                        )
                     } else if (freezeBitmap == null) {
                         // Screenshot gave nothing usable: fall
                         // back to window PixelCopy (controls
@@ -3007,7 +3235,7 @@ class PlayerActivity : AppCompatActivity() {
                 if (destroyed || result != PixelCopy.SUCCESS) {
                     bmp.recycle()
                 } else {
-                    setFreezeBitmap(bmp)
+                    setFreezeBitmap(bmp, FREEZE_KIND_WINDOW)
                 }
             }, handler)
         } catch (_: Throwable) {
@@ -3057,11 +3285,16 @@ class PlayerActivity : AppCompatActivity() {
                             if (usable) {
                                 val old = freezeBitmap
                                 freezeBitmap = bmp
+                                freezeBitmapKind = FREEZE_KIND_POSTER
+                                freezeRotation = 0
+                                freezeDisplayRatio = 0f
+                                freezeCaptureBoxW = 0
+                                freezeCaptureBoxH = 0
+                                freezeCaptureFormatMode = -1
                                 freezeIsPoster = true
                                 if (::freezeView.isInitialized) {
-                                    freezeView.scaleType =
-                                        ImageView.ScaleType.CENTER_CROP
                                     freezeView.setImageBitmap(bmp)
+                                    applyFreezeAspect()
                                     freezeView.visibility = View.VISIBLE
                                 }
                                 if (old != null && old !== bmp) old.recycle()
@@ -3568,6 +3801,7 @@ class PlayerActivity : AppCompatActivity() {
 
             "format" -> {
                 formatMode = value.roundToInt().coerceIn(0, 4)
+                applyFreezeAspect()
                 applyLivePreferences()
                 sendState()
             }
