@@ -1827,8 +1827,8 @@ class PlayerActivity : AppCompatActivity() {
         // Stremio default-player rules: their libmpv-android sets no
         // playback options itself (checked in its source), and the
         // Stremio app's own option list is closed, so MPV2 runs on
-        // plain mpv defaults like a default player -- no fast
-        // profile, no all-codecs hwdec list, no subtitle margin or
+        // plain mpv defaults like a default player -- no
+        // all-codecs hwdec list, no subtitle margin or
         // film-grain tuning copied from the first MPV. Hardware
         // decoding stays on by default (Stremio's documented
         // default); the chain only adds KING's auto SW fallback and
@@ -1840,7 +1840,20 @@ class PlayerActivity : AppCompatActivity() {
         val m = MPVLib.create(applicationContext)
             ?: throw IllegalStateException("MPV2 create failed")
         m.setOptionString("gpu-context", "android")
-        m.setOptionString("vo", "gpu")
+        // Smooth fix (KING 2026-12-21: MPV2 atk-atk chal raha tha):
+        // plain vo=gpu with mpv's default scalers (spline36 etc.)
+        // is the one rendering difference from the smooth first
+        // MPV, and it drops frames on phone GPU at 1080p/4K.
+        // gpu-next (libplacebo is in this AAR, verified) + mpv's
+        // own fast profile (bilinear scalers, no dither/peak
+        // compute) is the minimum needed for smooth playback;
+        // everything else stays Stremio/default. Config/cache
+        // dirs let gpu-next keep its shader cache instead of
+        // recompiling shaders on every start.
+        m.setOptionString("config-dir", filesDir.path)
+        m.setOptionString("cache-dir", cacheDir.path)
+        m.setOptionString("vo", "gpu-next")
+        m.setOptionString("profile", "fast")
         m.setOptionString("force-window", "no")
         m.setOptionString("idle", "yes")
         // HW/SW auto by source. No manual switch.
@@ -2114,7 +2127,7 @@ class PlayerActivity : AppCompatActivity() {
                         m.attachSurface(surface)
                         mpv2SurfaceAttached = true
                         m.setPropertyString("force-window", "yes")
-                        m.setPropertyString("vo", "gpu")
+                        m.setPropertyString("vo", "gpu-next")
                     }
                     if (mpv2SurfaceAttached) {
                         if (w > 0 && h > 0) {
@@ -2148,7 +2161,7 @@ class PlayerActivity : AppCompatActivity() {
                             // Surface recreated by rotation: rebind
                             // VO and undo the surfaceDestroyed pause,
                             // else landscape stays frozen/black.
-                            m.setPropertyString("vo", "gpu")
+                            m.setPropertyString("vo", "gpu-next")
                             m.setPropertyBoolean("pause", userPaused)
                         }
                     }
