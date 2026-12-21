@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Asal app version native se; hardcode sirf fallback hai.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '1.5.0'; } catch (_) { return '1.5.0'; }
+  try { return native?.getAppVersion?.() || '1.5.1'; } catch (_) { return '1.5.1'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -2485,7 +2485,7 @@ async function openCatalogPage(rowKey) {
   const layer = openPage(
     `${row.title} (${row.addonName})`,
     `<div class="pad"><div class="grid" id="catGrid">${row.items.map((m) => posterCard(m)).join('')}</div>
-      <div style="text-align:center;margin:20px 0;">${btn('catMore', 'Load more', 'Load more', 'cta')}</div></div>`,
+      <div style="text-align:center;margin:20px 0;">${btn('catMore', 'Load more', 'Load more', 'cta catMoreBtn')}</div></div>`,
   );
   let skip = row.items.length;
   const seenItems = new Set(row.items.map((m) => itemKey(m)));
@@ -2495,16 +2495,27 @@ async function openCatalogPage(rowKey) {
       moreBtn.disabled = true;
       moreBtn.textContent = 'Loading…';
       try {
-        const addon = S.addons.find((a) => a.url === row.addonUrl);
+        const addon = S.addons.find((a) => a.url === row.addonUrl) ||
+          S.addons.find((a) => a.name === row.addonName);
         if (!addon) { moreBtn.disabled = false; moreBtn.textContent = 'Retry'; return; }
-        const extra = { skip };
-        if (row.genre) extra.genre = row.genre;
-        const next = await Stremio.fetchCatalog(addon, row.type, row.catalogId, extra, false);
-        if (!next.length) {
+        // Some catalogs (HdHub) answer a skip page with titles
+        // already shown; keep advancing skip until fresh titles
+        // arrive instead of looking dead (KING 2026-12-21).
+        let next = [];
+        let freshCount = 0;
+        for (let attempt = 0; attempt < 4; attempt++) {
+          const extra = { skip };
+          if (row.genre) extra.genre = row.genre;
+          next = await Stremio.fetchCatalog(addon, row.type, row.catalogId, extra, false);
+          if (!next.length) break;
+          skip += next.length;
+          freshCount = next.filter((m) => !seenItems.has(itemKey(m))).length;
+          if (freshCount) break;
+        }
+        if (!next.length || !freshCount) {
           moreBtn.textContent = 'No more titles';
           return;
         }
-        skip += next.length;
         // Agla page purana title dobara bheje to grid me
         // duplicate card nahi banega; skip phir bhi aage badhega.
         const fresh = next.filter((m) => {

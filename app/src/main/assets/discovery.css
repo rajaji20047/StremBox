@@ -503,3 +503,32 @@
 .streamKind.fmt { background: #2d2d34; color: #ddd; }
 .streamKind.fmt.good { background: #1c5f3f; color: #d8ffea; }
 .streamKind.fmt.warn { background: #6b4714; color: #ffe7b8; }
+
+/* Netflix-style motion (KING 2026-12-21): cards rise in with a
+   stagger, press shrinks like Netflix, hero slowly zooms. */
+@keyframes cardIn {
+  from { opacity: 0; transform: translateY(14px) scale(.96); }
+  to { opacity: 1; transform: none; }
+}
+.strip .poster, .strip .rank, .strip .wide, .grid .poster {
+  animation: cardIn .45s cubic-bezier(.2,.7,.2,1) both;
+}
+.strip > *:nth-child(2), .grid > *:nth-child(2) { animation-delay: .04s; }
+.strip > *:nth-child(3), .grid > *:nth-child(3) { animation-delay: .08s; }
+.strip > *:nth-child(4), .grid > *:nth-child(4) { animation-delay: .12s; }
+.strip > *:nth-child(5), .grid > *:nth-child(5) { animation-delay: .16s; }
+.strip > *:nth-child(6), .grid > *:nth-child(6) { animation-delay: .2s; }
+.strip > *:nth-child(7), .grid > *:nth-child(7) { animation-delay: .24s; }
+.strip > *:nth-child(8), .grid > *:nth-child(8) { animation-delay: .28s; }
+.poster, .rank, .wide { transition: transform .18s cubic-bezier(.2,.7,.2,1); }
+.poster:active, .rank:active, .wide:active { transform: scale(.95); }
+@keyframes heroZoom {
+  from { transform: scale(1); }
+  to { transform: scale(1.08); }
+}
+.heroOpen img, .hero img { animation: heroZoom 14s ease-out both; }
+
+.catMoreBtn {
+  padding: 0 30px; min-width: 170px; box-sizing: border-box;
+  display: inline-flex; align-items: center; justify-content: center;
+}

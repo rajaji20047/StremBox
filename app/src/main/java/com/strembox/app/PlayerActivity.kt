@@ -1336,7 +1336,7 @@ class PlayerActivity : AppCompatActivity() {
             // so dialogue can come up without loud scenes
             // phatne. Surround downmix +8 dB (dialogue sits
             // near -27 dBFS), stereo/mono +3 dB light enhance.
-            exoLoudnessEnhancer?.setTargetGain(if (boost) 800 else 300)
+            exoLoudnessEnhancer?.setTargetGain(if (boost) 1200 else 700)
             exoLoudnessEnhancer?.enabled = true
         } catch (_: Throwable) {
             // Effect unavailable on this device: playback continues
@@ -1352,7 +1352,7 @@ class PlayerActivity : AppCompatActivity() {
             val boost = mpv2SurroundBoost
             mpv2Exec { m ->
                 m.setPropertyDouble("speed", speed)
-                m.setPropertyDouble("volume", if (boost) 150.0 else 100.0)
+                m.setPropertyDouble("volume", if (boost) 190.0 else 140.0)
                 m.setPropertyBoolean("mute", isMuted)
             }
             applyMpv2Aspect()
@@ -1377,7 +1377,7 @@ class PlayerActivity : AppCompatActivity() {
         val boost = mpvSurroundBoost
         mpvExec { m ->
             m.setPropertyDouble("speed", speed)
-            m.setPropertyDouble("volume", if (boost) 150.0 else 100.0)
+            m.setPropertyDouble("volume", if (boost) 190.0 else 140.0)
             m.setPropertyBoolean("mute", isMuted)
         }
         applyMpvAspect()
@@ -3911,6 +3911,15 @@ class PlayerActivity : AppCompatActivity() {
             .put("rate", currentSpeed.toDouble())
             .put("allowRate", true)
             .put("muted", muted)
+            .put(
+                "volumeGain",
+                when {
+                    isExoFamily(activeEngine) -> if (exoSurroundBoost) "+12dB" else "+7dB"
+                    activeEngine == PlayerPrefs.ENGINE_MPV2 ->
+                        if (mpv2SurroundBoost) "190%" else "140%"
+                    else -> if (mpvSurroundBoost) "190%" else "140%"
+                },
+            )
             .put("formatMode", formatMode)
             .put("engine", activeEngine)
             .put(

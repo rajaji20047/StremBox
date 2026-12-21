@@ -301,27 +301,34 @@ const Stremio = (() => {
       }
       throw new Error('no meta');
     });
-    try {
-      const meta = await Promise.any(attempts);
-      cacheSet(metaCache, cacheKey, { at: Date.now(), data: meta }, 30);
-      return meta;
-    } catch (_) {
-      // Details page must not stay empty when the user's meta
-      // addons fail: Cinemeta direct fallback for IMDb ids.
-      if (/^tt\d+$/.test(String(id))) {
-        try {
-          const data = await fetchJson(
-            `https://v3-cinemeta.strem.io/meta/${encodeURIComponent(type)}/${id}.json`,
-            10000,
-          );
-          if (data?.meta && data.meta.id) {
-            cacheSet(metaCache, cacheKey, { at: Date.now(), data: data.meta }, 30);
-            return data.meta;
-          }
-        } catch (_) {}
+    // Inbuilt IMDb metadata (Cinemeta) always runs alongside
+    // user meta addons (KING 2026-12-21): catalog addons with
+    // no metadata of their own still get poster/background/
+    // description/cast filled from IMDb.
+    const cinemetaAttempt = /^tt\d+$/.test(String(id))
+      ? fetchJson(
+          `https://v3-cinemeta.strem.io/meta/${encodeURIComponent(type)}/${id}.json`,
+          10000,
+        ).then((d) => (d?.meta && d.meta.id ? d.meta : null)).catch(() => null)
+      : Promise.resolve(null);
+    let meta = null;
+    try { meta = await Promise.any(attempts); } catch (_) {}
+    const imdbMeta = await cinemetaAttempt;
+    if (!meta && !imdbMeta) return null;
+    if (meta && imdbMeta) {
+      for (const k of ['poster', 'background', 'logo', 'description',
+        'imdbRating', 'releaseInfo', 'runtime', 'genres', 'cast',
+        'director', 'videos', 'trailers', 'links']) {
+        const cur = meta[k];
+        if (cur === undefined || cur === null || cur === '' ||
+            (Array.isArray(cur) && !cur.length)) {
+          if (imdbMeta[k] !== undefined) meta[k] = imdbMeta[k];
+        }
       }
-      return null;
     }
+    const out = meta || imdbMeta;
+    cacheSet(metaCache, cacheKey, { at: Date.now(), data: out }, 30);
+    return out;
   }
 
   function sanitizeStream(s) {

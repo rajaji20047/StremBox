@@ -808,7 +808,12 @@
       #bar .tools:last-child {margin-right:-10px;gap:.45vw;}
       #bar .tools:last-child button {min-width:40px;width:4.65vw}
       #bar .tools:last-child svg {width:2.6vw;height:2.6vw;min-width:20px;min-height:20px}
-      #bar #caption {font-weight:650}
+      #bar #caption {
+        font-family: 'Netflix Sans', 'Helvetica Neue', Roboto, Arial, sans-serif;
+        font-weight: 800; font-size: 17px; letter-spacing: -.4px;
+        white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+        max-width: 52vw; text-shadow: 0 1px 6px rgba(0,0,0,.7);
+      }
       #bright {top:48%}
       #timeline {font-weight:500;letter-spacing:0}
       #time{min-width:5ch}
@@ -1052,11 +1057,17 @@
       }
       #volTrack input::-webkit-slider-runnable-track {
         height: 6px;
-        background: linear-gradient(to right, white var(--p, 100%), rgba(255, 255, 255, 0.349) var(--p, 100%));
+        background:
+          linear-gradient(to right, transparent var(--p, 100%), rgba(255,255,255,.349) var(--p, 100%)),
+          linear-gradient(to right, #fff 0%, #ff8c00 50%, #fa152b 100%);
         border-radius: 5px;
       }
       #volTrack input::-webkit-slider-thumb {
         margin-top: 0; background: transparent; height: 6px; width: 4px;
+      }
+      #volPct {
+        text-align: center; font-size: 11px; font-weight: 800;
+        color: #fff; text-shadow: 0 1px 4px rgba(0,0,0,.8); margin-top: 2px;
       }
       #zoomToast {
         position: fixed; top: calc(50% - 96px); left: 50%; transform: translate(-50%, -50%);
@@ -1318,7 +1329,7 @@
         </div>
       </div>
       <div id="volBox">
-        <div id="volIcon"></div>
+        <div id="volIcon"></div><div id="volPct"></div>
         <div id="volTrack">
           <input aria-label="Volume" type="range" min="0" max="100" value="100" id="volume" />
         </div>
@@ -1742,7 +1753,10 @@
         list = cfg.episodes || [];
         idx = list.findIndex((x) => Number(x[0]) === cfg.s && Number(x[1]) === cfg.e);
         const ep = idx < 0 ? '' : list[idx][2];
-        $('caption').textContent = cfg.s ? 'S' + cfg.s + ':E' + cfg.e + (ep ? ' “' + ep + '”' : '') : '';
+        // Movie/series title always shows (KING 2026-12-21);
+        // series adds S:E after the name, Netflix style.
+        $('caption').textContent = (cfg.title || '') +
+          (cfg.s ? '  S' + cfg.s + ':E' + cfg.e + (ep ? ' “' + ep + '”' : '') : '');
         $('episodes').hidden = !list.length || (!!cfg.local && !cfg.managed);
         $('next').hidden = idx < 0 || idx + 1 >= list.length || (!!cfg.local && !cfg.managed);
         $('actions').classList.toggle('series', !$('episodes').hidden);
@@ -2797,10 +2811,17 @@
         const vol = $('volume');
         const vi = $('volIcon');
         if (!vol || !vi) return;
+        const gainPct = () => {
+          const g = String(state.volumeGain || '100%');
+          if (g.endsWith('%')) return Math.max(100, parseInt(g, 10) || 100);
+          return g.startsWith('+12') ? 200 : 160;
+        };
         const paintVol = () => {
           paint(vol);
           const v = +vol.value;
           vi.innerHTML = icon(v <= 0 ? 'silent' : 'sound');
+          const pct = $('volPct');
+          if (pct) pct.textContent = v + '%';
         };
         window._showToast = (msg, ms = 1800) => {
         const zt = $('zoomToast');
@@ -2813,16 +2834,16 @@
         }, ms);
       };
       window._syncVol = (pct) => {
-          const v = Math.max(0, Math.min(100, Math.round(+pct)));
-          vol.value = String(v);
+          const sys = Math.max(0, Math.min(100, Math.round(+pct)));
+          vol.value = String(sys);
           paintVol();
         };
         paintVol();
         vol.oninput = () => {
           paintVol();
-          const v = Math.max(0, Math.min(100, Math.round(+vol.value)));
-          state.muted = v <= 0;
-          send('volume', v);
+          const shown = Math.max(0, Math.min(100, Math.round(+vol.value)));
+          state.muted = shown <= 0;
+          send('volume', shown);
           show();
         };
       })();
