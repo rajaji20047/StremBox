@@ -1741,16 +1741,27 @@ class PlayerActivity : AppCompatActivity() {
     // Runs inside mpv2Executor only.
     private fun ensureMpv2Locked(): MPVLib {
         mpv2?.let { return it }
+        // Stremio default-player rules: their libmpv-android sets no
+        // playback options itself (checked in its source), and the
+        // Stremio app's own option list is closed, so MPV2 runs on
+        // plain mpv defaults like a default player -- no fast
+        // profile, no all-codecs hwdec list, no subtitle margin or
+        // film-grain tuning copied from the first MPV. Hardware
+        // decoding stays on by default (Stremio's documented
+        // default); the chain only adds KING's auto SW fallback and
+        // actual HW+/HW/SW label. Streaming cache/reconnect and
+        // precise seek below are KING's rules, kept as-is.
+        // Copies cacert.pem into filesDir (first MPV's library
+        // asset) so HTTPS verify works when MPV2 is used first.
+        Utils.copyAssets(applicationContext)
         val m = MPVLib.create(applicationContext)
             ?: throw IllegalStateException("MPV2 create failed")
         m.setOptionString("gpu-context", "android")
         m.setOptionString("vo", "gpu")
         m.setOptionString("force-window", "no")
         m.setOptionString("idle", "yes")
-        m.setOptionString("profile", "fast")
-        // HW/SW auto by source, same chain as MPV. No manual switch.
+        // HW/SW auto by source. No manual switch.
         m.setOptionString("hwdec", "mediacodec,mediacodec-copy,no")
-        m.setOptionString("hwdec-codecs", "all")
         m.setOptionString("hr-seek", "yes")
         m.setOptionString("hr-seek-framedrop", "no")
         m.setOptionString("framedrop", "decoder+vo")
@@ -1758,21 +1769,16 @@ class PlayerActivity : AppCompatActivity() {
         m.setOptionString("demuxer-seekable-cache", "yes")
         m.setOptionString("msg-level", "all=warn")
         m.setOptionString("ytdl", "no")
+        m.setOptionString("tls-verify", "yes")
+        m.setOptionString("tls-ca-file", "${filesDir.path}/cacert.pem")
         m.setOptionString("demuxer-lavf-o", "protocol_whitelist=[file,crypto,data,http,https,tcp,tls]")
         m.setOptionString("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5")
         m.setOptionString("demuxer-max-bytes", "96MiB")
         m.setOptionString("demuxer-max-back-bytes", "32MiB")
         m.setOptionString("user-agent", DEFAULT_UA)
-        m.setOptionString("vd-lavc-film-grain", "cpu")
-        m.setOptionString("sub-use-margins", "yes")
-        m.setOptionString("sub-ass-force-margins", "no")
-        m.setOptionString("sub-margin-y", "24")
-        m.setOptionString("sub-margin-x", "24")
-        m.setOptionString("sub-ass-override", "no")
         // Subtitles OFF by default: never auto-select a track.
         m.setOptionString("sid", "no")
         m.setOptionString("sub-auto", "no")
-        m.setOptionString("volume-max", "200")
         m.init()
         m.setPropertyBoolean("keep-open", true)
         m.setPropertyBoolean("audio-fallback-to-null", true)
