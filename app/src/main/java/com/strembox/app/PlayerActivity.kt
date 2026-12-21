@@ -468,6 +468,14 @@ class PlayerActivity : AppCompatActivity() {
                     override fun surfaceCreated(holder: SurfaceHolder) {
                         if (activeEngine == PlayerPrefs.ENGINE_FS) {
                             try { fsPlayer?.setDisplay(holder) } catch (_: Throwable) {}
+                            // New surface = new native renderer:
+                            // scaling/rotation applied to the old
+                            // one are gone, so forget the caches
+                            // and push them again (official example
+                            // binds display before picture controls).
+                            fsScalingMode = -1
+                            fsAppliedRotation = -1
+                            applyFsAspect()
                             // Surface recreated (PiP/app switch): a
                             // paused FS frame does not repaint itself.
                             if (fsPrepared && fsFirstFrameRendered) {
@@ -480,6 +488,8 @@ class PlayerActivity : AppCompatActivity() {
                     }
                     override fun surfaceDestroyed(holder: SurfaceHolder) {
                         try { fsPlayer?.setDisplay(null) } catch (_: Throwable) {}
+                        fsScalingMode = -1
+                        fsAppliedRotation = -1
                     }
                 },
             )
@@ -1699,16 +1709,13 @@ class PlayerActivity : AppCompatActivity() {
             return
         }
         fsPlayer = player
-        // Push scaling/rotation onto THIS player now; the
-        // applyFsAspect above ran before it existed.
-        applyFsAspect()
         try {
             // Player options: HW decode auto, accurate seek, packet
             // buffering so slow data rides on buffer, framedrop so
             // late frames never stutter-catch-up.
             player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec", 1L)
             player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec-all-videos", 1L)
-            player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec-auto-rotate", 0L)
+            player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec-auto-rotate", 1L)
             player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec-handle-resolution-change", 1L)
             player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "packet-buffering", 1L)
             player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "max-buffer-size", 15L * 1024L * 1024L)
@@ -1753,6 +1760,15 @@ class PlayerActivity : AppCompatActivity() {
             if (fsSurface.holder.surface?.isValid == true) {
                 player.setDisplay(fsSurface.holder)
             }
+            // Picture controls only after the display is bound
+            // (official FSPlayer example order); applied before
+            // setDisplay they are dropped by the native renderer
+            // and the caches below blocked re-applying them --
+            // stretched/sideways FS picture on the phone. If the
+            // surface is not ready yet, surfaceCreated re-applies.
+            fsScalingMode = -1
+            fsAppliedRotation = -1
+            applyFsAspect()
 
             player.setOnPreparedListener { mp ->
                 if (destroyed || gen != playbackGeneration) return@setOnPreparedListener
@@ -1979,10 +1995,18 @@ class PlayerActivity : AppCompatActivity() {
             // keep the auto HW claim instead of flickering
             // HW -> SW -> HW on every start.
             if (decoder != FSPlayer.FFP_PROPV_DECODER_UNKNOWN) {
-                fsDecoderMode = if (
+                val mode = if (
                     decoder == FSPlayer.FFP_PROPV_DECODER_MEDIACODEC ||
                     decoder == FSPlayer.FFP_PROPV_DECODER_AVCODEC_HW
                 ) "HW" else "SW"
+                if (mode != fsDecoderMode) {
+                    fsDecoderMode = mode
+                    // HW frames arrive auto-rotated
+                    // (mediacodec-auto-rotate=1); SW frames need
+                    // the renderer rotation. Re-apply on switch.
+                    fsAppliedRotation = -1
+                    applyFsAspect()
+                }
             }
         } catch (_: Throwable) {}
     }
@@ -2111,10 +2135,15 @@ class PlayerActivity : AppCompatActivity() {
             fsSurface.layoutParams = lp
         }
         val player = fsPlayer ?: return
-        if (fsAppliedRotation != fsVideoRotation) {
-            fsAppliedRotation = fsVideoRotation
+        // mediacodec-auto-rotate=1 already turns HW frames by
+        // the stream metadata, so renderer rotation there would
+        // double-rotate. SW frames are not turned by MediaCodec,
+        // so the renderer applies the reported rotation itself.
+        val rotationTarget = if (fsDecoderMode == "SW") fsVideoRotation else 0
+        if (fsAppliedRotation != rotationTarget) {
+            fsAppliedRotation = rotationTarget
             try {
-                player.setRotateDegrees(0f, 0f, fsVideoRotation.toFloat())
+                player.setRotateDegrees(0f, 0f, rotationTarget.toFloat())
             } catch (_: Throwable) {}
         }
         val scalingMode = when (formatMode % 5) {
