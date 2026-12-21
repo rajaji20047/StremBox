@@ -822,11 +822,9 @@ class PlayerActivity : AppCompatActivity() {
         // can loadfile again on the same instance.
         m.setOptionString("idle", "yes")
         m.command("apply-profile", "fast")
-        // mpvEx hwdec chain: HW+ -> HW(copy) -> SW, all codecs.
-        m.setOptionString(
-            "hwdec",
-            if (PlayerPrefs.isMpvHwDecode(this)) "mediacodec,mediacodec-copy,no" else "no",
-        )
+        // HW/SW is always auto by source: mpvEx hwdec chain
+        // HW+ -> HW(copy) -> SW, all codecs. No manual switch.
+        m.setOptionString("hwdec", "mediacodec,mediacodec-copy,no")
         m.setOptionString("hwdec-codecs", "all")
         // mpvEx precise seeking.
         m.setOptionString("hr-seek", "yes")
@@ -1142,7 +1140,7 @@ class PlayerActivity : AppCompatActivity() {
                             val u = mpvPendingUrl
                             mpvPendingUrl = ""
                             applyMpvHeadersLocked(m)
-                            m.setPropertyString("hwdec", if (PlayerPrefs.isMpvHwDecode(this@PlayerActivity)) "mediacodec,mediacodec-copy,no" else "no")
+                            m.setPropertyString("hwdec", "mediacodec,mediacodec-copy,no")
                             m.setPropertyBoolean("pause", userPaused)
                             m.setPropertyBoolean("mute", muted)
                             m.setPropertyString("aid", "auto")
@@ -1211,7 +1209,7 @@ class PlayerActivity : AppCompatActivity() {
         exoSubtitleView.visibility = View.VISIBLE
         exoFirstFrameRendered = false
         exoVideoRotation = 0
-        exoDecoderMode = if (PlayerPrefs.isExoHwDecode(this)) "HW" else "SW"
+        exoDecoderMode = "HW" // auto: HW first, label follows actual decoder
 
         val loadControl = DefaultLoadControl.Builder()
             // Slow mobile data: start on 0.8s, resume after rebuffer
@@ -1239,7 +1237,6 @@ class PlayerActivity : AppCompatActivity() {
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory, extractors)
             .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(4))
 
-        val exoHw = PlayerPrefs.isExoHwDecode(this)
         val ffmpegAudioMimes = setOf(
             MimeTypes.AUDIO_AC3,
             MimeTypes.AUDIO_E_AC3,
@@ -1256,11 +1253,6 @@ class PlayerActivity : AppCompatActivity() {
                 // claim AC3/DTS MediaCodec support but then play silent
                 // or fail; FFmpeg decoding is the reliable path.
                 mimeType in ffmpegAudioMimes -> emptyList()
-                !exoHw && mimeType.startsWith("video/") -> {
-                    MediaCodecSelector.DEFAULT
-                        .getDecoderInfos(mimeType, requiresSecureDecoder, requiresTunnelingDecoder)
-                        .filter { it.softwareOnly || !it.hardwareAccelerated }
-                }
                 else -> MediaCodecSelector.DEFAULT.getDecoderInfos(
                     mimeType,
                     requiresSecureDecoder,
@@ -2020,14 +2012,6 @@ class PlayerActivity : AppCompatActivity() {
             .put("formatMode", formatMode)
             .put("engine", activeEngine)
             .put(
-                "decoderHw",
-                if (isExoFamily(activeEngine)) {
-                    PlayerPrefs.isExoHwDecode(this)
-                } else {
-                    PlayerPrefs.isMpvHwDecode(this)
-                },
-            )
-            .put(
                 "decoderMode",
                 if (isExoFamily(activeEngine)) {
                     exoDecoderMode
@@ -2037,7 +2021,7 @@ class PlayerActivity : AppCompatActivity() {
                     "no" -> "SW"
                     // Not reported yet: claim only the auto chain,
                     // not a specific HW+ that may not be running.
-                    "", null -> if (PlayerPrefs.isMpvHwDecode(this)) "HW" else "SW"
+                    "", null -> "HW"
                     else -> "HW"
                 },
             )
@@ -2332,26 +2316,6 @@ class PlayerActivity : AppCompatActivity() {
                     )
                     startPlayback(resume, next)
                 }
-            }
-
-            "decoder" -> {
-                // Top-bar HW/SW switch: save the choice and restart the
-                // same engine at the same position.
-                val hw = value >= 0.5
-                if (isExoFamily(activeEngine)) {
-                    PlayerPrefs.setExoHwDecode(this, hw)
-                } else {
-                    PlayerPrefs.setMpvHwDecode(this, hw)
-                }
-                val resume = captureCurrentPosition()
-                val engine = activeEngine
-                failedEngines.remove(engine)
-                mpvRetryCount = 0
-                mpvRetryAtPosMs = -1L
-                evalJs(
-                    "window._showToast&&window._showToast('Decoder: ${if (hw) "HW" else "SW"}')",
-                )
-                startPlayback(resume, engine)
             }
 
             "rate" -> {

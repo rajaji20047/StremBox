@@ -1133,6 +1133,21 @@
       #bar #engine svg {
         display: none !important;
       }
+      /* HW/SW is auto by source; label only, not a button. */
+      #bar #decoder {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 40px;
+        width: 4.65vw;
+        min-height: 34px;
+        font-size: 13.5px;
+        font-weight: 700;
+        color: #fff;
+        text-shadow: 0 1px 4px rgba(0, 0, 0, 0.85);
+        white-space: nowrap;
+        pointer-events: none;
+      }
 
       /* ===== Unified Clear Glass Haze Panels (ALL player buttons) ===== */
       #modal {
@@ -1326,7 +1341,7 @@
         </div>
         <div class="tools">
           <button id="engine" aria-label="Switch player engine">MPV</button>
-          <button id="decoder" aria-label="Switch HW SW decoder">HW</button>
+          <span id="decoder" aria-label="Decoder">HW</span>
           <button id="muteAudio" aria-label="Mute"></button>
           <button id="lock" aria-label="Lock screen"></button>
         </div>
@@ -1708,7 +1723,6 @@
           if (data) {
             if (data.engine) state.engine = data.engine;
             if (data.decoderMode) state.decoderMode = data.decoderMode;
-            if (typeof data.decoderHw === 'boolean') state.decoderHw = data.decoderHw;
             buffering(!!data.lost || data.wait !== false);
             syncActions();
           }
@@ -2089,7 +2103,7 @@
         const decBtn = $('decoder');
         if (decBtn) {
           decBtn.hidden = false;
-          const decLabel = state.decoderMode || (state.decoderHw === false ? 'SW' : 'HW');
+          const decLabel = state.decoderMode || 'HW';
           if (decBtn.textContent !== decLabel) decBtn.textContent = decLabel;
         }
         const audioTracks = available('audio');
@@ -2819,10 +2833,6 @@
             break;
           case 'engine':
             send('engine', { mpv: 1, exo: 2, exn: 0 }[state.engine] ?? 1);
-            show();
-            break;
-          case 'decoder':
-            send('decoder', state.decoderMode === 'SW' ? 1 : 0);
             show();
             break;
           case 'return':

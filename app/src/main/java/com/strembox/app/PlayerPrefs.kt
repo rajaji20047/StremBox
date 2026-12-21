@@ -14,8 +14,8 @@ object PlayerPrefs {
     const val ENGINE_EXN = "exn"
 
     private const val KEY_ENGINE = "engine"
-    private const val KEY_MPV_HW = "mpvHwDecode"
-    private const val KEY_EXO_HW = "exoHwDecode"
+    // HW/SW is always auto by source; old saved manual choices
+    // (mpvHwDecode/exoHwDecode) are never read again.
 
     fun normalizeEngine(raw: String?): String = when (raw?.trim()?.lowercase()) {
         ENGINE_MPV -> ENGINE_MPV
@@ -36,29 +36,9 @@ object PlayerPrefs {
             .edit().putString(KEY_ENGINE, normalizeEngine(engine)).apply()
     }
 
-    fun isMpvHwDecode(ctx: Context): Boolean =
-        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_MPV_HW, true)
-
-    fun setMpvHwDecode(ctx: Context, enabled: Boolean) {
-        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit().putBoolean(KEY_MPV_HW, enabled).apply()
-    }
-
-    fun isExoHwDecode(ctx: Context): Boolean =
-        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_EXO_HW, true)
-
-    fun setExoHwDecode(ctx: Context, enabled: Boolean) {
-        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit().putBoolean(KEY_EXO_HW, enabled).apply()
-    }
-
     fun toJson(ctx: Context): String {
         return JSONObject()
             .put(KEY_ENGINE, getEngine(ctx))
-            .put(KEY_MPV_HW, isMpvHwDecode(ctx))
-            .put(KEY_EXO_HW, isExoHwDecode(ctx))
             .toString()
     }
 
@@ -66,8 +46,6 @@ object PlayerPrefs {
         try {
             val obj = JSONObject(json)
             if (obj.has(KEY_ENGINE)) setEngine(ctx, obj.optString(KEY_ENGINE, ENGINE_AUTO))
-            if (obj.has(KEY_MPV_HW)) setMpvHwDecode(ctx, obj.optBoolean(KEY_MPV_HW, true))
-            if (obj.has(KEY_EXO_HW)) setExoHwDecode(ctx, obj.optBoolean(KEY_EXO_HW, true))
         } catch (_: Throwable) {
         }
     }

@@ -50,11 +50,10 @@ function loadState() {
         // return to Auto (MPV first, then EXO, then EXN).
         delete s.autoFallback;
         if (!['auto', 'mpv', 'exo', 'exn'].includes(s.engine)) s.engine = 'auto';
+        // HW/SW is always auto by source; drop old manual choices.
         Object.keys(s).forEach((k) => {
-          if (k.endsWith('HwDecode') && k !== 'mpvHwDecode' && k !== 'exoHwDecode') delete s[k];
+          if (k.endsWith('HwDecode')) delete s[k];
         });
-        if (typeof s.mpvHwDecode !== 'boolean') s.mpvHwDecode = true;
-        if (typeof s.exoHwDecode !== 'boolean') s.exoHwDecode = true;
         return s;
       }
     }
@@ -72,8 +71,6 @@ function loadState() {
     lastSeason: {}, // remembered selected season per `series:<id>`
     lastEpisode: {}, // remembered last played episode per `series:<id>`
     engine: 'auto',
-    mpvHwDecode: true,
-    exoHwDecode: true,
   };
 }
 
@@ -125,8 +122,6 @@ function syncPrefsFromNative() {
   try {
     const p = JSON.parse(native.getPrefs() || '{}');
     if (['auto', 'mpv', 'exo', 'exn'].includes(p.engine)) S.engine = p.engine;
-    if (typeof p.mpvHwDecode === 'boolean') S.mpvHwDecode = p.mpvHwDecode;
-    if (typeof p.exoHwDecode === 'boolean') S.exoHwDecode = p.exoHwDecode;
   } catch (_) {}
 }
 
@@ -135,8 +130,6 @@ function savePrefsToNative() {
   try {
     native.savePrefs(JSON.stringify({
       engine: ['auto', 'mpv', 'exo', 'exn'].includes(S.engine) ? S.engine : 'auto',
-      mpvHwDecode: !!S.mpvHwDecode,
-      exoHwDecode: !!S.exoHwDecode,
     }));
   } catch (_) {}
 }
@@ -1806,16 +1799,6 @@ function openSettings() {
         <span class="flex">Player<small id="playerEngineSub">${{ auto: 'Auto plays MPV first; on error EXO, then N-EXO.', mpv: 'MPV first; on error EXO, then N-EXO.', exo: 'EXO first; on error MPV, then N-EXO.', exn: 'N-EXO first; on error MPV, then EXO.' }[S.engine] || 'Auto plays MPV first; on error EXO, then N-EXO.'}</small></span>
         <strong id="playerEngineValue">${{ auto: 'Auto', mpv: 'MPV', exo: 'EXO', exn: 'N-EXO' }[S.engine] || 'Auto'}</strong>
       </button>
-      <button type="button" class="setting" id="tgMpvHw" role="switch" aria-checked="${!!S.mpvHwDecode}">
-        ${icon('handset', 22)}
-        <span class="flex">MPV hardware decoding<small>Auto HW+ / HW / SW; turn off only if video glitches.</small></span>
-        <i class="switch${S.mpvHwDecode ? ' yes' : ''}"></i>
-      </button>
-      <button type="button" class="setting" id="tgExoHw" role="switch" aria-checked="${!!S.exoHwDecode}">
-        ${icon('handset', 22)}
-        <span class="flex">EXO / N-EXO hardware decoding<small>Video HW first; AC3/DTS audio uses FFmpeg.</small></span>
-        <i class="switch${S.exoHwDecode ? ' yes' : ''}"></i>
-      </button>
     </div>
 
     <h2 class="sub">Browsing</h2>
@@ -1872,8 +1855,6 @@ function openSettings() {
       }[S.engine];
     });
   }
-  wireSwitch('#tgMpvHw', 'mpvHwDecode');
-  wireSwitch('#tgExoHw', 'exoHwDecode');
   wireSwitch('#tgMotion', 'reduceMotion', (on) => notify(on ? 'Reduced motion enabled' : 'Animations enabled'));
   wireSwitch('#tgHistory', 'pauseHistory', (on) => notify(on ? 'History paused' : 'History resumed'));
 }
