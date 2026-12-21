@@ -213,6 +213,7 @@ class MainActivity : AppCompatActivity() {
                     openExternalVideo(url, title)
                     return@runOnUiThread
                 }
+                val resumeMs = PlayerPrefs.getPositionMs(this@MainActivity, key)
                 PlayerPrefs.recordLaunch(this@MainActivity, key, title, poster, url)
                 val epToken = if (episodesJson.isNotBlank()) {
                     PlayerActivity.storeLaunchEpisodes(key, episodesJson)
@@ -226,6 +227,7 @@ class MainActivity : AppCompatActivity() {
                     putExtra(PlayerActivity.EXTRA_SOURCES, sourcesJson)
                     putExtra(PlayerActivity.EXTRA_IMDB, imdbId)
                     putExtra(PlayerActivity.EXTRA_POSTER, poster)
+                    putExtra(PlayerActivity.EXTRA_RESUME_MS, resumeMs)
                     if (headersJson.isNotBlank()) putExtra(PlayerActivity.EXTRA_HEADERS, headersJson)
                     if (epToken.isNotBlank()) putExtra(PlayerActivity.EXTRA_EPISODES_TOKEN, epToken)
                 }
@@ -290,9 +292,9 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun getAppVersion(): String = try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.3.4"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.3.6"
         } catch (_: Throwable) {
-            "1.3.4"
+            "1.3.6"
         }
     }
 }

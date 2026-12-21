@@ -96,6 +96,7 @@ class PlayerActivity : AppCompatActivity() {
         const val EXTRA_POSTER = "poster"
         const val EXTRA_HEADERS = "headers"
         const val EXTRA_EPISODES_TOKEN = "episodes_token"
+        const val EXTRA_RESUME_MS = "resume_ms"
 
         private const val DEFAULT_UA =
             "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
@@ -327,7 +328,12 @@ class PlayerActivity : AppCompatActivity() {
             return
         }
 
-        pendingResumeMs = PlayerPrefs.getPositionMs(this, streamKey)
+        // Resume point travels with the launch intent as well as
+        // prefs, so a prefs read race can never start from 0.
+        pendingResumeMs = max(
+            intent.getLongExtra(EXTRA_RESUME_MS, 0L),
+            PlayerPrefs.getPositionMs(this, streamKey),
+        )
         val savedEngine = PlayerPrefs.getEngine(this)
         autoEngineMode = savedEngine == PlayerPrefs.ENGINE_AUTO
         activeEngine = if (savedEngine == PlayerPrefs.ENGINE_AUTO) {
@@ -488,6 +494,12 @@ class PlayerActivity : AppCompatActivity() {
             holder.addCallback(
                 object : SurfaceHolder.Callback {
                     override fun surfaceCreated(holder: SurfaceHolder) {
+                        // Rotation recreates the surface; without
+                        // rebinding, EXO keeps rendering into the
+                        // dead surface and landscape stays black.
+                        if (isExoFamily(activeEngine)) {
+                            try { exoPlayer?.setVideoSurfaceView(exoSurface) } catch (_: Throwable) {}
+                        }
                         applyExoAspect()
                     }
                     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
@@ -497,6 +509,13 @@ class PlayerActivity : AppCompatActivity() {
                 },
             )
             addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyExoAspect() }
+        }
+        videoContainer.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            // Container resize on rotation: EXO/FS surfaces have a
+            // fixed layout box from the old orientation and would
+            // stay portrait-sized in landscape without this.
+            applyExoAspect()
+            applyFsAspect()
         }
         videoContainer.addView(exoSurface)
         videoContainer.addView(fsSurface)
@@ -598,6 +617,26 @@ class PlayerActivity : AppCompatActivity() {
                     or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
                     or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
                 )
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // configChanges keeps the activity alive across rotation;
+        // surfaces must be resized/rebound for the new bounds.
+        applyImmersive()
+        if (!::root.isInitialized) return
+        root.post {
+            applyExoAspect()
+            applyFsAspect()
+            if (mpvActive && mpvSurface.width > 0 && mpvSurface.height > 0) {
+                val w = mpvSurface.width
+                val h = mpvSurface.height
+                mpvExec { it.setPropertyString("android-surface-size", "${w}x${h}") }
+                applyMpvAspect()
+            }
+            syncFreezeFrame()
+            sendState()
         }
     }
 
@@ -1275,6 +1314,14 @@ class PlayerActivity : AppCompatActivity() {
                             // the library constructor starts paused, and a
                             // load can re-apply that state. Preserve a
                             // user pause across switches/reconnects.
+                            m.setPropertyBoolean("pause", userPaused)
+                        } else if (mpvFileLoaded) {
+                            // Surface recreated by rotation after the
+                            // file already loaded: pending url is
+                            // consumed, so just rebind VO and undo
+                            // the pause surfaceDestroyed applied,
+                            // else landscape stays frozen/black.
+                            m.setPropertyString("vo", "gpu-next")
                             m.setPropertyBoolean("pause", userPaused)
                         }
                     }
@@ -2673,11 +2720,11 @@ class PlayerActivity : AppCompatActivity() {
                 }
                 if (!destroyed && overlayReady) {
                     sendState()
-                    // Save resume point every 10s while playing, so a crash
+                    // Save resume point every 5s while playing, so a crash
                     // or force-stop does not lose the whole session.
                     val now = System.currentTimeMillis()
                     if (hasReportedStart && !userPaused && lastPositionMs > 3000L &&
-                        now - lastProgressSaveAtMs >= 10_000L
+                        now - lastProgressSaveAtMs >= 5_000L
                     ) {
                         lastProgressSaveAtMs = now
                         saveCurrentProgress()
@@ -3009,6 +3056,7 @@ class PlayerActivity : AppCompatActivity() {
             "pause" -> {
                 captureFreezeNow()
                 userPaused = true
+                saveCurrentProgress()
                 evalJs("UI.buffering(false)")
                 hideFreezeFrame()
                 if (activeEngine == PlayerPrefs.ENGINE_FS) {
