@@ -1059,8 +1059,9 @@ class PlayerActivity : AppCompatActivity() {
     // quiet: dialogue sits near -27 dBFS (dialnorm) and the stereo
     // downmix on a phone drops the centre channel further, so the
     // same system volume sounds far slower than a stereo AAC track.
-    // Normal players compensate with downmix gain; do the same,
-    // only for surround tracks, stereo stays at unity.
+    // Normal players compensate with downmix gain; do the same.
+    // Surround gets the big boost, stereo movie tracks are also
+    // mastered quiet next to MPV, so they get a light boost too.
     private fun isSurroundAudio(codec: String, channels: Int): Boolean {
         if (channels > 2) return true
         val c = codec.lowercase(Locale.ROOT)
@@ -1077,9 +1078,13 @@ class PlayerActivity : AppCompatActivity() {
                 exoLoudnessEnhancer = LoudnessEnhancer(session)
                 exoLoudnessSession = session
             }
-            // +5 dB for surround downmix only; 0 = unity for stereo.
-            exoLoudnessEnhancer?.setTargetGain(if (boost) 500 else 0)
-            exoLoudnessEnhancer?.enabled = boost
+            // LoudnessEnhancer compresses samples pushed past
+            // the platform range instead of hard-clipping them,
+            // so dialogue can come up without loud scenes
+            // phatne. Surround downmix +8 dB (dialogue sits
+            // near -27 dBFS), stereo/mono +3 dB light enhance.
+            exoLoudnessEnhancer?.setTargetGain(if (boost) 800 else 300)
+            exoLoudnessEnhancer?.enabled = true
         } catch (_: Throwable) {
             // Effect unavailable on this device: playback continues
             // at unity gain, never a failure.
@@ -1777,7 +1782,15 @@ class PlayerActivity : AppCompatActivity() {
         // Default seek parameters like normal players: EXACT
         // made MKV-without-cues seeks scan and hang on the ring.
         player.setSeekParameters(SeekParameters.DEFAULT)
-        player.setAudioAttributes(AudioAttributes.DEFAULT, true)
+        // Movie content type, like normal players: OEM audio
+        // tuning keys off this; DEFAULT is content-type unknown.
+        player.setAudioAttributes(
+            AudioAttributes.Builder()
+                .setUsage(C.USAGE_MEDIA)
+                .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                .build(),
+            true,
+        )
         player.setHandleAudioBecomingNoisy(true)
         player.setWakeMode(C.WAKE_MODE_NETWORK)
         player.setPlaybackSpeed(currentSpeed)
