@@ -201,7 +201,6 @@ class PlayerActivity : AppCompatActivity() {
     private var lastFreezeCaptureAtMs = 0L
     private var freezeCaptureInFlight = false
     @Volatile private var mpvScreenshotInFlight = false
-    @Volatile private var mpv2ScreenshotInFlight = false
     private var pixelCopyFallbackPending = false
     private var controlsVisible = true
 
@@ -2970,8 +2969,7 @@ class PlayerActivity : AppCompatActivity() {
         // queued ahead of any seek/stop), so keep a stale freeze
         // off it; the capture shows itself when it lands.
         if (freezeBitmap == null &&
-            ((mpvScreenshotInFlight && activeEngine == PlayerPrefs.ENGINE_MPV) ||
-                (mpv2ScreenshotInFlight && activeEngine == PlayerPrefs.ENGINE_MPV2))) {
+            mpvScreenshotInFlight && activeEngine == PlayerPrefs.ENGINE_MPV) {
             freezeView.visibility = View.GONE
             return
         }
@@ -3181,11 +3179,30 @@ class PlayerActivity : AppCompatActivity() {
     // failed copy keeps the previous freeze -- never poster/black.
     private fun captureExoFreeze() {
         if (!exoFirstFrameRendered || !::exoSurface.isInitialized) return
-        if (exoSurface.visibility != View.VISIBLE) return
-        if (exoSurface.holder.surface?.isValid != true) return
+        captureSurfaceFreeze(exoSurface, exoVideoRotation, FREEZE_KIND_SURFACE)
+    }
+
+    // MPV2 freeze frame: its libmpv build has no screenshot
+    // encoder (log evidence 2026-12-21: every screenshot-to-file
+    // failed with "Could not open libavcodec encoder"), so the
+    // stuck frame never landed and the warn trio flooded the
+    // log every 5s. MPV2 renders into a classic full-screen
+    // SurfaceView (letterbox/panscan inside it), so PixelCopy
+    // of that surface is exactly the live display, manual
+    // aspect size and borders included -- FREEZE_KIND_WINDOW
+    // lays it back full-screen, no size jump on loading.
+    private fun captureMpv2Freeze() {
+        if (!mpv2Active || !mpv2FileLoaded || !realFrameShown) return
+        if (!::mpv2Surface.isInitialized) return
+        captureSurfaceFreeze(mpv2Surface, 0, FREEZE_KIND_WINDOW)
+    }
+
+    private fun captureSurfaceFreeze(surface: SurfaceView, rotation: Int, kind: Int) {
+        if (surface.visibility != View.VISIBLE) return
+        if (surface.holder.surface?.isValid != true) return
         if (freezeCaptureInFlight) return
-        val w = exoSurface.width
-        val h = exoSurface.height
+        val w = surface.width
+        val h = surface.height
         if (w <= 0 || h <= 0) return
         val targetW = min(640, w)
         val targetH = max(1, h * targetW / w)
@@ -3196,21 +3213,24 @@ class PlayerActivity : AppCompatActivity() {
         }
         freezeCaptureInFlight = true
         lastFreezeCaptureAtMs = System.currentTimeMillis()
-        val captureRotation = exoVideoRotation
-        val captureBoxW = exoSurface.width
-        val captureBoxH = exoSurface.height
+        val captureRotation = rotation
+        // Exact surface box only for EXO (its surface is sized to
+        // the manual aspect); a window-kind capture already
+        // contains the borders/crop and stays full-screen.
+        val captureBoxW = if (kind == FREEZE_KIND_SURFACE) surface.width else 0
+        val captureBoxH = if (kind == FREEZE_KIND_SURFACE) surface.height else 0
         val captureViewW = videoContainer.width
         val captureViewH = videoContainer.height
         val captureFormatMode = formatMode % 5
         try {
-            PixelCopy.request(exoSurface, bmp, { result ->
+            PixelCopy.request(surface, bmp, { result ->
                 freezeCaptureInFlight = false
                 if (destroyed || result != PixelCopy.SUCCESS) {
                     bmp.recycle()
                 } else {
                     setFreezeBitmap(
                         bmp,
-                        FREEZE_KIND_SURFACE,
+                        kind,
                         captureRotation,
                         boxW = captureBoxW,
                         boxH = captureBoxH,
@@ -3226,8 +3246,8 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
-    // Capture the exact frame on screen right now. EXO/N-EXO use
-    // PixelCopy on the SurfaceView. MPV uses libmpv's screenshot-to-file
+    // Capture the exact frame on screen right now. EXO/N-EXO and
+    // MPV2 use PixelCopy on their SurfaceView. MPV uses libmpv's screenshot-to-file
     // (video only), which works with controls up, paused, or
     // buffering -- unlike window PixelCopy, which bakes the overlay
     // in and can come back black from the child layer. The command
@@ -3272,40 +3292,7 @@ class PlayerActivity : AppCompatActivity() {
     private fun captureFreezeNow() {
         if (destroyed || isInPictureInPictureMode) return
         if (activeEngine == PlayerPrefs.ENGINE_MPV2) {
-            if (!mpv2Active || !mpv2FileLoaded || !realFrameShown) return
-            if (mpv2ScreenshotInFlight || mpv2 == null) return
-            mpv2ScreenshotInFlight = true
-            lastFreezeCaptureAtMs = System.currentTimeMillis()
-            val file = java.io.File(cacheDir, "freeze-frame2-${System.nanoTime()}.jpg")
-            try {
-                mpv2Executor.execute {
-                    try {
-                        val m = mpv2
-                        if (m != null && mpv2Active) {
-                            m.command(arrayOf("screenshot-to-file", file.absolutePath, "video"))
-                        }
-                    } catch (_: Throwable) {
-                    }
-                    val captureRotation = mpv2VideoRotation
-                    val captureRatio = if (mpv2DisplayW > 0 && mpv2DisplayH > 0) {
-                        mpv2DisplayW.toFloat() / mpv2DisplayH.toFloat()
-                    } else {
-                        0f
-                    }
-                    decodeFreezeAsync(file) { captured ->
-                        mpv2ScreenshotInFlight = false
-                        if (destroyed) captured?.recycle()
-                        else if (captured != null) setFreezeBitmap(
-                            captured,
-                            FREEZE_KIND_NATIVE,
-                            captureRotation,
-                            captureRatio,
-                        )
-                    }
-                }
-            } catch (_: Throwable) {
-                mpv2ScreenshotInFlight = false
-            }
+            captureMpv2Freeze()
             return
         }
         if (isExoFamily(activeEngine)) {

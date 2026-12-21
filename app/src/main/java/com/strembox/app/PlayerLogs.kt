@@ -18,6 +18,10 @@ import java.util.Locale
  * ~128 KB, so it can never slow the app or fill storage.
  * Consecutive identical lines collapse into one "(xN)" line so
  * a buffering/log flood cannot push the useful lines out.
+ * Repeated libmpv warn lines (same text, only a temp filename
+ * or counter changed) collapse over a 60s window into one line
+ * plus a "(same warn xN)" summary -- log evidence 2026-12-21:
+ * MPV2's screenshot warn trio every 5s filled the whole log.
  *
  * Nothing sensitive is written: stream URLs are reduced to
  * scheme://host/...ext (no path, query, userinfo or token),
@@ -34,6 +38,8 @@ object PlayerLogs {
     private val timeFormat = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
     private var lastLineKey = ""
     private var repeatCount = 0
+    // libmpv warn dedupe window: normalized key -> (firstAtMs, suppressed)
+    private val warnSeen = HashMap<String, LongArray>()
 
     @Synchronized
     fun init(context: Context) {
@@ -47,6 +53,30 @@ object PlayerLogs {
         val file = logFile ?: return
         val clean = sanitize(message).take(MAX_LINE_CHARS)
         if (clean.isBlank()) return
+        if (clean.startsWith("libmpv warn")) {
+            // Same warn again within 60s (temp filename / counter
+            // digits normalized away): count it, don't append.
+            val warnKey = tag + "|" + clean
+                .replace(Regex("'[^']*'"), "'...'")
+                .replace(Regex("\\d{6,}"), "#")
+            val now = System.currentTimeMillis()
+            val seen = warnSeen[warnKey]
+            if (seen != null && now - seen[0] < 60_000L) {
+                seen[1]++
+                return
+            }
+            if (seen != null && seen[1] > 0) {
+                flushRepeatLocked(file)
+                appendLocked(
+                    file,
+                    "  (same warn x${seen[1] + 1} in last minute)\n",
+                )
+            }
+            warnSeen[warnKey] = longArrayOf(now, 0L)
+            if (warnSeen.size > 64) {
+                warnSeen.entries.removeAll { now - it.value[0] >= 60_000L }
+            }
+        }
         val key = "$tag|$clean"
         if (key == lastLineKey) {
             repeatCount++
@@ -61,6 +91,13 @@ object PlayerLogs {
     fun read(): String {
         val file = logFile ?: return ""
         flushRepeatLocked(file)
+        // Surface suppressed warn repeats before handing the log out.
+        for ((_, seen) in warnSeen) {
+            if (seen[1] > 0) {
+                appendLocked(file, "  (same warn x${seen[1] + 1} in last minute)\n")
+                seen[1] = 0
+            }
+        }
         lastLineKey = ""
         return try {
             if (file.exists()) file.readText() else ""
@@ -73,6 +110,7 @@ object PlayerLogs {
     fun clear() {
         lastLineKey = ""
         repeatCount = 0
+        warnSeen.clear()
         try {
             logFile?.writeText("")
         } catch (_: Throwable) {
