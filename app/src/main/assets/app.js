@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Asal app version native se; hardcode sirf fallback hai.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '1.4.1'; } catch (_) { return '1.4.1'; }
+  try { return native?.getAppVersion?.() || '1.4.2'; } catch (_) { return '1.4.2'; }
 }
 function isNewerVersion(tag, cur) {
   const a = String(tag).split('.').map((n) => parseInt(n, 10) || 0);

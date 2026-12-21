@@ -1520,18 +1520,22 @@ class PlayerActivity : AppCompatActivity() {
         // If the surface is not ready yet, surfaceCreated attaches and loads.
     }
 
-    // SDR colour: COLOR_MODE_DEFAULT pins the window/display to
-    // sRGB, which desaturates BT.709 video on wide-gamut AMOLED
-    // panels (KING: EXO/N-EXO SDR feeka, MPV sahi -- MPV's
-    // SurfaceControl layer is not pinned that way). Wide-gamut
-    // window mode lets SurfaceFlinger map BT.709 SDR to the panel
-    // gamut preserving saturation; HDR keeps COLOR_MODE_HDR.
+    // EXO/N-EXO colour (KING 2026-12-21: HDR/SDR enhance me
+    // reddish tone, beautiful colour chahiye, dark nahi):
+    // COLOR_MODE_WIDE_COLOR_GAMUT pushed the panel into its
+    // vivid wide-gamut mapping, stretching BT.709 reds past
+    // natural (skin/reddish oversaturation). SDR now uses
+    // COLOR_MODE_DEFAULT: accurate BT.709/sRGB mapping, natural
+    // skin and reds, no brightness loss. HDR content keeps
+    // COLOR_MODE_HDR so BT.2020/PQ or HLG tone mapping stays
+    // correct and bright instead of flattening to SDR.
+    // MPV/MPV2 colour paths are untouched.
     private fun applyWindowColorMode(hdr: Boolean) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             window.colorMode = if (hdr) {
                 ActivityInfo.COLOR_MODE_HDR
             } else {
-                ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT
+                ActivityInfo.COLOR_MODE_DEFAULT
             }
         }
     }
@@ -1539,7 +1543,7 @@ class PlayerActivity : AppCompatActivity() {
     private fun startExo(seekToMs: Long, gen: Int, engine: String) {
         mpv2Surface.visibility = View.GONE
         exoSurface.visibility = View.VISIBLE
-        // Start in SDR wide-gamut mode; onTracksChanged switches
+        // Start in SDR natural-colour mode; onTracksChanged switches
         // to HDR only when the selected track itself is HDR.
         applyWindowColorMode(hdr = false)
         mpvSurface.visibility = View.GONE

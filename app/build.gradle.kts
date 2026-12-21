@@ -11,8 +11,8 @@ android {
         applicationId = "com.strembox.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 28
-        versionName = "1.4.1"
+        versionCode = 29
+        versionName = "1.4.2"
 
     }
 
@@ -91,13 +91,18 @@ dependencies {
     // Second player: Media3 ExoPlayer + Jellyfin FFmpeg decoder.
     // Jellyfin ships one statically-linked libffmpegJNI.so, so it
     // cannot collide with LibMPV's libav*.so files.
-    // Third player "EXN": NextLib FFmpeg renderers, vendored in
-    // app/libs/nextlib-exn.aar with its FFmpeg libs renamed
-    // (libavcodec.so -> libxncodec.so etc., SONAME/DT_NEEDED patched
-    // in place) so they cannot collide with LibMPV either.
-    // Media3 1.9.3 is NextLib's version; Jellyfin's 1.9.0 decoder
-    // references were verified present in 1.9.3.
-    val media3 = "1.9.3"
+    // Third player "N-EXO": NextLib 1.11.1-0.19.0 FFmpeg
+    // renderers, vendored in app/libs/nextlib-exn.aar with its
+    // native libs renamed same-length (libavcodec.so ->
+    // libxncodec.so, libavformat.so -> libxnformat.so,
+    // libass.so -> libxss.so, etc.; SONAME/DT_NEEDED patched in
+    // place, readelf-verified both ABIs) so they cannot collide
+    // with LibMPV either. Rename must be redone on update.
+    // Media3 1.11.1 is NextLib's version. Jellyfin's decoder is
+    // still 1.9.0+1 (no newer release); every Media3 reference
+    // in its classes was verified present in 1.11.1, so EXO
+    // keeps its AC3/DTS FFmpeg audio path.
+    val media3 = "1.11.1"
     implementation("androidx.media3:media3-exoplayer:$media3")
     implementation("androidx.media3:media3-exoplayer-hls:$media3")
     implementation("androidx.media3:media3-exoplayer-dash:$media3")
