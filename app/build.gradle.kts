@@ -114,7 +114,11 @@ dependencies {
     // -> libstcodec.so, libplayer.so -> libstayer.so,
     // libc++_shared.so -> libst+_shared.so, etc.) so none collide
     // with the first MPV's identically named libs. Java/JNI side
-    // is dev.jdtech.mpv, distinct from is.xyz.mpv. Rename must be
-    // redone if this AAR is ever updated.
+    // is dev.jdtech.mpv, distinct from is.xyz.mpv. Its AAR
+    // metadata minCompileSdk is lowered 37 -> 36: the AAR has no
+    // resources or API 37 references (classes use Context only,
+    // native libs target API 24), while this project and AGP
+    // 8.13 compile against SDK 36. Rename and metadata patch
+    // must be redone if this AAR is ever updated.
     implementation(files("libs/stremio-mpv2.aar"))
 }
