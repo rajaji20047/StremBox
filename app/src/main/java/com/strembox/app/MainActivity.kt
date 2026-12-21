@@ -277,8 +277,10 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun clearCache() {
             runOnUiThread {
+                // Sirf WebView HTTP cache (disk + RAM); local storage,
+                // addons, settings aur Continue Watching nahi udte.
                 webView.clearCache(true)
-                Toast.makeText(this@MainActivity, "Cache cleared", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this@MainActivity, "WebView cache cleared", Toast.LENGTH_SHORT).show()
             }
         }
 

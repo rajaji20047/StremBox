@@ -1832,7 +1832,7 @@ function openSettings() {
         <span class="flex">Reduce motion<small>Use fewer animations.</small></span>
         <i class="switch${S.reduceMotion ? ' yes' : ''}"></i>
       </button>
-      ${btn('clearCache', 'Clear cache', icon('folder', 22) + '<span class="flex">Clear cache<small>Catalog and poster cache.</small></span>' + icon('right', 16), 'setting')}
+      ${btn('clearCache', 'Clear WebView cache', icon('folder', 22) + '<span class="flex">Clear WebView cache<small>WebView, catalog and poster cache.</small></span>' + icon('right', 16), 'setting')}
     </div>
 
     <h2 class="sub">About</h2>
@@ -2191,7 +2191,7 @@ document.addEventListener('click', async (e) => {
     case 'clearCache':
       Stremio.clearCaches();
       if (native?.clearCache) native.clearCache();
-      else notify('Cache cleared');
+      else notify('WebView cache cleared');
       break;
     case 'aboutApp': {
       const sheetLayer = openSheet(
