@@ -3105,7 +3105,7 @@ class PlayerActivity : AppCompatActivity() {
         .put("managed", episodesArray.length() > 0)
         .put("online", false)
         .put("captionFiles", false)
-        .put("rating", sourcesJson)
+        .put("sources", sourcesJson)
         .put("volume", getSystemVolumePct())
         .put("s", curSeason)
         .put("e", curEpisode)
@@ -3273,11 +3273,6 @@ class PlayerActivity : AppCompatActivity() {
                     screenBrightness = norm
                 }
             }
-
-            // Rating is UI state only; it must never touch volume
-            // or source switching (the old shared "vote" command
-            // turned a Like tap into 1% system volume).
-            "rating" -> Unit
 
             "source" -> switchSource(value.roundToInt())
 

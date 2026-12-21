@@ -109,7 +109,6 @@
       #foot,
       #center,
       .tools,
-      #ratings,
       #timeline,
       #actions,
       #bright,
@@ -150,35 +149,6 @@
       #bar svg {
         width: clamp(21px, 2.8vw, 33px);
         height: clamp(21px, 2.8vw, 33px);
-      }
-      #ratings {
-        position: absolute;
-        left: 50%;
-        transform: translateX(-50%);
-        gap: 1.6vw;
-      }
-      #ratings button {
-        border-radius: 50%;
-        background: rgba(43, 43, 45, 0.800);
-        box-shadow: 0 0 0 0.6px rgba(255, 255, 255, 0.110) inset;
-        width: clamp(38px, 5.28vw, 66px);
-        height: clamp(38px, 5.28vw, 66px);
-        min-width: 0;
-        min-height: 0;
-      }
-      #ratings svg {
-        width: 53%;
-        height: 53%;
-      }
-      #ratings button.on {
-        color: #101012;
-        background: white;
-      }
-      #ratings button.on svg {
-        fill: currentColor;
-      }
-      #down svg {
-        transform: rotate(180deg);
       }
       #center {
         top: 47.5%;
@@ -471,11 +441,6 @@
           width: 24px;
           height: 24px;
         }
-        #ratings button {
-          width: 43px;
-          height: 43px;
-          margin: 0 6px;
-        }
         #center button {
           width: 65px;
           height: 65px;
@@ -546,9 +511,6 @@
         #caption {
           font-size: 12px;
         }
-        #ratings {
-          gap: 9px;
-        }
       }
       @supports not (width: max(1px, 2px)) {
         :root {
@@ -579,10 +541,6 @@
         }
         #caption {
           max-width: 16vw;
-        }
-        #ratings button {
-          width: 33px;
-          height: 33px;
         }
         .tools {
           gap: 1px;
@@ -847,11 +805,6 @@
       #center #play svg {width:6.1vw;height:6.1vw;min-width:44px;min-height:44px;max-width:82px;max-height:82px}
       #center #prev svg,#center #skip svg {width:4.7vw;height:4.7vw;min-width:35px;min-height:35px}
       #bar {top:1.75vh}
-      #ratings button {background:rgba(62,62,64,.79);box-shadow:none}
-      #ratings svg {width:48%;height:48%}
-      #ratings button.on {background:#fff;color:#111}
-      #ratings button.active svg {animation:approve .34s cubic-bezier(.2,.72,.3,1)}
-      @keyframes approve {0%{scale:.78}45%{scale:1.15}100%{scale:1}}
       #bar .tools:last-child {margin-right:-10px;gap:.45vw;}
       #bar .tools:last-child button {min-width:40px;width:4.65vw}
       #bar .tools:last-child svg {width:2.6vw;height:2.6vw;min-width:20px;min-height:20px}
@@ -898,11 +851,6 @@
       #unlock small {font-size:.8em;color:#c3c3c7; margin-top:.32em}
       body.locked #words {transition:bottom .18s}
       body.locked.prompt #words {bottom:35vh}
-      #classification {position:absolute;top:9vh;left:var(--edge);opacity:0;padding:.3em .5em .3em .75em;
-        border-left:2px solid var(--red);letter-spacing:.015em;font-size:1.06em;line-height:1.4;
-        color:#fff;text-shadow:0 1px 4px black;pointer-events:none;transition:opacity .24s}
-      body.notice:not(.show) #classification:not(:empty){opacity:1}
-      #modal:not([hidden]) ~ #classification {display:none}
       /* Dedicated immersive panels. Content stays clear of both display cutouts. */
       #modal.wide {background:rgba(0,0,0,.955)}
       #modal.wide #picker {
@@ -1088,7 +1036,6 @@
         padding: .1em .25em !important; transition: none !important;
       }
 
-      #ratings { display: none !important; }
       #volBox {
         position: absolute; top: 48%; right: var(--edge);
         transform: translateY(-50%); display: flex; flex-direction: column;
@@ -1357,10 +1304,6 @@
     <div id="controls" class="full">
       <div id="bar">
         <div class="tools"><button id="back" aria-label="Back"></button><span id="caption"></span></div>
-        <div id="ratings">
-          <button id="down" aria-label="Not for me"></button><button id="like" aria-label="I like this"></button
-          ><button id="love" aria-label="I love this"></button>
-        </div>
         <div class="tools">
           <button id="engine" aria-label="Switch player engine">MPV</button>
           <span id="decoder" aria-label="Decoder">HW</span>
@@ -1411,7 +1354,6 @@
     <div id="buffer" role="status" aria-label="Buffering" hidden></div>
     <div id="tip" hidden></div>
     <div id="feedback" role="status"></div>
-    <div id="classification" aria-hidden="true"></div>
     <button id="unlock" hidden aria-label="Unlock screen"></button>
     <script>
       'use strict';
@@ -1429,9 +1371,6 @@
         back: '<path d="M20 12H4m7-7-7 7 7 7"/>',
         lock: '<rect x="4" y="9" width="16" height="12" rx="2"/><path d="M8 9V6a4 4 0 0 1 8 0v3m-4 5v2"/>',
         unlock: '<rect x="4" y="9" width="16" height="12" rx="2"/><path d="M8 9V6a4 4 0 0 1 8 0m-4 14v-4"/>',
-        thumb:
-          '<path d="M3 10h4v10H3zM7 10l3.5-4.6c.6-1 .9-3.5 2-3.4 2 .2 2.6 1.5 2.3 3.6L14 9h5c2 0 2.6 1.4 2.1 3l-2 7c-.4 1.3-1.1 2-2.5 2h-6.4L7 19"/>',
-        love: '<g transform="translate(-1 4) scale(.83)"><path fill="currentColor" d="M3 10h4v10H3zM7 10l4-5V3c1-3 5-1 4 3l-1 3h5q3 0 2 3l-2 7q-.4 2-3 2h-4l-5-2Z"/></g><path d="M14 2q3-.8 4 1l-.5 3h2Q23 6 22 9l-1.6 5"/>',
         play: '<path d="M5 3.4c0-1.1 1-1.5 1.9-1l14.5 8.5c.9.5.9 1.7 0 2.2L6.9 21.6c-.9.5-1.9.1-1.9-1Z"/>',
         pause:
           '<rect x="5" y="3" width="5" height="18" rx=".8"/><rect x="14" y="3" width="5" height="18" rx=".8"/>',
@@ -1459,13 +1398,11 @@
       function label(id, name, graphic) {
         $(id).innerHTML = icon(graphic || id) + (name || '');
       }
-      ['back', 'lock', 'unlock', 'love', 'sun', 'prev', 'skip', 'dismiss'].forEach((id) => label(id));
+      ['back', 'lock', 'unlock', 'sun', 'prev', 'skip', 'dismiss'].forEach((id) => label(id));
       for(const id of ['prev','skip']) $(id).insertAdjacentHTML('beforeend','<span class="skipDelta" aria-hidden="true"></span>');
       $('unlock').innerHTML='<i>'+icon('lock')+'</i><span>Screen Locked</span><small>Tap to Unlock</small>';
       label('return', '', 'back');
       label('retryStream', 'Reload', 'reload');
-      label('like', '', 'thumb');
-      label('down', '', 'thumb');
       label('episodes', 'Episodes');
       label('next', 'Next Ep.');
       label('tracks', 'Subtitles');
@@ -1474,7 +1411,6 @@
         list = [],
         idx = -1,
         points = [],
-        vote = 0,
         locked = false,
         drag = false,
         touched = false,
@@ -1507,24 +1443,16 @@
         clearTimeout(tipTimer);
         tipTimer = setTimeout(() => $('feedback').classList.remove('current'), 1100);
       }
-      let ratingTimer,offerRating=false;
       function hide() {
         if (!drag && $('modal').hidden && !touched) {
           document.body.classList.remove('show');
           $('controls').setAttribute('aria-hidden', 'true');
           send('controls', 0);
-          if(offerRating&&state.d&&$('classification').textContent&&$('modal').hidden){
-            offerRating=false;
-            document.body.classList.add('notice');
-            clearTimeout(ratingTimer);
-            ratingTimer=setTimeout(()=>document.body.classList.remove('notice'),3700);
-          }
         }
       }
       function show() {
         clearTimeout(hideTimer);
         if (locked || !$('modal').hidden) return;
-        document.body.classList.remove('notice');
         document.body.classList.add('show');
         $('controls').removeAttribute('aria-hidden');
         send('controls', 1);
@@ -1783,13 +1711,6 @@
         refreshMenu();
         tick();
       }
-      function ratings() {
-        ['down', 'like', 'love'].forEach((k, i) => {
-          const on = vote === [-1, 1, 2][i];
-          $(k).classList.toggle('on', on);
-          $(k).setAttribute('aria-pressed', String(on));
-        });
-      }
       function setup(cfg) {
         buffering(true);
         lastToggle = -1000;
@@ -1799,24 +1720,19 @@
         window._streamSources = [];
         window._streamSrcIdx = 0;
         window._streamSrcHash = '';
-        if (typeof cfg.rating === 'string' && cfg.rating.charAt(0) === '[') {
+        if (typeof cfg.sources === 'string' && cfg.sources.charAt(0) === '[') {
           try {
-            const parsed = JSON.parse(cfg.rating);
+            const parsed = JSON.parse(cfg.sources);
             if (Array.isArray(parsed) && parsed.length && Array.isArray(parsed[0]) && parsed[0].length >= 3) {
               window._streamSources = parsed;
               let h = 0;
-              for (let i = 0; i < cfg.rating.length; i++) h = ((h << 5) - h + cfg.rating.charCodeAt(i)) | 0;
+              for (let i = 0; i < cfg.sources.length; i++) h = ((h << 5) - h + cfg.sources.charCodeAt(i)) | 0;
               window._streamSrcHash = String(h);
               let picked = parsed.findIndex((r) => r && r[3] === 1);
               if (picked < 0) picked = 0;
               window._streamSrcIdx = picked;
             }
           } catch (_) {}
-          offerRating = false;
-          $('classification').textContent = '';
-        } else {
-          offerRating=!!cfg.rating&&!/^(NR|N\/A|UNRATED)$/i.test(cfg.rating);
-          $('classification').textContent=offerRating?'RATED '+cfg.rating:'';
         }
         const _sb = $('sources');
         if (_sb) {
@@ -1835,8 +1751,6 @@
           .map(Number)
           .filter((x) => x >= 0)
           .sort((a, b) => a - b);
-        vote = cfg.vote || 0;
-        ratings();
         document.body.classList.toggle('reduce', !!cfg.reduce);
         $('brightness').value = clamp(cfg.brightness || 72, 3, 100);
         paint($('brightness'));
@@ -1870,7 +1784,7 @@
         buffering(false);
         $('feedback').classList.remove('current');
         $('tip').hidden = $('unlock').hidden = true;
-        document.body.classList.remove('locked','notice','prompt');
+        document.body.classList.remove('locked','prompt');
         jumpAt=-1000;jumpDir=totalJump=0;
         clearTimeout(jumpTimer);clearTimeout(markTimer);clearTimeout(tapTimer);clearTimeout(burst);
         for(const id of ['prev','skip'])$(id).classList.remove('jumping','resting');
@@ -2821,17 +2735,6 @@
           case 'unlock':
             toggleLock(false);
             break;
-          case 'down':
-          case 'like':
-          case 'love': {
-            const r = { down: -1, like: 1, love: 2 }[b.id];
-            vote = vote === r ? 0 : r;
-            ratings();
-            send('rating', vote);
-            b.classList.remove('active');void b.offsetWidth;b.classList.add('active');
-            show();
-            break;
-          }
           case 'next':
             send('episode', idx + 1);
             break;
