@@ -18,3 +18,8 @@
 # EXN (NextLib) FFmpeg renderers + native methods.
 -keep class io.github.anilbeesetti.nextlib.** { *; }
 -dontwarn io.github.anilbeesetti.nextlib.**
+
+# FS (FSPlayer): native RegisterNatives/callbacks look Java names
+# up verbatim. The AAR also ships consumer rules; keep ours too.
+-keep class com.debugly.fsplayer.** { *; }
+-dontwarn com.debugly.fsplayer.**

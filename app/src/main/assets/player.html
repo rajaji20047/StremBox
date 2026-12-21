@@ -2098,7 +2098,7 @@
         if (engBtn) {
           engBtn.hidden = false;
           engBtn.disabled = false;
-          const engLabel = { exo: 'EXO', exn: 'N-EXO' }[state.engine] || 'MPV';
+          const engLabel = { exo: 'EXO', exn: 'N-EXO', fs: 'FS' }[state.engine] || 'MPV';
           if (engBtn.textContent !== engLabel) engBtn.textContent = engLabel;
         }
         const decBtn = $('decoder');
@@ -2833,7 +2833,7 @@
             openPanel('audio');
             break;
           case 'engine':
-            send('engine', { mpv: 1, exo: 2, exn: 0 }[state.engine] ?? 1);
+            send('engine', { mpv: 1, exo: 2, exn: 3, fs: 0 }[state.engine] ?? 1);
             show();
             break;
           case 'return':

@@ -11,8 +11,8 @@ android {
         applicationId = "com.strembox.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 20
-        versionName = "1.3.3"
+        versionCode = 21
+        versionName = "1.3.4"
 
     }
 
@@ -107,4 +107,10 @@ dependencies {
     implementation("androidx.media3:media3-ui:$media3")
     implementation("org.jellyfin.media3:media3-ffmpeg-decoder:1.9.0+1")
     implementation(files("libs/nextlib-exn.aar"))
+
+    // Fourth player "FS": FSPlayer (ijkplayer successor, FFmpeg
+    // 8.1.2, accurate seek). Its AAR ships only libfsplayer.so +
+    // libsmb2.so (FFmpeg statically linked), so no native lib name
+    // collides with MPV, EXN or Jellyfin.
+    implementation("io.github.debugly:fsplayer:1.1.2")
 }

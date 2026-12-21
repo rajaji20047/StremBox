@@ -13,7 +13,9 @@ import android.os.Bundle
 import android.os.Handler
 import android.net.Uri
 import android.os.Looper
+import android.os.PowerManager
 import android.util.Rational
+import android.view.Gravity
 import android.view.KeyEvent
 import android.view.PixelCopy
 import android.view.Surface
@@ -65,6 +67,9 @@ import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.ui.SubtitleView
+import com.debugly.fsplayer.player.FSPlayer
+import com.debugly.fsplayer.player.IMediaPlayer
+import com.debugly.fsplayer.player.misc.ITrackInfo
 import `is`.xyz.mpv.MPV
 import `is`.xyz.mpv.MPVNode
 import `is`.xyz.mpv.Utils
@@ -120,6 +125,7 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var root: FrameLayout
     private lateinit var videoContainer: FrameLayout
     private lateinit var mpvSurface: SurfaceView
+    private lateinit var fsSurface: SurfaceView
     private lateinit var exoTexture: TextureView
     private lateinit var exoSubtitleView: SubtitleView
     private lateinit var freezeView: ImageView
@@ -238,6 +244,21 @@ class PlayerActivity : AppCompatActivity() {
     private var exoDecoderMode = "HW"
     private var exoAudioTracks: List<ExoTrackChoice> = emptyList()
     private var exoSubTracks: List<ExoTrackChoice> = emptyList()
+
+    // Fourth engine: FSPlayer (ijkplayer successor, FFmpeg 8.1.2).
+    private var fsPlayer: FSPlayer? = null
+    private var fsVideoW = 0
+    private var fsVideoH = 0
+    private var fsSarRatio = 1f
+    private var fsFirstFrameRendered = false
+    private var fsDecoderMode = "HW"
+    private var fsBufferedMs = 0L
+    private var fsPendingSeekMs = 0L
+    private var fsPrepared = false
+    private var fsAudioTracks: List<MpvTrackChoice> = emptyList()
+    private var fsSubTracks: List<MpvTrackChoice> = emptyList()
+    private var fsLastPosMs = -1L
+    private var fsLastMoveAtMs = 0L
 
     private data class ExoTrackChoice(
         val label: String,
@@ -419,6 +440,30 @@ class PlayerActivity : AppCompatActivity() {
                 },
             )
         }
+        fsSurface = SurfaceView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER,
+            )
+            visibility = View.GONE
+            holder.addCallback(
+                object : SurfaceHolder.Callback {
+                    override fun surfaceCreated(holder: SurfaceHolder) {
+                        if (activeEngine == PlayerPrefs.ENGINE_FS) {
+                            try { fsPlayer?.setDisplay(holder) } catch (_: Throwable) {}
+                        }
+                    }
+                    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                        applyFsAspect()
+                    }
+                    override fun surfaceDestroyed(holder: SurfaceHolder) {
+                        try { fsPlayer?.setDisplay(null) } catch (_: Throwable) {}
+                    }
+                },
+            )
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyFsAspect() }
+        }
         exoTexture = TextureView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -439,6 +484,7 @@ class PlayerActivity : AppCompatActivity() {
             addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyExoAspect() }
         }
         videoContainer.addView(exoTexture)
+        videoContainer.addView(fsSurface)
         videoContainer.addView(mpvSurface)
 
         overlay = WebView(this).apply {
@@ -551,7 +597,16 @@ class PlayerActivity : AppCompatActivity() {
 
 
     private fun captureCurrentPosition(): Long {
-        if (isExoFamily(activeEngine)) {
+        if (activeEngine == PlayerPrefs.ENGINE_FS) {
+            fsPlayer?.let { player ->
+                try {
+                    val pos = player.currentPosition
+                    if (pos > 0L) lastPositionMs = pos
+                    val dur = player.duration
+                    if (dur > 0L) lastDurationMs = dur
+                } catch (_: Throwable) {}
+            }
+        } else if (isExoFamily(activeEngine)) {
             exoPlayer?.let { player ->
                 if (player.currentPosition > 0L) lastPositionMs = player.currentPosition
                 if (player.duration > 0L) lastDurationMs = player.duration
@@ -570,7 +625,14 @@ class PlayerActivity : AppCompatActivity() {
     private fun engineDisplayName(engine: String): String = when (engine) {
         PlayerPrefs.ENGINE_EXO -> "EXO"
         PlayerPrefs.ENGINE_EXN -> "N-EXO"
+        PlayerPrefs.ENGINE_FS -> "FS"
         else -> "MPV"
+    }
+
+    private fun firstFrameRendered(): Boolean = when {
+        isExoFamily(activeEngine) -> exoFirstFrameRendered
+        activeEngine == PlayerPrefs.ENGINE_FS -> fsFirstFrameRendered
+        else -> true
     }
 
     private fun resolveStartEngine(): String =
@@ -597,10 +659,10 @@ class PlayerActivity : AppCompatActivity() {
         evalJs("UI.buffering(${!userPaused})")
         showFreezeFrame()
         activeEngine = engine
-        if (isExoFamily(engine)) {
-            startExo(safeSeek, gen, engine)
-        } else {
-            startMpv(safeSeek, gen)
+        when {
+            isExoFamily(engine) -> startExo(safeSeek, gen, engine)
+            engine == PlayerPrefs.ENGINE_FS -> startFs(safeSeek, gen)
+            else -> startMpv(safeSeek, gen)
         }
         sendState()
     }
@@ -643,6 +705,18 @@ class PlayerActivity : AppCompatActivity() {
                 }
             }
         }
+
+        val fs = fsPlayer
+        fsPlayer = null
+        fsPrepared = false
+        if (fs != null) {
+            try { fs.setDisplay(null) } catch (_: Throwable) {}
+            try { fs.stop() } catch (_: Throwable) {}
+            try { fs.release() } catch (_: Throwable) {}
+        }
+        if (::fsSurface.isInitialized) fsSurface.visibility = View.GONE
+        fsAudioTracks = emptyList()
+        fsSubTracks = emptyList()
 
         val exo = exoPlayer
         exoPlayer = null
@@ -731,12 +805,18 @@ class PlayerActivity : AppCompatActivity() {
         // changes, but a failed engine still hands over at the same
         // position instead of leaving a dead player.
         val candidates = when (engine) {
-            PlayerPrefs.ENGINE_MPV ->
-                listOf(PlayerPrefs.ENGINE_EXO, PlayerPrefs.ENGINE_EXN)
-            PlayerPrefs.ENGINE_EXO ->
-                listOf(PlayerPrefs.ENGINE_MPV, PlayerPrefs.ENGINE_EXN)
-            else ->
-                listOf(PlayerPrefs.ENGINE_MPV, PlayerPrefs.ENGINE_EXO)
+            PlayerPrefs.ENGINE_MPV -> listOf(
+                PlayerPrefs.ENGINE_EXO, PlayerPrefs.ENGINE_EXN, PlayerPrefs.ENGINE_FS,
+            )
+            PlayerPrefs.ENGINE_EXO -> listOf(
+                PlayerPrefs.ENGINE_MPV, PlayerPrefs.ENGINE_EXN, PlayerPrefs.ENGINE_FS,
+            )
+            PlayerPrefs.ENGINE_EXN -> listOf(
+                PlayerPrefs.ENGINE_MPV, PlayerPrefs.ENGINE_EXO, PlayerPrefs.ENGINE_FS,
+            )
+            else -> listOf(
+                PlayerPrefs.ENGINE_MPV, PlayerPrefs.ENGINE_EXO, PlayerPrefs.ENGINE_EXN,
+            )
         }
         val next = candidates.firstOrNull { it !in failedEngines } ?: return false
         failedEngines.add(engine)
@@ -756,6 +836,7 @@ class PlayerActivity : AppCompatActivity() {
             PlayerPrefs.ENGINE_MPV,
             PlayerPrefs.ENGINE_EXO,
             PlayerPrefs.ENGINE_EXN,
+            PlayerPrefs.ENGINE_FS,
         ).filter { it != from && it !in failedEngines }
         val next = candidates.firstOrNull() ?: return false
         failedEngines.add(from)
@@ -769,6 +850,17 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun applyLivePreferences() {
+        if (activeEngine == PlayerPrefs.ENGINE_FS) {
+            fsPlayer?.let { player ->
+                try {
+                    player.setSpeed(currentSpeed)
+                    val v = if (muted) 0f else 1f
+                    player.setVolume(v, v)
+                } catch (_: Throwable) {}
+            }
+            applyFsAspect()
+            return
+        }
         if (isExoFamily(activeEngine)) {
             exoPlayer?.let { player ->
                 player.setPlaybackSpeed(currentSpeed)
@@ -791,9 +883,7 @@ class PlayerActivity : AppCompatActivity() {
     private fun onPlaybackReadyCommon(gen: Int) {
         if (destroyed || gen != playbackGeneration) return
         hasReportedStart = true
-        if (!isBuffering &&
-            (!isExoFamily(activeEngine) || exoFirstFrameRendered)
-        ) hideFreezeFrame()
+        if (!isBuffering && firstFrameRendered()) hideFreezeFrame()
         applyLivePreferences()
         sendState()
     }
@@ -1188,6 +1278,7 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun startMpv(seekToMs: Long, gen: Int) {
+        fsSurface.visibility = View.GONE
         exoTexture.alpha = 0f
         exoTexture.visibility = View.GONE
         exoSubtitleView.visibility = View.GONE
@@ -1210,6 +1301,7 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun startExo(seekToMs: Long, gen: Int, engine: String) {
+        fsSurface.visibility = View.GONE
         exoTexture.alpha = 0f
         exoTexture.visibility = View.VISIBLE
         mpvSurface.visibility = View.GONE
@@ -1439,6 +1531,288 @@ class PlayerActivity : AppCompatActivity() {
         player.playWhenReady = !userPaused
     }
 
+    // Fourth engine: FSPlayer. ijkplayer-style lifecycle
+    // (setDataSource/prepareAsync/start) on FFmpeg 8.1.2 with
+    // accurate seek. HW decode auto by source (mediacodec first,
+    // native hot-switches to SW); label follows getVideoDecoder().
+    private fun startFs(seekToMs: Long, gen: Int) {
+        exoTexture.alpha = 0f
+        exoTexture.visibility = View.GONE
+        exoSubtitleView.visibility = View.GONE
+        mpvSurface.visibility = View.GONE
+        fsSurface.visibility = View.VISIBLE
+        fsFirstFrameRendered = false
+        fsPrepared = false
+        fsDecoderMode = "HW" // auto: HW first, label follows actual decoder
+        fsBufferedMs = 0L
+        fsPendingSeekMs = seekToMs
+        fsLastPosMs = -1L
+        fsLastMoveAtMs = System.currentTimeMillis()
+        applyFsAspect()
+
+        val player = try {
+            FSPlayer()
+        } catch (t: Throwable) {
+            android.util.Log.w("StremBoxFS", "FSPlayer init failed", t)
+            handler.post { handleStreamEnd(PlayerPrefs.ENGINE_FS, gen, failed = true) }
+            return
+        }
+        fsPlayer = player
+        try {
+            // Player options: HW decode auto, accurate seek, packet
+            // buffering so slow data rides on buffer, framedrop so
+            // late frames never stutter-catch-up.
+            player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec", 1L)
+            player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec-auto-rotate", 1L)
+            player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec-handle-resolution-change", 1L)
+            player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "packet-buffering", 1L)
+            player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "max-buffer-size", 15L * 1024L * 1024L)
+            player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "framedrop", 1L)
+            player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "enable-accurate-seek", 1L)
+            // Slow mobile data: HTTP layer reconnects itself on a
+            // dropped connection instead of ending the file. No
+            // rw_timeout: loading has no time limit.
+            player.setOption(FSPlayer.OPT_CATEGORY_FORMAT, "reconnect", 1L)
+            player.setOption(FSPlayer.OPT_CATEGORY_FORMAT, "reconnect_streamed", 1L)
+            player.setOption(FSPlayer.OPT_CATEGORY_FORMAT, "reconnect_delay_max", 5L)
+            player.setOption(FSPlayer.OPT_CATEGORY_FORMAT, "multiple_requests", 1L)
+
+            val hdrs = parseStreamHeaders(streamHeadersJson)
+            val ua = hdrs.entries.firstOrNull { it.key.equals("user-agent", true) }?.value
+                ?: DEFAULT_UA
+            player.setOption(FSPlayer.OPT_CATEGORY_FORMAT, "user_agent", ua)
+            val headerMap = LinkedHashMap<String, String>()
+            headerMap["User-Agent"] = ua
+            for ((k, v) in hdrs) {
+                if (!k.equals("user-agent", true)) headerMap[k] = v
+            }
+
+            player.setAudioStreamType(AudioManager.STREAM_MUSIC)
+            player.setWakeMode(this, PowerManager.PARTIAL_WAKE_LOCK)
+            player.setScreenOnWhilePlaying(true)
+            player.setSpeed(currentSpeed)
+            val vol = if (muted || userPaused) 0f else 1f
+            player.setVolume(vol, vol)
+            if (fsSurface.holder.surface?.isValid == true) {
+                player.setDisplay(fsSurface.holder)
+            }
+
+            player.setOnPreparedListener { mp ->
+                if (destroyed || gen != playbackGeneration) return@setOnPreparedListener
+                fsPrepared = true
+                try {
+                    val dur = mp.duration
+                    if (dur > 0L) lastDurationMs = dur
+                } catch (_: Throwable) {}
+                refreshFsTracks()
+                updateFsDecoderMode()
+                if (fsPendingSeekMs > 1000L) {
+                    try { mp.seekTo(fsPendingSeekMs) } catch (_: Throwable) {}
+                }
+                // Start even when user-paused so the real frame
+                // renders; VIDEO_RENDERING_START pauses it there
+                // (volume is already 0, so no audio blip).
+                try { mp.start() } catch (_: Throwable) {}
+                onPlaybackReadyCommon(gen)
+                sendState()
+            }
+            player.setOnInfoListener { _, what, _ ->
+                if (destroyed || gen != playbackGeneration) return@setOnInfoListener true
+                when (what) {
+                    IMediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START -> {
+                        fsFirstFrameRendered = true
+                        onRealFrameShown()
+                        if (userPaused) {
+                            try { player.pause() } catch (_: Throwable) {}
+                            val v = if (muted) 0f else 1f
+                            try { player.setVolume(v, v) } catch (_: Throwable) {}
+                            isBuffering = false
+                            evalJs("UI.buffering(false)")
+                            hideFreezeFrame()
+                        } else if (!isBuffering) {
+                            hideFreezeFrame()
+                        }
+                        updateFsDecoderMode()
+                        refreshFsTracks()
+                    }
+                    IMediaPlayer.MEDIA_INFO_BUFFERING_START -> {
+                        isBuffering = true
+                        if (fsFirstFrameRendered) captureFreezeNow()
+                        if (!userPaused) {
+                            showFreezeFrame()
+                            evalJs("UI.buffering(true)")
+                        }
+                    }
+                    IMediaPlayer.MEDIA_INFO_BUFFERING_END -> {
+                        isBuffering = false
+                        evalJs("UI.buffering(false)")
+                        if (fsFirstFrameRendered) hideFreezeFrame()
+                    }
+                    IMediaPlayer.MEDIA_INFO_VIDEO_SEEK_RENDERING_START,
+                    IMediaPlayer.MEDIA_INFO_MEDIA_ACCURATE_SEEK_COMPLETE,
+                    IMediaPlayer.MEDIA_INFO_AFTER_SEEK_FIRST_FRAME -> {
+                        if (!userPaused) {
+                            isBuffering = false
+                            evalJs("UI.buffering(false)")
+                            if (fsFirstFrameRendered) hideFreezeFrame()
+                        }
+                    }
+                    IMediaPlayer.MEDIA_INFO_VIDEO_DECODER_OPEN -> updateFsDecoderMode()
+                }
+                sendState()
+                true
+            }
+            player.setOnBufferingUpdateListener { _, percent ->
+                if (destroyed || gen != playbackGeneration) return@setOnBufferingUpdateListener
+                if (lastDurationMs > 0L && percent in 0..100) {
+                    fsBufferedMs = lastDurationMs * percent / 100L
+                }
+            }
+            player.setOnSeekCompleteListener {
+                if (destroyed || gen != playbackGeneration) return@setOnSeekCompleteListener
+                if (!userPaused) {
+                    isBuffering = false
+                    evalJs("UI.buffering(false)")
+                    if (fsFirstFrameRendered) hideFreezeFrame()
+                }
+                sendState()
+            }
+            player.setOnVideoSizeChangedListener { _, width, height, sarNum, sarDen ->
+                if (destroyed || gen != playbackGeneration) return@setOnVideoSizeChangedListener
+                if (width > 0 && height > 0) {
+                    fsVideoW = width
+                    fsVideoH = height
+                    fsSarRatio = if (sarNum > 0 && sarDen > 0) {
+                        sarNum.toFloat() / sarDen.toFloat()
+                    } else {
+                        1f
+                    }
+                    applyFsAspect()
+                }
+            }
+            player.setOnCompletionListener {
+                if (destroyed || gen != playbackGeneration) return@setOnCompletionListener
+                captureCurrentPosition()
+                handleStreamEnd(PlayerPrefs.ENGINE_FS, gen, eofReached = true)
+            }
+            player.setOnErrorListener { _, what, extra ->
+                if (destroyed || gen != playbackGeneration) return@setOnErrorListener true
+                android.util.Log.w("StremBoxFS", "FS error what=$what extra=$extra")
+                captureCurrentPosition()
+                handleStreamEnd(PlayerPrefs.ENGINE_FS, gen, failed = true)
+                true
+            }
+
+            player.setDataSource(streamUrl, headerMap)
+            player.prepareAsync()
+        } catch (t: Throwable) {
+            android.util.Log.w("StremBoxFS", "FS start failed", t)
+            handler.post { handleStreamEnd(PlayerPrefs.ENGINE_FS, gen, failed = true) }
+        }
+    }
+
+    private fun updateFsDecoderMode() {
+        val player = fsPlayer ?: return
+        try {
+            fsDecoderMode = if (
+                player.getVideoDecoder() == FSPlayer.FFP_PROPV_DECODER_MEDIACODEC
+            ) "HW" else "SW"
+        } catch (_: Throwable) {}
+    }
+
+    private fun refreshFsTracks() {
+        val player = fsPlayer ?: return
+        try {
+            val infos = player.getTrackInfo() ?: return
+            val audio = mutableListOf<MpvTrackChoice>()
+            val subs = mutableListOf<MpvTrackChoice>()
+            val selectedAudio = try {
+                player.getSelectedTrack(ITrackInfo.MEDIA_TRACK_TYPE_AUDIO)
+            } catch (_: Throwable) { -1 }
+            val selectedSub = try {
+                player.getSelectedTrack(ITrackInfo.MEDIA_TRACK_TYPE_SUBTITLE)
+            } catch (_: Throwable) { -1 }
+            for (i in infos.indices) {
+                val info = infos[i] ?: continue
+                val type = info.getTrackType()
+                if (type != ITrackInfo.MEDIA_TRACK_TYPE_AUDIO &&
+                    type != ITrackInfo.MEDIA_TRACK_TYPE_SUBTITLE &&
+                    type != ITrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT
+                ) continue
+                val lang = info.getLanguage()?.uppercase(Locale.ROOT).orEmpty()
+                val inline = info.getInfoInline().orEmpty().trim()
+                val label = when {
+                    inline.isNotBlank() && lang.isNotBlank() &&
+                        !inline.contains(lang, ignoreCase = true) -> "$inline ($lang)"
+                    inline.isNotBlank() -> inline
+                    lang.isNotBlank() -> lang
+                    type == ITrackInfo.MEDIA_TRACK_TYPE_AUDIO -> "Track ${audio.size + 1}"
+                    else -> "Subtitle ${subs.size + 1}"
+                }
+                if (type == ITrackInfo.MEDIA_TRACK_TYPE_AUDIO) {
+                    audio.add(MpvTrackChoice(i, label, i == selectedAudio))
+                } else {
+                    subs.add(MpvTrackChoice(i, label, i == selectedSub))
+                }
+            }
+            fsAudioTracks = audio
+            fsSubTracks = subs
+        } catch (_: Throwable) {}
+    }
+
+    // Size the FS surface itself to the target aspect (centered,
+    // container clips overflow), so every format mode works the
+    // same as MPV/EXO: Original / Fill / Stretch / 16:9 / 4:3.
+    private fun applyFsAspect() {
+        if (!::fsSurface.isInitialized || !::videoContainer.isInitialized) return
+        val viewW = videoContainer.width
+        val viewH = videoContainer.height
+        if (viewW <= 0 || viewH <= 0) return
+        val videoRatio = if (fsVideoW > 0 && fsVideoH > 0) {
+            fsVideoW.toFloat() * fsSarRatio / fsVideoH.toFloat()
+        } else {
+            16f / 9f
+        }
+        val viewRatio = viewW.toFloat() / viewH.toFloat()
+        var targetW = viewW
+        var targetH = viewH
+        when (formatMode % 5) {
+            0 -> { // Original: fit inside
+                if (videoRatio > viewRatio) targetH = (viewW / videoRatio).roundToInt()
+                else targetW = (viewH * videoRatio).roundToInt()
+            }
+            1 -> { // Fill: cover, crop overflow
+                if (videoRatio > viewRatio) targetW = (viewH * videoRatio).roundToInt()
+                else targetH = (viewW / videoRatio).roundToInt()
+            }
+            2 -> { // Stretch: whole container
+            }
+            3 -> { // 16:9
+                val target = 16f / 9f
+                if (target > viewRatio) targetH = (viewW / target).roundToInt()
+                else targetW = (viewH * target).roundToInt()
+            }
+            4 -> { // 4:3
+                val target = 4f / 3f
+                if (target > viewRatio) targetH = (viewW / target).roundToInt()
+                else targetW = (viewH * target).roundToInt()
+            }
+        }
+        val lp = fsSurface.layoutParams as? FrameLayout.LayoutParams ?: return
+        if (lp.width != targetW || lp.height != targetH) {
+            lp.width = max(1, targetW)
+            lp.height = max(1, targetH)
+            lp.gravity = Gravity.CENTER
+            fsSurface.layoutParams = lp
+        }
+        try {
+            fsPlayer?.setScalingMode(
+                if (formatMode % 5 == 2) FSPlayer.FS_SCALING_MODE_FILL
+                else FSPlayer.FS_SCALING_MODE_ASPECT_FIT,
+            )
+        } catch (_: Throwable) {}
+    }
+
     private fun refreshExoTracks() {
         val player = exoPlayer ?: return
         val audio = mutableListOf<ExoTrackChoice>()
@@ -1645,7 +2019,7 @@ class PlayerActivity : AppCompatActivity() {
         // surface still shows the stuck frame (the capture is
         // queued ahead of any seek/stop), so keep a stale freeze
         // off it; the capture shows itself when it lands.
-        if (mpvScreenshotInFlight && !isExoFamily(activeEngine)) {
+        if (mpvScreenshotInFlight && activeEngine == PlayerPrefs.ENGINE_MPV) {
             freezeView.visibility = View.GONE
             return
         }
@@ -1661,8 +2035,7 @@ class PlayerActivity : AppCompatActivity() {
     private fun syncFreezeFrame() {
         // Poster/last frame stays until a real frame is on screen,
         // including a paused switch; only the ring is pause-gated.
-        val loading = isBuffering || !hasReportedStart ||
-            (isExoFamily(activeEngine) && !exoFirstFrameRendered)
+        val loading = isBuffering || !hasReportedStart || !firstFrameRendered()
         if (loading) showFreezeFrame() else hideFreezeFrame()
     }
 
@@ -1741,6 +2114,25 @@ class PlayerActivity : AppCompatActivity() {
     // after it, so it grabs the frame before teardown.
     private fun captureFreezeNow() {
         if (destroyed || isInPictureInPictureMode) return
+        if (activeEngine == PlayerPrefs.ENGINE_FS) {
+            if (!fsFirstFrameRendered) return
+            val player = fsPlayer ?: return
+            lastFreezeCaptureAtMs = System.currentTimeMillis()
+            try {
+                val snap = player.getSnapshot(FSPlayer.FS_SNAPSHOT_TYPE_SCREEN)
+                if (snap != null) {
+                    val scaled = if (snap.width > 640) {
+                        val h = max(1, snap.height * 640 / snap.width)
+                        Bitmap.createScaledBitmap(snap, 640, h, true)
+                            .also { if (it !== snap) snap.recycle() }
+                    } else {
+                        snap
+                    }
+                    setFreezeBitmap(scaled)
+                }
+            } catch (_: Throwable) {}
+            return
+        }
         if (isExoFamily(activeEngine)) {
             if (!exoFirstFrameRendered || !::exoTexture.isInitialized) return
             if (!exoTexture.isAvailable || exoTexture.alpha < 1f) return
@@ -1832,6 +2224,10 @@ class PlayerActivity : AppCompatActivity() {
         if (w <= 0 || h <= 0) return
         val targetW = min(640, w)
         val targetH = max(1, h * targetW / w)
+        if (activeEngine == PlayerPrefs.ENGINE_FS) {
+            captureFreezeNow()
+            return
+        }
         if (isExoFamily(activeEngine)) {
             if (!exoTexture.isAvailable || exoTexture.alpha < 1f) return
             lastFreezeCaptureAtMs = now
@@ -1945,7 +2341,48 @@ class PlayerActivity : AppCompatActivity() {
         val r = object : Runnable {
             override fun run() {
                 if (!destroyed) {
-                    if (isExoFamily(activeEngine)) {
+                    if (activeEngine == PlayerPrefs.ENGINE_FS) {
+                        fsPlayer?.let { player ->
+                            try {
+                                val pos = player.currentPosition
+                                if (pos > 0L) lastPositionMs = pos
+                                val dur = player.duration
+                                if (dur > 0L) lastDurationMs = dur
+                            } catch (_: Throwable) {}
+                            if (mpvRetryCount > 0 && mpvRetryAtPosMs >= 0L &&
+                                lastPositionMs > mpvRetryAtPosMs + 30_000L
+                            ) {
+                                mpvRetryCount = 0
+                                mpvRetryAtPosMs = -1L
+                            }
+                            // Silent stall: position stuck while
+                            // playing, no buffering event. Ring on
+                            // the stuck frame; movement clears it.
+                            val nowMs = System.currentTimeMillis()
+                            if (lastPositionMs != fsLastPosMs) {
+                                fsLastPosMs = lastPositionMs
+                                fsLastMoveAtMs = nowMs
+                                if (isBuffering && hasReportedStart && !userPaused &&
+                                    fsFirstFrameRendered
+                                ) {
+                                    isBuffering = false
+                                    evalJs("UI.buffering(false)")
+                                    hideFreezeFrame()
+                                }
+                            } else if (hasReportedStart && !userPaused &&
+                                !isBuffering && fsFirstFrameRendered &&
+                                nowMs - fsLastMoveAtMs > 2_000L &&
+                                lastDurationMs > 0L &&
+                                lastPositionMs < lastDurationMs - 3_000L
+                            ) {
+                                isBuffering = true
+                                captureFreezeNow()
+                                showFreezeFrame()
+                                evalJs("UI.buffering(true)")
+                            }
+                            updateFsDecoderMode()
+                        }
+                    } else if (isExoFamily(activeEngine)) {
                         exoPlayer?.let { player ->
                             if (player.currentPosition > 0L) {
                                 lastPositionMs = player.currentPosition
@@ -1983,7 +2420,11 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun buildAudioJson(): JSONArray {
         val arr = JSONArray()
-        if (isExoFamily(activeEngine)) {
+        if (activeEngine == PlayerPrefs.ENGINE_FS) {
+            for (c in fsAudioTracks) {
+                arr.put(JSONObject().put("name", c.label).put("on", c.selected))
+            }
+        } else if (isExoFamily(activeEngine)) {
             for (c in exoAudioTracks) {
                 arr.put(JSONObject().put("name", c.label).put("on", c.selected))
             }
@@ -1998,7 +2439,11 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun buildSubJson(): JSONArray {
         val arr = JSONArray()
-        if (isExoFamily(activeEngine)) {
+        if (activeEngine == PlayerPrefs.ENGINE_FS) {
+            for (c in fsSubTracks) {
+                arr.put(JSONObject().put("name", c.label).put("on", c.selected))
+            }
+        } else if (isExoFamily(activeEngine)) {
             for (c in exoSubTracks) {
                 arr.put(JSONObject().put("name", c.label).put("on", c.selected))
             }
@@ -2032,16 +2477,19 @@ class PlayerActivity : AppCompatActivity() {
             .put("engine", activeEngine)
             .put(
                 "decoderMode",
-                if (isExoFamily(activeEngine)) {
-                    exoDecoderMode
-                } else when (mpvHwdecCurrent?.lowercase()) {
-                    "mediacodec" -> "HW+"
-                    "mediacodec-copy" -> "HW"
-                    "no" -> "SW"
-                    // Not reported yet: claim only the auto chain,
-                    // not a specific HW+ that may not be running.
-                    "", null -> "HW"
-                    else -> "HW"
+                when {
+                    isExoFamily(activeEngine) -> exoDecoderMode
+                    activeEngine == PlayerPrefs.ENGINE_FS -> fsDecoderMode
+                    else -> when (mpvHwdecCurrent?.lowercase()) {
+                        "mediacodec" -> "HW+"
+                        "mediacodec-copy" -> "HW"
+                        "no" -> "SW"
+                        // Not reported yet: claim only the auto
+                        // chain, not a specific HW+ that may not
+                        // be running.
+                        "", null -> "HW"
+                        else -> "HW"
+                    }
                 },
             )
             .put("audio", buildAudioJson())
@@ -2145,7 +2593,9 @@ class PlayerActivity : AppCompatActivity() {
         applyImmersive()
         if (wasPlayingBeforePause && !userPaused) {
             wasPlayingBeforePause = false
-            if (isExoFamily(activeEngine)) {
+            if (activeEngine == PlayerPrefs.ENGINE_FS) {
+                try { fsPlayer?.start() } catch (_: Throwable) {}
+            } else if (isExoFamily(activeEngine)) {
                 exoPlayer?.play()
             } else if (mpvActive) {
                 mpvExec { it.setPropertyBoolean("pause", false) }
@@ -2157,9 +2607,11 @@ class PlayerActivity : AppCompatActivity() {
         super.onPause()
         if (!isInPictureInPictureMode) {
             wasPlayingBeforePause = !userPaused &&
-                (hasReportedStart || mpvActive || exoPlayer != null)
+                (hasReportedStart || mpvActive || exoPlayer != null || fsPlayer != null)
             saveCurrentProgress()
-            if (isExoFamily(activeEngine)) {
+            if (activeEngine == PlayerPrefs.ENGINE_FS) {
+                try { fsPlayer?.pause() } catch (_: Throwable) {}
+            } else if (isExoFamily(activeEngine)) {
                 exoPlayer?.pause()
             } else if (mpvActive) {
                 mpvExec { it.setPropertyBoolean("pause", true) }
@@ -2264,7 +2716,9 @@ class PlayerActivity : AppCompatActivity() {
                 userPaused = false
                 evalJs("UI.buffering(${isBuffering || !hasReportedStart})")
                 syncFreezeFrame()
-                if (isExoFamily(activeEngine)) {
+                if (activeEngine == PlayerPrefs.ENGINE_FS) {
+                    try { fsPlayer?.start() } catch (_: Throwable) {}
+                } else if (isExoFamily(activeEngine)) {
                     exoPlayer?.play()
                 } else if (mpvActive) {
                     mpvExec { it.setPropertyBoolean("pause", false) }
@@ -2277,7 +2731,9 @@ class PlayerActivity : AppCompatActivity() {
                 userPaused = true
                 evalJs("UI.buffering(false)")
                 hideFreezeFrame()
-                if (isExoFamily(activeEngine)) {
+                if (activeEngine == PlayerPrefs.ENGINE_FS) {
+                    try { fsPlayer?.pause() } catch (_: Throwable) {}
+                } else if (isExoFamily(activeEngine)) {
                     exoPlayer?.pause()
                 } else if (mpvActive) {
                     mpvExec { it.setPropertyBoolean("pause", true) }
@@ -2289,7 +2745,10 @@ class PlayerActivity : AppCompatActivity() {
                 val targetMs = max(0L, (value * 1000.0).toLong())
                 // Jump inside already-buffered media is instant in
                 // normal players: no ring, no freeze frame over it.
-                val inBuffer = if (isExoFamily(activeEngine)) {
+                val inBuffer = if (activeEngine == PlayerPrefs.ENGINE_FS) {
+                    fsPrepared && targetMs <= fsBufferedMs &&
+                        targetMs >= lastPositionMs - 60_000L
+                } else if (isExoFamily(activeEngine)) {
                     val player = exoPlayer
                     player != null &&
                         player.playbackState == Player.STATE_READY &&
@@ -2302,7 +2761,14 @@ class PlayerActivity : AppCompatActivity() {
                 if (!inBuffer) captureFreezeNow()
                 isBuffering = !userPaused && !inBuffer
                 evalJs("UI.buffering(${isBuffering})")
-                if (isExoFamily(activeEngine)) {
+                if (activeEngine == PlayerPrefs.ENGINE_FS) {
+                    fsLastMoveAtMs = System.currentTimeMillis()
+                    if (fsPrepared) {
+                        try { fsPlayer?.seekTo(targetMs) } catch (_: Throwable) {}
+                    } else {
+                        fsPendingSeekMs = targetMs
+                    }
+                } else if (isExoFamily(activeEngine)) {
                     exoPlayer?.seekTo(targetMs)
                 } else if (mpvActive && mpvFileLoaded) {
                     val seekSec = value.toString()
@@ -2321,6 +2787,7 @@ class PlayerActivity : AppCompatActivity() {
                 val next = when (value.roundToInt()) {
                     1 -> PlayerPrefs.ENGINE_EXO
                     2 -> PlayerPrefs.ENGINE_EXN
+                    3 -> PlayerPrefs.ENGINE_FS
                     else -> PlayerPrefs.ENGINE_MPV
                 }
                 if (next != activeEngine) {
@@ -2374,7 +2841,11 @@ class PlayerActivity : AppCompatActivity() {
 
             "audio" -> {
                 val idx = value.roundToInt()
-                if (isExoFamily(activeEngine)) {
+                if (activeEngine == PlayerPrefs.ENGINE_FS) {
+                    val choice = fsAudioTracks.getOrNull(idx) ?: return
+                    try { fsPlayer?.selectTrack(choice.id) } catch (_: Throwable) {}
+                    refreshFsTracks()
+                } else if (isExoFamily(activeEngine)) {
                     val choice = exoAudioTracks.getOrNull(idx) ?: return
                     exoPlayer?.let { player ->
                         player.trackSelectionParameters = player.trackSelectionParameters
@@ -2398,7 +2869,18 @@ class PlayerActivity : AppCompatActivity() {
 
             "subs" -> {
                 val idx = value.roundToInt()
-                if (isExoFamily(activeEngine)) {
+                if (activeEngine == PlayerPrefs.ENGINE_FS) {
+                    try {
+                        if (idx < 0) {
+                            val cur = fsSubTracks.firstOrNull { it.selected }
+                            if (cur != null) fsPlayer?.deselectTrack(cur.id)
+                        } else {
+                            val choice = fsSubTracks.getOrNull(idx) ?: return
+                            fsPlayer?.selectTrack(choice.id)
+                        }
+                    } catch (_: Throwable) {}
+                    refreshFsTracks()
+                } else if (isExoFamily(activeEngine)) {
                     exoPlayer?.let { player ->
                         val builder = player.trackSelectionParameters.buildUpon()
                         if (idx < 0) {

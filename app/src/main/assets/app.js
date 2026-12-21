@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Asal app version native se; hardcode sirf fallback hai.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '1.3.3'; } catch (_) { return '1.3.3'; }
+  try { return native?.getAppVersion?.() || '1.3.4'; } catch (_) { return '1.3.4'; }
 }
 function isNewerVersion(tag, cur) {
   const a = String(tag).split('.').map((n) => parseInt(n, 10) || 0);
@@ -59,10 +59,10 @@ function loadState() {
         if (!s.metaMap || typeof s.metaMap !== 'object') s.metaMap = {};
         if (!s.lastSeason || typeof s.lastSeason !== 'object') s.lastSeason = {};
         if (!s.lastEpisode || typeof s.lastEpisode !== 'object') s.lastEpisode = {};
-        // MPV first, EXO second, EXN third. Old NEXT/VLC choices
-        // return to Auto (MPV first, then EXO, then EXN).
+        // MPV first, EXO second, N-EXO third, FS fourth. Old
+        // NEXT/VLC choices return to Auto.
         delete s.autoFallback;
-        if (!['auto', 'mpv', 'exo', 'exn'].includes(s.engine)) s.engine = 'auto';
+        if (!['auto', 'mpv', 'exo', 'exn', 'fs'].includes(s.engine)) s.engine = 'auto';
         // HW/SW is always auto by source; drop old manual choices.
         Object.keys(s).forEach((k) => {
           if (k.endsWith('HwDecode')) delete s[k];
@@ -134,7 +134,7 @@ function syncPrefsFromNative() {
   if (!native?.getPrefs) return;
   try {
     const p = JSON.parse(native.getPrefs() || '{}');
-    if (['auto', 'mpv', 'exo', 'exn'].includes(p.engine)) S.engine = p.engine;
+    if (['auto', 'mpv', 'exo', 'exn', 'fs'].includes(p.engine)) S.engine = p.engine;
   } catch (_) {}
 }
 
@@ -142,7 +142,7 @@ function savePrefsToNative() {
   if (!native?.savePrefs) return;
   try {
     native.savePrefs(JSON.stringify({
-      engine: ['auto', 'mpv', 'exo', 'exn'].includes(S.engine) ? S.engine : 'auto',
+      engine: ['auto', 'mpv', 'exo', 'exn', 'fs'].includes(S.engine) ? S.engine : 'auto',
     }));
   } catch (_) {}
 }
@@ -1820,8 +1820,8 @@ function openSettings() {
     <div class="group">
       <button type="button" class="setting" id="playerEngine">
         ${icon('play', 22)}
-        <span class="flex">Player<small id="playerEngineSub">${{ auto: 'Auto plays MPV first; on error EXO, then N-EXO.', mpv: 'MPV first; on error EXO, then N-EXO.', exo: 'EXO first; on error MPV, then N-EXO.', exn: 'N-EXO first; on error MPV, then EXO.' }[S.engine] || 'Auto plays MPV first; on error EXO, then N-EXO.'}</small></span>
-        <strong id="playerEngineValue">${{ auto: 'Auto', mpv: 'MPV', exo: 'EXO', exn: 'N-EXO' }[S.engine] || 'Auto'}</strong>
+        <span class="flex">Player<small id="playerEngineSub">${{ auto: 'Auto plays MPV first; on error EXO, N-EXO, then FS.', mpv: 'MPV first; on error EXO, N-EXO, then FS.', exo: 'EXO first; on error MPV, N-EXO, then FS.', exn: 'N-EXO first; on error MPV, EXO, then FS.', fs: 'FS first; on error MPV, EXO, then N-EXO.' }[S.engine] || 'Auto plays MPV first; on error EXO, N-EXO, then FS.'}</small></span>
+        <strong id="playerEngineValue">${{ auto: 'Auto', mpv: 'MPV', exo: 'EXO', exn: 'N-EXO', fs: 'FS' }[S.engine] || 'Auto'}</strong>
       </button>
     </div>
 
@@ -1861,15 +1861,16 @@ function openSettings() {
   const engineBtn = $('#playerEngine', layer);
   if (engineBtn) {
     engineBtn.addEventListener('click', () => {
-      const order = ['auto', 'mpv', 'exo', 'exn'];
+      const order = ['auto', 'mpv', 'exo', 'exn', 'fs'];
       S.engine = order[(order.indexOf(S.engine) + 1) % order.length] || 'auto';
       save();
-      $('#playerEngineValue', layer).textContent = { auto: 'Auto', mpv: 'MPV', exo: 'EXO', exn: 'N-EXO' }[S.engine];
+      $('#playerEngineValue', layer).textContent = { auto: 'Auto', mpv: 'MPV', exo: 'EXO', exn: 'N-EXO', fs: 'FS' }[S.engine];
       $('#playerEngineSub', layer).textContent = {
-        auto: 'Auto plays MPV first; on error EXO, then N-EXO.',
-        mpv: 'MPV first; on error EXO, then N-EXO.',
-        exo: 'EXO first; on error MPV, then N-EXO.',
-        exn: 'N-EXO first; on error MPV, then EXO.',
+        auto: 'Auto plays MPV first; on error EXO, N-EXO, then FS.',
+        mpv: 'MPV first; on error EXO, N-EXO, then FS.',
+        exo: 'EXO first; on error MPV, N-EXO, then FS.',
+        exn: 'N-EXO first; on error MPV, EXO, then FS.',
+        fs: 'FS first; on error MPV, EXO, then N-EXO.',
       }[S.engine];
     });
   }
