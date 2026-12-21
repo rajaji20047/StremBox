@@ -185,6 +185,7 @@ class PlayerActivity : AppCompatActivity() {
     private var overlayReady = false
     private var formatMode = 0
     private var muted = false
+    private var lastVolumePct = 50
     private var currentSpeed = 1.0f
     private var lastPositionMs = 0L
     private var lastDurationMs = 0L
@@ -988,6 +989,7 @@ class PlayerActivity : AppCompatActivity() {
             val isMuted = muted
             mpv2Exec { m ->
                 m.setPropertyDouble("speed", speed)
+                m.setPropertyDouble("volume", 100.0)
                 m.setPropertyBoolean("mute", isMuted)
             }
             applyMpv2Aspect()
@@ -1006,6 +1008,7 @@ class PlayerActivity : AppCompatActivity() {
         val isMuted = muted
         mpvExec { m ->
             m.setPropertyDouble("speed", speed)
+            m.setPropertyDouble("volume", 100.0)
             m.setPropertyBoolean("mute", isMuted)
         }
         applyMpvAspect()
@@ -1090,6 +1093,7 @@ class PlayerActivity : AppCompatActivity() {
         m.setOptionString("sid", "no")
         m.setOptionString("sub-auto", "no")
         m.setOptionString("volume-max", "200")
+        m.setOptionString("volume", "100")
         m.setPropertyBoolean("keep-open", true)
         m.setPropertyBoolean("input-default-bindings", true)
         m.setPropertyBoolean("audio-fallback-to-null", true)
@@ -1778,6 +1782,11 @@ class PlayerActivity : AppCompatActivity() {
         // Subtitles OFF by default: never auto-select a track.
         m.setOptionString("sid", "no")
         m.setOptionString("sub-auto", "no")
+        // Full engine volume, same headroom as the first MPV.
+        // volume-max only caps; volume=100 is the normal level and
+        // must be explicit so nothing can leave MPV2 quiet.
+        m.setOptionString("volume-max", "200")
+        m.setOptionString("volume", "100")
         m.init()
         m.setPropertyBoolean("keep-open", true)
         m.setPropertyBoolean("audio-fallback-to-null", true)
@@ -2396,12 +2405,18 @@ class PlayerActivity : AppCompatActivity() {
         val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
         if (max <= 0) return
         val clamped = pct.coerceIn(0, 100)
+        if (clamped > 0) lastVolumePct = clamped
         val target = ((clamped / 100f) * max).roundToInt().coerceIn(0, max)
         am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            if (keyCode == KeyEvent.KEYCODE_VOLUME_UP && muted) {
+                muted = false
+                applyLivePreferences()
+                sendState()
+            }
             handler.postDelayed({ evalJs("UI.update(${getSystemVolumePct()})") }, 60)
         }
         return super.onKeyDown(keyCode, event)
@@ -3244,6 +3259,10 @@ class PlayerActivity : AppCompatActivity() {
 
             "mute" -> {
                 muted = value >= 0.5
+                if (!muted && getSystemVolumePct() <= 0) {
+                    setSystemVolumePct(lastVolumePct)
+                    evalJs("UI.update(${getSystemVolumePct()})")
+                }
                 applyLivePreferences()
                 sendState()
             }
@@ -3255,12 +3274,27 @@ class PlayerActivity : AppCompatActivity() {
                 }
             }
 
-            "vote" -> {
+            // Rating is UI state only; it must never touch volume
+            // or source switching (the old shared "vote" command
+            // turned a Like tap into 1% system volume).
+            "rating" -> Unit
+
+            "source" -> switchSource(value.roundToInt())
+
+            "volume" -> {
                 val v = value.roundToInt()
-                when {
-                    v == -999 -> evalJs("UI.update(${getSystemVolumePct()})")
-                    v < 0 -> switchSource(-1 - v)
-                    else -> setSystemVolumePct(v)
+                if (v == -999) {
+                    evalJs("UI.update(${getSystemVolumePct()})")
+                } else {
+                    setSystemVolumePct(v)
+                    // Raising the slider unmutes the engine too;
+                    // before, system volume rose but a muted engine
+                    // stayed silent.
+                    if (v > 0 && muted) {
+                        muted = false
+                        applyLivePreferences()
+                        sendState()
+                    }
                 }
             }
 

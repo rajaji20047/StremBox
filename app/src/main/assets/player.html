@@ -2355,7 +2355,7 @@
               window._streamSrcIdx = i;
               closeMenu();
               if (window._showToast) window._showToast('Switching source…', 2000);
-              send('vote', -1 - i);
+              send('source', i);
             };
             $('options').appendChild(btn);
           });
@@ -2827,7 +2827,7 @@
             const r = { down: -1, like: 1, love: 2 }[b.id];
             vote = vote === r ? 0 : r;
             ratings();
-            send('vote', vote);
+            send('rating', vote);
             b.classList.remove('active');void b.offsetWidth;b.classList.add('active');
             show();
             break;
@@ -2914,7 +2914,7 @@
           paintVol();
           const v = Math.max(0, Math.min(100, Math.round(+vol.value)));
           state.muted = v <= 0;
-          send('vote', v);
+          send('volume', v);
           show();
         };
       })();
@@ -2981,7 +2981,7 @@
       }
       window.UI = { setup, starting, update, feedback, buffering, sidecars, subtitles, art, back, directory, onlineSubtitle };
       send('ready');
-      send('vote', -999);
+      send('volume', -999);
     </script>
   </body>
 </html>
