@@ -259,6 +259,7 @@ class PlayerActivity : AppCompatActivity() {
     private var exoSubTracks: List<ExoTrackChoice> = emptyList()
     private var exoLoudnessEnhancer: LoudnessEnhancer? = null
     private var exoLoudnessSession = 0
+    private var exoSurroundBoost = false
 
     // Fourth engine "MPV2": Stremio libmpv fork, native libs
     // renamed (see ensureMpv2Locked). Same serialized-executor
@@ -346,6 +347,12 @@ class PlayerActivity : AppCompatActivity() {
 
         super.onCreate(savedInstanceState)
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        // Mute-restore level survives app restarts; a fresh
+        // session used to restore 50% even if the user had
+        // muted at a far higher level.
+        lastVolumePct = PlayerPrefs.getLastVolumePct(this)
+        val curVol = getSystemVolumePct()
+        if (curVol > 0) lastVolumePct = curVol
 
         streamKey = intent.getStringExtra(EXTRA_KEY).orEmpty()
         streamUrl = intent.getStringExtra(EXTRA_URL).orEmpty()
@@ -1039,6 +1046,11 @@ class PlayerActivity : AppCompatActivity() {
             exoPlayer?.let { player ->
                 player.setPlaybackSpeed(currentSpeed)
                 player.volume = if (muted) 0f else 1f
+                // Re-apply codec gain here too: onTracksChanged
+                // can fire before the audio session exists
+                // (session 0), and then the surround boost was
+                // silently never applied for the whole file.
+                applyExoCodecGain(player, exoSurroundBoost)
             }
             applyExoAspect()
             return
@@ -1739,6 +1751,7 @@ class PlayerActivity : AppCompatActivity() {
                             )
                         }
                 }
+                exoSurroundBoost = surround
                 applyExoCodecGain(player, surround)
                 applyExoSubChoice(player)
                 refreshExoTracks()
@@ -2508,7 +2521,10 @@ class PlayerActivity : AppCompatActivity() {
         val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
         if (max <= 0) return
         val clamped = pct.coerceIn(0, 100)
-        if (clamped > 0) lastVolumePct = clamped
+        if (clamped > 0) {
+            lastVolumePct = clamped
+            PlayerPrefs.setLastVolumePct(this, clamped)
+        }
         val target = ((clamped / 100f) * max).roundToInt().coerceIn(0, max)
         am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
     }

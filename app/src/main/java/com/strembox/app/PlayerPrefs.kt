@@ -35,6 +35,18 @@ object PlayerPrefs {
             .getString(KEY_ENGINE, ENGINE_AUTO),
     )
 
+    private const val KEY_LAST_VOLUME = "lastVolumePct"
+
+    fun getLastVolumePct(ctx: Context): Int =
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getInt(KEY_LAST_VOLUME, 50).coerceIn(1, 100)
+
+    fun setLastVolumePct(ctx: Context, pct: Int) {
+        if (pct <= 0) return
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putInt(KEY_LAST_VOLUME, pct.coerceIn(1, 100)).apply()
+    }
+
     fun setEngine(ctx: Context, engine: String) {
         ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit().putString(KEY_ENGINE, normalizeEngine(engine)).apply()
