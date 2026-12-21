@@ -234,6 +234,12 @@ class PlayerActivity : AppCompatActivity() {
     private var mpvAudioTracks: List<MpvTrackChoice> = emptyList()
     private var mpvSubTracks: List<MpvTrackChoice> = emptyList()
 
+    // Subtitle choice for this player session: null = OFF (the
+    // default, KING 2026-12-21). No engine may auto-show a
+    // subtitle; only a panel pick sets a label, and that label
+    // then sticks across source/episode/engine switches.
+    @Volatile private var subChoiceLabel: String? = null
+
     // Second engine: Media3 ExoPlayer + Jellyfin FFmpeg audio decoder.
     private var exoPlayer: ExoPlayer? = null
     private var exoVideoW = 0
@@ -1021,6 +1027,10 @@ class PlayerActivity : AppCompatActivity() {
         m.setOptionString("sub-margin-y", "24")
         m.setOptionString("sub-margin-x", "24")
         m.setOptionString("sub-ass-override", "no")
+        // Subtitles OFF by default: never auto-select a track.
+        // A panel pick sets sid explicitly after load.
+        m.setOptionString("sid", "no")
+        m.setOptionString("sub-auto", "no")
         m.setOptionString("volume-max", "200")
         m.setPropertyBoolean("keep-open", true)
         m.setPropertyBoolean("input-default-bindings", true)
@@ -1121,7 +1131,19 @@ class PlayerActivity : AppCompatActivity() {
                         if (currentSpeed != 1.0f) m.setPropertyDouble("speed", currentSpeed.toDouble())
                         m.setPropertyBoolean("mute", muted)
                         val stillCaching = m.getPropertyBoolean("paused-for-cache") == true
-                        val tracks = readMpvTracksLocked(m)
+                        var tracks = readMpvTracksLocked(m)
+                        // Re-apply the user's subtitle pick (label
+                        // match, unique only); no pick = stays off.
+                        val wantedSub = subChoiceLabel
+                        if (wantedSub != null) {
+                            val matches = tracks.second.filter { it.label == wantedSub }
+                            if (matches.size == 1) {
+                                m.setPropertyInt("sid", matches[0].id)
+                                tracks = tracks.first to tracks.second.map {
+                                    it.copy(selected = it.id == matches[0].id)
+                                }
+                            }
+                        }
                         handler.post {
                             if (destroyed || !mpvActive || gen != playbackGeneration) return@post
                             mpvAudioTracks = tracks.first
@@ -1300,6 +1322,9 @@ class PlayerActivity : AppCompatActivity() {
                             m.setPropertyBoolean("pause", userPaused)
                             m.setPropertyBoolean("mute", muted)
                             m.setPropertyString("aid", "auto")
+                            // Start every load with subtitles off;
+                            // FILE_LOADED re-applies a panel pick.
+                            m.setPropertyString("sid", "no")
                             // Jump straight to resume position via HTTP range
                             // request instead of downloading from 0:00.
                             val startSec = if (mpvPendingSeekMs > 2000L) mpvPendingSeekMs / 1000.0 else 0.0
@@ -1466,6 +1491,10 @@ class PlayerActivity : AppCompatActivity() {
             .build()
         val trackSelector = DefaultTrackSelector(this).apply {
             parameters = buildUponParameters()
+                // Subtitles OFF by default: text track type starts
+                // disabled on every start; onTracksChanged enables
+                // only the user's panel pick, never an auto track.
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
                 .setForceHighestSupportedBitrate(false)
                 .setAllowVideoMixedMimeTypeAdaptiveness(true)
                 .setAllowVideoNonSeamlessAdaptiveness(true)
@@ -1581,6 +1610,7 @@ class PlayerActivity : AppCompatActivity() {
                         }
                 }
                 applyWindowColorMode(hdr)
+                applyExoSubChoice(player)
                 refreshExoTracks()
                 sendState()
             }
@@ -1999,6 +2029,32 @@ class PlayerActivity : AppCompatActivity() {
             }
             fsAudioTracks = audio
             fsSubTracks = subs
+            // Subtitles OFF by default: FS auto-selects a subtitle
+            // track on prepare, so deselect it unless the user
+            // picked that exact label in the panel. Runs on every
+            // track refresh, so late/component-open tracks cannot
+            // auto-turn subtitles on either.
+            val wantedSub = subChoiceLabel
+            val selected = subs.firstOrNull { it.selected }
+            if (wantedSub == null) {
+                if (selected != null) {
+                    try { player.deselectTrack(selected.id) } catch (_: Throwable) {}
+                    fsSubTracks = subs.map { it.copy(selected = false) }
+                }
+            } else {
+                val matches = subs.filter { it.label == wantedSub }
+                if (matches.size == 1) {
+                    if (selected?.id != matches[0].id) {
+                        try { player.selectTrack(matches[0].id) } catch (_: Throwable) {}
+                        fsSubTracks = subs.map {
+                            it.copy(selected = it.id == matches[0].id)
+                        }
+                    }
+                } else if (selected != null) {
+                    try { player.deselectTrack(selected.id) } catch (_: Throwable) {}
+                    fsSubTracks = subs.map { it.copy(selected = false) }
+                }
+            }
             // Empty/unknown track list at prepared is not proof
             // of audio-only; only audio-with-no-video is.
             return hasVideo || audio.isEmpty()
@@ -2076,6 +2132,42 @@ class PlayerActivity : AppCompatActivity() {
             fsScalingMode = scalingMode
             try { player.setScalingMode(scalingMode) } catch (_: Throwable) {}
         }
+    }
+
+    // Enforce the subtitle choice on EXO/N-EXO: no pick = text
+    // disabled (never auto-on); a pick enables exactly the
+    // uniquely matching label, anything else stays off.
+    private fun applyExoSubChoice(player: ExoPlayer) {
+        val wanted = subChoiceLabel
+        val params = player.trackSelectionParameters
+        if (wanted == null) {
+            if (!params.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT)) {
+                player.trackSelectionParameters = params.buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                    .build()
+            }
+            return
+        }
+        refreshExoTracks()
+        val matches = exoSubTracks.filter { it.label == wanted }
+        if (matches.size != 1) {
+            if (!params.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT)) {
+                player.trackSelectionParameters = params.buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                    .build()
+            }
+            return
+        }
+        val choice = matches[0]
+        if (choice.selected &&
+            !params.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT)
+        ) return
+        player.trackSelectionParameters = params.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .setOverrideForType(
+                TrackSelectionOverride(choice.group.mediaTrackGroup, choice.trackIndex),
+            )
+            .build()
     }
 
     private fun refreshExoTracks() {
@@ -2201,7 +2293,12 @@ class PlayerActivity : AppCompatActivity() {
         if (!mpvActive) return
         val gen = playbackGeneration
         mpvExec { m ->
-            val tracks = readMpvTracksLocked(m)
+            var tracks = readMpvTracksLocked(m)
+            // Late tracks must not auto-turn subtitles on.
+            if (subChoiceLabel == null && tracks.second.any { it.selected }) {
+                m.setPropertyString("sid", "no")
+                tracks = tracks.first to tracks.second.map { it.copy(selected = false) }
+            }
             handler.post {
                 if (!destroyed && gen == playbackGeneration) {
                     mpvAudioTracks = tracks.first
@@ -3231,6 +3328,17 @@ class PlayerActivity : AppCompatActivity() {
 
             "subs" -> {
                 val idx = value.roundToInt()
+                // Record the panel pick (or Off) so it sticks
+                // across source/episode/engine switches; default
+                // with no pick is OFF on every engine.
+                subChoiceLabel = when {
+                    idx < 0 -> null
+                    activeEngine == PlayerPrefs.ENGINE_FS ->
+                        fsSubTracks.getOrNull(idx)?.label
+                    isExoFamily(activeEngine) ->
+                        exoSubTracks.getOrNull(idx)?.label
+                    else -> mpvSubTracks.getOrNull(idx)?.label
+                }
                 if (activeEngine == PlayerPrefs.ENGINE_FS) {
                     try {
                         if (idx < 0) {
