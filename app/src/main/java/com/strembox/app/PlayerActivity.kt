@@ -266,6 +266,8 @@ class PlayerActivity : AppCompatActivity() {
     private var fsLastPosMs = -1L
     private var fsLastMoveAtMs = 0L
     private var fsSeekTargetMs = -1L
+    private var fsSeekStartedAtMs = 0L
+    private var fsSeekFromMs = -1L
     private var fsSeekable = true
     private var fsAudioOnly = false
     private var fsScalingMode = -1
@@ -1720,7 +1722,12 @@ class PlayerActivity : AppCompatActivity() {
             player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "packet-buffering", 1L)
             player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "max-buffer-size", 15L * 1024L * 1024L)
             player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "framedrop", 1L)
-            player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "enable-accurate-seek", 1L)
+            // Accurate seek OFF: it decodes the whole GOP before
+            // showing a frame, so every seek stalls for seconds
+            // on network HEVC/SW (KING: seeking atak rahi hai).
+            // Keyframe seek lands at once near the target, like
+            // normal online players; official example leaves it off.
+            player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "enable-accurate-seek", 0L)
             // We seek to the resume point then start ourselves;
             // auto-start on prepared flashes frame 0 first.
             player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "start-on-prepared", 0L)
@@ -1784,6 +1791,8 @@ class PlayerActivity : AppCompatActivity() {
                 fsPendingSeekMs = 0L
                 if (resumeSeekMs > 1000L) {
                     fsSeekTargetMs = resumeSeekMs
+                    fsSeekStartedAtMs = System.currentTimeMillis()
+                    fsSeekFromMs = 0L
                     try {
                         mp.seekTo(resumeSeekMs)
                     } catch (_: Throwable) {
@@ -1878,11 +1887,18 @@ class PlayerActivity : AppCompatActivity() {
                     }
                     IMediaPlayer.MEDIA_INFO_BUFFERING_END -> {
                         // Before the first frame this must not drop
-                        // the ring: nothing is on screen yet.
-                        if (fsFirstFrameRendered && fsSeekTargetMs < 0L) {
-                            isBuffering = false
-                            evalJs("UI.buffering(false)")
-                            hideFreezeFrame()
+                        // the ring: nothing is on screen yet. After
+                        // it, buffering end means playback is
+                        // flowing again -- drop ring and seek hold
+                        // even if seek-complete never fired, else
+                        // the ring sticks forever after a seek.
+                        if (fsFirstFrameRendered) {
+                            fsSeekTargetMs = -1L
+                            if (!userPaused) {
+                                isBuffering = false
+                                evalJs("UI.buffering(false)")
+                                hideFreezeFrame()
+                            }
                         }
                     }
                     IMediaPlayer.MEDIA_INFO_VIDEO_SEEK_RENDERING_START,
@@ -2554,24 +2570,38 @@ class PlayerActivity : AppCompatActivity() {
                 fsSurface.holder.surface?.isValid != true
             ) return
             val player = fsPlayer ?: return
+            if (freezeCaptureInFlight) return
+            freezeCaptureInFlight = true
             lastFreezeCaptureAtMs = System.currentTimeMillis()
-            try {
-                val rawSnap = player.getSnapshot(FSPlayer.FS_SNAPSHOT_TYPE_SCREEN)
-                if (rawSnap != null) {
-                    // SCREEN snapshot is the rendered picture, native
-                    // rotation already applied -- rotating it again
-                    // here would double-turn the freeze frame.
-                    val snap = rawSnap
-                    val scaled = if (snap.width > 640) {
-                        val h = max(1, snap.height * 640 / snap.width)
-                        Bitmap.createScaledBitmap(snap, 640, h, true)
-                            .also { if (it !== snap) snap.recycle() }
-                    } else {
-                        snap
+            // getSnapshot waits for the rendering thread (official
+            // doc: call it on a worker thread). On the main thread
+            // it blocked the seek dispatch itself -- seek atakti
+            // thi. Capture in background, show on main.
+            Thread {
+                var scaled: Bitmap? = null
+                try {
+                    val snap = player.getSnapshot(FSPlayer.FS_SNAPSHOT_TYPE_SCREEN)
+                    if (snap != null) {
+                        // SCREEN snapshot is the rendered picture,
+                        // native rotation already applied.
+                        scaled = if (snap.width > 640) {
+                            val h = max(1, snap.height * 640 / snap.width)
+                            Bitmap.createScaledBitmap(snap, 640, h, true)
+                                .also { if (it !== snap) snap.recycle() }
+                        } else {
+                            snap
+                        }
                     }
-                    setFreezeBitmap(scaled)
+                } catch (_: Throwable) {
                 }
-            } catch (_: Throwable) {}
+                handler.post {
+                    freezeCaptureInFlight = false
+                    val bmp = scaled
+                    if (bmp != null) {
+                        if (destroyed) bmp.recycle() else setFreezeBitmap(bmp)
+                    }
+                }
+            }.start()
             return
         }
         if (isExoFamily(activeEngine)) {
@@ -2771,16 +2801,36 @@ class PlayerActivity : AppCompatActivity() {
                             try {
                                 val pos = player.currentPosition
                                 if (fsSeekTargetMs >= 0L) {
-                                    // Seek in flight: the native
-                                    // position is still the old one;
-                                    // showing it snaps the seek bar
-                                    // back. Hold the target until
-                                    // playback lands near it.
-                                    if (pos > 0L &&
-                                        kotlin.math.abs(pos - fsSeekTargetMs) <= 2_000L
-                                    ) {
+                                    // Seek in flight: hold the target
+                                    // so the bar does not snap back.
+                                    // Release when playback lands at
+                                    // or past it (keyframe landing can
+                                    // be seconds past, then the old
+                                    // within-2s test never cleared and
+                                    // bar+ring stuck forever), or when
+                                    // the hold is stale -- the bar must
+                                    // show the truth. This releases
+                                    // only the UI hold, loading itself
+                                    // has no time limit.
+                                    // Backward seek: old position is
+                                    // already past the target, so also
+                                    // require the position to have
+                                    // actually moved from seek start.
+                                    val landed = pos > 0L &&
+                                        pos >= fsSeekTargetMs - 2_000L &&
+                                        kotlin.math.abs(pos - fsSeekFromMs) > 1_500L
+                                    val stale = System.currentTimeMillis() -
+                                        fsSeekStartedAtMs > 12_000L
+                                    if (landed || stale) {
                                         fsSeekTargetMs = -1L
-                                        lastPositionMs = pos
+                                        if (pos > 0L) lastPositionMs = pos
+                                        if (stale && !userPaused &&
+                                            fsFirstFrameRendered
+                                        ) {
+                                            isBuffering = false
+                                            evalJs("UI.buffering(false)")
+                                            hideFreezeFrame()
+                                        }
                                     } else {
                                         lastPositionMs = fsSeekTargetMs
                                     }
@@ -3209,8 +3259,14 @@ class PlayerActivity : AppCompatActivity() {
                     val cachedMs = try {
                         fsPlayer?.getVideoCachedDuration() ?: 0L
                     } catch (_: Throwable) { 0L }
+                    // getPlayableDuration is the official buffered-
+                    // up-to position; the buffering percent of the
+                    // whole duration goes stale after a seek.
+                    val playableMs = try {
+                        fsPlayer?.playableDuration ?: 0L
+                    } catch (_: Throwable) { 0L }
                     fsPrepared &&
-                        targetMs <= max(fsBufferedMs, lastPositionMs + cachedMs) &&
+                        targetMs <= max(playableMs, lastPositionMs + cachedMs) &&
                         targetMs >= lastPositionMs - 60_000L
                 } else if (isExoFamily(activeEngine)) {
                     val player = exoPlayer
@@ -3239,6 +3295,8 @@ class PlayerActivity : AppCompatActivity() {
                     }
                     if (fsPrepared) {
                         fsSeekTargetMs = targetMs
+                        fsSeekStartedAtMs = System.currentTimeMillis()
+                        fsSeekFromMs = lastPositionMs
                         try {
                             fsPlayer?.seekTo(targetMs)
                         } catch (_: Throwable) {
