@@ -41,11 +41,34 @@ object PlayerLogs {
     // libmpv warn dedupe window: normalized key -> (firstAtMs, suppressed)
     private val warnSeen = HashMap<String, LongArray>()
 
+    @Volatile private var crashHandlerInstalled = false
+
     @Synchronized
     fun init(context: Context) {
-        if (logFile != null) return
-        logFile = File(context.filesDir, "player-logs.txt")
-        trimLocked()
+        if (logFile == null) {
+            logFile = File(context.filesDir, "player-logs.txt")
+            trimLocked()
+        }
+        if (!crashHandlerInstalled) {
+            crashHandlerInstalled = true
+            // Auto-close evidence: a Java/Kotlin crash must land
+            // in Player Logs before the process dies, so the next
+            // log shows crash vs finish instead of just stopping.
+            val previous = Thread.getDefaultUncaughtExceptionHandler()
+            Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+                try {
+                    val frames = error.stackTrace.take(8)
+                        .joinToString(" <- ") { "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}" }
+                    log(
+                        "CRASH",
+                        "uncaught ${error.javaClass.simpleName}: ${error.message ?: "-"} " +
+                            "thread=${thread.name} at $frames",
+                    )
+                } catch (_: Throwable) {
+                }
+                previous?.uncaughtException(thread, error)
+            }
+        }
     }
 
     @Synchronized

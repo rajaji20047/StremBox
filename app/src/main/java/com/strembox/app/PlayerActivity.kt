@@ -479,11 +479,16 @@ class PlayerActivity : AppCompatActivity() {
         startPlayback(pendingResumeMs)
         startTicker()
 
-        backCallback = object : OnBackPressedCallback(false) {
+        // Always enabled: with the callback disabled, a system
+        // back / edge-swipe gesture finished the activity with
+        // NO log line at all (auto-close with no evidence,
+        // 2026-12-21). Now every back path logs first.
+        backCallback = object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (overlayReady && panelOpen) {
                     evalJs("UI.back&&UI.back()")
                 } else {
+                    plog("system back")
                     saveProgressAndFinish()
                 }
             }
@@ -1163,6 +1168,7 @@ class PlayerActivity : AppCompatActivity() {
             return false
         }
         plog(engine, "fallback: ${engineDisplayName(engine)} -> ${engineDisplayName(next)} resumeMs=$resumeMs")
+        saveCurrentProgress(capture = false)
         failedEngines.add(engine)
         mpvRetryCount = 0
         mpvRetryAtPosMs = -1L
@@ -1495,6 +1501,23 @@ class PlayerActivity : AppCompatActivity() {
     private val mpvObserver = object : MPV.EventObserver {
         override fun eventProperty(property: String) {}
         override fun eventProperty(property: String, value: Long) {
+            if (property == "cache-buffering-state") {
+                // Buffer bank full: drop the ring at once instead
+                // of waiting for paused-for-cache to flip, which
+                // can lag and leave loading spinning over playing
+                // video.
+                if (value >= 100L && isBuffering && !userPaused) {
+                    plog(PlayerPrefs.ENGINE_MPV, "cache full, ring off")
+                    isBuffering = false
+                    handler.post {
+                        if (!destroyed && mpvActiveGen == playbackGeneration) {
+                            evalJs("UI.buffering(false)")
+                            hideFreezeFrame()
+                        }
+                    }
+                }
+                return
+            }
             when (property) {
                 "dwidth" -> mpvDisplayW = value.toInt()
                 "dheight" -> mpvDisplayH = value.toInt()
@@ -2364,6 +2387,7 @@ class PlayerActivity : AppCompatActivity() {
             "paused-for-cache" to MPVLib.MpvFormat.MPV_FORMAT_FLAG,
             "eof-reached" to MPVLib.MpvFormat.MPV_FORMAT_FLAG,
             "seeking" to MPVLib.MpvFormat.MPV_FORMAT_FLAG,
+            "cache-buffering-state" to MPVLib.MpvFormat.MPV_FORMAT_INT64,
             "duration" to MPVLib.MpvFormat.MPV_FORMAT_DOUBLE,
             "time-pos" to MPVLib.MpvFormat.MPV_FORMAT_DOUBLE,
             "demuxer-cache-time" to MPVLib.MpvFormat.MPV_FORMAT_DOUBLE,
@@ -2522,6 +2546,19 @@ class PlayerActivity : AppCompatActivity() {
         override fun eventProperty(property: String, value: Long) {
             if (property == "track-list/count" && mpv2Active && mpv2FileLoaded) {
                 refreshMpv2Tracks()
+                return
+            }
+            if (property == "cache-buffering-state") {
+                if (value >= 100L && isBuffering && !userPaused) {
+                    plog(PlayerPrefs.ENGINE_MPV2, "cache full, ring off")
+                    isBuffering = false
+                    handler.post {
+                        if (!destroyed && mpv2ActiveGen == playbackGeneration) {
+                            evalJs("UI.buffering(false)")
+                            hideFreezeFrame()
+                        }
+                    }
+                }
                 return
             }
             when (property) {
@@ -3410,8 +3447,19 @@ class PlayerActivity : AppCompatActivity() {
         }
         if (!mpvActive || !mpvFileLoaded || !realFrameShown) return
         if (mpvScreenshotInFlight || mpv == null) return
+        // Crash evidence 2026-12-21: process died right after a
+        // seek landed, no finish/decision line. Every
+        // PLAYBACK_RESTART (each seek) fired a native
+        // screenshot-to-file encode on top of hwdec. Throttle:
+        // a fresh freeze (<20s) is reused, screenshot only when
+        // there is no freeze or it is old. Log start/done so a
+        // native crash inside the encode leaves its name behind.
+        if (freezeBitmap != null &&
+            System.currentTimeMillis() - lastFreezeCaptureAtMs < 20_000L
+        ) return
         mpvScreenshotInFlight = true
         lastFreezeCaptureAtMs = System.currentTimeMillis()
+        plog(PlayerPrefs.ENGINE_MPV, "freeze capture start")
         val file = java.io.File(cacheDir, "freeze-frame-${System.nanoTime()}.jpg")
         try {
             mpvExecutor.execute {
@@ -3430,6 +3478,7 @@ class PlayerActivity : AppCompatActivity() {
                 }
                 decodeFreezeAsync(file) { captured ->
                     mpvScreenshotInFlight = false
+                    plog(PlayerPrefs.ENGINE_MPV, "freeze capture done ok=${captured != null}")
                     if (destroyed) {
                         captured?.recycle()
                     } else if (captured != null) {
@@ -3802,8 +3851,8 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
-    private fun saveCurrentProgress() {
-        captureCurrentPosition()
+    private fun saveCurrentProgress(capture: Boolean = true) {
+        if (capture) captureCurrentPosition()
         // Never overwrite a real saved resume position with 0s if user exited while still loading.
         val existingMs = PlayerPrefs.getPositionMs(this, streamKey)
         if (!hasReportedStart && lastPositionMs < 3000L && existingMs >= 3000L) {
@@ -3887,8 +3936,14 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
+    override fun onStop() {
+        plog("onStop finishing=$isFinishing")
+        saveCurrentProgress()
+        super.onStop()
+    }
+
     override fun onDestroy() {
-        plog("onDestroy")
+        plog("onDestroy finishing=$isFinishing")
         destroyed = true
         if (::freezeView.isInitialized) freezeView.setImageBitmap(null)
         freezeBitmap?.recycle()
@@ -3984,9 +4039,6 @@ class PlayerActivity : AppCompatActivity() {
 
             "menu" -> {
                 panelOpen = value >= 0.5
-                if (::backCallback.isInitialized) {
-                    backCallback.isEnabled = panelOpen
-                }
             }
 
             "play" -> {
@@ -4069,6 +4121,12 @@ class PlayerActivity : AppCompatActivity() {
                 }
                 if (isBuffering) showFreezeFrame() else hideFreezeFrame()
                 lastPositionMs = targetMs
+                // Remember the seek target at once: the 5s ticker
+                // save meant an auto-close right after a seek
+                // reopened at the pre-seek position.
+                if (hasReportedStart && targetMs > 3000L) {
+                    saveCurrentProgress(capture = false)
+                }
                 sendState()
             }
 
@@ -4084,6 +4142,10 @@ class PlayerActivity : AppCompatActivity() {
                 if (next != activeEngine) {
                     plog("user engine switch ${engineDisplayName(activeEngine)} -> ${engineDisplayName(next)}")
                     val resume = captureCurrentPosition()
+                    // All four players share one remembered
+                    // position per title/episode: save before
+                    // handing over, next engine resumes there.
+                    saveCurrentProgress()
                     autoEngineMode = false
                     preferredEngine = next
                     failedEngines.clear()
