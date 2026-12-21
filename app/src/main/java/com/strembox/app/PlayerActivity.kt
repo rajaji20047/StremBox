@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Matrix
 import android.content.pm.ActivityInfo
 import android.media.AudioManager
 import android.os.Build
@@ -248,6 +249,7 @@ class PlayerActivity : AppCompatActivity() {
     private var fsVideoW = 0
     private var fsVideoH = 0
     private var fsSarRatio = 1f
+    private var fsVideoRotation = 0
     private var fsFirstFrameRendered = false
     private var fsDecoderMode = "HW"
     private var fsBufferedMs = 0L
@@ -1580,6 +1582,7 @@ class PlayerActivity : AppCompatActivity() {
         fsSurface.visibility = View.VISIBLE
         fsFirstFrameRendered = false
         fsPrepared = false
+        fsVideoRotation = 0
         fsDecoderMode = "HW" // auto: HW first, label follows actual decoder
         fsBufferedMs = 0L
         fsPendingSeekMs = seekToMs
@@ -1600,7 +1603,8 @@ class PlayerActivity : AppCompatActivity() {
             // buffering so slow data rides on buffer, framedrop so
             // late frames never stutter-catch-up.
             player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec", 1L)
-            player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec-auto-rotate", 1L)
+            player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec-all-videos", 1L)
+            player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec-auto-rotate", 0L)
             player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec-handle-resolution-change", 1L)
             player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "packet-buffering", 1L)
             player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "max-buffer-size", 15L * 1024L * 1024L)
@@ -1661,7 +1665,7 @@ class PlayerActivity : AppCompatActivity() {
                 onPlaybackReadyCommon(gen)
                 sendState()
             }
-            player.setOnInfoListener { _, what, _ ->
+            player.setOnInfoListener { _, what, extra ->
                 if (destroyed || gen != playbackGeneration) return@setOnInfoListener true
                 when (what) {
                     IMediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START -> {
@@ -1708,6 +1712,15 @@ class PlayerActivity : AppCompatActivity() {
                         }
                     }
                     IMediaPlayer.MEDIA_INFO_VIDEO_DECODER_OPEN -> updateFsDecoderMode()
+                    // FS reports the stream rotation metadata here
+                    // (ijk heritage) and does not turn the picture
+                    // itself on the SW path -- KING's screenshot:
+                    // video + subtitle 90 degrees sideways. Rotate
+                    // the surface view like EXO does.
+                    IMediaPlayer.MEDIA_INFO_VIDEO_ROTATION_CHANGED -> {
+                        fsVideoRotation = ((extra % 360) + 360) % 360
+                        applyFsAspect()
+                    }
                 }
                 sendState()
                 true
@@ -1764,8 +1777,10 @@ class PlayerActivity : AppCompatActivity() {
     private fun updateFsDecoderMode() {
         val player = fsPlayer ?: return
         try {
+            val decoder = player.getVideoDecoder()
             fsDecoderMode = if (
-                player.getVideoDecoder() == FSPlayer.FFP_PROPV_DECODER_MEDIACODEC
+                decoder == FSPlayer.FFP_PROPV_DECODER_MEDIACODEC ||
+                decoder == FSPlayer.FFP_PROPV_DECODER_AVCODEC_HW
             ) "HW" else "SW"
         } catch (_: Throwable) {}
     }
@@ -1818,8 +1833,10 @@ class PlayerActivity : AppCompatActivity() {
         val viewW = videoContainer.width
         val viewH = videoContainer.height
         if (viewW <= 0 || viewH <= 0) return
+        val rotated = fsVideoRotation == 90 || fsVideoRotation == 270
         val videoRatio = if (fsVideoW > 0 && fsVideoH > 0) {
-            fsVideoW.toFloat() * fsSarRatio / fsVideoH.toFloat()
+            val coded = fsVideoW.toFloat() * fsSarRatio / fsVideoH.toFloat()
+            if (rotated) 1f / coded else coded
         } else {
             16f / 9f
         }
@@ -1848,10 +1865,15 @@ class PlayerActivity : AppCompatActivity() {
                 else targetW = (viewH * target).roundToInt()
             }
         }
+        // SurfaceView has no transform matrix: rotate the view
+        // itself and swap the layout box for 90/270, same as EXO.
+        fsSurface.rotation = fsVideoRotation.toFloat()
+        val layoutW = if (rotated) targetH else targetW
+        val layoutH = if (rotated) targetW else targetH
         val lp = fsSurface.layoutParams as? FrameLayout.LayoutParams ?: return
-        if (lp.width != targetW || lp.height != targetH) {
-            lp.width = max(1, targetW)
-            lp.height = max(1, targetH)
+        if (lp.width != layoutW || lp.height != layoutH) {
+            lp.width = max(1, layoutW)
+            lp.height = max(1, layoutH)
             lp.gravity = Gravity.CENTER
             fsSurface.layoutParams = lp
         }
@@ -2211,8 +2233,26 @@ class PlayerActivity : AppCompatActivity() {
             val player = fsPlayer ?: return
             lastFreezeCaptureAtMs = System.currentTimeMillis()
             try {
-                val snap = player.getSnapshot(FSPlayer.FS_SNAPSHOT_TYPE_SCREEN)
-                if (snap != null) {
+                val rawSnap = player.getSnapshot(FSPlayer.FS_SNAPSHOT_TYPE_SCREEN)
+                if (rawSnap != null) {
+                    // Snapshot comes from the native renderer, before
+                    // the surface-view rotation above: turn it upright
+                    // so the freeze frame is not sideways.
+                    val snap = if (fsVideoRotation != 0) {
+                        try {
+                            val matrix = Matrix().apply {
+                                postRotate(fsVideoRotation.toFloat())
+                            }
+                            Bitmap.createBitmap(
+                                rawSnap, 0, 0, rawSnap.width, rawSnap.height,
+                                matrix, true,
+                            ).also { if (it !== rawSnap) rawSnap.recycle() }
+                        } catch (_: Throwable) {
+                            rawSnap
+                        }
+                    } else {
+                        rawSnap
+                    }
                     val scaled = if (snap.width > 640) {
                         val h = max(1, snap.height * 640 / snap.width)
                         Bitmap.createScaledBitmap(snap, 640, h, true)
