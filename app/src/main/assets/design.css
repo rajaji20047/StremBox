@@ -403,7 +403,7 @@ small,
 }
 .carousel {
   position: relative;
-  --hh: calc(var(--top) + clamp(425px, min(131vw, 61vh), 682px));
+  --hh: calc(var(--top) + clamp(540px, min(165vw, 78vh), 850px));
   height: var(--hh);
   overflow: hidden;
   background: #110e0b;

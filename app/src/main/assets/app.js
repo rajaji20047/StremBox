@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Asal app version native se; hardcode sirf fallback hai.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '1.5.2'; } catch (_) { return '1.5.2'; }
+  try { return native?.getAppVersion?.() || '1.5.3'; } catch (_) { return '1.5.3'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -279,7 +279,7 @@ function pop(immediate = false) {
 function openPage(title, bodyHtml, cls = '') {
   const layer = document.createElement('section');
   layer.className = 'layer page ' + cls;
-  layer.innerHTML = `<header class="bar">${tool('back', 'back', 'Back', '', 'round', 22)}<h2 class="flex">${html(title)}</h2></header><div class="scroll">${bodyHtml}</div>`;
+  layer.innerHTML = `<header class="bar">${tool('back', 'back', 'Back', '', 'dtBack', 24)}<h2 class="flex">${html(title)}</h2></header><div class="scroll">${bodyHtml}</div>`;
   $('#layers').appendChild(layer);
   return layer;
 }
@@ -502,7 +502,7 @@ function renderDock() {
       return btn(
         'tab',
         it.label,
-        icon(it.ico, 24, on && (it.ico === 'home' || it.ico === 'list')) + it.label,
+        icon(it.ico, 24, on) + it.label,
         on ? 'on' : '',
         it.id,
         on ? 'aria-current="page"' : '',
@@ -1105,27 +1105,31 @@ async function runSearch(query) {
   );
   if ($('#searchInput')?.value.trim() !== query) return;
 
+  // Movies + series combined, only titles matching the typed
+  // text, best match first (KING 2026-12-22).
+  const norm = (x) => String(x || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  const q = norm(query);
+  const words = q.split(' ').filter(Boolean);
   const seen = new Set();
-  const movies = [];
-  const series = [];
+  const all = [];
   for (const r of results) {
     if (r.status !== 'fulfilled') continue;
     for (const m of r.value.items) {
       const k = itemKey(m);
       if (seen.has(k)) continue;
+      const name = norm(m.name);
+      if (!words.every((w) => name.includes(w))) continue;
       seen.add(k);
-      if (m.type === 'series') series.push(m);
-      else movies.push(m);
+      const rank = name === q ? 0 : name.startsWith(q) ? 1 : name.includes(q) ? 2 : 3;
+      all.push({ m, rank });
     }
   }
-  if (!movies.length && !series.length) {
+  if (!all.length) {
     box.innerHTML = `<p style="color:var(--dim);text-align:center;padding:40px 0;">No results found for "${html(query)}".</p>`;
     return;
   }
-  let out = '';
-  if (movies.length) out += `<h2 class="sub">Movies</h2><div class="grid">${movies.map((m) => posterCard(m)).join('')}</div>`;
-  if (series.length) out += `<h2 class="sub" style="margin-top:20px;">Series</h2><div class="grid">${series.map((m) => posterCard(m)).join('')}</div>`;
-  box.innerHTML = out;
+  all.sort((a, b) => a.rank - b.rank);
+  box.innerHTML = `<div class="grid">${all.map(({ m }) => posterCard(m)).join('')}</div>`;
 }
 
 // ---------------------------------------------------------------------------
@@ -1598,11 +1602,15 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   }
   const ctrl = new AbortController();
   activeStreamAbort = ctrl;
-  const sheetLayer = openSheet(
-    displayTitle,
-    `<div class="streamLoading">${spin}<small id="autoPlayMsg">Finding the fastest link…</small></div>`,
-    'streamSheet',
-  );
+  // Play tap: no link box. Links fetch hidden behind a plain
+  // loading screen, then the player opens directly
+  // (KING 2026-12-22). Same pick rules as before.
+  const sheetLayer = document.createElement('section');
+  sheetLayer.className = 'layer playLoading';
+  sheetLayer.innerHTML = `<div class="playLoadingInner">${spin}
+    <p class="playLoadingTitle">${html(displayTitle)}</p>
+    <small id="autoPlayMsg">Finding the fastest link…</small></div>`;
+  $('#layers').appendChild(sheetLayer);
   const obs = new MutationObserver(() => {
     if (!sheetLayer.isConnected) {
       obs.disconnect();
@@ -1680,6 +1688,19 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   // CAM only when nothing else exists, however fast it answers.
   if (candidates.some(({ e }) => !isCam(e.stream))) {
     candidates = candidates.filter(({ e }) => !isCam(e.stream));
+  }
+  // Play button: 3 GB superfast limit (KING 2026-12-22).
+  // Known-size files over 3 GB are out; unknown size stays.
+  // Nothing under the cap: smallest known file wins.
+  const CAP = 3 * 1024 * 1024 * 1024;
+  const underCap = candidates.filter(({ e }) => {
+    const sz = streamSizeBytes(e.stream);
+    return !sz || sz <= CAP;
+  });
+  if (underCap.length) candidates = underCap;
+  else {
+    candidates = [...candidates].sort((a, b) =>
+      streamSizeBytes(a.e.stream) - streamSizeBytes(b.e.stream)).slice(0, 5);
   }
   if (!candidates.length) {
     pop(true);
@@ -1871,14 +1892,17 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
   let doneCount = 0;
 
   const paintSheet = () => {
-    if (!sheetLayer.isConnected || !content || activeStreamAbort !== abortCtrl) return;
+    // After loading finishes activeStreamAbort is null; chip taps
+    // must still repaint (KING 2026-12-22).
+    if (!sheetLayer.isConnected || !content) return;
+    if (activeStreamAbort && abortCtrl && activeStreamAbort !== abortCtrl) return;
     const stillLoading = doneCount < eligible.length;
 
     const refBtn = $('#streamRefreshBtn', sheetLayer);
     if (refBtn) refBtn.classList.toggle('spinning', stillLoading);
 
     const progressHtml = stillLoading
-      ? `<div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;font-size:12px;color:var(--dim);">${spin}<span>Loaded ${doneCount}/${eligible.length} addon${eligible.length === 1 ? '' : 's'}…</span></div>`
+      ? `<div class="streamProgressRow">${spin}<span>Loaded ${doneCount}/${eligible.length} addon${eligible.length === 1 ? '' : 's'}…</span></div>`
       : '';
 
     const warnHtml = errors.length
@@ -2001,8 +2025,13 @@ function launchStream(idx) {
   const isDirect = !!s.url && /^(https?|rtsp):\/\//i.test(s.url) && !isLandingPageUrl(s.url);
   const directRows = [];
   if (isDirect) {
+    const seenUrls = new Set();
     for (const e of streamChoices) {
       if (!e.stream?.url || !/^(https?|rtsp):\/\//i.test(e.stream.url) || isLandingPageUrl(e.stream.url)) continue;
+      // Same link from two addons (HdHub + 4KHDHub) must not be
+      // retried again and again when it dies (KING 2026-12-22).
+      if (seenUrls.has(e.stream.url)) continue;
+      seenUrls.add(e.stream.url);
       const lbl = String(e.stream.name || e.addonName || 'Source').replace(/\s+/g, ' ').trim().slice(0, 80);
       const sub = String(e.stream.title || e.stream.description || e.addonName || '').replace(/\s+/g, ' ').trim().slice(0, 120);
       const hdrs = e.stream.behaviorHints?.proxyHeaders?.request;

@@ -532,3 +532,28 @@
   padding: 0 30px; min-width: 170px; box-sizing: border-box;
   display: inline-flex; align-items: center; justify-content: center;
 }
+
+/* Loading row same height as the chips row above it
+   (KING 2026-12-22): no big empty gap. */
+.streamProgressRow {
+  display: flex; align-items: center; gap: 8px;
+  height: 44px; margin-bottom: 4px;
+  font-size: 12px; color: var(--dim);
+}
+.streamProgressRow .spin {
+  width: 18px; height: 18px; margin: 0; flex: none;
+  border-width: 2px;
+}
+
+.playLoading {
+  background: #070708; display: flex; align-items: center; justify-content: center;
+}
+.playLoadingInner {
+  display: flex; flex-direction: column; align-items: center; gap: 10px;
+  padding: 24px; text-align: center; color: rgba(255,255,255,.72);
+}
+.playLoadingInner .spin { margin: 0; }
+.playLoadingTitle {
+  margin: 4px 0 0; color: #fff; font-size: 19px; font-weight: 800;
+  letter-spacing: -.3px;
+}
