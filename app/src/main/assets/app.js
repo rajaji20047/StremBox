@@ -1843,6 +1843,8 @@ function openSettings() {
       <img src="logo.webp" alt="StremBox" style="width:72px;height:72px;object-fit:contain;display:block;margin:0 auto;">
       <div style="font-size:21px;font-weight:850;letter-spacing:.02em;margin-top:8px;">STREM<span style="color:#0becd3;">BOX</span></div>
       <div style="font-size:10px;font-weight:600;letter-spacing:.42em;color:var(--dim);margin-top:3px;padding-left:.42em;">STREAMING HUB</div>
+      <div style="font-size:12px;color:var(--dim);margin-top:14px;">MPV &middot; EXO &middot; N-EXO &middot; FS players</div>
+      <p style="font-size:11px;line-height:1.55;color:var(--dim);margin:10px auto 0;max-width:420px;padding:0 18px;">Disclaimer: This app does not host, store, or bundle any copyrighted media content. Out of the box, it connects to metadata catalogs (TMDB / Cinemeta) and lets users bring their own Stremio-compatible HTTP addons or direct media URLs.</p>
     </div>
   </div>`;
 
