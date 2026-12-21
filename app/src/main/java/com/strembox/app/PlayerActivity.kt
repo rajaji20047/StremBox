@@ -1352,7 +1352,7 @@ class PlayerActivity : AppCompatActivity() {
             val boost = mpv2SurroundBoost
             mpv2Exec { m ->
                 m.setPropertyDouble("speed", speed)
-                m.setPropertyDouble("volume", if (boost) 190.0 else 140.0)
+                m.setPropertyDouble("volume", if (boost) 170.0 else 130.0)
                 m.setPropertyBoolean("mute", isMuted)
             }
             applyMpv2Aspect()
@@ -1377,7 +1377,7 @@ class PlayerActivity : AppCompatActivity() {
         val boost = mpvSurroundBoost
         mpvExec { m ->
             m.setPropertyDouble("speed", speed)
-            m.setPropertyDouble("volume", if (boost) 190.0 else 140.0)
+            m.setPropertyDouble("volume", if (boost) 170.0 else 130.0)
             m.setPropertyBoolean("mute", isMuted)
         }
         applyMpvAspect()
@@ -3916,8 +3916,8 @@ class PlayerActivity : AppCompatActivity() {
                 when {
                     isExoFamily(activeEngine) -> if (exoSurroundBoost) "+12dB" else "+7dB"
                     activeEngine == PlayerPrefs.ENGINE_MPV2 ->
-                        if (mpv2SurroundBoost) "190%" else "140%"
-                    else -> if (mpvSurroundBoost) "190%" else "140%"
+                        if (mpv2SurroundBoost) "170%" else "130%"
+                    else -> if (mpvSurroundBoost) "170%" else "130%"
                 },
             )
             .put("formatMode", formatMode)

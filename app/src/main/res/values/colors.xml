@@ -4,4 +4,5 @@
     <color name="accent_red">#FFFF192B</color>
     <color name="panel_dark">#FF151517</color>
     <color name="white">#FFFFFFFF</color>
+    <color name="ic_bg">#FF141414</color>
 </resources>

@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Asal app version native se; hardcode sirf fallback hai.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '1.5.1'; } catch (_) { return '1.5.1'; }
+  try { return native?.getAppVersion?.() || '1.5.2'; } catch (_) { return '1.5.2'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -1277,8 +1277,14 @@ async function openDetail(key) {
   });
   renderDetailTab(layer, currentMeta, initialTab);
 
-  const meta = await Stremio.fetchMeta(S.addons, type, id);
-  if (!layer.isConnected || !meta) return;
+  const meta = await Stremio.fetchMeta(S.addons, type, id, base.name);
+  if (!layer.isConnected) return;
+  if (!meta) {
+    // No meta anywhere: stop the loading text, keep catalog data.
+    const d0 = $('#dtDesc', layer);
+    if (d0 && !base.description) d0.textContent = 'Details not available for this title yet.';
+    return;
+  }
   rememberItem(meta);
   currentMeta = meta;
   if (meta.type === 'series' && Array.isArray(meta.videos) && meta.videos.length) {
@@ -1690,6 +1696,20 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   const lastCandidate = candidates.find(({ e }) => e.stream.url === lastUrl);
   if (lastCandidate && !probeSet.includes(lastCandidate)) {
     probeSet[probeSet.length - 1] = lastCandidate;
+  }
+  // Continue Watching / resume: the last used link plays
+  // first, no fastest-link race (KING 2026-12-22).
+  const isResume = !!(progressMap[playKey] && progressMap[playKey].p > 0.01);
+  if (isResume && lastCandidate) {
+    streamChoices = [
+      lastCandidate.e,
+      ...byScore.filter((c) => c !== lastCandidate).map(({ e }) => e),
+      ...entries.filter((e) => e !== lastCandidate.e &&
+        !byScore.some((c) => c.e === e)),
+    ];
+    syncPrefsFromNative();
+    launchStream(0);
+    return;
   }
   const msg = $('#autoPlayMsg', sheetLayer);
   if (msg) msg.textContent = 'Checking fastest link…';
@@ -2148,7 +2168,7 @@ function openSettings() {
     </div>
     <div style="text-align:center;padding:22px 0 8px;">
       <img src="logo.webp" alt="StremBox" style="width:72px;height:72px;object-fit:contain;display:block;margin:0 auto;">
-      <div style="font-size:21px;font-weight:850;letter-spacing:.02em;margin-top:8px;">STREM<span style="color:#0becd3;">BOX</span></div>
+      <div style="font-size:21px;font-weight:850;letter-spacing:.02em;margin-top:8px;">STREM<span style="color:#e50914;">BOX</span></div>
       <div style="font-size:10px;font-weight:600;letter-spacing:.42em;color:var(--dim);margin-top:3px;padding-left:.42em;">STREAMING HUB</div>
       <div style="font-size:12px;color:var(--dim);margin-top:14px;">MPV &middot; N-MPV &middot; EXO &middot; N-EXO players</div>
       <p style="font-size:11px;line-height:1.55;color:var(--dim);margin:10px auto 0;max-width:420px;padding:0 18px;">Disclaimer: This app does not host, store, or bundle any copyrighted media content. Out of the box, it connects to metadata catalogs (TMDB / Cinemeta) and lets users bring their own Stremio-compatible HTTP addons or direct media URLs.</p>
@@ -2619,8 +2639,22 @@ document.addEventListener('click', async (e) => {
           const rel = await res.json();
           const tag = String(rel.tag_name || '').replace(/^v/i, '');
           const isNewer = tag && isNewerVersion(tag, appVersion());
+          // Changelog from the release notes (KING 2026-12-22).
+          const notes = String(rel.body || '')
+            .split('\n')
+            .map((l) => l.trim())
+            .filter((l) => l.startsWith('- '))
+            .map((l) => l.slice(2).trim())
+            .filter(Boolean);
+          const changelog = notes.length
+            ? `<div style="text-align:left;margin:12px 0;max-height:38vh;overflow-y:auto;">
+                <p style="font-weight:700;color:#fff;margin:0 0 8px;">What's new in v${html(tag)}</p>
+                ${notes.map((n) => `<p style="color:var(--dim);margin:0 0 6px;font-size:13.5px;line-height:1.45;">• ${html(n)}</p>`).join('')}
+              </div>`
+            : '';
           updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">${isNewer ? 'Update available: v' + html(tag) : 'Version ' + appVersion() + ' · Up to date'}</p>
             <small style="color:var(--dim);${isNewer ? 'margin-bottom:12px;' : ''}">${appAbi()}</small>
+            ${changelog}
             ${isNewer ? `<button type="button" class="cta primary full" data-do="openRelease" data-key="${html(rel.html_url || '')}">Download Update</button>` : ''}`;
         } else {
           throw new Error('HTTP ' + res.status);

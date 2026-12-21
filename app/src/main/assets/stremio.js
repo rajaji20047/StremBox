@@ -279,7 +279,7 @@ const Stremio = (() => {
     return metas;
   }
 
-  async function fetchMeta(addons, type, id) {
+  async function fetchMeta(addons, type, id, nameHint) {
     const cacheKey = `${type}:${id}`;
     const hit = metaCache.get(cacheKey);
     if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.data;
@@ -310,7 +310,29 @@ const Stremio = (() => {
           `https://v3-cinemeta.strem.io/meta/${encodeURIComponent(type)}/${id}.json`,
           10000,
         ).then((d) => (d?.meta && d.meta.id ? d.meta : null)).catch(() => null)
-      : Promise.resolve(null);
+      : nameHint
+        // Catalog addons like HdHub use tmdb: ids with no meta
+        // resource (KING 2026-12-22 video): find the title on
+        // inbuilt IMDb/Cinemeta by name, then load its meta.
+        ? (async () => {
+            try {
+              const q = encodeURIComponent(String(nameHint).trim());
+              const found = await fetchJson(
+                `https://v3-cinemeta.strem.io/catalog/${encodeURIComponent(type)}/top/search=${q}.json`,
+                10000,
+              );
+              const metas = Array.isArray(found?.metas) ? found.metas : [];
+              const norm = (x) => String(x || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+              const hit = metas.find((m) => norm(m.name) === norm(nameHint)) || metas[0];
+              if (!hit || !/^tt\d+$/.test(String(hit.id))) return null;
+              const d = await fetchJson(
+                `https://v3-cinemeta.strem.io/meta/${encodeURIComponent(type)}/${hit.id}.json`,
+                10000,
+              );
+              return d?.meta && d.meta.id ? d.meta : null;
+            } catch (_) { return null; }
+          })()
+        : Promise.resolve(null);
     let meta = null;
     try { meta = await Promise.any(attempts); } catch (_) {}
     const imdbMeta = await cinemetaAttempt;

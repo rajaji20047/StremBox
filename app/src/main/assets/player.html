@@ -1057,10 +1057,14 @@
       }
       #volTrack input::-webkit-slider-runnable-track {
         height: 6px;
+        background: linear-gradient(to right, white var(--p, 100%), rgba(255,255,255,.349) var(--p, 100%));
+        border-radius: 5px;
+      }
+      /* Orange-red only while adjusting live (KING 2026-12-22). */
+      #volBox.live #volTrack input::-webkit-slider-runnable-track {
         background:
           linear-gradient(to right, transparent var(--p, 100%), rgba(255,255,255,.349) var(--p, 100%)),
           linear-gradient(to right, #fff 0%, #ff8c00 50%, #fa152b 100%);
-        border-radius: 5px;
       }
       #volTrack input::-webkit-slider-thumb {
         margin-top: 0; background: transparent; height: 6px; width: 4px;
@@ -2834,12 +2838,24 @@
         }, ms);
       };
       window._syncVol = (pct) => {
+          const box = $('volBox');
+          if (box) {
+            box.classList.add('live');
+            clearTimeout(window._volLiveTimer);
+            window._volLiveTimer = setTimeout(() => box.classList.remove('live'), 900);
+          }
           const sys = Math.max(0, Math.min(100, Math.round(+pct)));
           vol.value = String(sys);
           paintVol();
         };
         paintVol();
         vol.oninput = () => {
+          const box = $('volBox');
+          if (box) {
+            box.classList.add('live');
+            clearTimeout(window._volLiveTimer);
+            window._volLiveTimer = setTimeout(() => box.classList.remove('live'), 900);
+          }
           paintVol();
           const shown = Math.max(0, Math.min(100, Math.round(+vol.value)));
           state.muted = shown <= 0;
