@@ -45,8 +45,12 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.text.CueGroup
+import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
+import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -72,6 +76,7 @@ import `is`.xyz.mpv.Utils
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.File
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
@@ -121,6 +126,31 @@ class PlayerActivity : AppCompatActivity() {
         private fun getLaunchEpisodes(token: String): String {
             if (token.isBlank()) return ""
             return synchronized(launchEpisodesCache) { launchEpisodesCache[token].orEmpty() }
+        }
+
+        // Shared EXO/N-EXO disk cache (normal players cache
+        // streamed bytes): seek-back, reconnect at the same
+        // position and EXO<->N-EXO switch reuse already
+        // downloaded ranges instead of fetching them again.
+        // One SimpleCache per process for its folder; LRU caps
+        // it at 256 MB inside the app cache dir, so system
+        // "clear cache" removes it. Creation failure returns
+        // null and streaming continues uncached, never broken.
+        @Volatile private var exoCache: SimpleCache? = null
+
+        fun sharedExoCache(context: Context): SimpleCache? {
+            exoCache?.let { return it }
+            return synchronized(this) {
+                exoCache ?: try {
+                    SimpleCache(
+                        File(context.cacheDir, "strembox-exo-cache"),
+                        LeastRecentlyUsedCacheEvictor(256L * 1024L * 1024L),
+                        StandaloneDatabaseProvider(context),
+                    ).also { exoCache = it }
+                } catch (_: Throwable) {
+                    null
+                }
+            }
         }
 
     }
@@ -250,6 +280,11 @@ class PlayerActivity : AppCompatActivity() {
 
     // Second engine: Media3 ExoPlayer + Jellyfin FFmpeg audio decoder.
     private var exoPlayer: ExoPlayer? = null
+    // One bandwidth meter for the whole player session: a fresh
+    // meter per engine/source switch reset the HLS/DASH estimate
+    // to the 600 kbps starting guess every time, so adaptive
+    // streams restarted at the lowest quality and ramped slowly.
+    private var exoBandwidthMeter: DefaultBandwidthMeter? = null
     private var exoGen = -1
     private var exoEngineKind = ""
     private var exoHeadersJson = ""
@@ -1151,7 +1186,9 @@ class PlayerActivity : AppCompatActivity() {
         // 2026-12-20). Forward cap was Nuvio's 64 MiB; 32 MiB back
         // is about 10 seconds. A 20 GB remux still streams: cache size
         // is not a file-size limit, range requests feed it continuously.
-        m.setOptionString("demuxer-lavf-o", "protocol_whitelist=[file,crypto,data,http,https,tcp,tls]")
+        // rtsp/udp included: without them an RTSP stream could
+        // never open in this engine at all.
+        m.setOptionString("demuxer-lavf-o", "protocol_whitelist=[file,crypto,data,http,https,tcp,tls,rtsp,udp]")
         // Slow mobile data: FFmpeg HTTP layer reconnects itself on a
         // dropped connection (streamed + delay cap) instead of ending
         // the file; no rw_timeout, loading has no time limit.
@@ -1640,7 +1677,21 @@ class PlayerActivity : AppCompatActivity() {
             .setReadTimeoutMs(60_000)
             .setUserAgent(ua)
         if (extraHdrs.isNotEmpty()) httpFactory.setDefaultRequestProperties(extraHdrs)
-        val dataSourceFactory = DefaultDataSource.Factory(this, httpFactory)
+        val upstreamFactory = DefaultDataSource.Factory(this, httpFactory)
+        // Streamed ranges go through the shared disk cache, so
+        // seek-back / reconnect / EXO<->N-EXO switch hit already
+        // downloaded bytes. Cache errors are ignored (bypass to
+        // network), never a playback failure.
+        val cache = sharedExoCache(applicationContext)
+        val dataSourceFactory: androidx.media3.datasource.DataSource.Factory =
+            if (cache != null) {
+                CacheDataSource.Factory()
+                    .setCache(cache)
+                    .setUpstreamDataSourceFactory(upstreamFactory)
+                    .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+            } else {
+                upstreamFactory
+            }
         val extractors = DefaultExtractorsFactory()
             .setConstantBitrateSeekingEnabled(true)
             .setConstantBitrateSeekingAlwaysEnabled(true)
@@ -1687,10 +1738,22 @@ class PlayerActivity : AppCompatActivity() {
         // HLS/DASH on slow data: start from a low bandwidth estimate
         // so the first segments are a quality the net can feed, then
         // adapt up/down freely (mixed-mime + non-seamless switches
-        // allowed, never forced to the highest bitrate).
-        val bandwidthMeter = DefaultBandwidthMeter.Builder(this)
+        // allowed, never forced to the highest bitrate). The meter
+        // is shared for the session, so the measured estimate
+        // survives engine/source switches instead of resetting to
+        // the 600 kbps guess on every fresh player.
+        val bandwidthMeter = exoBandwidthMeter ?: DefaultBandwidthMeter.Builder(this)
             .setInitialBitrateEstimate(600_000L)
             .build()
+            .also { exoBandwidthMeter = it }
+        // Cap adaptive renditions at the physical display size:
+        // without a PlayerView nothing told the selector the
+        // viewport, so HLS/DASH could pull a 4K rendition onto a
+        // 1080p phone and rebuffer for pixels nobody can see.
+        // Direct MKV/MP4 files are unaffected (single rendition).
+        val metrics = resources.displayMetrics
+        val viewportW = max(metrics.widthPixels, metrics.heightPixels)
+        val viewportH = min(metrics.widthPixels, metrics.heightPixels)
         val trackSelector = DefaultTrackSelector(this).apply {
             parameters = buildUponParameters()
                 // Subtitles OFF by default: text track type starts
@@ -1700,6 +1763,7 @@ class PlayerActivity : AppCompatActivity() {
                 .setForceHighestSupportedBitrate(false)
                 .setAllowVideoMixedMimeTypeAdaptiveness(true)
                 .setAllowVideoNonSeamlessAdaptiveness(true)
+                .setViewportSize(viewportW, viewportH, true)
                 .build()
         }
         val player = ExoPlayer.Builder(this, renderers)
@@ -1924,7 +1988,9 @@ class PlayerActivity : AppCompatActivity() {
         m.setOptionString("ytdl", "no")
         m.setOptionString("tls-verify", "yes")
         m.setOptionString("tls-ca-file", "${filesDir.path}/cacert.pem")
-        m.setOptionString("demuxer-lavf-o", "protocol_whitelist=[file,crypto,data,http,https,tcp,tls]")
+        // rtsp/udp included: without them an RTSP stream could
+        // never open in this engine at all.
+        m.setOptionString("demuxer-lavf-o", "protocol_whitelist=[file,crypto,data,http,https,tcp,tls,rtsp,udp]")
         m.setOptionString("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5")
         m.setOptionString("demuxer-max-bytes", "96MiB")
         m.setOptionString("demuxer-max-back-bytes", "32MiB")
