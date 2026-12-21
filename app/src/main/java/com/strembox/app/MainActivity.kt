@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
@@ -474,6 +475,17 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun getAllLastLinks(): String = PlayerPrefs.getAllLastLinksJson(this@MainActivity)
+
+        @JavascriptInterface
+        fun setLandscape(on: Boolean) {
+            runOnUiThread {
+                requestedOrientation = if (on) {
+                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                } else {
+                    ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                }
+            }
+        }
 
         @JavascriptInterface
         fun clearCache() {

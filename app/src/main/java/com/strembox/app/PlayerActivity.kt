@@ -6,6 +6,8 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.content.pm.ActivityInfo
+import android.media.AudioAttributes as AndroidAudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.audiofx.LoudnessEnhancer
 import android.os.Build
@@ -885,11 +887,46 @@ class PlayerActivity : AppCompatActivity() {
         if (autoEngineMode) PlayerPrefs.ENGINE_MPV else preferredEngine
 
 
+    private var audioFocusRequest: AudioFocusRequest? = null
+
+    // Other apps (YouTube etc.) must stop when StremBox plays
+    // (KING 2026-12-22): request audio focus on every start.
+    private fun requestAudioFocus() {
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val attrs = AndroidAudioAttributes.Builder()
+                .setUsage(AndroidAudioAttributes.USAGE_MEDIA)
+                .setContentType(AndroidAudioAttributes.CONTENT_TYPE_MOVIE)
+                .build()
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(attrs)
+                .setOnAudioFocusChangeListener { change ->
+                    if (change == AudioManager.AUDIOFOCUS_LOSS ||
+                        change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
+                    ) {
+                        handler.post { if (!userPaused) handleCommand("pause", 0.0) }
+                    }
+                }
+                .build()
+            audioFocusRequest = req
+            am.requestAudioFocus(req)
+        } catch (_: Throwable) {}
+    }
+
+    private fun abandonAudioFocus() {
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            audioFocusRequest?.let { am.abandonAudioFocusRequest(it) }
+        } catch (_: Throwable) {}
+        audioFocusRequest = null
+    }
+
     private fun startPlayback(
         seekToMs: Long,
         engine: String = resolveStartEngine(),
     ) {
         if (destroyed) return
+        requestAudioFocus()
         val safeSeek = if (lastDurationMs > 0L && seekToMs > lastDurationMs - 2000L) 0L else max(0L, seekToMs)
         // Same-engine restart (source switch, reconnect, retry):
         // keep the live instance and its surface and just load the
@@ -4080,6 +4117,7 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        abandonAudioFocus()
         plog("onDestroy finishing=$isFinishing")
         destroyed = true
         if (::freezeView.isInitialized) freezeView.setImageBitmap(null)

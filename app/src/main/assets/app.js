@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Asal app version native se; hardcode sirf fallback hai.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '1.5.4'; } catch (_) { return '1.5.4'; }
+  try { return native?.getAppVersion?.() || '1.5.5'; } catch (_) { return '1.5.5'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -1605,6 +1605,9 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   // Play tap: no link box. Links fetch hidden behind a plain
   // loading screen, then the player opens directly
   // (KING 2026-12-22). Same pick rules as before.
+  // Loading screen landscape only, both ways; never portrait
+  // (KING 2026-12-22). Native locks sensor-landscape.
+  try { native?.setLandscape?.(true); } catch (_) {}
   const sheetLayer = document.createElement('section');
   sheetLayer.className = 'layer playLoading';
   // Poster-first like the player itself (KING 2026-12-22):
@@ -1623,6 +1626,7 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   const obs = new MutationObserver(() => {
     if (!sheetLayer.isConnected) {
       obs.disconnect();
+      try { native?.setLandscape?.(false); } catch (_) {}
       if (activeStreamAbort === ctrl) {
         activeStreamAbort = null;
         try { ctrl.abort(); } catch (_) {}
