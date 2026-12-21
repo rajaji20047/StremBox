@@ -2033,7 +2033,7 @@
         if (engBtn) {
           engBtn.hidden = false;
           engBtn.disabled = false;
-          const engLabel = { exo: 'EXO', exn: 'N-EXO', mpv2: 'MPV2' }[state.engine] || 'MPV';
+          const engLabel = { exo: 'EXO', exn: 'N-EXO', mpv2: 'N-MPV' }[state.engine] || 'MPV';
           if (engBtn.textContent !== engLabel) engBtn.textContent = engLabel;
         }
         const decBtn = $('decoder');
@@ -2196,7 +2196,7 @@
           formats.forEach((name,i)=>row(name,(state.formatMode||0)===i,()=>send('format',i)));
         } else if (id==='engine'){
           // Selection, not tap-cycle (KING 2026-12-21).
-          [['mpv','MPV',0],['exo','EXO',1],['exn','N-EXO',2],['mpv2','MPV2',3]]
+          [['mpv','MPV',0],['mpv2','N-MPV',3],['exo','EXO',1],['exn','N-EXO',2]]
             .forEach(([key,label,val])=>row(label,state.engine===key,()=>{
               closeMenu();
               if(state.engine!==key)send('engine',val);

@@ -415,15 +415,17 @@
 .addonNameRow { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; min-width: 0; }
 .addonNameRow strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .addonBadges {
-  display: flex; flex-wrap: nowrap; gap: 5px; margin-top: 6px;
+  display: flex; flex-wrap: nowrap; align-items: center; gap: 5px; margin-top: 6px;
   padding: 1px 0 2px; overflow-x: auto; scrollbar-width: none;
 }
 .addonBadges::-webkit-scrollbar { display: none; }
 .addonVer { color: rgba(255,255,255,.55); font-size: 12px; }
 .addonHost { color: rgba(255,255,255,.58); font-size: 12.5px; display: block; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .addonBadge {
-  font-size: 10px; font-weight: 700; letter-spacing: .5px; line-height: 1.3;
-  padding: 3px 7px; border-radius: 5px; background: #e50914; color: #fff;
+  display: inline-flex; align-items: center; justify-content: center;
+  height: 20px; box-sizing: border-box;
+  font-size: 10px; font-weight: 700; letter-spacing: .5px; line-height: 1;
+  padding: 0 7px; border-radius: 5px; background: #e50914; color: #fff;
   white-space: nowrap; flex-shrink: 0;
 }
 .addonBadge.muted { background: #333338; color: rgba(255,255,255,.8); }

@@ -223,8 +223,8 @@ class PlayerActivity : AppCompatActivity() {
     private var streamAddons = JSONArray()
     private var episodeFetchGen = 0
 
-    private var playbackGeneration = 0
-    private var activeEngine = PlayerPrefs.ENGINE_MPV
+    @Volatile private var playbackGeneration = 0
+    @Volatile private var activeEngine = PlayerPrefs.ENGINE_MPV
     private var preferredEngine = PlayerPrefs.ENGINE_MPV
     private var autoEngineMode = true
     private var playbackStopped = false
@@ -237,7 +237,7 @@ class PlayerActivity : AppCompatActivity() {
     // reconnect-looping on the dead one.
     private val triedSourceUrls = mutableSetOf<String>()
     private var triedZeroRestart = false
-    private var userPaused = false
+    @Volatile private var userPaused = false
     private var wasPlayingBeforePause = false
     private var lastProgressSaveAtMs = 0L
     private var mpvRetryCount = 0
@@ -251,14 +251,14 @@ class PlayerActivity : AppCompatActivity() {
     private var muted = false
     private var lastVolumePct = 50
     private var currentSpeed = 1.0f
-    private var lastPositionMs = 0L
+    @Volatile private var lastPositionMs = 0L
     private var lastDurationMs = 0L
     private var isBuffering = true
     private var hasReportedStart = false
     private var pendingResumeMs = 0L
     private var panelOpen = false
     private lateinit var backCallback: OnBackPressedCallback
-    private var destroyed = false
+    @Volatile private var destroyed = false
 
     // LibMPV (mpv-android-lib, same library Nuvio Android uses). One MPV
     // instance per player screen; every call into it is serialized on this
@@ -329,6 +329,7 @@ class PlayerActivity : AppCompatActivity() {
     private var exoVideoRotation = 0
     private var exoFirstFrameRendered = false
     private var exoDecoderMode = "HW"
+    private var exoBuiltHwOn: Boolean? = null
     private var exoHdrMode: Boolean? = null
     private var exoAudioTracks: List<ExoTrackChoice> = emptyList()
     private var exoSubTracks: List<ExoTrackChoice> = emptyList()
@@ -870,7 +871,7 @@ class PlayerActivity : AppCompatActivity() {
     private fun engineDisplayName(engine: String): String = when (engine) {
         PlayerPrefs.ENGINE_EXO -> "EXO"
         PlayerPrefs.ENGINE_EXN -> "N-EXO"
-        PlayerPrefs.ENGINE_MPV2 -> "MPV2"
+        PlayerPrefs.ENGINE_MPV2 -> "N-MPV"
         else -> "MPV"
     }
 
@@ -888,6 +889,7 @@ class PlayerActivity : AppCompatActivity() {
         seekToMs: Long,
         engine: String = resolveStartEngine(),
     ) {
+        if (destroyed) return
         val safeSeek = if (lastDurationMs > 0L && seekToMs > lastDurationMs - 2000L) 0L else max(0L, seekToMs)
         // Same-engine restart (source switch, reconnect, retry):
         // keep the live instance and its surface and just load the
@@ -1121,7 +1123,8 @@ class PlayerActivity : AppCompatActivity() {
             playbackStopped = true
             isBuffering = false
             evalJs("UI.buffering(false)")
-            hideFreezeFrame()
+            // Never black: last frame/poster stays behind toast.
+            showFreezeFrame()
             val why = when (engine) {
                 PlayerPrefs.ENGINE_MPV ->
                     mpvLastErrorLog?.replace("'", "")?.take(90)?.let { ": $it" } ?: ""
@@ -1151,17 +1154,19 @@ class PlayerActivity : AppCompatActivity() {
         // changes, but a failed engine still hands over at the same
         // position instead of leaving a dead player.
         val candidates = when (engine) {
+            // Order (KING 2026-12-21): MPV, N-MPV, EXO, N-EXO --
+            // both EXO last.
             PlayerPrefs.ENGINE_MPV -> listOf(
-                PlayerPrefs.ENGINE_EXO, PlayerPrefs.ENGINE_EXN, PlayerPrefs.ENGINE_MPV2,
+                PlayerPrefs.ENGINE_MPV2, PlayerPrefs.ENGINE_EXO, PlayerPrefs.ENGINE_EXN,
+            )
+            PlayerPrefs.ENGINE_MPV2 -> listOf(
+                PlayerPrefs.ENGINE_MPV, PlayerPrefs.ENGINE_EXO, PlayerPrefs.ENGINE_EXN,
             )
             PlayerPrefs.ENGINE_EXO -> listOf(
-                PlayerPrefs.ENGINE_MPV, PlayerPrefs.ENGINE_EXN, PlayerPrefs.ENGINE_MPV2,
-            )
-            PlayerPrefs.ENGINE_EXN -> listOf(
-                PlayerPrefs.ENGINE_MPV, PlayerPrefs.ENGINE_EXO, PlayerPrefs.ENGINE_MPV2,
+                PlayerPrefs.ENGINE_MPV, PlayerPrefs.ENGINE_MPV2, PlayerPrefs.ENGINE_EXN,
             )
             else -> listOf(
-                PlayerPrefs.ENGINE_MPV, PlayerPrefs.ENGINE_EXO, PlayerPrefs.ENGINE_EXN,
+                PlayerPrefs.ENGINE_MPV, PlayerPrefs.ENGINE_MPV2, PlayerPrefs.ENGINE_EXO,
             )
         }
         val next = candidates.firstOrNull { it !in failedEngines }
@@ -1287,9 +1292,9 @@ class PlayerActivity : AppCompatActivity() {
         val from = activeEngine
         val candidates = listOf(
             PlayerPrefs.ENGINE_MPV,
+            PlayerPrefs.ENGINE_MPV2,
             PlayerPrefs.ENGINE_EXO,
             PlayerPrefs.ENGINE_EXN,
-            PlayerPrefs.ENGINE_MPV2,
         ).filter { it != from && it !in failedEngines }
         val next = candidates.firstOrNull() ?: return false
         plog(from, "codec fallback: ${engineDisplayName(from)} -> ${engineDisplayName(next)} resumeMs=$resumeMs")
@@ -1382,6 +1387,9 @@ class PlayerActivity : AppCompatActivity() {
     private fun onPlaybackReadyCommon(gen: Int) {
         if (destroyed || gen != playbackGeneration) return
         hasReportedStart = true
+        // A playing engine proves the chain again: old failures
+        // must not exhaust a later fallback.
+        failedEngines.clear()
         triedZeroRestart = false
         // Only a source that actually started becomes the
         // remembered last link; a dead source that auto-skipped
@@ -1870,8 +1878,9 @@ class PlayerActivity : AppCompatActivity() {
                         if (!tryAutoFallback(PlayerPrefs.ENGINE_MPV, lastPositionMs, gen)) {
                             evalJs("window._showToast&&window._showToast('MPV: $reason')")
                             isBuffering = false
+                            playbackStopped = true
                             evalJs("UI.buffering(false)")
-                            hideFreezeFrame()
+                            showFreezeFrame()
                         }
                     }
                 }
@@ -1937,9 +1946,23 @@ class PlayerActivity : AppCompatActivity() {
         // A fresh ExoPlayer per switch re-inits decoders and is
         // the slow, flashing transition. Listeners read exoGen /
         // activeEngine, so they stay correct across reuse.
+        // HW switch is baked into the codec selector at build
+        // time: reusing a player built with the other setting
+        // kept HW on after switching off (black screen,
+        // KING 2026-12-21). Rebuild when it changed.
+        // KING 2026-12-21: EXO stays away from SW -- always HW.
+        // The switch applies to N-EXO only.
+        val hwOnNow = engine != PlayerPrefs.ENGINE_EXO &&
+            PlayerPrefs.getHwDecodeExo(this) || engine == PlayerPrefs.ENGINE_EXO
         val reusePlayer = exoPlayer?.takeIf {
-            exoEngineKind == engine && exoHeadersJson == streamHeadersJson
+            exoEngineKind == engine && exoHeadersJson == streamHeadersJson &&
+                exoBuiltHwOn == hwOnNow
         }
+        if (reusePlayer == null && exoPlayer != null) {
+            try { exoPlayer?.release() } catch (_: Throwable) {}
+            exoPlayer = null
+        }
+        exoBuiltHwOn = hwOnNow
         exoGen = gen
         exoEngineKind = engine
         exoHeadersJson = streamHeadersJson
@@ -1955,7 +1978,7 @@ class PlayerActivity : AppCompatActivity() {
         exoSubtitleView.visibility = View.VISIBLE
         exoFirstFrameRendered = false
         exoVideoRotation = 0
-        exoDecoderMode = "HW" // auto: HW first, label follows actual decoder
+        exoDecoderMode = if (hwOnNow) "HW" else "SW" // label follows actual decoder
 
         // Signed HLS/DASH URLs often have no .m3u8/.mpd extension;
         // name the mime type so Media3 picks the right source factory
@@ -2065,7 +2088,7 @@ class PlayerActivity : AppCompatActivity() {
             MimeTypes.AUDIO_DTS_X,
             MimeTypes.AUDIO_TRUEHD,
         )
-        val hwDecodeOn = PlayerPrefs.getHwDecodeExo(this)
+        val hwDecodeOn = hwOnNow
         val codecSelector = MediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
             when {
                 // Hardware decoding OFF in Settings: no MediaCodec
@@ -2807,10 +2830,11 @@ class PlayerActivity : AppCompatActivity() {
                     handler.post {
                         if (destroyed || gen != playbackGeneration) return@post
                         if (!tryAutoFallback(PlayerPrefs.ENGINE_MPV2, lastPositionMs, gen)) {
-                            evalJs("window._showToast&&window._showToast('MPV2: $reason')")
+                            evalJs("window._showToast&&window._showToast('N-MPV: $reason')")
                             isBuffering = false
+                            playbackStopped = true
                             evalJs("UI.buffering(false)")
-                            hideFreezeFrame()
+                            showFreezeFrame()
                         }
                     }
                 }
@@ -3217,6 +3241,14 @@ class PlayerActivity : AppCompatActivity() {
         }
         if (freezeBitmap != null && !(freezeIsPoster && realFrameShown)) {
             applyFreezeAspect()
+            freezeView.visibility = View.VISIBLE
+        } else if (freezeBitmap == null) {
+            // KING 2026-12-21: black screen kabhi nahi. Poster
+            // abhi download ho raha ho to bhi khaali kaali
+            // surface nahi dikhegi -- app ka dark gradient
+            // background ring ke peeche rahega.
+            freezeView.setImageDrawable(null)
+            freezeView.setBackgroundColor(0xFF101820.toInt())
             freezeView.visibility = View.VISIBLE
         }
     }
@@ -4539,8 +4571,9 @@ class PlayerActivity : AppCompatActivity() {
                 if (chosenUrl.isBlank()) {
                     plog("episode switch: no direct streams found S$nextSeason E$nextEp")
                     isBuffering = false
+                    playbackStopped = true
                     evalJs("UI.buffering(false)")
-                    hideFreezeFrame()
+                    showFreezeFrame()
                     evalJs("window._showToast&&window._showToast('No direct streams found for S$nextSeason E$nextEp', 2600)")
                     return@post
                 }
