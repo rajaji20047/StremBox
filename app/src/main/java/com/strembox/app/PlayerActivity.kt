@@ -236,6 +236,10 @@ class PlayerActivity : AppCompatActivity() {
     private var lastProgressSaveAtMs = 0L
     private var mpvRetryCount = 0
     private var mpvRetryAtPosMs = -1L
+    // Position of the last premature end (stream dropped / wrong
+    // duration). A second end at the same spot hands over to the
+    // next engine instead of reconnect-looping on this one.
+    private var lastPrematureEndPosMs = -1L
     private var overlayReady = false
     private var formatMode = 0
     private var muted = false
@@ -794,8 +798,17 @@ class PlayerActivity : AppCompatActivity() {
     private fun captureCurrentPosition(): Long {
         if (isExoFamily(activeEngine)) {
             exoPlayer?.let { player ->
-                if (player.currentPosition > 0L) lastPositionMs = player.currentPosition
-                if (player.duration > 0L) lastDurationMs = player.duration
+                // In STATE_ENDED Media3 reports currentPosition as
+                // the full duration even when the stream was cut
+                // mid-playback; capturing it made a mid-stream drop
+                // look like a finished title and auto-closed the
+                // player. Same rule as MPV END_FILE: trust only the
+                // last tracked position, captured while playing.
+                val state = player.playbackState
+                if (state == Player.STATE_READY || state == Player.STATE_BUFFERING) {
+                    if (player.currentPosition > 0L) lastPositionMs = player.currentPosition
+                    if (player.duration > 0L) lastDurationMs = player.duration
+                }
             }
         }
         // MPV/MPV2 position/duration come from observed properties;
@@ -974,10 +987,26 @@ class PlayerActivity : AppCompatActivity() {
         // position and the eof-reached flag. An end event in the first
         // seconds after a switch/seek is a stale position/duration
         // mismatch, not a finished title; a real end needs real play time.
-        val realEnd = hasReportedStart && lastDurationMs > 60_000L &&
+        // Real end only when the TRACKED position (never a position
+        // captured at the end event, which every engine reports as
+        // the full duration) actually played into the last seconds
+        // of a known duration. A position past the duration means
+        // the duration itself is wrong (bad metadata / seek past an
+        // estimated duration), not a finished title.
+        val realEnd = !failed && hasReportedStart && lastDurationMs > 60_000L &&
             System.currentTimeMillis() - playbackStartedAtMs > 10_000L &&
-            (eofReached || lastPositionMs >= lastDurationMs - 3_000L) &&
-            lastPositionMs >= lastDurationMs - 30_000L
+            (eofReached || lastPositionMs >= lastDurationMs - 2_000L) &&
+            lastPositionMs >= lastDurationMs - 5_000L &&
+            lastPositionMs <= lastDurationMs + 5_000L
+        // Reconnect/fallback resume point: never at/past the known
+        // duration, where startPlayback would restart from 0.
+        val resumeMs = if (lastDurationMs > 60_000L &&
+            lastPositionMs > lastDurationMs - 10_000L
+        ) {
+            max(0L, lastDurationMs - 30_000L)
+        } else {
+            lastPositionMs
+        }
         if (realEnd) {
             saveProgressAndFinish()
         } else if (!hasReportedStart && lastDurationMs > 60_000L &&
@@ -987,23 +1016,33 @@ class PlayerActivity : AppCompatActivity() {
             // of reconnect-looping at a position that cannot play.
             evalJs("window._showToast&&window._showToast('Starting from beginning')")
             startPlayback(0L, engine)
-        } else if (failed && !hasReportedStart && tryAutoFallback(engine, lastPositionMs, gen)) {
-            // Never got a frame: hand over to the other engine at once
-            // instead of five same-engine reconnects first.
+        } else if (!hasReportedStart && tryAutoFallback(engine, resumeMs, gen)) {
+            // Never got a frame (error or premature end): hand over
+            // to the other engine at once instead of five
+            // same-engine reconnects first.
+        } else if (eofReached && !failed && lastPrematureEndPosMs >= 0L &&
+            kotlin.math.abs(lastPositionMs - lastPrematureEndPosMs) < 5_000L &&
+            tryAutoFallback(engine, resumeMs, gen)
+        ) {
+            // Premature end again at the same spot (truncated
+            // stream / wrong duration on this engine): the next
+            // engine gets the same position instead of this one
+            // reconnect-looping or auto-closing.
         } else if (mpvRetryCount < 5) {
             // Stream dropped mid-playback: reload the same engine/file at
             // the same position instead of stopping.
+            if (eofReached && !failed) lastPrematureEndPosMs = lastPositionMs
             mpvRetryCount++
-            mpvRetryAtPosMs = lastPositionMs
+            mpvRetryAtPosMs = resumeMs
             isBuffering = true
             evalJs("UI.buffering(${!userPaused})")
             showFreezeFrame()
             evalJs("window._showToast&&window._showToast('Reconnecting…')")
-            val resume = lastPositionMs
+            val resume = resumeMs
             handler.postDelayed({
                 if (!destroyed && gen == playbackGeneration) startPlayback(resume, engine)
             }, 400L * mpvRetryCount)
-        } else if (!tryAutoFallback(engine, lastPositionMs, gen)) {
+        } else if (!tryAutoFallback(engine, resumeMs, gen)) {
             playbackStopped = true
             isBuffering = false
             evalJs("UI.buffering(false)")
@@ -1883,7 +1922,12 @@ class PlayerActivity : AppCompatActivity() {
                         onPlaybackReadyCommon(exoGen)
                     }
                     Player.STATE_ENDED -> {
-                        captureCurrentPosition()
+                        // No captureCurrentPosition here: at ENDED
+                        // currentPosition is the full duration even
+                        // for a stream cut mid-playback, which made
+                        // every drop look like a real end and
+                        // auto-closed the player. The ticker-tracked
+                        // position decides real end vs reconnect.
                         handleStreamEnd(activeEngine, exoGen, eofReached = true)
                         return
                     }
@@ -1992,7 +2036,9 @@ class PlayerActivity : AppCompatActivity() {
             override fun onPlayerError(error: PlaybackException) {
                 if (destroyed || exoGen != playbackGeneration) return
                 android.util.Log.w("StremBoxEXO", "${engineDisplayName(engine)} error", error)
-                captureCurrentPosition()
+                // Tracked position only, same as STATE_ENDED: an
+                // error-state currentPosition must not move the
+                // resume point or fake a finished title.
                 handleStreamEnd(activeEngine, exoGen, failed = true)
             }
         })
@@ -3317,10 +3363,21 @@ class PlayerActivity : AppCompatActivity() {
                     if (false) {
                                         } else if (isExoFamily(activeEngine)) {
                         exoPlayer?.let { player ->
-                            if (player.currentPosition > 0L) {
-                                lastPositionMs = player.currentPosition
+                            // ENDED/IDLE report currentPosition as the
+                            // full duration; tracking it would fake a
+                            // finished title and poison the resume
+                            // point before reconnect runs.
+                            val state = player.playbackState
+                            if (state == Player.STATE_READY ||
+                                state == Player.STATE_BUFFERING
+                            ) {
+                                if (player.currentPosition > 0L) {
+                                    lastPositionMs = player.currentPosition
+                                }
+                                if (player.duration > 0L) {
+                                    lastDurationMs = player.duration
+                                }
                             }
-                            if (player.duration > 0L) lastDurationMs = player.duration
                             if (mpvRetryCount > 0 && mpvRetryAtPosMs >= 0L &&
                                 lastPositionMs > mpvRetryAtPosMs + 30_000L
                             ) {
