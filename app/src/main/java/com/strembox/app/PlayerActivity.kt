@@ -5,8 +5,7 @@ import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
-import android.graphics.Matrix
-import android.graphics.SurfaceTexture
+import android.content.pm.ActivityInfo
 import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
@@ -22,7 +21,6 @@ import android.view.Surface
 import android.view.SurfaceControl
 import android.view.SurfaceHolder
 import android.view.SurfaceView
-import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
@@ -126,7 +124,7 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var videoContainer: FrameLayout
     private lateinit var mpvSurface: SurfaceView
     private lateinit var fsSurface: SurfaceView
-    private lateinit var exoTexture: TextureView
+    private lateinit var exoSurface: SurfaceView
     private lateinit var exoSubtitleView: SubtitleView
     private lateinit var freezeView: ImageView
     private lateinit var overlay: WebView
@@ -464,26 +462,32 @@ class PlayerActivity : AppCompatActivity() {
             )
             addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyFsAspect() }
         }
-        exoTexture = TextureView(this).apply {
+        // SurfaceView, not TextureView: TextureView composites video
+        // through the UI layer and HDR colour is washed out / tone
+        // mapping is lost there (KING: EXO/N-EXO colours feeke, MPV
+        // sahi). SurfaceView is the HDR-capable path Media3
+        // recommends; freeze frame comes from PixelCopy instead.
+        exoSurface = SurfaceView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER,
             )
-            alpha = 0f
             visibility = View.GONE
-            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
-                    applyExoAspect()
-                }
-                override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
-                    applyExoAspect()
-                }
-                override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean = true
-                override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {}
-            }
+            holder.addCallback(
+                object : SurfaceHolder.Callback {
+                    override fun surfaceCreated(holder: SurfaceHolder) {
+                        applyExoAspect()
+                    }
+                    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                        applyExoAspect()
+                    }
+                    override fun surfaceDestroyed(holder: SurfaceHolder) {}
+                },
+            )
             addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyExoAspect() }
         }
-        videoContainer.addView(exoTexture)
+        videoContainer.addView(exoSurface)
         videoContainer.addView(fsSurface)
         videoContainer.addView(mpvSurface)
 
@@ -721,13 +725,10 @@ class PlayerActivity : AppCompatActivity() {
         val exo = exoPlayer
         exoPlayer = null
         if (exo != null) {
-            try { exo.clearVideoTextureView(exoTexture) } catch (_: Throwable) {}
+            try { exo.clearVideoSurfaceView(exoSurface) } catch (_: Throwable) {}
             try { exo.release() } catch (_: Throwable) {}
         }
-        if (::exoTexture.isInitialized) {
-            exoTexture.alpha = 0f
-            exoTexture.visibility = View.GONE
-        }
+        if (::exoSurface.isInitialized) exoSurface.visibility = View.GONE
         if (::exoSubtitleView.isInitialized) {
             exoSubtitleView.setCues(emptyList())
             exoSubtitleView.visibility = View.GONE
@@ -1279,8 +1280,7 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun startMpv(seekToMs: Long, gen: Int) {
         fsSurface.visibility = View.GONE
-        exoTexture.alpha = 0f
-        exoTexture.visibility = View.GONE
+        exoSurface.visibility = View.GONE
         exoSubtitleView.visibility = View.GONE
         mpvSurface.visibility = View.VISIBLE
 
@@ -1302,8 +1302,12 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun startExo(seekToMs: Long, gen: Int, engine: String) {
         fsSurface.visibility = View.GONE
-        exoTexture.alpha = 0f
-        exoTexture.visibility = View.VISIBLE
+        exoSurface.visibility = View.VISIBLE
+        // HDR window mode is switched on only when the track itself
+        // is HDR (see onTracksChanged); SDR stays default.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            window.colorMode = ActivityInfo.COLOR_MODE_DEFAULT
+        }
         mpvSurface.visibility = View.GONE
         exoSubtitleView.setCues(emptyList())
         exoSubtitleView.visibility = View.VISIBLE
@@ -1395,7 +1399,7 @@ class PlayerActivity : AppCompatActivity() {
             .setMediaSourceFactory(mediaSourceFactory)
             .build()
         exoPlayer = player
-        player.setVideoTextureView(exoTexture)
+        player.setVideoSurfaceView(exoSurface)
         player.setSeekParameters(SeekParameters.EXACT)
         player.setAudioAttributes(AudioAttributes.DEFAULT, true)
         player.setHandleAudioBecomingNoisy(true)
@@ -1436,8 +1440,8 @@ class PlayerActivity : AppCompatActivity() {
                         hasReportedStart = true
                         if (player.duration > 0L) lastDurationMs = player.duration
                         refreshExoTracks()
-                        // Texture is still alpha=0 until first frame;
-                        // hiding the poster/freeze here flashes black.
+                        // No frame on the surface yet; hiding the
+                        // poster/freeze here flashes black.
                         if (exoFirstFrameRendered) hideFreezeFrame()
                         onPlaybackReadyCommon(gen)
                     }
@@ -1454,7 +1458,6 @@ class PlayerActivity : AppCompatActivity() {
             override fun onRenderedFirstFrame() {
                 if (destroyed || gen != playbackGeneration) return
                 exoFirstFrameRendered = true
-                exoTexture.alpha = 1f
                 // Real frame on screen: poster is done, capture
                 // this frame for any later loading.
                 onRealFrameShown()
@@ -1478,6 +1481,28 @@ class PlayerActivity : AppCompatActivity() {
                     (audioGroups.isNotEmpty() && audioGroups.none { it.isSupported })
                 ) {
                     if (tryCodecFallback(max(lastPositionMs, player.currentPosition), gen)) return
+                }
+                // Tell the window the content is HDR so the display
+                // pipeline keeps BT.2020/PQ or HLG colour instead of
+                // flattening it to SDR. Dolby Vision is named in the
+                // codec string (dvhe/dvh1) even when colorInfo is thin.
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    val hdr = tracks.groups.any { group ->
+                        group.type == C.TRACK_TYPE_VIDEO &&
+                            (0 until group.mediaTrackGroup.length).any { i ->
+                                val f = group.mediaTrackGroup.getFormat(i)
+                                val transfer = f.colorInfo?.colorTransfer
+                                transfer == C.COLOR_TRANSFER_ST2084 ||
+                                    transfer == C.COLOR_TRANSFER_HLG ||
+                                    (f.codecs?.contains("dvhe", true) == true) ||
+                                    (f.codecs?.contains("dvh1", true) == true)
+                            }
+                    }
+                    window.colorMode = if (hdr) {
+                        ActivityInfo.COLOR_MODE_HDR
+                    } else {
+                        ActivityInfo.COLOR_MODE_DEFAULT
+                    }
                 }
                 refreshExoTracks()
                 sendState()
@@ -1536,8 +1561,10 @@ class PlayerActivity : AppCompatActivity() {
     // accurate seek. HW decode auto by source (mediacodec first,
     // native hot-switches to SW); label follows getVideoDecoder().
     private fun startFs(seekToMs: Long, gen: Int) {
-        exoTexture.alpha = 0f
-        exoTexture.visibility = View.GONE
+        exoSurface.visibility = View.GONE
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            window.colorMode = ActivityInfo.COLOR_MODE_DEFAULT
+        }
         exoSubtitleView.visibility = View.GONE
         mpvSurface.visibility = View.GONE
         fsSurface.visibility = View.VISIBLE
@@ -1569,6 +1596,10 @@ class PlayerActivity : AppCompatActivity() {
             player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "max-buffer-size", 15L * 1024L * 1024L)
             player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "framedrop", 1L)
             player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "enable-accurate-seek", 1L)
+            // Permit direct HDR output (FSPlayer API, verified in
+            // the 1.1.2 AAR); without this HDR is tone-mapped down
+            // before it reaches the display.
+            try { player.setAllowHDRDirectDisplay(true) } catch (_: Throwable) {}
             // Slow mobile data: HTTP layer reconnects itself on a
             // dropped connection instead of ending the file. No
             // rw_timeout: loading has no time limit.
@@ -1621,6 +1652,13 @@ class PlayerActivity : AppCompatActivity() {
                 when (what) {
                     IMediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START -> {
                         fsFirstFrameRendered = true
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            try {
+                                if (player.isHDRContent) {
+                                    window.colorMode = ActivityInfo.COLOR_MODE_HDR
+                                }
+                            } catch (_: Throwable) {}
+                        }
                         onRealFrameShown()
                         if (userPaused) {
                             try { player.pause() } catch (_: Throwable) {}
@@ -1853,51 +1891,57 @@ class PlayerActivity : AppCompatActivity() {
         exoSubTracks = subs
     }
 
+    // Size the EXO/N-EXO surface itself to the target aspect
+    // (centered, container clips overflow), same as FS. SurfaceView
+    // has no transform matrix, so rotation is the view rotation and
+    // the layout box is swapped for 90/270 video.
     private fun applyExoAspect() {
-        if (!::exoTexture.isInitialized || !::videoContainer.isInitialized) return
-        val viewW = videoContainer.width.toFloat()
-        val viewH = videoContainer.height.toFloat()
-        if (viewW <= 0f || viewH <= 0f) return
+        if (!::exoSurface.isInitialized || !::videoContainer.isInitialized) return
+        val viewW = videoContainer.width
+        val viewH = videoContainer.height
+        if (viewW <= 0 || viewH <= 0) return
         val rotated = exoVideoRotation == 90 || exoVideoRotation == 270
-        val videoRatio = if (exoVideoW > 0 && exoVideoH > 0) {
+        val visualRatio = if (exoVideoW > 0 && exoVideoH > 0) {
             if (rotated) exoVideoH.toFloat() / exoVideoW.toFloat()
             else exoVideoW.toFloat() / exoVideoH.toFloat()
         } else {
             16f / 9f
         }
-        val viewRatio = viewW / viewH
-        val matrix = Matrix()
-        val cx = viewW / 2f
-        val cy = viewH / 2f
+        val viewRatio = viewW.toFloat() / viewH.toFloat()
+        var targetW = viewW
+        var targetH = viewH
         when (formatMode % 5) {
-            0 -> {
-                val sx = if (videoRatio > viewRatio) 1f else videoRatio / viewRatio
-                val sy = if (videoRatio > viewRatio) viewRatio / videoRatio else 1f
-                matrix.setScale(sx, sy, cx, cy)
+            0 -> { // Original: fit inside
+                if (visualRatio > viewRatio) targetH = (viewW / visualRatio).roundToInt()
+                else targetW = (viewH * visualRatio).roundToInt()
             }
-            1 -> {
-                val sx = if (videoRatio > viewRatio) videoRatio / viewRatio else 1f
-                val sy = if (videoRatio > viewRatio) 1f else viewRatio / videoRatio
-                matrix.setScale(sx, sy, cx, cy)
+            1 -> { // Fill: cover, crop overflow
+                if (visualRatio > viewRatio) targetW = (viewH * visualRatio).roundToInt()
+                else targetH = (viewW / visualRatio).roundToInt()
             }
-            2 -> matrix.reset()
-            3 -> {
+            2 -> { // Stretch: whole container
+            }
+            3 -> { // 16:9
                 val target = 16f / 9f
-                val sx = if (target > viewRatio) 1f else target / viewRatio
-                val sy = if (target > viewRatio) viewRatio / target else 1f
-                matrix.setScale(sx, sy, cx, cy)
+                if (target > viewRatio) targetH = (viewW / target).roundToInt()
+                else targetW = (viewH * target).roundToInt()
             }
-            4 -> {
+            4 -> { // 4:3
                 val target = 4f / 3f
-                val sx = if (target > viewRatio) 1f else target / viewRatio
-                val sy = if (target > viewRatio) viewRatio / target else 1f
-                matrix.setScale(sx, sy, cx, cy)
+                if (target > viewRatio) targetH = (viewW / target).roundToInt()
+                else targetW = (viewH * target).roundToInt()
             }
         }
-        if (exoVideoRotation != 0) {
-            matrix.postRotate(exoVideoRotation.toFloat(), cx, cy)
+        val layoutW = if (rotated) targetH else targetW
+        val layoutH = if (rotated) targetW else targetH
+        exoSurface.rotation = exoVideoRotation.toFloat()
+        val lp = exoSurface.layoutParams as? FrameLayout.LayoutParams
+        if (lp != null && (lp.width != layoutW || lp.height != layoutH)) {
+            lp.width = layoutW
+            lp.height = layoutH
+            lp.gravity = Gravity.CENTER
+            exoSurface.layoutParams = lp
         }
-        exoTexture.setTransform(matrix)
     }
 
     // Runs inside mpvExecutor only.
@@ -2105,8 +2149,44 @@ class PlayerActivity : AppCompatActivity() {
         captureFreezeNow()
     }
 
-    // Capture the exact frame on screen right now. EXO/N-EXO read
-    // the TextureView directly. MPV uses libmpv's screenshot-to-file
+    // EXO/N-EXO freeze frame from the SurfaceView via PixelCopy
+    // (async; the periodic capture keeps a recent frame ready, and
+    // a capture during buffering lands on the stuck frame). A
+    // failed copy keeps the previous freeze -- never poster/black.
+    private fun captureExoFreeze() {
+        if (!exoFirstFrameRendered || !::exoSurface.isInitialized) return
+        if (exoSurface.visibility != View.VISIBLE) return
+        if (exoSurface.holder.surface?.isValid != true) return
+        if (freezeCaptureInFlight) return
+        val w = exoSurface.width
+        val h = exoSurface.height
+        if (w <= 0 || h <= 0) return
+        val targetW = min(640, w)
+        val targetH = max(1, h * targetW / w)
+        val bmp = try {
+            Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+        } catch (_: Throwable) {
+            return
+        }
+        freezeCaptureInFlight = true
+        lastFreezeCaptureAtMs = System.currentTimeMillis()
+        try {
+            PixelCopy.request(exoSurface, bmp, { result ->
+                freezeCaptureInFlight = false
+                if (destroyed || result != PixelCopy.SUCCESS) {
+                    bmp.recycle()
+                } else {
+                    setFreezeBitmap(bmp)
+                }
+            }, handler)
+        } catch (_: Throwable) {
+            freezeCaptureInFlight = false
+            bmp.recycle()
+        }
+    }
+
+    // Capture the exact frame on screen right now. EXO/N-EXO use
+    // PixelCopy on the SurfaceView. MPV uses libmpv's screenshot-to-file
     // (video only), which works with controls up, paused, or
     // buffering -- unlike window PixelCopy, which bakes the overlay
     // in and can come back black from the child layer. The command
@@ -2134,18 +2214,7 @@ class PlayerActivity : AppCompatActivity() {
             return
         }
         if (isExoFamily(activeEngine)) {
-            if (!exoFirstFrameRendered || !::exoTexture.isInitialized) return
-            if (!exoTexture.isAvailable || exoTexture.alpha < 1f) return
-            val w = videoContainer.width
-            val h = videoContainer.height
-            if (w <= 0 || h <= 0) return
-            val targetW = min(640, w)
-            val targetH = max(1, h * targetW / w)
-            lastFreezeCaptureAtMs = System.currentTimeMillis()
-            try {
-                exoTexture.getBitmap(targetW, targetH)?.let { setFreezeBitmap(it) }
-            } catch (_: Throwable) {
-            }
+            captureExoFreeze()
             return
         }
         if (!mpvActive || !mpvFileLoaded || !realFrameShown) return
@@ -2229,12 +2298,7 @@ class PlayerActivity : AppCompatActivity() {
             return
         }
         if (isExoFamily(activeEngine)) {
-            if (!exoTexture.isAvailable || exoTexture.alpha < 1f) return
-            lastFreezeCaptureAtMs = now
-            try {
-                exoTexture.getBitmap(targetW, targetH)?.let { setFreezeBitmap(it) }
-            } catch (_: Throwable) {
-            }
+            captureExoFreeze()
             return
         }
         // MPV renders into a SurfaceControl child layer, so only a window
