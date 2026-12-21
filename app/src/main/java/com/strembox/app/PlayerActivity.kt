@@ -1810,11 +1810,23 @@ class PlayerActivity : AppCompatActivity() {
         }
 
         val loadControl = DefaultLoadControl.Builder()
-            // Slow mobile data: start on 0.8s, resume after rebuffer
-            // on 1.5s, but bank up to 90s ahead whenever signal allows
-            // so slow patches ride on buffer instead of the ring.
-            .setBufferDurationsMs(30_000, 90_000, 800, 1_500)
-            .setBackBuffer(60_000, true)
+            // Player Logs evidence (2026-12-21, N-EXO, 4K HEVC
+            // pixeldrain): download ran at roughly 0.4x the file
+            // bitrate, and resuming after rebuffer on a 1.5s bank
+            // guaranteed the ring every 2-7 seconds -- bufferedMs
+            // was only 0.5-2.5s ahead of posMs at every BUFFERING.
+            // No setting creates bandwidth when the server/net is
+            // slower than the file, but a normal VOD player waits
+            // for a real bank before resuming, so the ring comes
+            // rarely instead of constantly: start fast on 1s,
+            // resume after rebuffer only on an 8s bank, and let
+            // the bank grow to 180s whenever a speed burst allows
+            // (byte cap raised from the 144MB muxed default, which
+            // stopped a 4K bank at ~45s, to 192MB). Back buffer
+            // 30s in RAM; older seek-back hits the disk cache.
+            .setBufferDurationsMs(60_000, 180_000, 1_000, 8_000)
+            .setTargetBufferBytes(192 * 1024 * 1024)
+            .setBackBuffer(30_000, true)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
@@ -1975,7 +1987,9 @@ class PlayerActivity : AppCompatActivity() {
                             Player.STATE_ENDED -> "ENDED"
                             Player.STATE_IDLE -> "IDLE"
                             else -> playbackState.toString()
-                        } + " bufferedMs=${player.bufferedPosition}",
+                        } + " bufferedMs=${player.bufferedPosition}" +
+                            " aheadMs=${(player.bufferedPosition - player.currentPosition).coerceAtLeast(0L)}" +
+                            " netKbps=${(exoBandwidthMeter?.bitrateEstimate ?: 0L) / 1000L}",
                     )
                 }
                 when (playbackState) {
@@ -2091,7 +2105,8 @@ class PlayerActivity : AppCompatActivity() {
                             val f = group.mediaTrackGroup.getFormat(i)
                             when (group.type) {
                                 C.TRACK_TYPE_VIDEO ->
-                                    "video=${f.codecs ?: f.sampleMimeType} ${f.width}x${f.height}"
+                                    "video=${f.codecs ?: f.sampleMimeType} ${f.width}x${f.height}" +
+                                        if (f.bitrate > 0) " brKbps=${f.bitrate / 1000}" else ""
                                 C.TRACK_TYPE_AUDIO ->
                                     "audio=${f.codecs ?: f.sampleMimeType} ch=${f.channelCount}"
                                 C.TRACK_TYPE_TEXT -> "text=${f.language ?: f.label}"
