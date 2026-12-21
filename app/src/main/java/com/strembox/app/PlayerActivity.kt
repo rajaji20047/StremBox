@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.content.pm.ActivityInfo
 import android.media.AudioManager
+import android.media.audiofx.LoudnessEnhancer
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -238,6 +239,7 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private var mpvAudioTracks: List<MpvTrackChoice> = emptyList()
+    @Volatile private var mpvSurroundBoost = false
     private var mpvSubTracks: List<MpvTrackChoice> = emptyList()
 
     // Subtitle choice for this player session: null = OFF (the
@@ -255,6 +257,8 @@ class PlayerActivity : AppCompatActivity() {
     private var exoDecoderMode = "HW"
     private var exoAudioTracks: List<ExoTrackChoice> = emptyList()
     private var exoSubTracks: List<ExoTrackChoice> = emptyList()
+    private var exoLoudnessEnhancer: LoudnessEnhancer? = null
+    private var exoLoudnessSession = 0
 
     // Fourth engine "MPV2": Stremio libmpv fork, native libs
     // renamed (see ensureMpv2Locked). Same serialized-executor
@@ -277,6 +281,7 @@ class PlayerActivity : AppCompatActivity() {
     @Volatile private var mpv2LastErrorLog: String? = null
     private var mpv2AudioTracks: List<MpvTrackChoice> = emptyList()
     private var mpv2SubTracks: List<MpvTrackChoice> = emptyList()
+    @Volatile private var mpv2SurroundBoost = false
 
     private fun mpv2Exec(block: (MPVLib) -> Unit) {
         try {
@@ -836,6 +841,9 @@ class PlayerActivity : AppCompatActivity() {
         mpv2AudioTracks = emptyList()
         mpv2SubTracks = emptyList()
 
+        try { exoLoudnessEnhancer?.release() } catch (_: Throwable) {}
+        exoLoudnessEnhancer = null
+        exoLoudnessSession = 0
         val exo = exoPlayer
         exoPlayer = null
         if (exo != null) {
@@ -982,14 +990,46 @@ class PlayerActivity : AppCompatActivity() {
         return true
     }
 
+    // Surround codecs (AC3/EAC3/DTS/TrueHD, 5.1/7.1) are mastered
+    // quiet: dialogue sits near -27 dBFS (dialnorm) and the stereo
+    // downmix on a phone drops the centre channel further, so the
+    // same system volume sounds far slower than a stereo AAC track.
+    // Normal players compensate with downmix gain; do the same,
+    // only for surround tracks, stereo stays at unity.
+    private fun isSurroundAudio(codec: String, channels: Int): Boolean {
+        if (channels > 2) return true
+        val c = codec.lowercase(Locale.ROOT)
+        return "ac3" in c || "eac3" in c || "dts" in c ||
+            "truehd" in c || "mlp" in c
+    }
+
+    private fun applyExoCodecGain(player: ExoPlayer, boost: Boolean) {
+        try {
+            val session = player.audioSessionId
+            if (session == 0) return
+            if (exoLoudnessEnhancer == null || exoLoudnessSession != session) {
+                try { exoLoudnessEnhancer?.release() } catch (_: Throwable) {}
+                exoLoudnessEnhancer = LoudnessEnhancer(session)
+                exoLoudnessSession = session
+            }
+            // +5 dB for surround downmix only; 0 = unity for stereo.
+            exoLoudnessEnhancer?.setTargetGain(if (boost) 500 else 0)
+            exoLoudnessEnhancer?.enabled = boost
+        } catch (_: Throwable) {
+            // Effect unavailable on this device: playback continues
+            // at unity gain, never a failure.
+        }
+    }
+
     private fun applyLivePreferences() {
         if (activeEngine == PlayerPrefs.ENGINE_MPV2) {
             if (!mpv2Active) return
             val speed = currentSpeed.toDouble()
             val isMuted = muted
+            val boost = mpv2SurroundBoost
             mpv2Exec { m ->
                 m.setPropertyDouble("speed", speed)
-                m.setPropertyDouble("volume", 100.0)
+                m.setPropertyDouble("volume", if (boost) 150.0 else 100.0)
                 m.setPropertyBoolean("mute", isMuted)
             }
             applyMpv2Aspect()
@@ -1006,9 +1046,10 @@ class PlayerActivity : AppCompatActivity() {
         if (!mpvActive) return
         val speed = currentSpeed.toDouble()
         val isMuted = muted
+        val boost = mpvSurroundBoost
         mpvExec { m ->
             m.setPropertyDouble("speed", speed)
-            m.setPropertyDouble("volume", 100.0)
+            m.setPropertyDouble("volume", if (boost) 150.0 else 100.0)
             m.setPropertyBoolean("mute", isMuted)
         }
         applyMpvAspect()
@@ -1093,6 +1134,14 @@ class PlayerActivity : AppCompatActivity() {
         m.setOptionString("sid", "no")
         m.setOptionString("sub-auto", "no")
         m.setOptionString("volume-max", "200")
+        // Codec volume: decoder-side downmix (AC3/AAC/DTS remix in
+        // libavcodec) applies dialnorm-style attenuation, and
+        // normalize-downmix would pull the level down further.
+        // Keep the native layout and let mpv downmix without
+        // normalization; surround gain is added in
+        // applyLivePreferences once the track is known.
+        m.setOptionString("ad-lavc-downmix", "no")
+        m.setOptionString("audio-normalize-downmix", "no")
         m.setOptionString("volume", "100")
         m.setPropertyBoolean("keep-open", true)
         m.setPropertyBoolean("input-default-bindings", true)
@@ -1198,6 +1247,7 @@ class PlayerActivity : AppCompatActivity() {
                         m.setPropertyBoolean("mute", muted)
                         val stillCaching = m.getPropertyBoolean("paused-for-cache") == true
                         var tracks = readMpvTracksLocked(m)
+                        mpvSurroundBoost = mpvSurroundBoostLocked(m)
                         // Re-apply the user's subtitle pick (label
                         // match, unique only); no pick = stays off.
                         val wantedSub = subChoiceLabel
@@ -1247,6 +1297,7 @@ class PlayerActivity : AppCompatActivity() {
                         }
                         val stillCaching = m.getPropertyBoolean("paused-for-cache") == true
                         val tracks = readMpvTracksLocked(m)
+                        mpvSurroundBoost = mpvSurroundBoostLocked(m)
                         handler.post {
                             if (destroyed || !mpvActive || gen != playbackGeneration) return@post
                             mpvAudioTracks = tracks.first
@@ -1677,6 +1728,18 @@ class PlayerActivity : AppCompatActivity() {
                         }
                 }
                 applyWindowColorMode(hdr)
+                val surround = tracks.groups.any { group ->
+                    group.type == C.TRACK_TYPE_AUDIO &&
+                        (0 until group.mediaTrackGroup.length).any { i ->
+                            if (!group.isTrackSelected(i)) return@any false
+                            val f = group.mediaTrackGroup.getFormat(i)
+                            isSurroundAudio(
+                                f.codecs.orEmpty() + " " + f.sampleMimeType.orEmpty(),
+                                f.channelCount,
+                            )
+                        }
+                }
+                applyExoCodecGain(player, surround)
                 applyExoSubChoice(player)
                 refreshExoTracks()
                 sendState()
@@ -1786,6 +1849,14 @@ class PlayerActivity : AppCompatActivity() {
         // volume-max only caps; volume=100 is the normal level and
         // must be explicit so nothing can leave MPV2 quiet.
         m.setOptionString("volume-max", "200")
+        // Codec volume: decoder-side downmix (AC3/AAC/DTS remix in
+        // libavcodec) applies dialnorm-style attenuation, and
+        // normalize-downmix would pull the level down further.
+        // Keep the native layout and let mpv downmix without
+        // normalization; surround gain is added in
+        // applyLivePreferences once the track is known.
+        m.setOptionString("ad-lavc-downmix", "no")
+        m.setOptionString("audio-normalize-downmix", "no")
         m.setOptionString("volume", "100")
         m.init()
         m.setPropertyBoolean("keep-open", true)
@@ -1854,6 +1925,7 @@ class PlayerActivity : AppCompatActivity() {
                         if (currentSpeed != 1.0f) m.setPropertyDouble("speed", currentSpeed.toDouble())
                         m.setPropertyBoolean("mute", muted)
                         var tracks = readMpv2TracksLocked(m)
+                        mpv2SurroundBoost = mpv2SurroundBoostLocked(m)
                         // Re-apply the user's subtitle pick (label
                         // match, unique only); no pick = stays off.
                         val wantedSub = subChoiceLabel
@@ -1900,6 +1972,7 @@ class PlayerActivity : AppCompatActivity() {
                         }
                         val stillCaching = m.getPropertyBoolean("paused-for-cache") == true
                         val tracks = readMpv2TracksLocked(m)
+                        mpv2SurroundBoost = mpv2SurroundBoostLocked(m)
                         handler.post {
                             if (destroyed || !mpv2Active || gen != playbackGeneration) return@post
                             mpv2AudioTracks = tracks.first
@@ -2100,6 +2173,19 @@ class PlayerActivity : AppCompatActivity() {
         // If the surface is not ready yet, surfaceCreated attaches and loads.
     }
 
+    // Runs inside mpv2Executor only.
+    private fun mpv2SurroundBoostLocked(m: MPVLib): Boolean {
+        val count = m.getPropertyInt("track-list/count") ?: 0
+        for (i in 0 until count) {
+            if (m.getPropertyString("track-list/$i/type") != "audio") continue
+            if (m.getPropertyBoolean("track-list/$i/selected") != true) continue
+            val codec = m.getPropertyString("track-list/$i/codec").orEmpty()
+            val channels = m.getPropertyInt("track-list/$i/demux-channel-count") ?: 0
+            return isSurroundAudio(codec, channels)
+        }
+        return false
+    }
+
     private fun readMpv2TracksLocked(m: MPVLib): Pair<List<MpvTrackChoice>, List<MpvTrackChoice>> {
         val count = m.getPropertyInt("track-list/count") ?: 0
         val audio = mutableListOf<MpvTrackChoice>()
@@ -2130,6 +2216,7 @@ class PlayerActivity : AppCompatActivity() {
         val gen = playbackGeneration
         mpv2Exec { m ->
             var tracks = readMpv2TracksLocked(m)
+            mpv2SurroundBoost = mpv2SurroundBoostLocked(m)
             // Late tracks must not auto-turn subtitles on.
             if (subChoiceLabel == null && tracks.second.any { it.selected }) {
                 m.setPropertyString("sid", "no")
@@ -2139,6 +2226,7 @@ class PlayerActivity : AppCompatActivity() {
                 if (!destroyed && gen == playbackGeneration) {
                     mpv2AudioTracks = tracks.first
                     mpv2SubTracks = tracks.second
+                    applyLivePreferences()
                     sendState()
                 }
             }
@@ -2309,6 +2397,19 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     // Runs inside mpvExecutor only.
+    // Runs inside mpvExecutor only.
+    private fun mpvSurroundBoostLocked(m: MPV): Boolean {
+        val count = m.getPropertyInt("track-list/count") ?: 0
+        for (i in 0 until count) {
+            if (m.getPropertyString("track-list/$i/type") != "audio") continue
+            if (m.getPropertyBoolean("track-list/$i/selected") != true) continue
+            val codec = m.getPropertyString("track-list/$i/codec").orEmpty()
+            val channels = m.getPropertyInt("track-list/$i/demux-channel-count") ?: 0
+            return isSurroundAudio(codec, channels)
+        }
+        return false
+    }
+
     private fun readMpvTracksLocked(m: MPV): Pair<List<MpvTrackChoice>, List<MpvTrackChoice>> {
         val count = m.getPropertyInt("track-list/count") ?: 0
         val audio = mutableListOf<MpvTrackChoice>()
@@ -2339,6 +2440,7 @@ class PlayerActivity : AppCompatActivity() {
         val gen = playbackGeneration
         mpvExec { m ->
             var tracks = readMpvTracksLocked(m)
+            mpvSurroundBoost = mpvSurroundBoostLocked(m)
             // Late tracks must not auto-turn subtitles on.
             if (subChoiceLabel == null && tracks.second.any { it.selected }) {
                 m.setPropertyString("sid", "no")
@@ -2348,6 +2450,7 @@ class PlayerActivity : AppCompatActivity() {
                 if (!destroyed && gen == playbackGeneration) {
                     mpvAudioTracks = tracks.first
                     mpvSubTracks = tracks.second
+                    applyLivePreferences()
                     sendState()
                 }
             }
