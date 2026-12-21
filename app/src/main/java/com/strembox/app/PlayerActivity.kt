@@ -147,7 +147,7 @@ class PlayerActivity : AppCompatActivity() {
     private var posterLoadGen = 0
     private var lastFreezeCaptureAtMs = 0L
     private var freezeCaptureInFlight = false
-    private var mpvScreenshotInFlight = false
+    @Volatile private var mpvScreenshotInFlight = false
     @Volatile private var mpv2ScreenshotInFlight = false
     private var pixelCopyFallbackPending = false
     private var controlsVisible = true
@@ -250,6 +250,9 @@ class PlayerActivity : AppCompatActivity() {
 
     // Second engine: Media3 ExoPlayer + Jellyfin FFmpeg audio decoder.
     private var exoPlayer: ExoPlayer? = null
+    private var exoGen = -1
+    private var exoEngineKind = ""
+    private var exoHeadersJson = ""
     private var exoVideoW = 0
     private var exoVideoH = 0
     private var exoVideoRotation = 0
@@ -760,7 +763,24 @@ class PlayerActivity : AppCompatActivity() {
         engine: String = resolveStartEngine(),
     ) {
         val safeSeek = if (lastDurationMs > 0L && seekToMs > lastDurationMs - 2000L) 0L else max(0L, seekToMs)
-        stopPlayback()
+        // Same-engine restart (source switch, reconnect, retry):
+        // keep the live instance and its surface and just load the
+        // new stream, like normal players. Full teardown here
+        // (surface detach + vo re-init, or a brand-new ExoPlayer
+        // with fresh decoder init) was the visible jhatka and the
+        // slow reconnect on every switch.
+        val sameEngineLive = engine == activeEngine && when {
+            engine == PlayerPrefs.ENGINE_MPV -> mpvActive && mpv != null
+            engine == PlayerPrefs.ENGINE_MPV2 -> mpv2Active && mpv2 != null
+            isExoFamily(engine) -> exoPlayer != null && exoEngineKind == engine &&
+                exoHeadersJson == streamHeadersJson
+            else -> false
+        }
+        if (!sameEngineLive) stopPlayback() else {
+            playbackGeneration++
+            captureFreezeNow()
+            showFreezeFrame()
+        }
         val gen = playbackGeneration
         // Seek bar must show the resume point we are connecting at, not
         // a stale position from the previous source (full bar + 00:00 bug).
@@ -853,6 +873,9 @@ class PlayerActivity : AppCompatActivity() {
         exoLoudnessSession = 0
         val exo = exoPlayer
         exoPlayer = null
+        exoGen = -1
+        exoEngineKind = ""
+        exoSurroundBoost = false
         if (exo != null) {
             try { exo.clearVideoSurfaceView(exoSurface) } catch (_: Throwable) {}
             try { exo.release() } catch (_: Throwable) {}
@@ -911,7 +934,7 @@ class PlayerActivity : AppCompatActivity() {
             val resume = lastPositionMs
             handler.postDelayed({
                 if (!destroyed && gen == playbackGeneration) startPlayback(resume, engine)
-            }, 700L * mpvRetryCount)
+            }, 400L * mpvRetryCount)
         } else if (!tryAutoFallback(engine, lastPositionMs, gen)) {
             playbackStopped = true
             isBuffering = false
@@ -1112,6 +1135,11 @@ class PlayerActivity : AppCompatActivity() {
         // picks mediacodec/mediacodec-copy itself, SW fallback
         // included). No manual switch; label follows hwdec-current.
         m.setOptionString("hwdec", "auto")
+        // Seeking like normal players (KING 2026-12-21): land on
+        // the exact target, not the keyframe before it. Frame
+        // drop stays default so catch-up frames are skipped,
+        // not shown in slow motion.
+        m.setOptionString("hr-seek", "yes")
         m.setOptionString("msg-level", "all=warn")
         m.setOptionString("ytdl", "no")
         // Real CA bundle ships in the library, so TLS verify can stay on.
@@ -1334,6 +1362,10 @@ class PlayerActivity : AppCompatActivity() {
                         mpvLastErrorLog = fileError
                     }
                     android.util.Log.w("StremBoxMPV", "END_FILE reason=$endReason fileError=$fileError log=$mpvLastErrorLog")
+                    // Reason "stop" is our own stop/loadfile-replace
+                    // (source/engine switch, reconnect): not an end,
+                    // not a failure -- never reconnect on it.
+                    if (endReason.equals("stop", ignoreCase = true)) return
                     val failed = endReason.equals("error", ignoreCase = true)
                     mpvExec { m ->
                         val eof = m.getPropertyBoolean("eof-reached") == true
@@ -1541,6 +1573,18 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun startExo(seekToMs: Long, gen: Int, engine: String) {
+        // Same EXO-family engine already live (source switch /
+        // reconnect): reuse the player, its decoders and listeners
+        // and only swap the media item, like normal players.
+        // A fresh ExoPlayer per switch re-inits decoders and is
+        // the slow, flashing transition. Listeners read exoGen /
+        // activeEngine, so they stay correct across reuse.
+        val reusePlayer = exoPlayer?.takeIf {
+            exoEngineKind == engine && exoHeadersJson == streamHeadersJson
+        }
+        exoGen = gen
+        exoEngineKind = engine
+        exoHeadersJson = streamHeadersJson
         mpv2Surface.visibility = View.GONE
         exoSurface.visibility = View.VISIBLE
         // Start in SDR natural-colour mode; onTracksChanged switches
@@ -1552,6 +1596,30 @@ class PlayerActivity : AppCompatActivity() {
         exoFirstFrameRendered = false
         exoVideoRotation = 0
         exoDecoderMode = "HW" // auto: HW first, label follows actual decoder
+
+        // Signed HLS/DASH URLs often have no .m3u8/.mpd extension;
+        // name the mime type so Media3 picks the right source factory
+        // instead of the progressive extractor.
+        val lowerUrl = streamUrl.lowercase(Locale.ROOT)
+        val mime = when {
+            ".m3u8" in lowerUrl -> MimeTypes.APPLICATION_M3U8
+            ".mpd" in lowerUrl -> MimeTypes.APPLICATION_MPD
+            else -> null
+        }
+        val item = MediaItem.Builder()
+            .setUri(Uri.parse(streamUrl))
+            .apply { if (mime != null) setMimeType(mime) }
+            .build()
+        if (reusePlayer != null) {
+            reusePlayer.setVideoSurfaceView(exoSurface)
+            reusePlayer.setPlaybackSpeed(currentSpeed)
+            reusePlayer.volume = if (muted) 0f else 1f
+            if (seekToMs > 1000L) reusePlayer.setMediaItem(item, seekToMs)
+            else reusePlayer.setMediaItem(item)
+            reusePlayer.prepare()
+            reusePlayer.playWhenReady = !userPaused
+            return
+        }
 
         val loadControl = DefaultLoadControl.Builder()
             // Slow mobile data: start on 0.8s, resume after rebuffer
@@ -1642,7 +1710,9 @@ class PlayerActivity : AppCompatActivity() {
             .build()
         exoPlayer = player
         player.setVideoSurfaceView(exoSurface)
-        player.setSeekParameters(SeekParameters.EXACT)
+        // Default seek parameters like normal players: EXACT
+        // made MKV-without-cues seeks scan and hang on the ring.
+        player.setSeekParameters(SeekParameters.DEFAULT)
         player.setAudioAttributes(AudioAttributes.DEFAULT, true)
         player.setHandleAudioBecomingNoisy(true)
         player.setWakeMode(C.WAKE_MODE_NETWORK)
@@ -1655,7 +1725,7 @@ class PlayerActivity : AppCompatActivity() {
                 initializedTimestampMs: Long,
                 initializationDurationMs: Long,
             ) {
-                if (destroyed || gen != playbackGeneration) return
+                if (destroyed || exoGen != playbackGeneration) return
                 val name = decoderName.lowercase(Locale.ROOT)
                 exoDecoderMode = if (
                     "ffmpeg" in name || "software" in name ||
@@ -1670,7 +1740,7 @@ class PlayerActivity : AppCompatActivity() {
         })
         player.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
-                if (destroyed || gen != playbackGeneration) return
+                if (destroyed || exoGen != playbackGeneration) return
                 when (playbackState) {
                     Player.STATE_BUFFERING -> {
                         isBuffering = true
@@ -1685,11 +1755,11 @@ class PlayerActivity : AppCompatActivity() {
                         // No frame on the surface yet; hiding the
                         // poster/freeze here flashes black.
                         if (exoFirstFrameRendered) hideFreezeFrame()
-                        onPlaybackReadyCommon(gen)
+                        onPlaybackReadyCommon(exoGen)
                     }
                     Player.STATE_ENDED -> {
                         captureCurrentPosition()
-                        handleStreamEnd(engine, gen, eofReached = true)
+                        handleStreamEnd(activeEngine, exoGen, eofReached = true)
                         return
                     }
                 }
@@ -1698,7 +1768,7 @@ class PlayerActivity : AppCompatActivity() {
             }
 
             override fun onRenderedFirstFrame() {
-                if (destroyed || gen != playbackGeneration) return
+                if (destroyed || exoGen != playbackGeneration) return
                 exoFirstFrameRendered = true
                 // Real frame on screen: poster is done, capture
                 // this frame for any later loading.
@@ -1708,7 +1778,7 @@ class PlayerActivity : AppCompatActivity() {
             }
 
             override fun onVideoSizeChanged(videoSize: VideoSize) {
-                if (destroyed || gen != playbackGeneration) return
+                if (destroyed || exoGen != playbackGeneration) return
                 exoVideoW = videoSize.width
                 exoVideoH = videoSize.height
                 exoVideoRotation = videoSize.unappliedRotationDegrees
@@ -1716,13 +1786,13 @@ class PlayerActivity : AppCompatActivity() {
             }
 
             override fun onTracksChanged(tracks: Tracks) {
-                if (destroyed || gen != playbackGeneration) return
+                if (destroyed || exoGen != playbackGeneration) return
                 val videoGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO }
                 val audioGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
                 if ((videoGroups.isNotEmpty() && videoGroups.none { it.isSupported }) ||
                     (audioGroups.isNotEmpty() && audioGroups.none { it.isSupported })
                 ) {
-                    if (tryCodecFallback(max(lastPositionMs, player.currentPosition), gen)) return
+                    if (tryCodecFallback(max(lastPositionMs, player.currentPosition), exoGen)) return
                 }
                 // Tell the window the content is HDR so the display
                 // pipeline keeps BT.2020/PQ or HLG colour instead of
@@ -1763,7 +1833,7 @@ class PlayerActivity : AppCompatActivity() {
             }
 
             override fun onCues(cueGroup: CueGroup) {
-                if (destroyed || gen != playbackGeneration) return
+                if (destroyed || exoGen != playbackGeneration) return
                 exoSubtitleView.setCues(cueGroup.cues)
             }
 
@@ -1772,7 +1842,7 @@ class PlayerActivity : AppCompatActivity() {
                 newPosition: Player.PositionInfo,
                 reason: Int,
             ) {
-                if (destroyed || gen != playbackGeneration) return
+                if (destroyed || exoGen != playbackGeneration) return
                 if (reason == Player.DISCONTINUITY_REASON_SEEK) {
                     lastPositionMs = newPosition.positionMs
                     if (player.playbackState == Player.STATE_READY && isBuffering) {
@@ -1785,26 +1855,13 @@ class PlayerActivity : AppCompatActivity() {
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                if (destroyed || gen != playbackGeneration) return
+                if (destroyed || exoGen != playbackGeneration) return
                 android.util.Log.w("StremBoxEXO", "${engineDisplayName(engine)} error", error)
                 captureCurrentPosition()
-                handleStreamEnd(engine, gen, failed = true)
+                handleStreamEnd(activeEngine, exoGen, failed = true)
             }
         })
 
-        // Signed HLS/DASH URLs often have no .m3u8/.mpd extension;
-        // name the mime type so Media3 picks the right source factory
-        // instead of the progressive extractor.
-        val lowerUrl = streamUrl.lowercase(Locale.ROOT)
-        val mime = when {
-            ".m3u8" in lowerUrl -> MimeTypes.APPLICATION_M3U8
-            ".mpd" in lowerUrl -> MimeTypes.APPLICATION_MPD
-            else -> null
-        }
-        val item = MediaItem.Builder()
-            .setUri(Uri.parse(streamUrl))
-            .apply { if (mime != null) setMimeType(mime) }
-            .build()
         if (seekToMs > 1000L) player.setMediaItem(item, seekToMs) else player.setMediaItem(item)
         player.prepare()
         player.playWhenReady = !userPaused
@@ -1859,7 +1916,7 @@ class PlayerActivity : AppCompatActivity() {
         // HW/SW auto by source. No manual switch.
         m.setOptionString("hwdec", "mediacodec,mediacodec-copy,no")
         m.setOptionString("hr-seek", "yes")
-        m.setOptionString("hr-seek-framedrop", "no")
+        m.setOptionString("hr-seek-framedrop", "yes")
         m.setOptionString("framedrop", "decoder+vo")
         m.setOptionString("vd-lavc-threads", "0")
         m.setOptionString("demuxer-seekable-cache", "yes")
@@ -2023,6 +2080,7 @@ class PlayerActivity : AppCompatActivity() {
         override fun eventEndFile(reason: Int, error: Int) {
             val gen = mpv2ActiveGen
             if (destroyed || !mpv2Active || gen != playbackGeneration) return
+            if (reason == MPVLib.MpvEndFileReason.MPV_END_FILE_REASON_STOP) return
             val failed = reason == MPVLib.MpvEndFileReason.MPV_END_FILE_REASON_ERROR
             android.util.Log.w("StremBoxMPV2", "END_FILE reason=$reason error=$error log=$mpv2LastErrorLog")
             mpv2Exec { m ->
@@ -2574,8 +2632,9 @@ class PlayerActivity : AppCompatActivity() {
         // surface still shows the stuck frame (the capture is
         // queued ahead of any seek/stop), so keep a stale freeze
         // off it; the capture shows itself when it lands.
-        if ((mpvScreenshotInFlight && activeEngine == PlayerPrefs.ENGINE_MPV) ||
-            (mpv2ScreenshotInFlight && activeEngine == PlayerPrefs.ENGINE_MPV2)) {
+        if (freezeBitmap == null &&
+            ((mpvScreenshotInFlight && activeEngine == PlayerPrefs.ENGINE_MPV) ||
+                (mpv2ScreenshotInFlight && activeEngine == PlayerPrefs.ENGINE_MPV2))) {
             freezeView.visibility = View.GONE
             return
         }
@@ -2704,6 +2763,42 @@ class PlayerActivity : AppCompatActivity() {
     // in and can come back black from the child layer. The command
     // is queued on the MPV executor before any seek/stop queued
     // after it, so it grabs the frame before teardown.
+
+    // Decode a screenshot file off the mpv executor: the JPEG
+    // decode used to run on that single thread, so a seek or
+    // loadfile queued right behind a freeze capture waited for
+    // it -- part of the seek/switch jhatka. The screenshot
+    // command itself stays on the executor (exact stuck frame,
+    // before any seek/stop queued after it).
+    private fun decodeFreezeAsync(
+        file: java.io.File,
+        onDone: (Bitmap?) -> Unit,
+    ) {
+        Thread {
+            var bmp: Bitmap? = null
+            try {
+                if (file.exists() && file.length() > 0L) {
+                    val bounds = android.graphics.BitmapFactory.Options()
+                        .apply { inJustDecodeBounds = true }
+                    android.graphics.BitmapFactory.decodeFile(file.absolutePath, bounds)
+                    var sample = 1
+                    while (bounds.outWidth / (sample * 2) >= 640) sample *= 2
+                    bmp = android.graphics.BitmapFactory.decodeFile(
+                        file.absolutePath,
+                        android.graphics.BitmapFactory.Options()
+                            .apply { inSampleSize = sample },
+                    )
+                }
+            } catch (_: Throwable) {
+            } finally {
+                try { file.delete() } catch (_: Throwable) {}
+                val captured = bmp?.takeUnless { isMostlyBlack(it) }
+                if (bmp != null && captured == null) bmp.recycle()
+                handler.post { onDone(captured) }
+            }
+        }.start()
+    }
+
     private fun captureFreezeNow() {
         if (destroyed || isInPictureInPictureMode) return
         if (activeEngine == PlayerPrefs.ENGINE_MPV2) {
@@ -2711,40 +2806,20 @@ class PlayerActivity : AppCompatActivity() {
             if (mpv2ScreenshotInFlight || mpv2 == null) return
             mpv2ScreenshotInFlight = true
             lastFreezeCaptureAtMs = System.currentTimeMillis()
-            val file = java.io.File(cacheDir, "freeze-frame2.jpg")
+            val file = java.io.File(cacheDir, "freeze-frame2-${System.nanoTime()}.jpg")
             try {
                 mpv2Executor.execute {
-                    var bmp: Bitmap? = null
                     try {
                         val m = mpv2
                         if (m != null && mpv2Active) {
                             m.command(arrayOf("screenshot-to-file", file.absolutePath, "video"))
-                            if (file.exists() && file.length() > 0L) {
-                                val bounds = android.graphics.BitmapFactory.Options()
-                                    .apply { inJustDecodeBounds = true }
-                                android.graphics.BitmapFactory.decodeFile(file.absolutePath, bounds)
-                                var sample = 1
-                                while (bounds.outWidth / (sample * 2) >= 640) sample *= 2
-                                bmp = android.graphics.BitmapFactory.decodeFile(
-                                    file.absolutePath,
-                                    android.graphics.BitmapFactory.Options()
-                                        .apply { inSampleSize = sample },
-                                )
-                            }
                         }
                     } catch (_: Throwable) {
-                    } finally {
-                        try { file.delete() } catch (_: Throwable) {}
+                    }
+                    decodeFreezeAsync(file) { captured ->
                         mpv2ScreenshotInFlight = false
-                        val captured = bmp?.takeUnless { isMostlyBlack(it) }
-                        if (bmp != null && captured == null) bmp.recycle()
-                        handler.post {
-                            if (destroyed) {
-                                captured?.recycle()
-                            } else if (captured != null) {
-                                setFreezeBitmap(captured)
-                            }
-                        }
+                        if (destroyed) captured?.recycle()
+                        else if (captured != null) setFreezeBitmap(captured)
                     }
                 }
             } catch (_: Throwable) {
@@ -2760,47 +2835,30 @@ class PlayerActivity : AppCompatActivity() {
         if (mpvScreenshotInFlight || mpv == null) return
         mpvScreenshotInFlight = true
         lastFreezeCaptureAtMs = System.currentTimeMillis()
-        val file = java.io.File(cacheDir, "freeze-frame.jpg")
+        val file = java.io.File(cacheDir, "freeze-frame-${System.nanoTime()}.jpg")
         try {
             mpvExecutor.execute {
-                var bmp: Bitmap? = null
                 try {
                     val m = mpv
                     if (m != null && mpvActive) {
                         m.command("screenshot-to-file", file.absolutePath, "video")
-                        if (file.exists() && file.length() > 0L) {
-                            val bounds = android.graphics.BitmapFactory.Options()
-                                .apply { inJustDecodeBounds = true }
-                            android.graphics.BitmapFactory.decodeFile(file.absolutePath, bounds)
-                            var sample = 1
-                            while (bounds.outWidth / (sample * 2) >= 640) sample *= 2
-                            bmp = android.graphics.BitmapFactory.decodeFile(
-                                file.absolutePath,
-                                android.graphics.BitmapFactory.Options()
-                                    .apply { inSampleSize = sample },
-                            )
-                        }
                     }
                 } catch (_: Throwable) {
-                } finally {
-                    try { file.delete() } catch (_: Throwable) {}
+                }
+                decodeFreezeAsync(file) { captured ->
                     mpvScreenshotInFlight = false
-                    val captured = bmp?.takeUnless { isMostlyBlack(it) }
-                    if (bmp != null && captured == null) bmp.recycle()
-                    handler.post {
-                        if (destroyed) {
-                            captured?.recycle()
-                        } else if (captured != null) {
-                            setFreezeBitmap(captured)
-                        } else if (freezeBitmap == null) {
-                            // Screenshot gave nothing usable: fall
-                            // back to window PixelCopy (controls
-                            // hidden only) rather than ever
-                            // showing poster/black later.
-                            pixelCopyFallbackPending = true
-                            lastFreezeCaptureAtMs = 0L
-                            maybeCaptureFreezeFrame()
-                        }
+                    if (destroyed) {
+                        captured?.recycle()
+                    } else if (captured != null) {
+                        setFreezeBitmap(captured)
+                    } else if (freezeBitmap == null) {
+                        // Screenshot gave nothing usable: fall
+                        // back to window PixelCopy (controls
+                        // hidden only) rather than ever
+                        // showing poster/black later.
+                        pixelCopyFallbackPending = true
+                        lastFreezeCaptureAtMs = 0L
+                        maybeCaptureFreezeFrame()
                     }
                 }
             }
@@ -3567,52 +3625,73 @@ class PlayerActivity : AppCompatActivity() {
         val fallbackEp = if (baseId.isNotBlank()) "$baseId:$nextSeason:$nextEp" else ""
 
         Thread {
+            // Fetch every addon in parallel: sequential fetching
+            // meant one slow addon (8s connect + 12s read timeout)
+            // stalled the whole episode switch. Results merge back
+            // in addon order, so picking stays deterministic.
+            val perAddon = arrayOfNulls<MutableList<JSONArray>>(addonsSnapshot.length())
+            val workers = (0 until addonsSnapshot.length()).map { i ->
+                Thread {
+                    val rows = mutableListOf<JSONArray>()
+                    perAddon[i] = rows
+                    val ad = addonsSnapshot.optJSONObject(i) ?: return@Thread
+                    val adName = ad.optString("name", "Addon")
+                    val baseUrl = ad.optString("baseUrl", "").trimEnd('/')
+                    if (baseUrl.isBlank()) return@Thread
+                    val candidates = linkedSetOf(
+                        "$baseUrl/stream/series/$nextEpId.json",
+                        "$baseUrl/stream/series/$encodedEp.json",
+                    )
+                    if (fallbackEp.isNotBlank()) {
+                        candidates.add("$baseUrl/stream/series/$fallbackEp.json")
+                    }
+                    for (urlStr in candidates) {
+                        if (destroyed || reqGen != episodeFetchGen) return@Thread
+                        val jsonStr = httpGetString(urlStr) ?: continue
+                        try {
+                            val streams = JSONObject(jsonStr).optJSONArray("streams") ?: continue
+                            if (streams.length() == 0) continue
+                            for (j in 0 until streams.length()) {
+                                val st = streams.optJSONObject(j) ?: continue
+                                val directUrl = st.optString("url", "").trim()
+                                if (!directUrl.startsWith("http://") &&
+                                    !directUrl.startsWith("https://") &&
+                                    !directUrl.startsWith("rtsp://")
+                                ) continue
+                                val lbl = st.optString("name", adName)
+                                    .replace(Regex("\\s+"), " ").trim().take(80)
+                                val sub = st.optString(
+                                    "title", st.optString("description", adName),
+                                ).replace(Regex("\\s+"), " ").trim().take(120)
+                                val srcRow = JSONArray().put(lbl).put(sub).put(directUrl).put(0)
+                                st.optJSONObject("behaviorHints")
+                                    ?.optJSONObject("proxyHeaders")
+                                    ?.optJSONObject("request")?.let {
+                                        if (it.length() > 0) srcRow.put(it)
+                                    }
+                                rows.add(srcRow)
+                            }
+                            if (rows.isNotEmpty()) break
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }.apply { isDaemon = true; start() }
+            }
+            workers.forEach { try { it.join() } catch (_: Throwable) {} }
+            if (destroyed || reqGen != episodeFetchGen) return@Thread
             val foundSources = JSONArray()
             val seenUrls = HashSet<String>()
             var firstUrl = ""
-
-            for (i in 0 until addonsSnapshot.length()) {
-                if (destroyed || reqGen != episodeFetchGen) return@Thread
-                val ad = addonsSnapshot.optJSONObject(i) ?: continue
-                val adName = ad.optString("name", "Addon")
-                val baseUrl = ad.optString("baseUrl", "").trimEnd('/')
-                if (baseUrl.isBlank()) continue
-
-                val candidates = linkedSetOf(
-                    "$baseUrl/stream/series/$nextEpId.json",
-                    "$baseUrl/stream/series/$encodedEp.json",
-                )
-                if (fallbackEp.isNotBlank()) {
-                    candidates.add("$baseUrl/stream/series/$fallbackEp.json")
+            for (rows in perAddon) {
+                if (rows == null) continue
+                for (srcRow in rows) {
+                    val directUrl = srcRow.optString(2)
+                    if (!seenUrls.add(directUrl)) continue
+                    if (firstUrl.isBlank()) firstUrl = directUrl
+                    foundSources.put(srcRow)
+                    if (foundSources.length() >= 60) break
                 }
-
-                for (urlStr in candidates) {
-                    if (destroyed || reqGen != episodeFetchGen) return@Thread
-                    val jsonStr = httpGetString(urlStr) ?: continue
-                    try {
-                        val streams = JSONObject(jsonStr).optJSONArray("streams") ?: continue
-                        if (streams.length() == 0) continue
-                        for (j in 0 until streams.length()) {
-                            val s = streams.optJSONObject(j) ?: continue
-                            val directUrl = s.optString("url", "").trim()
-                            if (!directUrl.startsWith("http://") && !directUrl.startsWith("https://") && !directUrl.startsWith("rtsp://")) {
-                                continue
-                            }
-                            if (!seenUrls.add(directUrl)) continue
-                            val lbl = s.optString("name", adName).replace(Regex("\\s+"), " ").trim().take(80)
-                            val sub = s.optString("title", s.optString("description", adName)).replace(Regex("\\s+"), " ").trim().take(120)
-                            val srcRow = JSONArray().put(lbl).put(sub).put(directUrl).put(0)
-                            s.optJSONObject("behaviorHints")?.optJSONObject("proxyHeaders")?.optJSONObject("request")?.let {
-                                if (it.length() > 0) srcRow.put(it)
-                            }
-                            if (firstUrl.isBlank()) firstUrl = directUrl
-                            foundSources.put(srcRow)
-                            if (foundSources.length() >= 60) break
-                        }
-                        if (foundSources.length() > 0) break
-                    } catch (_: Throwable) {
-                    }
-                }
+                if (foundSources.length() >= 60) break
             }
 
             // Prefer remembered last-used link if present for this episode!
@@ -3698,7 +3777,7 @@ class PlayerActivity : AppCompatActivity() {
             failedEngines.clear()
             mpvRetryCount = 0
             mpvRetryAtPosMs = -1L
-            startPlayback(if (lastDurationMs > 0L) min(resume, lastDurationMs) else resume)
+            startPlayback(if (lastDurationMs > 0L) min(resume, lastDurationMs) else resume, activeEngine)
         } catch (_: Throwable) {
         }
     }

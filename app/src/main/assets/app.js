@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Asal app version native se; hardcode sirf fallback hai.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '1.4.2'; } catch (_) { return '1.4.2'; }
+  try { return native?.getAppVersion?.() || '1.4.3'; } catch (_) { return '1.4.3'; }
 }
 function isNewerVersion(tag, cur) {
   const a = String(tag).split('.').map((n) => parseInt(n, 10) || 0);
@@ -1488,7 +1488,9 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   const entries = [];
   const seen = new Set();
   let done = 0;
-  await Promise.all(eligible.map(async (addon) => {
+  let firstPickableAt = 0;
+  const startedAt = Date.now();
+  const allDone = Promise.all(eligible.map(async (addon) => {
     try {
       const r = await Stremio.fetchStreamsFromAddon(addon, mediaType, stremioId, {
         force: false, signal: ctrl.signal, imdbId,
@@ -1506,8 +1508,33 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
     const msg = $('#autoPlayMsg', sheetLayer);
     if (msg && done < eligible.length) msg.textContent = `Finding the best link under 4 GB… (${done}/${eligible.length})`;
   }));
+  // Pick as soon as a playable link is in and a short grace
+  // window for better links has passed: waiting for every addon
+  // meant one slow addon (18s timeout + retry) held playback
+  // hostage even with a good link already found.
+  const hasPickable = () => entries.some((e) => {
+    const st = e.stream;
+    if (!st.url || !/^https?:\/\//i.test(st.url)) return false;
+    const size = streamSizeBytes(st);
+    return !!size && size <= AUTO_PLAY_MAX_BYTES;
+  });
+  await Promise.race([
+    allDone,
+    (async () => {
+      while (done < eligible.length && !ctrl.signal.aborted) {
+        if (hasPickable()) {
+          if (!firstPickableAt) firstPickableAt = Date.now();
+          if (Date.now() - firstPickableAt >= 3500) return;
+          if (Date.now() - startedAt >= 12000) return;
+        }
+        await new Promise((r) => setTimeout(r, 200));
+      }
+    })(),
+  ]);
   obs.disconnect();
-  if (ctrl.signal.aborted || !sheetLayer.isConnected) return;
+  if (!sheetLayer.isConnected) return;
+  // Stop any still-running addon fetches; the pick is made.
+  try { ctrl.abort(); } catch (_) {}
   if (activeStreamAbort === ctrl) activeStreamAbort = null;
 
   const lastInfo = getLastLink(playKey);
@@ -1670,6 +1697,7 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
       ? visibleAll.filter(({ e }) => String(e.addonName || '').trim() === activeAddonFilter)
       : visibleAll;
 
+    const keepScroll = content.scrollTop;
     if (!visible.length) {
       if (stillLoading) {
         content.innerHTML = `${progressHtml}<div class="streamLoading">${spin}<small>Fetching links…</small></div>`;
@@ -1687,6 +1715,9 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
       content.innerHTML = `${progressHtml}${warnHtml}<div class="streamList">${visible.map(({ e, i }) => renderStreamCardHtml(e, i, lastUrl)).join('')}</div>`;
     }
 
+    // Progressive re-render must not yank the list back to top
+    // while the user is scrolling through links.
+    if (keepScroll > 0) content.scrollTop = keepScroll;
     const retryBtn = $('#streamRetryBtn', content);
     if (retryBtn) retryBtn.addEventListener('click', () => loadStreams(true));
   };
