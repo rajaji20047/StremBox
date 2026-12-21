@@ -8,6 +8,19 @@
 const STORE_KEY = 'strembox_state_v1';
 const native = window.Native || null;
 
+// Asal app version native se; hardcode sirf fallback hai.
+function appVersion() {
+  try { return native?.getAppVersion?.() || '1.3.3'; } catch (_) { return '1.3.3'; }
+}
+function isNewerVersion(tag, cur) {
+  const a = String(tag).split('.').map((n) => parseInt(n, 10) || 0);
+  const b = String(cur).split('.').map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0);
+  }
+  return false;
+}
+
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
@@ -229,6 +242,7 @@ function itemKey(item) {
 function rememberItem(m) {
   if (!m || !m.id) return;
   const k = itemKey(m);
+  const hadKey = k in S.metaMap;
   S.metaMap[k] = {
     id: m.id,
     type: m.type || 'movie',
@@ -241,10 +255,13 @@ function rememberItem(m) {
     genres: Array.isArray(m.genres) ? m.genres.slice(0, 4) : [],
     description: m.description ? String(m.description).slice(0, 320) : '',
   };
-  // Keep cache bounded
-  const keys = Object.keys(S.metaMap);
-  if (keys.length > 600) {
-    for (const old of keys.slice(0, keys.length - 450)) delete S.metaMap[old];
+  // Keep cache bounded; prune check only when a new key grows it,
+  // not on every card render.
+  if (!hadKey) {
+    const keys = Object.keys(S.metaMap);
+    if (keys.length > 600) {
+      for (const old of keys.slice(0, keys.length - 450)) delete S.metaMap[old];
+    }
   }
 }
 
@@ -832,7 +849,7 @@ function renderHomeShell(loading = false) {
 
   $('#main').innerHTML = `<div class="view scroll">
     <header class="bar home">
-      ${btn('refreshHome', 'StremBox Home', '<img class="brand" alt="StremBox" src="brand.png" style="height:30px;width:auto;">')}
+      ${btn('refreshHome', 'StremBox Home', '<img class="brand" alt="StremBox" src="brand.webp" style="height:30px;width:auto;">')}
     </header>
     ${bodyHtml}
     <div style="height:calc(var(--dock) + 28px)"></div>
@@ -854,7 +871,8 @@ async function loadHomeCatalogs(force = false) {
   // Slow data: render each catalog row as it arrives instead of
   // waiting for the slowest addon before showing anything.
   const partialRows = new Array(entries.length).fill(null);
-  const publishPartial = () => {
+  let publishTimer = 0;
+  const publishPartialNow = () => {
     homeRows = partialRows.filter((r) => r && r.items.length);
     if (!homeRows.length) return;
     const withBg = homeRows.flatMap((r) => r.items).filter((m) => m.background || m.poster);
@@ -870,6 +888,12 @@ async function loadHomeCatalogs(force = false) {
     }
     heroIdx = 0;
     if (tab === 'home') renderHomeShell(false);
+  };
+  // Tez aane wale catalog ek render me merge karo; slow data par
+  // pehli row phir bhi turant ke aas-paas dikhti hai.
+  const publishPartial = () => {
+    clearTimeout(publishTimer);
+    publishTimer = setTimeout(publishPartialNow, 220);
   };
   const results = await Promise.allSettled(
     entries.map(async ({ addon, cat }, entryIdx) => {
@@ -949,6 +973,8 @@ function renderSearch() {
   clr.addEventListener('click', () => {
     inp.value = '';
     clr.hidden = true;
+    clearTimeout(searchTimer);
+    $('#searchResults').innerHTML = `<div class="mid" style="padding:70px 0;text-align:center;color:var(--dim);">${icon('search', 36)}<p style="margin-top:10px;">Search directly from your installed Stremio addons.</p></div>`;
     inp.focus();
   });
 }
@@ -1055,8 +1081,6 @@ function formatMetaRow(m) {
     year ? `<span>${html(year)}</span>` : '',
     rt ? `<span>${html(rt)}</span>` : '',
     rating,
-    '<span class="dtHd">HD</span>',
-    `<span style="display:inline-flex;opacity:.85;">${icon('captions', 16)}</span>`,
   ].filter(Boolean).join('');
 }
 
@@ -1808,21 +1832,15 @@ function openSettings() {
         <span class="flex">Reduce motion<small>Use fewer animations.</small></span>
         <i class="switch${S.reduceMotion ? ' yes' : ''}"></i>
       </button>
-      <button type="button" class="setting" id="tgHistory" role="switch" aria-checked="${!!S.pauseHistory}">
-        ${icon('clock', 22)}
-        <span class="flex">Pause history<small>Hide new searches and views from history.</small></span>
-        <i class="switch${S.pauseHistory ? ' yes' : ''}"></i>
-      </button>
-      ${btn('clearHistory', 'Clear browsing history', icon('trash', 22) + '<span class="flex">Clear browsing history</span>' + icon('right', 16), 'setting')}
-      ${btn('clearCache', 'Clear catalog & WebView cache', icon('folder', 22) + '<span class="flex">Clear catalog &amp; WebView cache</span>' + icon('right', 16), 'setting')}
+      ${btn('clearCache', 'Clear cache', icon('folder', 22) + '<span class="flex">Clear cache<small>Catalog and poster cache.</small></span>' + icon('right', 16), 'setting')}
     </div>
 
     <h2 class="sub">About</h2>
     <div class="group">
-      ${btn('aboutApp', 'StremBox info', '<img src="logo.png" alt="" style="width:26px;height:26px;object-fit:contain;flex-shrink:0;">' + '<span class="flex">Check for updates<small>Version 1.3.3 &middot; ARM64/v7</small></span>' + icon('right', 16), 'setting')}
+      ${btn('aboutApp', 'Check for updates', '<img src="logo.webp" alt="" style="width:26px;height:26px;object-fit:contain;flex-shrink:0;">' + '<span class="flex">Check for updates<small>Version ' + appVersion() + ' &middot; ARM64/v7</small></span>' + icon('right', 16), 'setting')}
     </div>
     <div style="text-align:center;padding:22px 0 8px;">
-      <img src="logo.png" alt="StremBox" style="width:72px;height:72px;object-fit:contain;display:block;margin:0 auto;">
+      <img src="logo.webp" alt="StremBox" style="width:72px;height:72px;object-fit:contain;display:block;margin:0 auto;">
       <div style="font-size:21px;font-weight:850;letter-spacing:.02em;margin-top:8px;">STREM<span style="color:#0becd3;">BOX</span></div>
       <div style="font-size:10px;font-weight:600;letter-spacing:.42em;color:var(--dim);margin-top:3px;padding-left:.42em;">STREAMING HUB</div>
     </div>
@@ -2091,7 +2109,7 @@ async function openCatalogPage(rowKey) {
       moreBtn.textContent = 'Loading…';
       try {
         const addon = S.addons.find((a) => a.url === row.addonUrl);
-        if (!addon) return;
+        if (!addon) { moreBtn.disabled = false; moreBtn.textContent = 'Retry'; return; }
         const extra = { skip };
         if (row.genre) extra.genre = row.genre;
         const next = await Stremio.fetchCatalog(addon, row.type, row.catalogId, extra, false);
@@ -2132,12 +2150,6 @@ document.addEventListener('click', async (e) => {
       else if (tab === 'search') renderSearch();
       else if (tab === 'mine') renderLibrary();
       break;
-    case 'goSearch':
-      tab = 'search';
-      renderDock();
-      renderSearch();
-      setTimeout(() => $('#searchInput')?.focus(), 80);
-      break;
     case 'mode':
       mode = (mode === k || !k) ? '' : k;
       loadHomeCatalogs(false);
@@ -2153,14 +2165,6 @@ document.addEventListener('click', async (e) => {
     case 'refreshHome':
       loadHomeCatalogs(true);
       break;
-    case 'random': {
-      const pool = homeRows.flatMap((r) => r.items);
-      if (pool.length) {
-        const pick = pool[Math.floor(Math.random() * pool.length)];
-        openDetail(itemKey(pick));
-      }
-      break;
-    }
     case 'detail':
       openDetail(k);
       break;
@@ -2181,12 +2185,6 @@ document.addEventListener('click', async (e) => {
     case 'catalogManager':
       openCatalogManager();
       break;
-    case 'clearHistory':
-      S.history = [];
-      S.metaMap = {};
-      save();
-      notify('Browsing history cleared');
-      break;
     case 'clearCache':
       Stremio.clearCaches();
       if (native?.clearCache) native.clearCache();
@@ -2195,7 +2193,7 @@ document.addEventListener('click', async (e) => {
     case 'aboutApp': {
       const sheetLayer = openSheet(
         'Check for updates',
-        `<div style="text-align:center;padding:2px 0 12px;"><img src="brand.png" alt="StremBox" style="height:42px;width:auto;max-width:80%;"></div><div class="streamLoading" id="updBox">${spin}<small>Checking GitHub releases…</small></div>`,
+        `<div style="text-align:center;padding:2px 0 12px;"><img src="brand.webp" alt="StremBox" style="height:42px;width:auto;max-width:80%;"></div><div class="streamLoading" id="updBox">${spin}<small>Checking GitHub releases…</small></div>`,
       );
       const updBox = $('#updBox', sheetLayer);
       try {
@@ -2204,13 +2202,13 @@ document.addEventListener('click', async (e) => {
         });
         if (!sheetLayer.isConnected) break;
         if (res.status === 404) {
-          updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">Version 1.3.3 · Up to date</p>
+          updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">Version ${appVersion()} · Up to date</p>
             <small style="color:var(--dim);">No new update available.</small>`;
         } else if (res.ok) {
           const rel = await res.json();
           const tag = String(rel.tag_name || '').replace(/^v/i, '');
-          const isNewer = tag && tag !== '1.3.3';
-          updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">${isNewer ? 'Update available: v' + html(tag) : 'Version 1.3.3 · Up to date'}</p>
+          const isNewer = tag && isNewerVersion(tag, appVersion());
+          updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">${isNewer ? 'Update available: v' + html(tag) : 'Version ' + appVersion() + ' · Up to date'}</p>
             <small style="color:var(--dim);${isNewer ? 'margin-bottom:12px;' : ''}">ARM64/v7</small>
             ${isNewer ? `<button type="button" class="cta primary full" data-do="openRelease" data-key="${html(rel.html_url || '')}">Download Update</button>` : ''}`;
         } else {
@@ -2218,7 +2216,7 @@ document.addEventListener('click', async (e) => {
         }
       } catch (_) {
         if (!sheetLayer.isConnected) break;
-        updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">Version 1.3.3</p>
+        updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">Version ${appVersion()}</p>
           <small style="color:var(--dim);">Could not check updates right now.</small>`;
       }
       break;
@@ -2268,8 +2266,8 @@ document.addEventListener('click', async (e) => {
     case 'shareTitle': {
       const item = getItem(k);
       const txt = item ? `${item.name} (${item.id})` : k;
-      if (native?.copyText) native.copyText(txt);
-      notify('Copied: ' + txt);
+      if (native?.copyText) { native.copyText(txt); notify('Copied: ' + txt); }
+      else if (navigator.clipboard?.writeText) navigator.clipboard.writeText(txt).then(() => notify('Copied: ' + txt)).catch(() => notify('Could not copy'));
       break;
     }
     case 'playTitle':

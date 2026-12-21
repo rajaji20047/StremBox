@@ -449,17 +449,25 @@ class PlayerActivity : AppCompatActivity() {
             )
             settings.apply {
                 javaScriptEnabled = true
-                domStorageEnabled = true
+                // Overlay sirf apna page + poster img hai; storage,
+                // file/content/universal access ki koi zarurat nahi.
+                domStorageEnabled = false
                 allowFileAccess = true
+                allowContentAccess = false
                 @Suppress("DEPRECATION")
-                allowFileAccessFromFileURLs = true
+                allowFileAccessFromFileURLs = false
                 @Suppress("DEPRECATION")
-                allowUniversalAccessFromFileURLs = true
+                allowUniversalAccessFromFileURLs = false
                 mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                 cacheMode = android.webkit.WebSettings.LOAD_NO_CACHE
             }
             addJavascriptInterface(DeckBridge(), "Deck")
-            webViewClient = WebViewClient()
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+                    // Player overlay kabhi bahar navigate nahi hoga.
+                    return !(url?.startsWith("file:///android_asset/") ?: false)
+                }
+            }
         }
 
         // Freeze frame sits above the video but below the overlay WebView,
@@ -797,8 +805,8 @@ class PlayerActivity : AppCompatActivity() {
             val obj = JSONObject(json)
             val keys = obj.keys()
             while (keys.hasNext()) {
-                val k = keys.next()
-                val v = obj.optString(k, "").trim()
+                val k = keys.next().replace("\r", "").replace("\n", "").trim()
+                val v = obj.optString(k, "").replace("\r", "").replace("\n", "").trim()
                 if (k.isNotBlank() && v.isNotBlank()) out[k] = v
             }
         } catch (_: Throwable) {
@@ -1801,12 +1809,12 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
-    // Called from the 500ms ticker; captures at most every 2s and only
+    // Called from the 500ms ticker; captures at most every 5s and only
     // while actually playing, scaled down so playback pays almost nothing.
     private fun maybeCaptureFreezeFrame() {
         if (destroyed || isInPictureInPictureMode || freezeCaptureInFlight) return
         val now = System.currentTimeMillis()
-        if (now - lastFreezeCaptureAtMs < 2_000L) return
+        if (now - lastFreezeCaptureAtMs < 5_000L) return
         // No real freeze yet (poster already retired): keep retrying
         // the exact-frame capture even while buffering/paused, so a
         // later switch never falls back to poster or black.
@@ -1892,8 +1900,19 @@ class PlayerActivity : AppCompatActivity() {
                     readTimeout = 8000
                     setRequestProperty("User-Agent", DEFAULT_UA)
                 }
-                conn.inputStream.use { input ->
-                    val bmp = android.graphics.BitmapFactory.decodeStream(input)
+                val bytes = conn.inputStream.use { it.readBytes() }
+                val bmp = run {
+                    val bounds = android.graphics.BitmapFactory.Options()
+                        .apply { inJustDecodeBounds = true }
+                    android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                    var sample = 1
+                    while (bounds.outWidth / (sample * 2) >= 1280) sample *= 2
+                    android.graphics.BitmapFactory.decodeByteArray(
+                        bytes, 0, bytes.size,
+                        android.graphics.BitmapFactory.Options().apply { inSampleSize = sample },
+                    )
+                }
+                run {
                     if (bmp != null) {
                         handler.post {
                             val usable = !destroyed && gen == posterLoadGen &&

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- http stream/addon chalna chahiye, isliye base cleartext on hai.
+     Apne pakke https host kabhi http par nahi girenge. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">github.com</domain>
+        <domain includeSubdomains="true">api.github.com</domain>
+        <domain includeSubdomains="true">v3-cinemeta.strem.io</domain>
+        <domain includeSubdomains="true">metahub.space</domain>
+    </domain-config>
+</network-security-config>

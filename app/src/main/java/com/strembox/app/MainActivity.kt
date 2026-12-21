@@ -52,9 +52,10 @@ class MainActivity : AppCompatActivity() {
                 javaScriptEnabled = true
                 domStorageEnabled = true
                 allowFileAccess = true
-                allowContentAccess = true
+                // content:// aur file:// fetch app use hi nahi karta.
+                allowContentAccess = false
                 @Suppress("DEPRECATION")
-                allowFileAccessFromFileURLs = true
+                allowFileAccessFromFileURLs = false
                 @Suppress("DEPRECATION")
                 allowUniversalAccessFromFileURLs = true
                 mediaPlaybackRequiresUserGesture = false
@@ -123,7 +124,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun openExternalUrl(rawUrl: String) {
         try {
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(rawUrl)).apply {
+            val uri = Uri.parse(rawUrl.trim())
+            // Sirf web/magnet bahar khule; intent:// file:// wagera nahi.
+            if (uri.scheme?.lowercase() !in setOf("http", "https", "magnet")) {
+                Toast.makeText(this, "No app available to open link", Toast.LENGTH_SHORT).show()
+                return
+            }
+            val intent = Intent(Intent.ACTION_VIEW, uri).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             startActivity(intent)
@@ -148,7 +155,6 @@ class MainActivity : AppCompatActivity() {
             val videoIntent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, "video/*")
                 putExtra("title", title)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             if (videoIntent.resolveActivity(packageManager) != null) {
                 try {
@@ -160,7 +166,6 @@ class MainActivity : AppCompatActivity() {
             // 2) Any app that can open the link (browser, downloader...).
             val anyIntent = Intent(Intent.ACTION_VIEW, uri).apply {
                 putExtra("title", title)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             if (anyIntent.resolveActivity(packageManager) != null) {
                 try {
@@ -201,6 +206,8 @@ class MainActivity : AppCompatActivity() {
             headersJson: String,
         ) {
             if (url.isBlank()) return
+            val scheme = Uri.parse(url.trim()).scheme?.lowercase()
+            if (!isExternal && scheme !in setOf("http", "https", "rtsp")) return
             runOnUiThread {
                 if (isExternal) {
                     openExternalVideo(url, title)
@@ -283,9 +290,9 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun getAppVersion(): String = try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.0.1"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "1.3.3"
         } catch (_: Throwable) {
-            "1.0.1"
+            "1.3.3"
         }
     }
 }

@@ -1,4 +1,4 @@
-<p align="center"><img src="app/src/main/assets/brand-full.png" alt="StremBox" width="280"></p>
+<p align="center"><img src="app/src/main/assets/brand-full.webp" alt="StremBox" width="280"></p>
 
 # StremBox
 

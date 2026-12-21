@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Addon URL / last-link me token ho sakta hai: cloud backup me nahi,
+     naya phone transfer par setup bacha rahega. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="file" path="app_webview/" />
+    </cloud-backup>
+    <device-transfer>
+        <include domain="sharedpref" path="." />
+        <include domain="file" path="app_webview/" />
+    </device-transfer>
+</data-extraction-rules>

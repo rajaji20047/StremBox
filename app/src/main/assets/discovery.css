@@ -156,8 +156,8 @@
 .pilotInfo small { font-size:13px; font-weight:510; color:#a9a9af; }
 .pilotMenu {
   position:absolute;
-  right:-5px;
-  top:-2px;
+  right:0;
+  top:0;
   width:43px;
   height:43px;
   justify-content:flex-end;

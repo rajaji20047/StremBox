@@ -83,7 +83,6 @@ android {
 dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
-    implementation("androidx.webkit:webkit:1.12.1")
 
     // First player: LibMPV (FFmpeg + libass — AC3/EAC3/DTS/TrueHD,
     // ASS/SSA styled subs, big remuxes). Same library Nuvio Android uses.

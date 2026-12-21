@@ -1104,7 +1104,7 @@
         pointer-events: none !important;
         transition: opacity .14s ease !important;
       }
-      #actions { flex-wrap: nowrap; overflow-x: auto; gap: 6px; justify-content: center; padding-inline: 8px; }
+      #actions { display: flex; flex-wrap: nowrap; overflow-x: auto; gap: 6px; justify-content: safe center; padding-inline: 8px; }
       #actions button { white-space: nowrap; flex-shrink: 0; padding: 6px 10px; font-size: 12.5px; }
       #bar #engine {
         display: flex !important;
@@ -1117,7 +1117,7 @@
         min-height: 34px !important;
         height: 34px !important;
         padding: 0 4px !important;
-        margin-right: 10px !important;
+        margin-right: 4px !important;
         border-radius: 0 !important;
         background: transparent !important;
         border: 0 !important;
@@ -1138,8 +1138,8 @@
         display: flex;
         align-items: center;
         justify-content: center;
-        min-width: 40px;
-        width: 4.65vw;
+        min-width: 0;
+        width: auto;
         min-height: 34px;
         font-size: 13.5px;
         font-weight: 700;
@@ -1151,6 +1151,7 @@
 
       /* ===== Unified Clear Glass Haze Panels (ALL player buttons) ===== */
       #modal {
+        z-index: 10;
         background: rgba(0, 0, 0, 0.42) !important;
         backdrop-filter: blur(4px);
         -webkit-backdrop-filter: blur(4px);

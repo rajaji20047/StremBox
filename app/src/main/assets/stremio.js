@@ -38,6 +38,12 @@ const Stremio = (() => {
   const streamCache = new Map();
   const inflight = new Map();
   const CACHE_TTL_MS = 10 * 60 * 1000;
+  // Lambe session me memory na badhe: har cache ki had, purana pehle bahar.
+  function cacheSet(map, key, value, cap) {
+    if (map.has(key)) map.delete(key);
+    map.set(key, value);
+    while (map.size > cap) map.delete(map.keys().next().value);
+  }
   const STREAM_CACHE_TTL_MS = 90 * 1000;
 
   function normalizeAddonUrl(raw) {
@@ -247,7 +253,7 @@ const Stremio = (() => {
     }
     const data = await fetchJson(url, 15000);
     const metas = Array.isArray(data?.metas) ? data.metas.filter((m) => m && m.id && m.name) : [];
-    catalogCache.set(url, { at: Date.now(), data: metas });
+    cacheSet(catalogCache, url, { at: Date.now(), data: metas }, 40);
     return metas;
   }
 
@@ -266,7 +272,7 @@ const Stremio = (() => {
         try {
           const data = await fetchJson(u, 15000);
           if (data?.meta && data.meta.id) {
-            metaCache.set(cacheKey, { at: Date.now(), data: data.meta });
+            cacheSet(metaCache, cacheKey, { at: Date.now(), data: data.meta }, 30);
             return data.meta;
           }
         } catch (_) {}
@@ -346,7 +352,7 @@ const Stremio = (() => {
         const rawList = Array.isArray(data?.streams) ? data.streams : [];
         const clean = rawList.map(sanitizeStream).filter(Boolean);
         if (clean.length || i === urls.length - 1) {
-          streamCache.set(cacheKey, { at: Date.now(), streams: clean });
+          cacheSet(streamCache, cacheKey, { at: Date.now(), streams: clean }, 60);
           return { addonName: addon.name, streams: clean, cached: false };
         }
       } catch (e) {
