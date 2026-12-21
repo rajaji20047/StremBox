@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Asal app version native se; hardcode sirf fallback hai.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '1.4.5'; } catch (_) { return '1.4.5'; }
+  try { return native?.getAppVersion?.() || '1.4.6'; } catch (_) { return '1.4.6'; }
 }
 function isNewerVersion(tag, cur) {
   const a = String(tag).split('.').map((n) => parseInt(n, 10) || 0);
@@ -1385,15 +1385,40 @@ function streamDedupKey(s) {
   return '';
 }
 
-// WEB = external page only (donation/discord/promo cards), not a playable link.
+// Some addons hand back a file-host landing page as the stream
+// url (log 2026-12-21: hubcloud.mov/drive/... for Red One).
+// That page is HTML, not media: every engine fails with
+// "unrecognized file format". Treat it as a web page, never as
+// a direct stream, so auto-play skips it and the link box only
+// shows it when no real direct link exists.
+function isLandingPageUrl(raw) {
+  try {
+    const u = new URL(String(raw || ''));
+    const host = u.hostname.toLowerCase();
+    const path = u.pathname.toLowerCase();
+    if (/\.(m3u8|mpd|mp4|mkv|webm|avi|mov|ts|m4v)$/.test(path)) return false;
+    if (/(^|\.)hubcloud\./.test(host) && path.startsWith('/drive/')) return true;
+    if (host === 'drive.google.com' && path.startsWith('/file/')) return true;
+    return false;
+  } catch (_) {
+    return false;
+  }
+}
+
+function isPageStream(e) {
+  return !!e.stream?.url && isLandingPageUrl(e.stream.url);
+}
+
+// WEB = external page only (donation/discord/promo cards and
+// file-host landing pages), not a playable link.
 function isWebStream(e) {
   const s = e.stream;
-  return !s.url && !s.infoHash && !!s.externalUrl;
+  return isPageStream(e) || (!s.url && !s.infoHash && !!s.externalUrl);
 }
 
 function renderStreamCardHtml(e, i, lastUrl = '') {
   const s = e.stream;
-  const kind = s.url ? 'DIRECT' : (s.ytId ? 'YT' : (s.externalUrl ? 'WEB' : 'MAGNET'));
+  const kind = isPageStream(e) ? 'PAGE' : (s.url ? 'DIRECT' : (s.ytId ? 'YT' : (s.externalUrl ? 'WEB' : 'MAGNET')));
   const title = s.name || e.addonName || 'Stream';
   const desc = String(s.title || s.description || s.behaviorHints?.filename || '').trim();
   const isLast = !!(lastUrl && s.url && s.url === lastUrl);
@@ -1413,8 +1438,9 @@ function renderStreamCardHtml(e, i, lastUrl = '') {
 
 
 // ---------------------------------------------------------------------------
-// Auto play: Play tap picks the best direct link up to 4 GB and plays it.
-// Play tap-hold opens the link box instead (manual choice).
+// Auto play: Play tap probes direct links up to 4 GB and plays
+// the lowest-latency one (KING 2026-12-21). Quality/Hindi/size
+// only break near-ties. Play tap-hold opens the link box.
 // ---------------------------------------------------------------------------
 const AUTO_PLAY_MAX_BYTES = 4 * 1024 * 1024 * 1024;
 
@@ -1458,6 +1484,44 @@ function autoPlayScore(s) {
   return score;
 }
 
+// Lowest-latency pick: native probes each candidate with one
+// small range request in parallel and reports time to first
+// byte. JS fetch cannot do this reliably (CORS + proxy headers).
+const probeWaiters = new Map();
+window.__probeLinksResult = (requestId, json) => {
+  const resolve = probeWaiters.get(requestId);
+  if (!resolve) return;
+  probeWaiters.delete(requestId);
+  try { resolve(JSON.parse(json)); } catch (_) { resolve(null); }
+};
+
+function probeLinkLatencies(candidates) {
+  if (!native?.probeLinks || !candidates.length) return Promise.resolve(null);
+  const requestId = 'probe-' + Date.now() + '-' + Math.random().toString(36).slice(2);
+  const payload = candidates.map(({ e, i }) => ({
+    i,
+    url: e.stream.url,
+    headers: e.stream.behaviorHints?.proxyHeaders?.request || {},
+  }));
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      probeWaiters.delete(requestId);
+      resolve(null);
+    }, 4500);
+    probeWaiters.set(requestId, (results) => {
+      clearTimeout(timer);
+      resolve(results);
+    });
+    try {
+      native.probeLinks(requestId, JSON.stringify(payload));
+    } catch (_) {
+      clearTimeout(timer);
+      probeWaiters.delete(requestId);
+      resolve(null);
+    }
+  });
+}
+
 async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   const eligible = S.addons.filter((a) => Stremio.addonSupports(a, 'stream', mediaType, stremioId));
   if (!eligible.length) {
@@ -1471,7 +1535,7 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   activeStreamAbort = ctrl;
   const sheetLayer = openSheet(
     displayTitle,
-    `<div class="streamLoading">${spin}<small id="autoPlayMsg">Finding the best link under 4 GB…</small></div>`,
+    `<div class="streamLoading">${spin}<small id="autoPlayMsg">Finding the fastest link under 4 GB…</small></div>`,
     'streamSheet',
   );
   const obs = new MutationObserver(() => {
@@ -1506,7 +1570,7 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
     } catch (_) { /* one addon failing must not block auto play */ }
     done++;
     const msg = $('#autoPlayMsg', sheetLayer);
-    if (msg && done < eligible.length) msg.textContent = `Finding the best link under 4 GB… (${done}/${eligible.length})`;
+    if (msg && done < eligible.length) msg.textContent = `Finding the fastest link under 4 GB… (${done}/${eligible.length})`;
   }));
   // Pick as soon as a playable link is in and a short grace
   // window for better links has passed: waiting for every addon
@@ -1514,7 +1578,7 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   // hostage even with a good link already found.
   const hasPickable = () => entries.some((e) => {
     const st = e.stream;
-    if (!st.url || !/^https?:\/\//i.test(st.url)) return false;
+    if (!st.url || !/^https?:\/\//i.test(st.url) || isLandingPageUrl(st.url)) return false;
     const size = streamSizeBytes(st);
     return !!size && size <= AUTO_PLAY_MAX_BYTES;
   });
@@ -1539,31 +1603,77 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
 
   const lastInfo = getLastLink(playKey);
   const lastUrl = lastInfo?.url || '';
-  let best = -1;
-  if (lastUrl) {
-    best = entries.findIndex((e) => e.stream?.url === lastUrl && /^https?:\/\//i.test(e.stream.url));
-  }
-  if (best < 0) {
-    let bestScore = -Infinity;
-    entries.forEach((e, i) => {
+  const isCam = (st) => /\b(cam|hdcam|hdts|telesync|predvd)\b/i.test(
+    [st.name, st.title, st.description, st.behaviorHints?.filename].filter(Boolean).join(' '),
+  );
+  let candidates = entries
+    .map((e, i) => ({ e, i, score: autoPlayScore(e.stream) }))
+    .filter(({ e }) => {
       const st = e.stream;
-      if (!st.url || !/^https?:\/\//i.test(st.url)) return;
+      if (!st.url || !/^https?:\/\//i.test(st.url) || isLandingPageUrl(st.url)) return false;
       const size = streamSizeBytes(st);
-      if (!size || size > AUTO_PLAY_MAX_BYTES) return;
-      const score = autoPlayScore(st);
-      if (score > bestScore) { bestScore = score; best = i; }
+      return !!size && size <= AUTO_PLAY_MAX_BYTES;
     });
+  // CAM only when nothing else exists, however fast it answers.
+  if (candidates.some(({ e }) => !isCam(e.stream))) {
+    candidates = candidates.filter(({ e }) => !isCam(e.stream));
   }
-
-  if (best < 0) {
+  if (!candidates.length) {
     pop(true);
     notify('No link under 4 GB — pick manually');
     openStreamPicker(mediaType, stremioId, displayTitle, playKey, imdbId);
     return;
   }
-  streamChoices = entries;
+
+  // Probe the strongest 20 by quality/Hindi/size (last link
+  // always included); latency decides among them. Probing
+  // every link would hammer servers and burn mobile data.
+  const byScore = [...candidates].sort((a, b) => b.score - a.score);
+  const probeSet = byScore.slice(0, 20);
+  const lastCandidate = candidates.find(({ e }) => e.stream.url === lastUrl);
+  if (lastCandidate && !probeSet.includes(lastCandidate)) {
+    probeSet[probeSet.length - 1] = lastCandidate;
+  }
+  const msg = $('#autoPlayMsg', sheetLayer);
+  if (msg) msg.textContent = 'Checking fastest link…';
+  const probeResults = await probeLinkLatencies(probeSet);
+  if (!sheetLayer.isConnected) return;
+  const latencyByIndex = new Map();
+  if (Array.isArray(probeResults)) {
+    for (const r of probeResults) {
+      if (r && r.ok && Number(r.ms) >= 0) latencyByIndex.set(Number(r.i), Number(r.ms));
+    }
+  }
+
+  let ordered;
+  if (latencyByIndex.size) {
+    // Lowest latency wins; within 150ms it is a tie and
+    // quality/Hindi/size (then last link) decides.
+    ordered = probeSet
+      .filter(({ i }) => latencyByIndex.has(i))
+      .sort((a, b) => {
+        const d = latencyByIndex.get(a.i) - latencyByIndex.get(b.i);
+        if (Math.abs(d) > 150) return d;
+        if (b.score !== a.score) return b.score - a.score;
+        return (b.e.stream.url === lastUrl) - (a.e.stream.url === lastUrl);
+      });
+  } else {
+    // Probe unavailable/all failed: last link first (it played
+    // before), else best quality/Hindi/size score.
+    ordered = lastCandidate
+      ? [lastCandidate, ...byScore.filter((c) => c !== lastCandidate)]
+      : byScore;
+  }
+
+  // Player source list follows the same order, so a dead
+  // fastest link auto-switches to the next-fastest source.
+  const orderedIndexes = new Set(ordered.map(({ i }) => i));
+  streamChoices = [
+    ...ordered.map(({ e }) => e),
+    ...entries.filter((_, i) => !orderedIndexes.has(i)),
+  ];
   syncPrefsFromNative();
-  launchStream(best);
+  launchStream(0);
 }
 
 // Series Play resolves an episode first: the one in progress, else S1 E1.
@@ -1799,11 +1909,11 @@ function launchStream(idx) {
     notify('Invalid stream link');
     return;
   }
-  const isDirect = !!s.url && /^(https?|rtsp):\/\//i.test(s.url);
+  const isDirect = !!s.url && /^(https?|rtsp):\/\//i.test(s.url) && !isLandingPageUrl(s.url);
   const directRows = [];
   if (isDirect) {
     for (const e of streamChoices) {
-      if (!e.stream?.url || !/^(https?|rtsp):\/\//i.test(e.stream.url)) continue;
+      if (!e.stream?.url || !/^(https?|rtsp):\/\//i.test(e.stream.url) || isLandingPageUrl(e.stream.url)) continue;
       const lbl = String(e.stream.name || e.addonName || 'Source').replace(/\s+/g, ' ').trim().slice(0, 80);
       const sub = String(e.stream.title || e.stream.description || e.addonName || '').replace(/\s+/g, ' ').trim().slice(0, 120);
       const hdrs = e.stream.behaviorHints?.proxyHeaders?.request;
@@ -1820,7 +1930,6 @@ function launchStream(idx) {
   const item = getItem(baseKey);
   const prevProg = progressMap[entry.playKey] || {};
   const poster = item?.background || item?.poster || prevProg.poster || '';
-  const srcLabel = String(s.name || entry.addonName || 'Stream').replace(/\s+/g, ' ').trim().slice(0, 80);
   if (item && item.id) {
     rememberItem(item);
   }
@@ -1837,11 +1946,20 @@ function launchStream(idx) {
   }
   save();
   const episodesJson = buildSeriesLaunchPayload(entry);
-  if (native?.playStream) {
-    if (isDirect && native.recordLaunch) {
-      native.recordLaunch(entry.playKey, entry.displayTitle, poster, targetUrl, srcLabel);
-      lastLinksMap[entry.playKey] = { url: targetUrl, label: srcLabel, at: Date.now() };
+  if (isPageStream(entry)) {
+    // Landing page: open in the browser, never in a player.
+    notify('Opening page…');
+    try {
+      if (native?.openExternal) native.openExternal(targetUrl);
+      else window.open(targetUrl, '_blank', 'noopener,noreferrer');
+    } catch (_) {
+      notify('Could not open page');
     }
+    return;
+  }
+  if (native?.playStream) {
+    // Last link is recorded natively only when a source
+    // actually starts, so a dead pick is not remembered.
     native.playStream(entry.playKey, !isDirect, targetUrl, entry.displayTitle, JSON.stringify(directRows), entry.imdbId || '', episodesJson, poster, headersJson);
   } else {
     window.open(targetUrl, '_blank', 'noopener,noreferrer');
@@ -2496,9 +2614,10 @@ document.addEventListener('click', async (e) => {
       if (!entry) break;
       const url = streamActionUrl(entry);
       if (!url) { notify('Invalid stream link'); break; }
-      notify('Opening external player…');
+      notify(isPageStream(entry) ? 'Opening page…' : 'Opening external player…');
       try {
-        if (native?.openExternalVideo) native.openExternalVideo(url, entry.displayTitle || 'Video');
+        if (isPageStream(entry) && native?.openExternal) native.openExternal(url);
+        else if (native?.openExternalVideo) native.openExternalVideo(url, entry.displayTitle || 'Video');
         else if (native?.openExternal) native.openExternal(url);
         else window.open(url, '_blank', 'noopener,noreferrer');
       } catch (_) {

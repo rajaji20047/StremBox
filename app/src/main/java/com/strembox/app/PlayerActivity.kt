@@ -229,6 +229,13 @@ class PlayerActivity : AppCompatActivity() {
     private var autoEngineMode = true
     private var playbackStopped = false
     private val failedEngines = mutableSetOf<String>()
+    // Sources already tried in this title/episode session. When
+    // every engine fails before the first frame, the source
+    // itself is dead (log 2026-12-21: hubcloud landing page,
+    // all four engines "unrecognized file format"), so the
+    // player moves to the next untried source instead of
+    // reconnect-looping on the dead one.
+    private val triedSourceUrls = mutableSetOf<String>()
     private var triedZeroRestart = false
     private var userPaused = false
     private var wasPlayingBeforePause = false
@@ -438,6 +445,7 @@ class PlayerActivity : AppCompatActivity() {
         parseEpisodesData(getLaunchEpisodes(intent.getStringExtra(EXTRA_EPISODES_TOKEN).orEmpty()))
 
         PlayerLogs.init(this)
+        triedSourceUrls.add(streamUrl)
         if (streamUrl.isBlank()) {
             PlayerLogs.log("APP", "player opened with blank stream url, finishing")
             finish()
@@ -1065,7 +1073,13 @@ class PlayerActivity : AppCompatActivity() {
             // stream / wrong duration on this engine): the next
             // engine gets the same position instead of this one
             // reconnect-looping or auto-closing.
-        } else if (mpvRetryCount < 5) {
+        } else if (!hasReportedStart && tryNextSource(resumeMs, gen)) {
+            // Every engine failed before the first frame: this
+            // source is dead (landing page / expired / not
+            // media). Move to the next untried source at the
+            // same position instead of reconnecting the dead
+            // one five times.
+        } else if (hasReportedStart && mpvRetryCount < 5) {
             // Stream dropped mid-playback: reload the same engine/file at
             // the same position instead of stopping.
             if (eofReached && !failed) lastPrematureEndPosMs = lastPositionMs
@@ -1081,7 +1095,14 @@ class PlayerActivity : AppCompatActivity() {
                 if (!destroyed && gen == playbackGeneration) startPlayback(resume, engine)
             }, 400L * mpvRetryCount)
         } else if (!tryAutoFallback(engine, resumeMs, gen)) {
-            plog(engine, "decision: ALL ENGINES FAILED, player stopped (not closed)")
+            plog(
+                engine,
+                if (hasReportedStart) {
+                    "decision: ALL ENGINES FAILED, player stopped (not closed)"
+                } else {
+                    "decision: ALL SOURCES FAILED, player stopped (not closed)"
+                },
+            )
             playbackStopped = true
             isBuffering = false
             evalJs("UI.buffering(false)")
@@ -1095,7 +1116,11 @@ class PlayerActivity : AppCompatActivity() {
                 ""
             }
             evalJs(
-                "window._showToast&&window._showToast('${engineDisplayName(engine)} stopped$why — try another Source')",
+                if (hasReportedStart) {
+                    "window._showToast&&window._showToast('${engineDisplayName(engine)} stopped$why — try another Source')"
+                } else {
+                    "window._showToast&&window._showToast('All sources failed — try another Source')"
+                },
             )
         }
     }
@@ -1145,6 +1170,76 @@ class PlayerActivity : AppCompatActivity() {
             "window._showToast&&window._showToast('${engineDisplayName(engine)} failed — switching to ${engineDisplayName(next)}')",
         )
         startPlayback(resumeMs, next)
+        return true
+    }
+
+    // File-host landing pages (hubcloud /drive/<id>, Google
+    // Drive /file/<id>) are HTML, not media. The JS side keeps
+    // them out of the direct source list; this is the same
+    // guard for episode-fetched sources and auto-next-source.
+    private fun isLandingPageUrl(raw: String): Boolean {
+        return try {
+            val uri = Uri.parse(raw.trim())
+            val host = uri.host?.lowercase(Locale.ROOT).orEmpty()
+            val path = uri.path?.lowercase(Locale.ROOT).orEmpty()
+            if (path.endsWith(".m3u8") || path.endsWith(".mpd") ||
+                path.endsWith(".mp4") || path.endsWith(".mkv") ||
+                path.endsWith(".webm") || path.endsWith(".avi") ||
+                path.endsWith(".mov") || path.endsWith(".ts") ||
+                path.endsWith(".m4v")
+            ) {
+                false
+            } else if ((host == "hubcloud.mov" || host.endsWith(".hubcloud.mov") ||
+                    host.startsWith("hubcloud.")) && path.startsWith("/drive/")
+            ) {
+                true
+            } else {
+                host == "drive.google.com" && path.startsWith("/file/")
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun tryNextSource(resumeMs: Long, gen: Int): Boolean {
+        if (destroyed || gen != playbackGeneration) return false
+        val nextRow = try {
+            val arr = JSONArray(sourcesJson)
+            (0 until arr.length())
+                .mapNotNull { arr.optJSONArray(it) }
+                .firstOrNull { row ->
+                    val url = row.optString(2).trim()
+                    url.isNotBlank() && url !in triedSourceUrls &&
+                        (url.startsWith("http://") || url.startsWith("https://") ||
+                            url.startsWith("rtsp://")) &&
+                        !isLandingPageUrl(url)
+                }
+        } catch (_: Throwable) {
+            null
+        } ?: return false
+        val nextUrl = nextRow.optString(2).trim()
+        val label = nextRow.optString(0).take(60)
+        plog(
+            "decision: source failed on all engines, next source " +
+                "label=$label source=${PlayerLogs.safeUrl(nextUrl)} resumeMs=$resumeMs",
+        )
+        triedSourceUrls.add(streamUrl)
+        triedSourceUrls.add(nextUrl)
+        streamUrl = nextUrl
+        streamHeadersJson = nextRow.optJSONObject(4)?.toString().orEmpty()
+        markActiveSourceInJson(nextUrl)
+        failedEngines.clear()
+        mpvRetryCount = 0
+        mpvRetryAtPosMs = -1L
+        lastPrematureEndPosMs = -1L
+        triedZeroRestart = false
+        lastDurationMs = 0L
+        evalJs(
+            "window._showToast&&window._showToast('Source failed — trying next source')",
+        )
+        // Manual engine pick sticks across the source change;
+        // Auto restarts on MPV first, like a fresh source.
+        startPlayback(resumeMs, resolveStartEngine())
         return true
     }
 
@@ -1249,6 +1344,10 @@ class PlayerActivity : AppCompatActivity() {
         if (destroyed || gen != playbackGeneration) return
         hasReportedStart = true
         triedZeroRestart = false
+        // Only a source that actually started becomes the
+        // remembered last link; a dead source that auto-skipped
+        // to the next one must not be re-picked next time.
+        PlayerPrefs.saveLastLink(this, streamKey, streamUrl, activeSourceLabel())
         if (!isBuffering && firstFrameRendered()) hideFreezeFrame()
         applyLivePreferences()
         sendState()
@@ -1817,18 +1916,34 @@ class PlayerActivity : AppCompatActivity() {
             // No setting creates bandwidth when the server/net is
             // slower than the file, but a normal VOD player waits
             // for a real bank before resuming, so the ring comes
-            // rarely instead of constantly: start fast on 1s,
-            // resume after rebuffer only on an 8s bank, and let
-            // the bank grow to 180s whenever a speed burst allows
-            // (byte cap raised from the 144MB muxed default, which
-            // stopped a 4K bank at ~45s, to 192MB). Back buffer
-            // 30s in RAM; older seek-back hits the disk cache.
-            .setBufferDurationsMs(60_000, 180_000, 1_000, 8_000)
+            // rarely instead of constantly: resume after rebuffer
+            // only on an 8s bank, and let the bank grow to 180s
+            // whenever a speed burst allows (byte cap raised from
+            // the 144MB muxed default, which stopped a 4K bank at
+            // ~45s, to 192MB). Back buffer 30s in RAM; older
+            // seek-back hits the disk cache.
+            // Start bank is 4s, not 1s: log 2026-12-21 Bad Day
+            // N-EXO went READY on a 1.1s bank and BUFFERING again
+            // 1.3s later (aheadMs=196), then waited for the 8s
+            // rebuffer bank anyway. One slightly longer first
+            // ring beats ring-play-ring.
+            .setBufferDurationsMs(60_000, 180_000, 4_000, 8_000)
             .setTargetBufferBytes(192 * 1024 * 1024)
             .setBackBuffer(30_000, true)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
+        // HLS/DASH on slow data: start from a low bandwidth estimate
+        // so the first segments are a quality the net can feed, then
+        // adapt up/down freely (mixed-mime + non-seamless switches
+        // allowed, never forced to the highest bitrate). The meter
+        // is shared for the session, so the measured estimate
+        // survives engine/source switches instead of resetting to
+        // the 600 kbps guess on every fresh player.
+        val bandwidthMeter = exoBandwidthMeter ?: DefaultBandwidthMeter.Builder(this)
+            .setInitialBitrateEstimate(600_000L)
+            .build()
+            .also { exoBandwidthMeter = it }
         val hdrs = parseStreamHeaders(streamHeadersJson)
         val ua = hdrs.entries.firstOrNull { it.key.equals("user-agent", true) }?.value
             ?: DEFAULT_UA
@@ -1838,6 +1953,11 @@ class PlayerActivity : AppCompatActivity() {
             .setConnectTimeoutMs(12_000)
             .setReadTimeoutMs(60_000)
             .setUserAgent(ua)
+            // Without the transfer listener the meter never sees
+            // progressive-file transfers: log netKbps sat at a
+            // stale 271 while the bank was filling faster than
+            // realtime. Wire it so netKbps is measured, not guessed.
+            .setTransferListener(bandwidthMeter)
         if (extraHdrs.isNotEmpty()) httpFactory.setDefaultRequestProperties(extraHdrs)
         val upstreamFactory = DefaultDataSource.Factory(this, httpFactory)
         // Streamed ranges go through the shared disk cache, so
@@ -1897,17 +2017,6 @@ class PlayerActivity : AppCompatActivity() {
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
             .setAllowedVideoJoiningTimeMs(5_000)
 
-        // HLS/DASH on slow data: start from a low bandwidth estimate
-        // so the first segments are a quality the net can feed, then
-        // adapt up/down freely (mixed-mime + non-seamless switches
-        // allowed, never forced to the highest bitrate). The meter
-        // is shared for the session, so the measured estimate
-        // survives engine/source switches instead of resetting to
-        // the 600 kbps guess on every fresh player.
-        val bandwidthMeter = exoBandwidthMeter ?: DefaultBandwidthMeter.Builder(this)
-            .setInitialBitrateEstimate(600_000L)
-            .build()
-            .also { exoBandwidthMeter = it }
         // Cap adaptive renditions at the physical display size:
         // without a PlayerView nothing told the selector the
         // viewport, so HLS/DASH could pull a 4K rendition onto a
@@ -3849,6 +3958,8 @@ class PlayerActivity : AppCompatActivity() {
                 if (playbackStopped) {
                     userPaused = false
                     failedEngines.clear()
+                    triedSourceUrls.clear()
+                    triedSourceUrls.add(streamUrl)
                     mpvRetryCount = 0
                     mpvRetryAtPosMs = -1L
                     startPlayback(lastPositionMs, activeEngine)
@@ -4105,6 +4216,8 @@ class PlayerActivity : AppCompatActivity() {
                 plog("user reconnect/refresh")
                 val resume = captureCurrentPosition()
                 failedEngines.clear()
+                triedSourceUrls.clear()
+                triedSourceUrls.add(streamUrl)
                 mpvRetryCount = 0
                 mpvRetryAtPosMs = -1L
                 startPlayback(resume, activeEngine)
@@ -4182,9 +4295,10 @@ class PlayerActivity : AppCompatActivity() {
                             for (j in 0 until streams.length()) {
                                 val st = streams.optJSONObject(j) ?: continue
                                 val directUrl = st.optString("url", "").trim()
-                                if (!directUrl.startsWith("http://") &&
-                                    !directUrl.startsWith("https://") &&
-                                    !directUrl.startsWith("rtsp://")
+                                if ((!directUrl.startsWith("http://") &&
+                                        !directUrl.startsWith("https://") &&
+                                        !directUrl.startsWith("rtsp://")) ||
+                                    isLandingPageUrl(directUrl)
                                 ) continue
                                 val lbl = st.optString("name", adName)
                                     .replace(Regex("\\s+"), " ").trim().take(80)
@@ -4255,6 +4369,8 @@ class PlayerActivity : AppCompatActivity() {
                 lastPositionMs = 0L
                 lastDurationMs = 0L
                 failedEngines.clear()
+                triedSourceUrls.clear()
+                triedSourceUrls.add(chosenUrl)
                 mpvRetryCount = 0
                 mpvRetryAtPosMs = -1L
                 pendingResumeMs = PlayerPrefs.getPositionMs(this, streamKey)
@@ -4303,9 +4419,13 @@ class PlayerActivity : AppCompatActivity() {
             streamUrl = nextUrl
             streamHeadersJson = row.optJSONObject(4)?.toString().orEmpty()
             markActiveSourceInJson(nextUrl)
-            PlayerPrefs.saveLastLink(this, streamKey, streamUrl, row.optString(0))
+            // Last link is saved when the source actually
+            // starts (onPlaybackReadyCommon), not on pick, so a
+            // dead manual pick is not remembered as the best.
             saveCurrentProgress()
             failedEngines.clear()
+            triedSourceUrls.clear()
+            triedSourceUrls.add(nextUrl)
             mpvRetryCount = 0
             mpvRetryAtPosMs = -1L
             startPlayback(if (lastDurationMs > 0L) min(resume, lastDurationMs) else resume, activeEngine)

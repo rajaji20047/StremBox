@@ -442,23 +442,33 @@
 }
 .streamList { display: flex; flex-direction: column; gap: 9px; padding-bottom: 12px; }
 .streamItem {
-  display: flex; align-items: stretch; gap: 0;
+  display: flex; align-items: stretch; gap: 0; box-sizing: border-box;
   background: #1f1f24; border-radius: 12px; overflow: hidden;
   border: 1px solid rgba(255,255,255,.08);
 }
+.streamItem.isLast { border-color: rgba(255,170,0,.55); }
 .streamPick {
-  flex: 1; min-width: 0; text-align: left; padding: 11px 12px;
-  display: flex; flex-direction: column; gap: 4px; background: transparent; color: #fff;
+  flex: 1; min-width: 0; width: 100%; box-sizing: border-box;
+  text-align: left; padding: 11px 12px;
+  display: flex; flex-direction: column; gap: 5px; background: transparent; color: #fff;
 }
-.streamHead { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-.streamName { font-weight: 700; font-size: 14px; color: #fff; line-height: 1.25; min-width: 0; word-break: break-word; }
+.streamHead {
+  display: flex; flex-direction: column; align-items: stretch;
+  gap: 6px; width: 100%; min-width: 0; box-sizing: border-box;
+}
+.streamName {
+  font-weight: 700; font-size: 14px; color: #fff; line-height: 1.25;
+  min-width: 0; max-width: 100%; word-break: break-word;
+}
 .streamKind {
-  font-size: 10px; font-weight: 750; letter-spacing: .5px;
-  padding: 2px 6px; border-radius: 5px; flex-shrink: 0;
+  font-size: 10px; font-weight: 750; letter-spacing: .5px; line-height: 1.25;
+  padding: 3px 7px; border-radius: 5px; flex-shrink: 0;
 }
 .streamKind.direct { background: #1e7e34; color: #fff; }
+.streamKind.page { background: #6b4714; color: #ffe7b8; }
 .streamKind.web { background: #2b5fad; color: #fff; }
 .streamKind.magnet { background: #7b4c9e; color: #fff; }
+.streamKind.last { background: #b26a00; color: #fff; }
 .streamDesc {
   font-size: 12.5px; line-height: 1.38; color: rgba(255,255,255,.76);
   white-space: pre-line; word-break: break-word;
@@ -472,7 +482,13 @@
 .streamErr { display: block; color: #ff8a8a; margin-top: 6px; }
 .streamEmptyActs { display: flex; flex-direction: column; gap: 8px; margin-top: 14px; }
 
-.streamBadges { display: flex; align-items: center; gap: 4px; flex-wrap: nowrap; max-width: 100%; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; -webkit-overflow-scrolling: touch; overscroll-behavior-x: contain; touch-action: pan-x pan-y; }
+.streamBadges {
+  display: flex; align-items: center; gap: 5px; flex-wrap: nowrap;
+  width: 100%; min-width: 0; max-width: 100%; box-sizing: border-box;
+  padding: 1px 0 3px; overflow-x: auto; overflow-y: hidden;
+  scrollbar-width: none; -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain; touch-action: pan-x pan-y;
+}
 .streamBadges::-webkit-scrollbar { display: none; }
 .streamBadges .streamKind { flex: 0 0 auto; white-space: nowrap; }
 .streamKind.fmt { background: #2d2d34; color: #ddd; }

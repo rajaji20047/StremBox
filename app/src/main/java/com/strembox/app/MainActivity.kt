@@ -20,10 +20,17 @@ import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity() {
 
@@ -233,7 +240,139 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // Lowest-latency auto-play probe (KING 2026-12-21: Play
+    // dabane se sabse kam latency wali link play hogi). Each
+    // candidate gets one small range GET in parallel; latency
+    // is time to first byte. HTML answers (landing pages) and
+    // HTTP errors are not playable, whatever their latency.
+    private fun probeLinkLatency(url: String, headers: JSONObject?): JSONObject {
+        val startedNs = System.nanoTime()
+        var current = url.trim()
+        var status = 0
+        var contentType = ""
+        try {
+            repeat(6) {
+                val uri = Uri.parse(current)
+                if (uri.scheme?.lowercase(Locale.ROOT) !in setOf("http", "https")) {
+                    return JSONObject().put("ok", false).put("ms", -1)
+                }
+                val conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 3_000
+                    readTimeout = 3_000
+                    instanceFollowRedirects = false
+                    requestMethod = "GET"
+                    setRequestProperty("Range", "bytes=0-65535")
+                    setRequestProperty("Accept", "*/*")
+                    setRequestProperty(
+                        "User-Agent",
+                        "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 " +
+                            "(KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
+                    )
+                    if (headers != null) {
+                        val keys = headers.keys()
+                        while (keys.hasNext()) {
+                            val k = keys.next()
+                                .replace("\r", "").replace("\n", "").trim()
+                            val v = headers.optString(k, "")
+                                .replace("\r", "").replace("\n", "").trim()
+                            if (k.isNotBlank() && v.isNotBlank() &&
+                                !k.equals("range", true) && !k.equals("host", true)
+                            ) {
+                                setRequestProperty(k, v)
+                            }
+                        }
+                    }
+                }
+                try {
+                    status = conn.responseCode
+                    contentType = conn.contentType.orEmpty()
+                    if (status in setOf(301, 302, 303, 307, 308)) {
+                        val location = conn.getHeaderField("Location")
+                        if (!location.isNullOrBlank()) {
+                            current = URL(URL(current), location).toString()
+                            return@repeat
+                        }
+                    }
+                    if (status !in 200..299) {
+                        return JSONObject()
+                            .put("ok", false).put("ms", -1).put("status", status)
+                    }
+                    if (contentType.contains("text/html", true)) {
+                        return JSONObject()
+                            .put("ok", false).put("ms", -1)
+                            .put("status", status).put("ct", contentType)
+                    }
+                    // First byte is the latency signal; do not
+                    // download the file to rank links.
+                    conn.inputStream.use { it.read() }
+                    val ms = (System.nanoTime() - startedNs) / 1_000_000L
+                    return JSONObject()
+                        .put("ok", true).put("ms", ms)
+                        .put("status", status).put("ct", contentType)
+                } finally {
+                    try { conn.disconnect() } catch (_: Throwable) {}
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return JSONObject().put("ok", false).put("ms", -1).put("status", status)
+    }
+
+    private fun probeLinks(requestId: String, json: String) {
+        Thread {
+            val results = JSONArray()
+            try {
+                val arr = JSONArray(json)
+                val count = minOf(arr.length(), 20)
+                if (count > 0) {
+                    val pool = Executors.newFixedThreadPool(minOf(8, count))
+                    val latch = CountDownLatch(count)
+                    val slots = arrayOfNulls<JSONObject>(count)
+                    for (n in 0 until count) {
+                        val row = arr.optJSONObject(n)
+                        pool.execute {
+                            try {
+                                if (row != null) {
+                                    val r = probeLinkLatency(
+                                        row.optString("url", ""),
+                                        row.optJSONObject("headers"),
+                                    )
+                                    r.put("i", row.optInt("i", -1))
+                                    slots[n] = r
+                                }
+                            } catch (_: Throwable) {
+                            } finally {
+                                latch.countDown()
+                            }
+                        }
+                    }
+                    latch.await(4, TimeUnit.SECONDS)
+                    pool.shutdownNow()
+                    for (slot in slots) {
+                        if (slot != null) results.put(slot)
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+            runOnUiThread {
+                if (::webView.isInitialized) {
+                    webView.evaluateJavascript(
+                        "window.__probeLinksResult&&window.__probeLinksResult(" +
+                            "${JSONObject.quote(requestId)}," +
+                            "${JSONObject.quote(results.toString())})",
+                        null,
+                    )
+                }
+            }
+        }.apply { isDaemon = true; start() }
+    }
+
     inner class Bridge {
+
+        @JavascriptInterface
+        fun probeLinks(requestId: String, json: String) {
+            this@MainActivity.probeLinks(requestId, json)
+        }
 
         @JavascriptInterface
         fun playStream(
@@ -256,7 +395,10 @@ class MainActivity : AppCompatActivity() {
                     return@runOnUiThread
                 }
                 val resumeMs = PlayerPrefs.getPositionMs(this@MainActivity, key)
-                PlayerPrefs.recordLaunch(this@MainActivity, key, title, poster, url)
+                // No url here: the last link is saved only when
+                // a source actually starts in the player, so a
+                // dead source is not remembered as the best.
+                PlayerPrefs.recordLaunch(this@MainActivity, key, title, poster)
                 val epToken = if (episodesJson.isNotBlank()) {
                     PlayerActivity.storeLaunchEpisodes(key, episodesJson)
                 } else {
