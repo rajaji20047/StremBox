@@ -257,7 +257,7 @@ class PlayerActivity : AppCompatActivity() {
     private var fsSarRatio = 1f
     private var fsVideoRotation = 0
     private var fsFirstFrameRendered = false
-    private var fsDecoderMode = "HW"
+    private var fsDecoderMode = "SW"
     private var fsBufferedMs = 0L
     private var fsPendingSeekMs = 0L
     private var fsPrepared = false
@@ -1676,9 +1676,11 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     // Fourth engine: FSPlayer. ijkplayer-style lifecycle
-    // (setDataSource/prepareAsync/start) on FFmpeg 8.1.2 with
-    // accurate seek. HW decode auto by source (mediacodec first,
-    // native hot-switches to SW); label follows getVideoDecoder().
+    // (setDataSource/prepareAsync/start) on FFmpeg 8.1.2.
+    // SW decode only, one straight path: on KING's phone the
+    // HW (MediaCodec) path gave green-glitch rotated video and
+    // HW/SW switching never settled (2026-12-21 video), so FS
+    // never tries HW. Label is always SW, no switch/flicker.
     private fun startFs(seekToMs: Long, gen: Int) {
         exoSurface.visibility = View.GONE
         applyWindowColorMode(hdr = false)
@@ -1696,7 +1698,7 @@ class PlayerActivity : AppCompatActivity() {
         fsScalingMode = -1
         fsAppliedRotation = -1
         fsVideoRotation = 0
-        fsDecoderMode = "HW" // auto: HW first, label follows actual decoder
+        fsDecoderMode = "SW" // SW only, always; no HW/SW switch
         fsBufferedMs = 0L
         fsPendingSeekMs = seekToMs
         fsLastPosMs = -1L
@@ -1712,13 +1714,14 @@ class PlayerActivity : AppCompatActivity() {
         }
         fsPlayer = player
         try {
-            // Player options: HW decode auto, accurate seek, packet
-            // buffering so slow data rides on buffer, framedrop so
-            // late frames never stutter-catch-up.
-            player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec", 1L)
-            player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec-all-videos", 1L)
-            player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec-auto-rotate", 1L)
-            player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec-handle-resolution-change", 1L)
+            // Player options: SW decode only (mediacodec off --
+            // the HW path green-glitches and rotates wrong on
+            // KING's phone), packet buffering so slow data rides
+            // on buffer, framedrop so late SW frames never
+            // stutter-catch-up.
+            player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec", 0L)
+            player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec-all-videos", 0L)
+            player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec-auto-rotate", 0L)
             player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "packet-buffering", 1L)
             player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "max-buffer-size", 15L * 1024L * 1024L)
             player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "framedrop", 1L)
@@ -1731,10 +1734,12 @@ class PlayerActivity : AppCompatActivity() {
             // We seek to the resume point then start ourselves;
             // auto-start on prepared flashes frame 0 first.
             player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "start-on-prepared", 0L)
-            // Permit direct HDR output (FSPlayer API, verified in
-            // the 1.1.2 AAR); without this HDR is tone-mapped down
-            // before it reaches the display.
-            try { player.setAllowHDRDirectDisplay(true) } catch (_: Throwable) {}
+            // No direct HDR output on the SW path: FS renders to
+            // an 8-bit target and tone-maps HDR to SDR itself;
+            // direct HDR display was part of the green-glitch
+            // picture on KING's phone. SDR wide-gamut window
+            // mode (set at start) stays for the whole session.
+            try { player.setAllowHDRDirectDisplay(false) } catch (_: Throwable) {}
             // Neutral colour preference (FSPlayer API verified in
             // the 1.1.2 AAR; FS_COLOR_DEFAULT = 1.0f): no fake
             // saturation/contrast boost on SDR or HDR.
@@ -1834,11 +1839,10 @@ class PlayerActivity : AppCompatActivity() {
                     IMediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START -> {
                         val firstFrame = !fsFirstFrameRendered
                         fsFirstFrameRendered = true
-                        try {
-                            applyWindowColorMode(player.isHDRContent)
-                        } catch (_: Throwable) {
-                            applyWindowColorMode(hdr = false)
-                        }
+                        // SW path tone-maps to SDR itself; the
+                        // window stays SDR wide-gamut (no HDR
+                        // mode switch, no green-glitch colour).
+                        applyWindowColorMode(hdr = false)
                         onRealFrameShown()
                         if (firstFrame) onPlaybackReadyCommon(gen)
                         if (userPaused) {
@@ -1920,9 +1924,6 @@ class PlayerActivity : AppCompatActivity() {
                     }
                     IMediaPlayer.MEDIA_INFO_VIDEO_DECODER_OPEN -> {
                         updateFsDecoderMode()
-                        try {
-                            applyWindowColorMode(player.isHDRContent)
-                        } catch (_: Throwable) {}
                         refreshFsTracks()
                     }
                     // FS reports the stream rotation metadata here
@@ -2004,27 +2005,11 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun updateFsDecoderMode() {
-        val player = fsPlayer ?: return
-        try {
-            val decoder = player.getVideoDecoder()
-            // UNKNOWN (0) before the decoder opens is not SW:
-            // keep the auto HW claim instead of flickering
-            // HW -> SW -> HW on every start.
-            if (decoder != FSPlayer.FFP_PROPV_DECODER_UNKNOWN) {
-                val mode = if (
-                    decoder == FSPlayer.FFP_PROPV_DECODER_MEDIACODEC ||
-                    decoder == FSPlayer.FFP_PROPV_DECODER_AVCODEC_HW
-                ) "HW" else "SW"
-                if (mode != fsDecoderMode) {
-                    fsDecoderMode = mode
-                    // HW frames arrive auto-rotated
-                    // (mediacodec-auto-rotate=1); SW frames need
-                    // the renderer rotation. Re-apply on switch.
-                    fsAppliedRotation = -1
-                    applyFsAspect()
-                }
-            }
-        } catch (_: Throwable) {}
+        // SW only, always: no decoder query, no HW/SW switch,
+        // no label flicker. Just make sure the renderer
+        // rotation for the SW frame is applied.
+        fsDecoderMode = "SW"
+        applyFsAspect()
     }
 
     // Returns true when the stream has a video track.
@@ -2151,11 +2136,10 @@ class PlayerActivity : AppCompatActivity() {
             fsSurface.layoutParams = lp
         }
         val player = fsPlayer ?: return
-        // mediacodec-auto-rotate=1 already turns HW frames by
-        // the stream metadata, so renderer rotation there would
-        // double-rotate. SW frames are not turned by MediaCodec,
-        // so the renderer applies the reported rotation itself.
-        val rotationTarget = if (fsDecoderMode == "SW") fsVideoRotation else 0
+        // SW frames are never turned by a decoder, so the
+        // renderer always applies the reported stream rotation
+        // itself -- video and subtitle come out straight.
+        val rotationTarget = fsVideoRotation
         if (fsAppliedRotation != rotationTarget) {
             fsAppliedRotation = rotationTarget
             try {
