@@ -80,7 +80,6 @@ import java.net.URL
 import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.Executors
-import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -243,19 +242,6 @@ class PlayerActivity : AppCompatActivity() {
     private var exoDecoderMode = "HW"
     private var exoAudioTracks: List<ExoTrackChoice> = emptyList()
     private var exoSubTracks: List<ExoTrackChoice> = emptyList()
-    // EXO/N-EXO seek watch: some MKV links have no cues, so the
-    // MatroskaExtractor cannot seek them even though MPV (FFmpeg
-    // demuxer) seeks the same link fine. A big out-of-buffer seek is
-    // watched until it lands; if it lands wrong, errors, ends early
-    // or never lands, MPV takes over at the seek target. This is
-    // seek-failure detection only -- ordinary buffering with no
-    // pending seek is never timed or treated as failure.
-    private var exoSeekTargetMs = -1L
-    private var exoSeekStartedAtMs = 0L
-    private var exoSeekGen = -1
-    private var exoSeekEngine = ""
-    private var exoSeekLastBufferedMs = -1L
-    private var exoSeekLastProgressAtMs = 0L
 
     // Fourth engine: FSPlayer (ijkplayer successor, FFmpeg 8.1.2).
     private var fsPlayer: FSPlayer? = null
@@ -688,7 +674,6 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun stopPlayback() {
         playbackGeneration++
-        clearExoSeekWatch()
         captureCurrentPosition()
         // Exact stuck frame before the surface is torn down, so the
         // switch/reconnect loading sits on it, not poster/black.
@@ -814,82 +799,6 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
-
-    private fun clearExoSeekWatch() {
-        exoSeekTargetMs = -1L
-        exoSeekGen = -1
-        exoSeekEngine = ""
-        exoSeekLastBufferedMs = -1L
-    }
-
-    private fun armExoSeekWatch(engine: String, targetMs: Long, gen: Int) {
-        exoSeekTargetMs = targetMs
-        exoSeekStartedAtMs = System.currentTimeMillis()
-        exoSeekGen = gen
-        exoSeekEngine = engine
-        exoSeekLastBufferedMs = -1L
-        exoSeekLastProgressAtMs = exoSeekStartedAtMs
-    }
-
-    // Seek could not land in EXO/N-EXO: MPV takes over at the exact
-    // seek target (its FFmpeg demuxer seeks cue-less MKV fine).
-    // preferredEngine is untouched, so a manual EXO/N-EXO pick still
-    // sticks for the next source/episode; only this playback moves.
-    private fun switchToMpvForSeek(engine: String, targetMs: Long, gen: Int): Boolean {
-        if (destroyed || gen != playbackGeneration) return false
-        if (PlayerPrefs.ENGINE_MPV in failedEngines) {
-            clearExoSeekWatch()
-            return false
-        }
-        clearExoSeekWatch()
-        failedEngines.add(engine)
-        mpvRetryCount = 0
-        mpvRetryAtPosMs = -1L
-        evalJs(
-            "window._showToast&&window._showToast('${engineDisplayName(engine)} seek failed — switching to MPV')",
-        )
-        startPlayback(targetMs, PlayerPrefs.ENGINE_MPV)
-        return true
-    }
-
-    private fun checkExoSeekWatch(player: ExoPlayer) {
-        val target = exoSeekTargetMs
-        if (target < 0L || exoSeekGen != playbackGeneration) return
-        val engine = exoSeekEngine
-        val gen = exoSeekGen
-        val now = System.currentTimeMillis()
-        val elapsed = now - exoSeekStartedAtMs
-        val pos = player.currentPosition
-        val state = player.playbackState
-        if (state == Player.STATE_READY) {
-            val nearEnd = lastDurationMs > 0L && target > lastDurationMs - 25_000L
-            when {
-                abs(pos - target) <= 20_000L -> clearExoSeekWatch()
-                // Landed far from the target (snapped back / wrong
-                // cue): that is a failed seek, not buffering.
-                !nearEnd && elapsed >= 1_500L ->
-                    switchToMpvForSeek(engine, target, gen)
-            }
-            return
-        }
-        if (state != Player.STATE_BUFFERING && state != Player.STATE_IDLE) return
-        // Still loading the seek target. Buffered data advancing
-        // means the net is feeding it -- never call that failure.
-        // Only a seek whose buffered position has stopped moving
-        // for a long stretch, or that has not landed after a very
-        // generous window, hands over to MPV at the same target.
-        val buffered = player.bufferedPosition
-        if (exoSeekLastBufferedMs < 0L ||
-            abs(buffered - exoSeekLastBufferedMs) > 1_000L
-        ) {
-            exoSeekLastBufferedMs = buffered
-            exoSeekLastProgressAtMs = now
-        }
-        val stalledMs = now - exoSeekLastProgressAtMs
-        if ((elapsed >= 20_000L && stalledMs >= 12_000L) || elapsed >= 45_000L) {
-            switchToMpvForSeek(engine, target, gen)
-        }
-    }
 
     private fun tryAutoFallback(engine: String, resumeMs: Long, gen: Int): Boolean {
         if (destroyed || gen != playbackGeneration) return false
@@ -1391,14 +1300,28 @@ class PlayerActivity : AppCompatActivity() {
         // If the surface is not ready yet, surfaceCreated attaches and loads.
     }
 
+    // SDR colour: COLOR_MODE_DEFAULT pins the window/display to
+    // sRGB, which desaturates BT.709 video on wide-gamut AMOLED
+    // panels (KING: EXO/N-EXO/FS SDR feeka, MPV sahi -- MPV's
+    // SurfaceControl layer is not pinned that way). Wide-gamut
+    // window mode lets SurfaceFlinger map BT.709 SDR to the panel
+    // gamut preserving saturation; HDR keeps COLOR_MODE_HDR.
+    private fun applyWindowColorMode(hdr: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            window.colorMode = if (hdr) {
+                ActivityInfo.COLOR_MODE_HDR
+            } else {
+                ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT
+            }
+        }
+    }
+
     private fun startExo(seekToMs: Long, gen: Int, engine: String) {
         fsSurface.visibility = View.GONE
         exoSurface.visibility = View.VISIBLE
-        // HDR window mode is switched on only when the track itself
-        // is HDR (see onTracksChanged); SDR stays default.
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            window.colorMode = ActivityInfo.COLOR_MODE_DEFAULT
-        }
+        // Start in SDR wide-gamut mode; onTracksChanged switches
+        // to HDR only when the selected track itself is HDR.
+        applyWindowColorMode(hdr = false)
         mpvSurface.visibility = View.GONE
         exoSubtitleView.setCues(emptyList())
         exoSubtitleView.visibility = View.VISIBLE
@@ -1537,17 +1460,6 @@ class PlayerActivity : AppCompatActivity() {
                         onPlaybackReadyCommon(gen)
                     }
                     Player.STATE_ENDED -> {
-                        // Ended far from the end while a seek was
-                        // still landing: the extractor gave up on
-                        // the seek, MPV takes the target instead.
-                        val seekTarget = exoSeekTargetMs
-                        if (seekTarget >= 0L && exoSeekGen == gen &&
-                            lastDurationMs > 0L &&
-                            seekTarget < lastDurationMs - 30_000L &&
-                            switchToMpvForSeek(engine, seekTarget, gen)
-                        ) {
-                            return
-                        }
                         captureCurrentPosition()
                         handleStreamEnd(engine, gen, eofReached = true)
                         return
@@ -1588,24 +1500,22 @@ class PlayerActivity : AppCompatActivity() {
                 // pipeline keeps BT.2020/PQ or HLG colour instead of
                 // flattening it to SDR. Dolby Vision is named in the
                 // codec string (dvhe/dvh1) even when colorInfo is thin.
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    val hdr = tracks.groups.any { group ->
-                        group.type == C.TRACK_TYPE_VIDEO &&
-                            (0 until group.mediaTrackGroup.length).any { i ->
-                                val f = group.mediaTrackGroup.getFormat(i)
-                                val transfer = f.colorInfo?.colorTransfer
-                                transfer == C.COLOR_TRANSFER_ST2084 ||
-                                    transfer == C.COLOR_TRANSFER_HLG ||
-                                    (f.codecs?.contains("dvhe", true) == true) ||
-                                    (f.codecs?.contains("dvh1", true) == true)
-                            }
-                    }
-                    window.colorMode = if (hdr) {
-                        ActivityInfo.COLOR_MODE_HDR
-                    } else {
-                        ActivityInfo.COLOR_MODE_DEFAULT
-                    }
+                // Selected video format only: an unselected HDR
+                // alternate rendition must not push SDR playback
+                // into HDR window mode (washed-out SDR colour).
+                val hdr = tracks.groups.any { group ->
+                    group.type == C.TRACK_TYPE_VIDEO &&
+                        (0 until group.mediaTrackGroup.length).any { i ->
+                            if (!group.isTrackSelected(i)) return@any false
+                            val f = group.mediaTrackGroup.getFormat(i)
+                            val transfer = f.colorInfo?.colorTransfer
+                            transfer == C.COLOR_TRANSFER_ST2084 ||
+                                transfer == C.COLOR_TRANSFER_HLG ||
+                                (f.codecs?.contains("dvhe", true) == true) ||
+                                (f.codecs?.contains("dvh1", true) == true)
+                        }
                 }
+                applyWindowColorMode(hdr)
                 refreshExoTracks()
                 sendState()
             }
@@ -1635,15 +1545,6 @@ class PlayerActivity : AppCompatActivity() {
             override fun onPlayerError(error: PlaybackException) {
                 if (destroyed || gen != playbackGeneration) return
                 android.util.Log.w("StremBoxEXO", "${engineDisplayName(engine)} error", error)
-                // Error while a seek was landing: go straight to
-                // MPV at the seek target instead of reconnecting
-                // the same engine at the wrong position.
-                val seekTarget = exoSeekTargetMs
-                if (seekTarget >= 0L && exoSeekGen == gen &&
-                    switchToMpvForSeek(engine, seekTarget, gen)
-                ) {
-                    return
-                }
                 captureCurrentPosition()
                 handleStreamEnd(engine, gen, failed = true)
             }
@@ -1665,9 +1566,6 @@ class PlayerActivity : AppCompatActivity() {
         if (seekToMs > 1000L) player.setMediaItem(item, seekToMs) else player.setMediaItem(item)
         player.prepare()
         player.playWhenReady = !userPaused
-        // Resume/start position is a seek too: if this engine cannot
-        // land it, MPV takes over at the same position.
-        if (seekToMs >= 30_000L) armExoSeekWatch(engine, seekToMs, gen)
     }
 
     // Fourth engine: FSPlayer. ijkplayer-style lifecycle
@@ -1676,9 +1574,7 @@ class PlayerActivity : AppCompatActivity() {
     // native hot-switches to SW); label follows getVideoDecoder().
     private fun startFs(seekToMs: Long, gen: Int) {
         exoSurface.visibility = View.GONE
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            window.colorMode = ActivityInfo.COLOR_MODE_DEFAULT
-        }
+        applyWindowColorMode(hdr = false)
         exoSubtitleView.visibility = View.GONE
         mpvSurface.visibility = View.GONE
         fsSurface.visibility = View.VISIBLE
@@ -1714,6 +1610,10 @@ class PlayerActivity : AppCompatActivity() {
             // the 1.1.2 AAR); without this HDR is tone-mapped down
             // before it reaches the display.
             try { player.setAllowHDRDirectDisplay(true) } catch (_: Throwable) {}
+            // Neutral colour preference (FSPlayer API verified in
+            // the 1.1.2 AAR; FS_COLOR_DEFAULT = 1.0f): no fake
+            // saturation/contrast boost on SDR or HDR.
+            try { player.setColorPreference(1f, 1f, 1f) } catch (_: Throwable) {}
             // Slow mobile data: HTTP layer reconnects itself on a
             // dropped connection instead of ending the file. No
             // rw_timeout: loading has no time limit.
@@ -1766,12 +1666,10 @@ class PlayerActivity : AppCompatActivity() {
                 when (what) {
                     IMediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START -> {
                         fsFirstFrameRendered = true
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                            try {
-                                if (player.isHDRContent) {
-                                    window.colorMode = ActivityInfo.COLOR_MODE_HDR
-                                }
-                            } catch (_: Throwable) {}
+                        try {
+                            applyWindowColorMode(player.isHDRContent)
+                        } catch (_: Throwable) {
+                            applyWindowColorMode(hdr = false)
                         }
                         onRealFrameShown()
                         if (userPaused) {
@@ -2572,7 +2470,6 @@ class PlayerActivity : AppCompatActivity() {
                                 mpvRetryCount = 0
                                 mpvRetryAtPosMs = -1L
                             }
-                            checkExoSeekWatch(player)
                         }
                     }
                     maybeCaptureFreezeFrame()
@@ -2940,7 +2837,6 @@ class PlayerActivity : AppCompatActivity() {
                 if (!inBuffer) captureFreezeNow()
                 isBuffering = !userPaused && !inBuffer
                 evalJs("UI.buffering(${isBuffering})")
-                var switchedToMpv = false
                 if (activeEngine == PlayerPrefs.ENGINE_FS) {
                     fsLastMoveAtMs = System.currentTimeMillis()
                     if (fsPrepared) {
@@ -2949,36 +2845,16 @@ class PlayerActivity : AppCompatActivity() {
                         fsPendingSeekMs = targetMs
                     }
                 } else if (isExoFamily(activeEngine)) {
-                    val player = exoPlayer
-                    if (player != null) {
-                        val fromMs = player.currentPosition
-                        val bigJump = !inBuffer && abs(targetMs - fromMs) >= 30_000L
-                        // Extractor says this item cannot seek at
-                        // all: do not even try, MPV seeks it.
-                        switchedToMpv = bigJump && !player.isCurrentMediaItemSeekable &&
-                            switchToMpvForSeek(activeEngine, targetMs, playbackGeneration)
-                        if (!switchedToMpv) {
-                            player.seekTo(targetMs)
-                            if (bigJump) {
-                                armExoSeekWatch(activeEngine, targetMs, playbackGeneration)
-                            } else {
-                                clearExoSeekWatch()
-                            }
-                        }
-                    }
+                    exoPlayer?.seekTo(targetMs)
                 } else if (mpvActive && mpvFileLoaded) {
                     val seekSec = value.toString()
                     mpvExec { it.command("seek", seekSec, "absolute") }
                 } else {
                     mpvPendingSeekMs = targetMs
                 }
-                // On an MPV switch startPlayback already set the
-                // freeze frame / position / state for the target.
-                if (!switchedToMpv) {
-                    if (isBuffering) showFreezeFrame() else hideFreezeFrame()
-                    lastPositionMs = targetMs
-                    sendState()
-                }
+                if (isBuffering) showFreezeFrame() else hideFreezeFrame()
+                lastPositionMs = targetMs
+                sendState()
             }
 
             "engine" -> {
