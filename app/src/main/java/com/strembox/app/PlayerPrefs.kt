@@ -15,8 +15,43 @@ object PlayerPrefs {
     const val ENGINE_MPV2 = "mpv2"
 
     private const val KEY_ENGINE = "engine"
-    // HW/SW is always auto by source; old saved manual choices
-    // (mpvHwDecode/exoHwDecode) are never read again.
+    private const val KEY_HW_DECODE_MPV = "hwDecodeMpv"
+    private const val KEY_HW_DECODE_EXO = "hwDecodeExo"
+
+    // KING 2026-12-21: Settings hardware decoding on/off,
+    // MPV family and EXO family separately.
+    // On (default): HW first, auto SW fallback. Off: SW only.
+    fun getHwDecodeMpv(ctx: Context): Boolean =
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_HW_DECODE_MPV, true)
+
+    fun setHwDecodeMpv(ctx: Context, on: Boolean) {
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_HW_DECODE_MPV, on).apply()
+    }
+
+    fun getHwDecodeExo(ctx: Context): Boolean =
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_HW_DECODE_EXO, true)
+
+    fun setHwDecodeExo(ctx: Context, on: Boolean) {
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_HW_DECODE_EXO, on).apply()
+    }
+
+    private const val KEY_PLAYER_FALLBACK = "playerFallback"
+
+    // KING 2026-12-21: player fallback switch. On (default):
+    // error switches source and player. Off: only source
+    // changes, the chosen player stays.
+    fun getPlayerFallback(ctx: Context): Boolean =
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_PLAYER_FALLBACK, true)
+
+    fun setPlayerFallback(ctx: Context, on: Boolean) {
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_PLAYER_FALLBACK, on).apply()
+    }
 
     fun normalizeEngine(raw: String?): String = when (raw?.trim()?.lowercase()) {
         ENGINE_MPV -> ENGINE_MPV

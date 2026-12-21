@@ -329,6 +329,7 @@ class PlayerActivity : AppCompatActivity() {
     private var exoVideoRotation = 0
     private var exoFirstFrameRendered = false
     private var exoDecoderMode = "HW"
+    private var exoHdrMode: Boolean? = null
     private var exoAudioTracks: List<ExoTrackChoice> = emptyList()
     private var exoSubTracks: List<ExoTrackChoice> = emptyList()
     private var exoLoudnessEnhancer: LoudnessEnhancer? = null
@@ -338,6 +339,13 @@ class PlayerActivity : AppCompatActivity() {
     // are written, never a per-tick flood.
     private var lastExoStateLogged = -1
     private var lastExoTrackSummary = ""
+    // EXO/N-EXO resume verify (log 2026-12-21): setMediaItem
+    // start position was silently ignored on some MKVs -- READY
+    // at the resume point, then playback actually ran from ~0
+    // (340000 -> pos8500, 71558 -> pos2759, 199188 -> pos3573).
+    private var exoPendingResumeMs = 0L
+    private var exoResumeRetried = false
+    private var lastExoErrorText = ""
 
     // Fourth engine "MPV2": Stremio libmpv fork, native libs
     // renamed (see ensureMpv2Locked). Same serialized-executor
@@ -1099,7 +1107,9 @@ class PlayerActivity : AppCompatActivity() {
             handler.postDelayed({
                 if (!destroyed && gen == playbackGeneration) startPlayback(resume, engine)
             }, 400L * mpvRetryCount)
-        } else if (!tryAutoFallback(engine, resumeMs, gen)) {
+        } else if (!tryAutoFallback(engine, resumeMs, gen) &&
+            !tryNextSource(resumeMs, gen)
+        ) {
             plog(
                 engine,
                 if (hasReportedStart) {
@@ -1133,6 +1143,10 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun tryAutoFallback(engine: String, resumeMs: Long, gen: Int): Boolean {
         if (destroyed || gen != playbackGeneration) return false
+        if (!PlayerPrefs.getPlayerFallback(this)) {
+            plog(engine, "fallback off: player stays, source only")
+            return false
+        }
         // Auto is MPV first. A manual pick sticks across source/episode
         // changes, but a failed engine still hands over at the same
         // position instead of leaving a dead player.
@@ -1156,7 +1170,18 @@ class PlayerActivity : AppCompatActivity() {
             // position itself is the problem, not the engines.
             // Restart once from the beginning instead of leaving
             // a dead player.
-            if (resumeMs > 3_000L && !triedZeroRestart) {
+            // Dead-format source (landing page / not media):
+            // restarting from 0 just repeats the whole engine
+            // cycle on the same dead source (log 2026-12-21:
+            // hubcloud failed 8 times before next source).
+            val deadFormat = listOf(
+                mpvLastErrorLog ?: "", mpv2LastErrorLog ?: "", lastExoErrorText,
+            ).any {
+                it.contains("unrecognized", true) ||
+                    it.contains("could read the stream", true) ||
+                    it.contains("Failed to recognize", true)
+            }
+            if (resumeMs > 3_000L && !triedZeroRestart && !deadFormat) {
                 plog(engine, "fallback: every engine failed at resumeMs=$resumeMs, restart from 0 on MPV")
                 triedZeroRestart = true
                 failedEngines.clear()
@@ -1195,12 +1220,15 @@ class PlayerActivity : AppCompatActivity() {
                 path.endsWith(".m4v")
             ) {
                 false
-            } else if ((host == "hubcloud.mov" || host.endsWith(".hubcloud.mov") ||
-                    host.startsWith("hubcloud.")) && path.startsWith("/drive/")
+            } else if (host == "hubcloud.mov" || host.endsWith(".hubcloud.mov") ||
+                host.startsWith("hubcloud.")
             ) {
+                // Any non-media hubcloud URL is a landing page
+                // (log 2026-12-21: non-/drive/ hubcloud source
+                // failed on all four engines).
                 true
             } else {
-                host == "drive.google.com" && path.startsWith("/file/")
+                host == "drive.google.com"
             }
         } catch (_: Throwable) {
             false
@@ -1245,12 +1273,17 @@ class PlayerActivity : AppCompatActivity() {
         )
         // Manual engine pick sticks across the source change;
         // Auto restarts on MPV first, like a fresh source.
-        startPlayback(resumeMs, resolveStartEngine())
+        // Fallback off: the current player stays, source only.
+        startPlayback(
+            resumeMs,
+            if (PlayerPrefs.getPlayerFallback(this)) resolveStartEngine() else activeEngine,
+        )
         return true
     }
 
     private fun tryCodecFallback(resumeMs: Long, gen: Int): Boolean {
         if (destroyed || gen != playbackGeneration) return false
+        if (!PlayerPrefs.getPlayerFallback(this)) return false
         val from = activeEngine
         val candidates = listOf(
             PlayerPrefs.ENGINE_MPV,
@@ -1393,7 +1426,7 @@ class PlayerActivity : AppCompatActivity() {
         // Nuvio hwdec rule: hardware decoding on = "auto" (libmpv
         // picks mediacodec/mediacodec-copy itself, SW fallback
         // included). No manual switch; label follows hwdec-current.
-        m.setOptionString("hwdec", "auto")
+        m.setOptionString("hwdec", if (PlayerPrefs.getHwDecodeMpv(this)) "auto" else "no")
         // Seeking like normal players (KING 2026-12-21): land on
         // the exact target, not the keyframe before it. Frame
         // drop stays default so catch-up frames are skipped,
@@ -1420,13 +1453,22 @@ class PlayerActivity : AppCompatActivity() {
         // Forward cap raised 64 -> 96 MiB so a burst of signal banks
         // more ahead-buffer to ride out slow patches. Back stays
         // 32 MiB (about 10 seconds, KING's order).
-        m.setOptionString("demuxer-max-bytes", "96MiB")
+        // KING 2026-12-21: MPV family keeps 30s ahead cache.
+        // cache-secs is the target; byte cap raised so a high
+        // bitrate file can actually hold 30s. No cache-pause:
+        // play does not wait for the full bank.
+        m.setOptionString("cache", "yes")
+        m.setOptionString("cache-secs", "30")
+        m.setOptionString("demuxer-readahead-secs", "30")
+        m.setOptionString("demuxer-max-bytes", "192MiB")
         m.setOptionString("demuxer-max-back-bytes", "32MiB")
         m.setOptionString("user-agent", NUVIO_UA)
         // Remaining Nuvio initOptions.
         m.setOptionString("vd-lavc-film-grain", "cpu")
+        // KING 2026-12-21: zoom (Fill/panscan) must not move
+        // subtitle position -- force screen margins.
         m.setOptionString("sub-use-margins", "yes")
-        m.setOptionString("sub-ass-force-margins", "no")
+        m.setOptionString("sub-ass-force-margins", "yes")
         m.setOptionString("sub-margin-y", "24")
         m.setOptionString("sub-margin-x", "24")
         m.setOptionString("sub-ass-override", "no")
@@ -1785,7 +1827,7 @@ class PlayerActivity : AppCompatActivity() {
                             val u = mpvPendingUrl
                             mpvPendingUrl = ""
                             applyMpvHeadersLocked(m)
-                            m.setPropertyString("hwdec", "auto")
+                            m.setPropertyString("hwdec", if (PlayerPrefs.getHwDecodeMpv(this)) "auto" else "no")
                             m.setPropertyBoolean("pause", userPaused)
                             m.setPropertyBoolean("mute", muted)
                             m.setPropertyString("aid", "auto")
@@ -1871,6 +1913,14 @@ class PlayerActivity : AppCompatActivity() {
     // correct and bright instead of flattening to SDR.
     // MPV/MPV2 colour paths are untouched.
     private fun applyWindowColorMode(hdr: Boolean) {
+        // KING 2026-12-21: colour enhance switch must be so
+        // fast it is not noticed, in every situation (start,
+        // source/episode/engine switch, reconnect). Only touch
+        // the window when the mode actually changes -- resetting
+        // to SDR at every start then flipping to HDR on tracks
+        // was the visible flash.
+        if (exoHdrMode == hdr) return
+        exoHdrMode = hdr
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             window.colorMode = if (hdr) {
                 ActivityInfo.COLOR_MODE_HDR
@@ -1893,11 +1943,13 @@ class PlayerActivity : AppCompatActivity() {
         exoGen = gen
         exoEngineKind = engine
         exoHeadersJson = streamHeadersJson
+        exoPendingResumeMs = seekToMs
+        exoResumeRetried = false
         mpv2Surface.visibility = View.GONE
         exoSurface.visibility = View.VISIBLE
-        // Start in SDR natural-colour mode; onTracksChanged switches
-        // to HDR only when the selected track itself is HDR.
-        applyWindowColorMode(hdr = false)
+        // Keep the current colour mode; onTracksChanged switches
+        // only when the selected track itself differs. No SDR
+        // reset flash at start/switch/reconnect.
         mpvSurface.visibility = View.GONE
         exoSubtitleView.setCues(emptyList())
         exoSubtitleView.visibility = View.VISIBLE
@@ -1950,7 +2002,7 @@ class PlayerActivity : AppCompatActivity() {
             // held Kapil Show's first frame behind the ring for
             // 3.6s after it rendered and made seek wait ~6s.
             // Rebuffer bank 6s: real bank, shorter ring than 8s.
-            .setBufferDurationsMs(60_000, 180_000, 2_500, 6_000)
+            .setBufferDurationsMs(60_000, 60_000, 2_500, 6_000) // KING: EXO bank 1 minute ahead
             .setTargetBufferBytes(192 * 1024 * 1024)
             .setBackBuffer(30_000, true)
             .setPrioritizeTimeOverSizeThresholds(true)
@@ -2013,8 +2065,12 @@ class PlayerActivity : AppCompatActivity() {
             MimeTypes.AUDIO_DTS_X,
             MimeTypes.AUDIO_TRUEHD,
         )
+        val hwDecodeOn = PlayerPrefs.getHwDecodeExo(this)
         val codecSelector = MediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
             when {
+                // Hardware decoding OFF in Settings: no MediaCodec
+                // video decoder, FFmpeg software renderer plays.
+                !hwDecodeOn && mimeType.startsWith("video/") -> emptyList()
                 // Force Jellyfin FFmpeg for surround codecs. Some phones
                 // claim AC3/DTS MediaCodec support but then play silent
                 // or fail; FFmpeg decoding is the reliable path.
@@ -2133,6 +2189,32 @@ class PlayerActivity : AppCompatActivity() {
                         isBuffering = false
                         hasReportedStart = true
                         if (player.duration > 0L) lastDurationMs = player.duration
+                        // Resume verify: if the extractor ignored
+                        // the start position and is playing from
+                        // near 0, seek once to the real resume.
+                        val pending = exoPendingResumeMs
+                        if (pending > 15_000L &&
+                            player.currentPosition < pending - 15_000L
+                        ) {
+                            if (!exoResumeRetried) {
+                                exoResumeRetried = true
+                                plog(
+                                    activeEngine,
+                                    "resume verify: at ${player.currentPosition} " +
+                                        "expected $pending, seeking",
+                                )
+                                player.seekTo(pending)
+                            } else {
+                                plog(
+                                    activeEngine,
+                                    "resume verify failed: at ${player.currentPosition} " +
+                                        "expected $pending",
+                                )
+                                exoPendingResumeMs = 0L
+                            }
+                        } else if (pending > 0L) {
+                            exoPendingResumeMs = 0L
+                        }
                         refreshExoTracks()
                         // No frame on the surface yet; hiding the
                         // poster/freeze here flashes black.
@@ -2281,6 +2363,8 @@ class PlayerActivity : AppCompatActivity() {
 
             override fun onPlayerError(error: PlaybackException) {
                 if (destroyed || exoGen != playbackGeneration) return
+                lastExoErrorText = (error.message ?: "") + " " +
+                    (error.cause?.message ?: "")
                 plog(
                     activeEngine,
                     "PLAYER ERROR code=${error.errorCode} msg=${error.message} " +
@@ -2346,7 +2430,7 @@ class PlayerActivity : AppCompatActivity() {
         m.setOptionString("force-window", "no")
         m.setOptionString("idle", "yes")
         // HW/SW auto by source. No manual switch.
-        m.setOptionString("hwdec", "mediacodec,mediacodec-copy,no")
+        m.setOptionString("hwdec", if (PlayerPrefs.getHwDecodeMpv(this)) "mediacodec,mediacodec-copy,no" else "no")
         m.setOptionString("hr-seek", "yes")
         m.setOptionString("hr-seek-framedrop", "yes")
         m.setOptionString("framedrop", "decoder+vo")
@@ -2360,9 +2444,21 @@ class PlayerActivity : AppCompatActivity() {
         // never open in this engine at all.
         m.setOptionString("demuxer-lavf-o", "protocol_whitelist=[file,crypto,data,http,https,tcp,tls,rtsp,udp]")
         m.setOptionString("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5")
-        m.setOptionString("demuxer-max-bytes", "96MiB")
+        // KING 2026-12-21: MPV family keeps 30s ahead cache.
+        // cache-secs is the target; byte cap raised so a high
+        // bitrate file can actually hold 30s. No cache-pause:
+        // play does not wait for the full bank.
+        m.setOptionString("cache", "yes")
+        m.setOptionString("cache-secs", "30")
+        m.setOptionString("demuxer-readahead-secs", "30")
+        m.setOptionString("demuxer-max-bytes", "192MiB")
         m.setOptionString("demuxer-max-back-bytes", "32MiB")
         m.setOptionString("user-agent", DEFAULT_UA)
+        // Zoom must not move subtitle position (same as MPV).
+        m.setOptionString("sub-use-margins", "yes")
+        m.setOptionString("sub-ass-force-margins", "yes")
+        m.setOptionString("sub-margin-y", "24")
+        m.setOptionString("sub-margin-x", "24")
         // Subtitles OFF by default: never auto-select a track.
         m.setOptionString("sid", "no")
         m.setOptionString("sub-auto", "no")
@@ -2675,7 +2771,7 @@ class PlayerActivity : AppCompatActivity() {
                             val u = mpv2PendingUrl
                             mpv2PendingUrl = ""
                             applyMpv2HeadersLocked(m)
-                            m.setPropertyString("hwdec", "mediacodec,mediacodec-copy,no")
+                            m.setPropertyString("hwdec", if (PlayerPrefs.getHwDecodeMpv(this)) "mediacodec,mediacodec-copy,no" else "no")
                             m.setPropertyBoolean("pause", userPaused)
                             m.setPropertyBoolean("mute", muted)
                             m.setPropertyString("aid", "auto")
@@ -4101,6 +4197,7 @@ class PlayerActivity : AppCompatActivity() {
                         targetMs >= lastPositionMs - 32_000L
                 }
                 plog("user seek targetMs=$targetMs inBuffer=$inBuffer")
+                exoPendingResumeMs = 0L
                 if (!inBuffer) captureFreezeNow()
                 isBuffering = !userPaused && !inBuffer
                 evalJs("UI.buffering(${isBuffering})")

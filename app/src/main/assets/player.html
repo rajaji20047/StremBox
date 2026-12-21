@@ -1059,7 +1059,7 @@
         margin-top: 0; background: transparent; height: 6px; width: 4px;
       }
       #zoomToast {
-        position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
+        position: fixed; top: calc(50% - 96px); left: 50%; transform: translate(-50%, -50%);
         background: rgba(0, 0, 0, 0.78); color: #fff; font-weight: 700; font-size: 16px;
         padding: 9px 18px; border-radius: 999px; border: 1px solid rgba(255,255,255,.22);
         pointer-events: none; z-index: 9999; opacity: 0; transition: opacity .18s ease;
@@ -2152,6 +2152,7 @@
           resolution: 'Video quality',
           timing: 'Subtitle timing',
           appearance:'Subtitle appearance',
+          engine:'Player',
         }[id];
         if (!title) return;
         menu(title);
@@ -2193,6 +2194,13 @@
           if(fresh&&!state.checking&&(state.hasMenu||hadLevels&&!hasQuality()))send('discover');
         } else if (id==='format'){
           formats.forEach((name,i)=>row(name,(state.formatMode||0)===i,()=>send('format',i)));
+        } else if (id==='engine'){
+          // Selection, not tap-cycle (KING 2026-12-21).
+          [['mpv','MPV',0],['exo','EXO',1],['exn','N-EXO',2],['mpv2','MPV2',3]]
+            .forEach(([key,label,val])=>row(label,state.engine===key,()=>{
+              closeMenu();
+              if(state.engine!==key)send('engine',val);
+            }));
         } else if (id==='sources'){
           (window._streamSources||[]).forEach((srcRow,i)=>{
             const title = String(srcRow[0] || ('Source '+(i+1)));
@@ -2758,8 +2766,7 @@
             openPanel('audio');
             break;
           case 'engine':
-            send('engine', { mpv: 1, exo: 2, exn: 3, mpv2: 0 }[state.engine] ?? 1);
-            show();
+            openPanel('engine');
             break;
           case 'return':
             if (previousPane) openPanel(previousPane);
@@ -2800,11 +2807,9 @@
         if (!zt) return;
         zt.textContent = String(msg || '');
         zt.classList.add('on');
-        document.body.classList.add('center-popup');
         clearTimeout(window._ztTimer);
         window._ztTimer = setTimeout(() => {
           zt.classList.remove('on');
-          document.body.classList.remove('center-popup');
         }, ms);
       };
       window._syncVol = (pct) => {

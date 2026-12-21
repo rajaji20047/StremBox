@@ -261,7 +261,7 @@ class MainActivity : AppCompatActivity() {
                     readTimeout = 3_000
                     instanceFollowRedirects = false
                     requestMethod = "GET"
-                    setRequestProperty("Range", "bytes=0-65535")
+                    setRequestProperty("Range", "bytes=0-524287")
                     setRequestProperty("Accept", "*/*")
                     setRequestProperty(
                         "User-Agent",
@@ -302,12 +302,29 @@ class MainActivity : AppCompatActivity() {
                             .put("ok", false).put("ms", -1)
                             .put("status", status).put("ct", contentType)
                     }
-                    // First byte is the latency signal; do not
-                    // download the file to rank links.
-                    conn.inputStream.use { it.read() }
-                    val ms = (System.nanoTime() - startedNs) / 1_000_000L
+                    // Latency = first byte; then read up to
+                    // 512KB to measure real download speed, so
+                    // ranking can pick least-buffering, not just
+                    // fastest-answering (KING 2026-12-21).
+                    var firstByteMs = -1L
+                    var bytes = 0L
+                    conn.inputStream.use { input ->
+                        val buf = ByteArray(32768)
+                        while (bytes < 524288L) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            if (firstByteMs < 0L) {
+                                firstByteMs = (System.nanoTime() - startedNs) / 1_000_000L
+                            }
+                            bytes += n
+                        }
+                    }
+                    val totalMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(1L)
+                    val kbps = if (bytes > 0L) bytes * 8L / totalMs else 0L
                     return JSONObject()
-                        .put("ok", true).put("ms", ms)
+                        .put("ok", true)
+                        .put("ms", if (firstByteMs >= 0L) firstByteMs else totalMs)
+                        .put("kbps", kbps)
                         .put("status", status).put("ct", contentType)
                 } finally {
                     try { conn.disconnect() } catch (_: Throwable) {}
@@ -497,6 +514,31 @@ class MainActivity : AppCompatActivity() {
             packageManager.getPackageInfo(packageName, 0).versionName ?: "1.3.9"
         } catch (_: Throwable) {
             "1.3.9"
+        }
+
+        @JavascriptInterface
+        fun setHwDecodeMpv(on: Boolean) {
+            PlayerPrefs.setHwDecodeMpv(this@MainActivity, on)
+        }
+
+        @JavascriptInterface
+        fun setHwDecodeExo(on: Boolean) {
+            PlayerPrefs.setHwDecodeExo(this@MainActivity, on)
+        }
+
+        @JavascriptInterface
+        fun setPlayerFallback(on: Boolean) {
+            PlayerPrefs.setPlayerFallback(this@MainActivity, on)
+        }
+
+        @JavascriptInterface
+        fun getAppAbi(): String = try {
+            when {
+                android.os.Process.is64Bit() -> "ARM64"
+                else -> "v7"
+            }
+        } catch (_: Throwable) {
+            "ARM64"
         }
     }
 }

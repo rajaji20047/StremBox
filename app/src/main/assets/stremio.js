@@ -306,6 +306,20 @@ const Stremio = (() => {
       cacheSet(metaCache, cacheKey, { at: Date.now(), data: meta }, 30);
       return meta;
     } catch (_) {
+      // Details page must not stay empty when the user's meta
+      // addons fail: Cinemeta direct fallback for IMDb ids.
+      if (/^tt\d+$/.test(String(id))) {
+        try {
+          const data = await fetchJson(
+            `https://v3-cinemeta.strem.io/meta/${encodeURIComponent(type)}/${id}.json`,
+            10000,
+          );
+          if (data?.meta && data.meta.id) {
+            cacheSet(metaCache, cacheKey, { at: Date.now(), data: data.meta }, 30);
+            return data.meta;
+          }
+        } catch (_) {}
+      }
       return null;
     }
   }

@@ -10,7 +10,10 @@ const native = window.Native || null;
 
 // Asal app version native se; hardcode sirf fallback hai.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '1.4.8'; } catch (_) { return '1.4.8'; }
+  try { return native?.getAppVersion?.() || '1.4.9'; } catch (_) { return '1.4.9'; }
+}
+function appAbi() {
+  try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
 }
 function isNewerVersion(tag, cur) {
   const a = String(tag).split('.').map((n) => parseInt(n, 10) || 0);
@@ -100,6 +103,9 @@ function loadState() {
         if (!Array.isArray(s.watched)) s.watched = [];
         if (!Array.isArray(s.history)) s.history = [];
         if (typeof s.reduceMotion !== 'boolean') s.reduceMotion = false;
+        if (typeof s.hwDecodeMpv !== 'boolean') s.hwDecodeMpv = true;
+        if (typeof s.hwDecodeExo !== 'boolean') s.hwDecodeExo = true;
+        if (typeof s.playerFallback !== 'boolean') s.playerFallback = true;
         if (typeof s.pauseHistory !== 'boolean') s.pauseHistory = false;
         if (!s.catalogPrefs || typeof s.catalogPrefs !== 'object') {
           s.catalogPrefs = { order: [], hidden: [], layout: {} };
@@ -132,6 +138,9 @@ function loadState() {
     watched: [],    // array of item IDs
     history: [],    // recent viewed/searched history
     reduceMotion: false,
+    hwDecodeMpv: true,
+    hwDecodeExo: true,
+    playerFallback: true,
     pauseHistory: false,
     catalogPrefs: { order: [], hidden: [], layout: {} },
     metaMap: {},    // cached minimal item summaries by `${type}:${id}`
@@ -392,6 +401,20 @@ document.addEventListener('error', (ev) => {
   if (!img || img.tagName !== 'IMG') return;
   const curSrc = img.getAttribute('src') || '';
   if (!curSrc || curSrc.startsWith('data:') || !/^https?:\/\//i.test(curSrc)) return;
+  // Transient network failure must not poison the URL for the
+  // whole session (catalog thumbnails stayed blank): retry the
+  // same image twice with backoff before marking it dead.
+  const retryN = Number(img.dataset.imgRetry || 0);
+  if (retryN < 2 && !img.dataset.fbStep) {
+    img.dataset.imgRetry = String(retryN + 1);
+    setTimeout(() => {
+      if (img.isConnected) {
+        img.removeAttribute('src');
+        img.setAttribute('src', curSrc);
+      }
+    }, 1500 * (retryN + 1));
+    return;
+  }
   rememberDeadImg(curSrc);
 
   const kind = img.dataset.imgKind || (img.classList.contains('cover') || img.classList.contains('epThumb') || img.classList.contains('cwImg') ? 'bg' : (img.classList.contains('dtLogo') || img.classList.contains('stremHeroLogo') || img.classList.contains('wideLogo') ? 'logo' : 'poster'));
@@ -435,7 +458,7 @@ document.addEventListener('error', (ev) => {
 function posterCard(m, rank = 0, eager = false) {
   rememberItem(m);
   const k = itemKey(m);
-  const { src: imgSrc, imdb } = resolveInitialImg(m.poster, m.background, m.id, 'poster');
+  const { src: imgSrc, imdb } = resolveInitialImg(m.poster, m.background, `${m.id || ''} ${m.imdb_id || ''}`, 'poster');
   const imgHtml = imgSrc
     ? `<img alt="${html(m.name)}" ${eager ? 'fetchpriority="high"' : 'loading="lazy"'} decoding="async" data-img-kind="poster" ${imdb ? `data-imdb="${html(imdb)}"` : ''} src="${html(imgSrc)}">`
     : `<div style="aspect-ratio:2/3;background:#19191f;width:100%"></div>`;
@@ -449,7 +472,7 @@ function posterCard(m, rank = 0, eager = false) {
 function wideCard(m, eager = false) {
   rememberItem(m);
   const k = itemKey(m);
-  const { src: imgSrc, imdb } = resolveInitialImg(m.background, m.poster, m.id, 'bg');
+  const { src: imgSrc, imdb } = resolveInitialImg(m.background, m.poster, `${m.id || ''} ${m.imdb_id || ''}`, 'bg');
   const ratingBadge = m.imdbRating ? `<span class="wideMeta">★ ${html(m.imdbRating)}</span>` : '';
   const titleEl = m.logo
     ? `<img class="wideLogo" alt="${html(m.name)}" loading="lazy" decoding="async" data-img-kind="logo" src="${html(m.logo)}">`
@@ -544,7 +567,7 @@ function renderHeroHtml() {
   const slidesHtml = slides.map((m, i) => {
     rememberItem(m);
     const k = itemKey(m);
-    const { src: cover, imdb } = resolveInitialImg(m.background, m.poster, m.id, 'bg');
+    const { src: cover, imdb } = resolveInitialImg(m.background, m.poster, `${m.id || ''} ${m.imdb_id || ''}`, 'bg');
     const tags = Array.isArray(m.genres) && m.genres.length
       ? m.genres.slice(0, 3)
       : [m.type === 'series' ? 'Series' : 'Movie', m.releaseInfo || ''].filter(Boolean);
@@ -793,7 +816,7 @@ document.addEventListener('contextmenu', (e) => {
 });
 
 // Tap-hold on a Play button / episode row opens the link box; a plain tap
-// auto-plays the best link up to 4 GB.
+// auto-plays the fastest least-buffering link.
 let playHoldTimer = null;
 let playHoldStart = null;
 document.addEventListener('pointerdown', (e) => {
@@ -1202,7 +1225,7 @@ async function openDetail(key) {
   }
   const type = base.type || 'movie';
   const id = base.id;
-  const { src: cover, imdb: coverImdb } = resolveInitialImg(base.background, base.poster, id, 'bg');
+  const { src: cover, imdb: coverImdb } = resolveInitialImg(base.background, base.poster, `${id || ''} ${base.imdb_id || ''}`, 'bg');
   const saved = isSaved(key);
   const liked = isLiked(key);
   const watched = isWatched(key);
@@ -1267,7 +1290,7 @@ async function openDetail(key) {
     });
   }
 
-  const { src: bg, imdb: bgImdb } = resolveInitialImg(meta.background, meta.poster || cover, meta.id || id, 'bg');
+  const { src: bg, imdb: bgImdb } = resolveInitialImg(meta.background, meta.poster || cover, `${meta.id || id || ''} ${meta.imdb_id || ''}`, 'bg');
   if (bg) {
     let topImg = $('.artTop > img:first-child', layer);
     if (!topImg) {
@@ -1431,8 +1454,11 @@ function isLandingPageUrl(raw) {
     const host = u.hostname.toLowerCase();
     const path = u.pathname.toLowerCase();
     if (/\.(m3u8|mpd|mp4|mkv|webm|avi|mov|ts|m4v)$/.test(path)) return false;
-    if (/(^|\.)hubcloud\./.test(host) && path.startsWith('/drive/')) return true;
-    if (host === 'drive.google.com' && path.startsWith('/file/')) return true;
+    // Log 2026-12-21: a hubcloud.mov source (not /drive/) reached
+    // the player source list and failed on all four engines.
+    // Any non-media hubcloud/drive URL is a landing page.
+    if (/(^|\.)hubcloud\./.test(host)) return true;
+    if (host === 'drive.google.com') return true;
     return false;
   } catch (_) {
     return false;
@@ -1472,11 +1498,10 @@ function renderStreamCardHtml(e, i, lastUrl = '') {
 
 
 // ---------------------------------------------------------------------------
-// Auto play: Play tap probes direct links up to 4 GB and plays
-// the lowest-latency one (KING 2026-12-21). Quality/Hindi/size
-// only break near-ties. Play tap-hold opens the link box.
+// Auto play: Play tap probes every direct link (no size cap,
+// KING 2026-12-21) and plays the fastest, least-buffering
+// one. Play tap-hold opens the link box.
 // ---------------------------------------------------------------------------
-const AUTO_PLAY_MAX_BYTES = 4 * 1024 * 1024 * 1024;
 
 function streamSizeBytes(s) {
   const hinted = Number(s.behaviorHints?.videoSize);
@@ -1569,7 +1594,7 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   activeStreamAbort = ctrl;
   const sheetLayer = openSheet(
     displayTitle,
-    `<div class="streamLoading">${spin}<small id="autoPlayMsg">Finding the fastest link under 4 GB…</small></div>`,
+    `<div class="streamLoading">${spin}<small id="autoPlayMsg">Finding the fastest link…</small></div>`,
     'streamSheet',
   );
   const obs = new MutationObserver(() => {
@@ -1604,7 +1629,7 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
     } catch (_) { /* one addon failing must not block auto play */ }
     done++;
     const msg = $('#autoPlayMsg', sheetLayer);
-    if (msg && done < eligible.length) msg.textContent = `Finding the fastest link under 4 GB… (${done}/${eligible.length})`;
+    if (msg && done < eligible.length) msg.textContent = `Finding the fastest link… (${done}/${eligible.length})`;
   }));
   // Pick as soon as a playable link is in and a short grace
   // window for better links has passed: waiting for every addon
@@ -1613,8 +1638,7 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   const hasPickable = () => entries.some((e) => {
     const st = e.stream;
     if (!st.url || !/^https?:\/\//i.test(st.url) || isLandingPageUrl(st.url)) return false;
-    const size = streamSizeBytes(st);
-    return !!size && size <= AUTO_PLAY_MAX_BYTES;
+    return true;
   });
   await Promise.race([
     allDone,
@@ -1645,8 +1669,7 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
     .filter(({ e }) => {
       const st = e.stream;
       if (!st.url || !/^https?:\/\//i.test(st.url) || isLandingPageUrl(st.url)) return false;
-      const size = streamSizeBytes(st);
-      return !!size && size <= AUTO_PLAY_MAX_BYTES;
+      return true;
     });
   // CAM only when nothing else exists, however fast it answers.
   if (candidates.some(({ e }) => !isCam(e.stream))) {
@@ -1654,7 +1677,7 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   }
   if (!candidates.length) {
     pop(true);
-    notify('No link under 4 GB — pick manually');
+    notify('No playable link — pick manually');
     openStreamPicker(mediaType, stremioId, displayTitle, playKey, imdbId);
     return;
   }
@@ -1673,11 +1696,23 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   const probeResults = await probeLinkLatencies(probeSet);
   if (!sheetLayer.isConnected) return;
   const latencyByIndex = new Map();
+  const kbpsByIndex = new Map();
   if (Array.isArray(probeResults)) {
     for (const r of probeResults) {
-      if (r && r.ok && Number(r.ms) >= 0) latencyByIndex.set(Number(r.i), Number(r.ms));
+      if (r && r.ok && Number(r.ms) >= 0) {
+        latencyByIndex.set(Number(r.i), Number(r.ms));
+        kbpsByIndex.set(Number(r.i), Number(r.kbps) || 0);
+      }
     }
   }
+  // Least buffering: download speed per GB of file (a fast
+  // server feeding a huge file still buffers), latency added.
+  const bufferCost = (c) => {
+    const kbps = kbpsByIndex.get(c.i) || 0;
+    const sizeGb = Math.max(0.3, streamSizeBytes(c.e.stream) / (1024 * 1024 * 1024));
+    const speedPerGb = kbps > 0 ? kbps / sizeGb : 0;
+    return latencyByIndex.get(c.i) + (speedPerGb > 0 ? 400000 / speedPerGb : 4000);
+  };
 
   let ordered;
   if (latencyByIndex.size) {
@@ -1686,7 +1721,7 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
     ordered = probeSet
       .filter(({ i }) => latencyByIndex.has(i))
       .sort((a, b) => {
-        const d = latencyByIndex.get(a.i) - latencyByIndex.get(b.i);
+        const d = bufferCost(a) - bufferCost(b);
         if (Math.abs(d) > 150) return d;
         if (b.score !== a.score) return b.score - a.score;
         return (b.e.stream.url === lastUrl) - (a.e.stream.url === lastUrl);
@@ -2075,6 +2110,25 @@ function openSettings() {
         <span class="flex">Player<small id="playerEngineSub">${{ auto: 'Auto plays MPV first; on error EXO, N-EXO, then MPV2.', mpv: 'MPV first; on error EXO, N-EXO, then MPV2.', exo: 'EXO first; on error MPV, N-EXO, then MPV2.', exn: 'N-EXO first; on error MPV, EXO, then MPV2.', mpv2: 'MPV2 first; on error MPV, EXO, then N-EXO.' }[S.engine] || 'Auto plays MPV first; on error EXO, N-EXO, then MPV2.'}</small></span>
         <strong id="playerEngineValue">${{ auto: 'Auto', mpv: 'MPV', exo: 'EXO', exn: 'N-EXO', mpv2: 'MPV2' }[S.engine] || 'Auto'}</strong>
       </button>
+      <button type="button" class="setting" id="tgHwDecodeMpv" role="switch" aria-checked="${S.hwDecodeMpv !== false}">
+        ${icon('play', 22)}
+        <span class="flex">MPV hardware decoding<small>MPV / MPV2. Off: software decoding.</small></span>
+        <i class="switch${S.hwDecodeMpv !== false ? ' yes' : ''}"></i>
+      </button>
+      <button type="button" class="setting" id="tgHwDecodeExo" role="switch" aria-checked="${S.hwDecodeExo !== false}">
+        ${icon('play', 22)}
+        <span class="flex">EXO hardware decoding<small>EXO / N-EXO. Off: software decoding.</small></span>
+        <i class="switch${S.hwDecodeExo !== false ? ' yes' : ''}"></i>
+      </button>
+      <button type="button" class="setting" id="tgPlayerFallback" role="switch" aria-checked="${S.playerFallback !== false}">
+        ${icon('play', 22)}
+        <span class="flex">Player fallback<small>On: error switches source and player. Off: only source changes.</small></span>
+        <i class="switch${S.playerFallback !== false ? ' yes' : ''}"></i>
+      </button>
+    </div>
+
+    <h2 class="sub">Diagnostic</h2>
+    <div class="group">
       ${btn('playerLogs', 'Player Logs', icon('rows', 22) + '<span class="flex">Player Logs<small>Engine, buffering, error and reconnect logs. Share as .txt or copy.</small></span>' + icon('right', 16), 'setting')}
     </div>
 
@@ -2090,7 +2144,7 @@ function openSettings() {
 
     <h2 class="sub">About</h2>
     <div class="group">
-      ${btn('aboutApp', 'Check for updates', '<img src="logo.webp" alt="" style="width:26px;height:26px;object-fit:contain;flex-shrink:0;">' + '<span class="flex">Check for updates<small>Version ' + appVersion() + ' &middot; ARM64/v7</small></span>' + icon('right', 16), 'setting')}
+      ${btn('aboutApp', 'Check for updates', '<img src="logo.webp" alt="" style="width:26px;height:26px;object-fit:contain;flex-shrink:0;">' + '<span class="flex">Check for updates<small>Version ' + appVersion() + ' &middot; ' + appAbi() + '</small></span>' + icon('right', 16), 'setting')}
     </div>
     <div style="text-align:center;padding:22px 0 8px;">
       <img src="logo.webp" alt="StremBox" style="width:72px;height:72px;object-fit:contain;display:block;margin:0 auto;">
@@ -2116,9 +2170,14 @@ function openSettings() {
   const engineBtn = $('#playerEngine', layer);
   if (engineBtn) {
     engineBtn.addEventListener('click', () => {
-      const order = ['auto', 'mpv', 'exo', 'exn', 'mpv2'];
-      S.engine = order[(order.indexOf(S.engine) + 1) % order.length] || 'auto';
-      save();
+      // Selection sheet, not tap-cycle (KING 2026-12-21).
+      const opts = [['auto','Auto'],['mpv','MPV'],['exo','EXO'],['exn','N-EXO'],['mpv2','MPV2']];
+      const sheet = openSheet('Player', `<div class="group">${opts.map(([k,label]) =>
+        `<button type="button" class="setting" data-engine-pick="${k}"><span class="flex">${label}</span>${S.engine===k?'<strong>✓</strong>':''}</button>`).join('')}</div>`);
+      $$('[data-engine-pick]', sheet).forEach((b) => b.addEventListener('click', () => {
+        S.engine = b.dataset.enginePick;
+        save();
+        pop();
       $('#playerEngineValue', layer).textContent = { auto: 'Auto', mpv: 'MPV', exo: 'EXO', exn: 'N-EXO', mpv2: 'MPV2' }[S.engine];
       $('#playerEngineSub', layer).textContent = {
         auto: 'Auto plays MPV first; on error EXO, N-EXO, then MPV2.',
@@ -2127,8 +2186,21 @@ function openSettings() {
         exn: 'N-EXO first; on error MPV, EXO, then MPV2.',
         mpv2: 'MPV2 first; on error MPV, EXO, then N-EXO.',
       }[S.engine];
+      }));
     });
   }
+  wireSwitch('#tgHwDecodeMpv', 'hwDecodeMpv', (on) => {
+    try { native?.setHwDecodeMpv?.(on); } catch (_) {}
+    notify(on ? 'MPV hardware decoding on' : 'MPV software decoding only');
+  });
+  wireSwitch('#tgHwDecodeExo', 'hwDecodeExo', (on) => {
+    try { native?.setHwDecodeExo?.(on); } catch (_) {}
+    notify(on ? 'EXO hardware decoding on' : 'EXO software decoding only');
+  });
+  wireSwitch('#tgPlayerFallback', 'playerFallback', (on) => {
+    try { native?.setPlayerFallback?.(on); } catch (_) {}
+    notify(on ? 'Player fallback on' : 'Only source will change on error');
+  });
   wireSwitch('#tgMotion', 'reduceMotion', (on) => notify(on ? 'Reduced motion enabled' : 'Animations enabled'));
   wireSwitch('#tgHistory', 'pauseHistory', (on) => notify(on ? 'History paused' : 'History resumed'));
 }
@@ -2204,8 +2276,9 @@ function renderAddonsList(root) {
     return `<div class="addonCard">
       <div class="addonTop">
         <div class="flex">
-          <div class="addonNameRow"><strong>${html(a.name)}</strong>${a.version ? `<small class="addonVer">v${html(a.version)}</small>` : ''}${badges}</div>
+          <div class="addonNameRow"><strong>${html(a.name)}</strong>${a.version ? `<small class="addonVer">v${html(a.version)}</small>` : ''}</div>
           <small class="addonHost">${html(host)}</small>
+          ${badges ? `<div class="addonBadges">${badges}</div>` : ''}
         </div>
         <button type="button" class="addonToggle" data-do="addonToggle" data-key="${idx}" aria-label="Toggle ${html(a.name)}"><i class="switch${on ? ' yes' : ''}"></i></button>
       </div>
@@ -2516,7 +2589,7 @@ document.addEventListener('click', async (e) => {
     case 'aboutApp': {
       const sheetLayer = openSheet(
         'Check for updates',
-        `<div style="text-align:center;padding:2px 0 12px;"><img src="brand.webp" alt="StremBox" style="height:42px;width:auto;max-width:80%;"></div><div class="streamLoading" id="updBox">${spin}<small>Checking GitHub releases…</small></div>`,
+        `<div style="text-align:center;padding:2px 0 12px;"><img src="brand.webp" alt="StremBox" style="height:42px;width:auto;max-width:80%;display:block;margin:0 auto;object-fit:contain;"></div><div class="streamLoading" id="updBox" style="text-align:center;align-items:center;">${spin}<small>Checking GitHub releases…</small></div>`,
       );
       const updBox = $('#updBox', sheetLayer);
       try {
@@ -2532,7 +2605,7 @@ document.addEventListener('click', async (e) => {
           const tag = String(rel.tag_name || '').replace(/^v/i, '');
           const isNewer = tag && isNewerVersion(tag, appVersion());
           updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">${isNewer ? 'Update available: v' + html(tag) : 'Version ' + appVersion() + ' · Up to date'}</p>
-            <small style="color:var(--dim);${isNewer ? 'margin-bottom:12px;' : ''}">ARM64/v7</small>
+            <small style="color:var(--dim);${isNewer ? 'margin-bottom:12px;' : ''}">${appAbi()}</small>
             ${isNewer ? `<button type="button" class="cta primary full" data-do="openRelease" data-key="${html(rel.html_url || '')}">Download Update</button>` : ''}`;
         } else {
           throw new Error('HTTP ' + res.status);
