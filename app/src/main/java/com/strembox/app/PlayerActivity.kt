@@ -328,6 +328,10 @@ class PlayerActivity : AppCompatActivity() {
     private var exoLoudnessEnhancer: LoudnessEnhancer? = null
     private var exoLoudnessSession = 0
     private var exoSurroundBoost = false
+    // Player Logs dedupe state: only real transitions/summaries
+    // are written, never a per-tick flood.
+    private var lastExoStateLogged = -1
+    private var lastExoTrackSummary = ""
 
     // Fourth engine "MPV2": Stremio libmpv fork, native libs
     // renamed (see ensureMpv2Locked). Same serialized-executor
@@ -434,7 +438,9 @@ class PlayerActivity : AppCompatActivity() {
         streamHeadersJson = intent.getStringExtra(EXTRA_HEADERS).orEmpty()
         parseEpisodesData(getLaunchEpisodes(intent.getStringExtra(EXTRA_EPISODES_TOKEN).orEmpty()))
 
+        PlayerLogs.init(this)
         if (streamUrl.isBlank()) {
+            PlayerLogs.log("APP", "player opened with blank stream url, finishing")
             finish()
             return
         }
@@ -454,6 +460,12 @@ class PlayerActivity : AppCompatActivity() {
         }
         preferredEngine = activeEngine
 
+        PlayerLogs.log(
+            "APP",
+            "session start title=\"${streamTitle.take(80)}\" source=${PlayerLogs.safeUrl(streamUrl)} " +
+                "resumeMs=$pendingResumeMs engineMode=${if (autoEngineMode) "auto" else engineDisplayName(preferredEngine)} " +
+                "headers=${parseStreamHeaders(streamHeadersJson).size} episode=S$curSeason E$curEpisode",
+        )
         buildViews()
         loadPosterFreeze()
         applyImmersive()
@@ -795,6 +807,19 @@ class PlayerActivity : AppCompatActivity() {
     // ------------------------------------------------------------------
 
 
+    // Player Logs (Settings > Player Logs): every engine event
+    // with the tracked position/duration at that moment, so a
+    // failure is evidence, not a guess. URLs go through
+    // PlayerLogs.safeUrl; headers/tokens are never logged.
+    private fun plog(engine: String, message: String) {
+        PlayerLogs.log(
+            engineDisplayName(engine),
+            "$message posMs=$lastPositionMs durMs=$lastDurationMs",
+        )
+    }
+
+    private fun plog(message: String) = plog(activeEngine, message)
+
     private fun captureCurrentPosition(): Long {
         if (isExoFamily(activeEngine)) {
             exoPlayer?.let { player ->
@@ -873,6 +898,11 @@ class PlayerActivity : AppCompatActivity() {
         hasReportedStart = false
         playbackStopped = false
         playbackStartedAtMs = System.currentTimeMillis()
+        plog(
+            engine,
+            "start gen=$gen from=${engineDisplayName(activeEngine)} sameEngineLive=$sameEngineLive " +
+                "seekMs=$safeSeek paused=$userPaused source=${PlayerLogs.safeUrl(streamUrl)}",
+        )
         evalJs("UI.buffering(${!userPaused})")
         showFreezeFrame()
         activeEngine = engine
@@ -993,6 +1023,12 @@ class PlayerActivity : AppCompatActivity() {
         // of a known duration. A position past the duration means
         // the duration itself is wrong (bad metadata / seek past an
         // estimated duration), not a finished title.
+        plog(
+            engine,
+            "stream-end event failed=$failed eof=$eofReached started=$hasReportedStart " +
+                "playMs=${System.currentTimeMillis() - playbackStartedAtMs} retry=$mpvRetryCount " +
+                "failedEngines=${failedEngines.joinToString(",") { engineDisplayName(it) }}",
+        )
         val realEnd = !failed && hasReportedStart && lastDurationMs > 60_000L &&
             System.currentTimeMillis() - playbackStartedAtMs > 10_000L &&
             (eofReached || lastPositionMs >= lastDurationMs - 2_000L) &&
@@ -1008,12 +1044,14 @@ class PlayerActivity : AppCompatActivity() {
             lastPositionMs
         }
         if (realEnd) {
+            plog(engine, "decision: REAL END, closing player")
             saveProgressAndFinish()
         } else if (!hasReportedStart && lastDurationMs > 60_000L &&
             lastPositionMs >= lastDurationMs - 30_000L && lastPositionMs > 60_000L
         ) {
             // Saved resume is past this cut's end: start from 0 instead
             // of reconnect-looping at a position that cannot play.
+            plog(engine, "decision: resume past end, restart from 0")
             evalJs("window._showToast&&window._showToast('Starting from beginning')")
             startPlayback(0L, engine)
         } else if (!hasReportedStart && tryAutoFallback(engine, resumeMs, gen)) {
@@ -1032,6 +1070,7 @@ class PlayerActivity : AppCompatActivity() {
             // Stream dropped mid-playback: reload the same engine/file at
             // the same position instead of stopping.
             if (eofReached && !failed) lastPrematureEndPosMs = lastPositionMs
+            plog(engine, "decision: RECONNECT attempt=${mpvRetryCount + 1} resumeMs=$resumeMs delayMs=${400L * (mpvRetryCount + 1)}")
             mpvRetryCount++
             mpvRetryAtPosMs = resumeMs
             isBuffering = true
@@ -1043,6 +1082,7 @@ class PlayerActivity : AppCompatActivity() {
                 if (!destroyed && gen == playbackGeneration) startPlayback(resume, engine)
             }, 400L * mpvRetryCount)
         } else if (!tryAutoFallback(engine, resumeMs, gen)) {
+            plog(engine, "decision: ALL ENGINES FAILED, player stopped (not closed)")
             playbackStopped = true
             isBuffering = false
             evalJs("UI.buffering(false)")
@@ -1088,6 +1128,7 @@ class PlayerActivity : AppCompatActivity() {
             // Restart once from the beginning instead of leaving
             // a dead player.
             if (resumeMs > 3_000L && !triedZeroRestart) {
+                plog(engine, "fallback: every engine failed at resumeMs=$resumeMs, restart from 0 on MPV")
                 triedZeroRestart = true
                 failedEngines.clear()
                 mpvRetryCount = 0
@@ -1097,6 +1138,7 @@ class PlayerActivity : AppCompatActivity() {
             }
             return false
         }
+        plog(engine, "fallback: ${engineDisplayName(engine)} -> ${engineDisplayName(next)} resumeMs=$resumeMs")
         failedEngines.add(engine)
         mpvRetryCount = 0
         mpvRetryAtPosMs = -1L
@@ -1117,6 +1159,7 @@ class PlayerActivity : AppCompatActivity() {
             PlayerPrefs.ENGINE_MPV2,
         ).filter { it != from && it !in failedEngines }
         val next = candidates.firstOrNull() ?: return false
+        plog(from, "codec fallback: ${engineDisplayName(from)} -> ${engineDisplayName(next)} resumeMs=$resumeMs")
         failedEngines.add(from)
         mpvRetryCount = 0
         mpvRetryAtPosMs = -1L
@@ -1346,6 +1389,7 @@ class PlayerActivity : AppCompatActivity() {
             val body = text.replace(Regex("https?://\\S+"), "").trim().take(200)
             if (body.isEmpty() || body.contains("ytdl_hook", ignoreCase = true)) return
             mpvLastErrorLog = if (prefix.isBlank()) body else "[${prefix.trim()}] $body"
+            PlayerLogs.log("MPV", "libmpv warn [${prefix.trim()}] $body")
             android.util.Log.w("StremBoxMPV", "mpv_log level=$level prefix=$prefix $body")
         }
     }
@@ -1367,6 +1411,7 @@ class PlayerActivity : AppCompatActivity() {
         }
         override fun eventProperty(property: String, value: String) {
             if (property == "video-codec" || property == "audio-codec" || property == "hwdec-current") {
+                PlayerLogs.log("MPV", "$property=$value")
                 android.util.Log.i("StremBoxMPV", "$property=$value")
             }
             if (property == "hwdec-current") {
@@ -1385,6 +1430,7 @@ class PlayerActivity : AppCompatActivity() {
             if (destroyed || !mpvActive || gen != playbackGeneration) return
             when (eventId) {
                 MPV.mpvEvent.MPV_EVENT_START_FILE -> {
+                    plog(PlayerPrefs.ENGINE_MPV, "START_FILE (connecting)")
                     mpvLastErrorLog = null
                     isBuffering = true
                     handler.post {
@@ -1395,6 +1441,7 @@ class PlayerActivity : AppCompatActivity() {
                     }
                 }
                 MPV.mpvEvent.MPV_EVENT_FILE_LOADED -> {
+                    plog(PlayerPrefs.ENGINE_MPV, "FILE_LOADED")
                     mpvFileLoaded = true
                     hasReportedStart = true
                     mpvExec { m ->
@@ -1433,6 +1480,11 @@ class PlayerActivity : AppCompatActivity() {
                             if (destroyed || !mpvActive || gen != playbackGeneration) return@post
                             mpvAudioTracks = tracks.first
                             mpvSubTracks = tracks.second
+                            plog(
+                                PlayerPrefs.ENGINE_MPV,
+                                "tracks audio=${tracks.first.size} subs=${tracks.second.size} " +
+                                    "surroundBoost=$mpvSurroundBoost subChoice=${subChoiceLabel ?: "off"}",
+                            )
                             // Keep poster/last frame + ring until
                             // PLAYBACK_RESTART (first frame), otherwise
                             // the freeze hides before video is visible
@@ -1445,6 +1497,7 @@ class PlayerActivity : AppCompatActivity() {
                     }
                 }
                 MPV.mpvEvent.MPV_EVENT_PLAYBACK_RESTART -> {
+                    plog(PlayerPrefs.ENGINE_MPV, "PLAYBACK_RESTART (first frame / seek landed)")
                     mpvExec { m ->
                         if (destroyed || !mpvActive || gen != playbackGeneration) return@mpvExec
                         if (mpvPendingSeekMs > 1000L) {
@@ -1490,6 +1543,7 @@ class PlayerActivity : AppCompatActivity() {
                     if (endReason.equals("error", ignoreCase = true) && !fileError.isNullOrBlank()) {
                         mpvLastErrorLog = fileError
                     }
+                    plog(PlayerPrefs.ENGINE_MPV, "END_FILE reason=$endReason fileError=${fileError ?: "-"} lastLog=${mpvLastErrorLog ?: "-"}")
                     android.util.Log.w("StremBoxMPV", "END_FILE reason=$endReason fileError=$fileError log=$mpvLastErrorLog")
                     // Reason "stop" is our own stop/loadfile-replace
                     // (source/engine switch, reconnect): not an end,
@@ -1530,6 +1584,7 @@ class PlayerActivity : AppCompatActivity() {
             when (property) {
                 "pause" -> mpvPaused = value
                 "seeking" -> if (!value && mpvFileLoaded && !userPaused) {
+                    plog(PlayerPrefs.ENGINE_MPV, "seek landed")
                     // Seek landed: normal players drop the ring as soon
                     // as frames flow again, not only on cache events.
                     mpvExec { m ->
@@ -1545,6 +1600,7 @@ class PlayerActivity : AppCompatActivity() {
                     }
                 }
                 "paused-for-cache" -> {
+                    plog(PlayerPrefs.ENGINE_MPV, "buffering=${value} cacheMs=$mpvCacheTimeMs")
                     isBuffering = value
                     handler.post {
                         if (!destroyed && mpvActiveGen == playbackGeneration) {
@@ -1618,6 +1674,7 @@ class PlayerActivity : AppCompatActivity() {
                             // Jump straight to resume position via HTTP range
                             // request instead of downloading from 0:00.
                             val startSec = if (mpvPendingSeekMs > 2000L) mpvPendingSeekMs / 1000.0 else 0.0
+                            plog(PlayerPrefs.ENGINE_MPV, "loadfile source=${PlayerLogs.safeUrl(u)} startSec=$startSec hwdec=auto subs=off")
                             mpvStartTimeApplied = startSec > 0.0
                             if (startSec > 0.0) {
                                 val startOption = String.format(Locale.US, "start=+%.3f", startSec)
@@ -1642,6 +1699,7 @@ class PlayerActivity : AppCompatActivity() {
                         }
                     }
                 } catch (t: Throwable) {
+                    plog(PlayerPrefs.ENGINE_MPV, "init/play FAILED ${t.javaClass.simpleName}: ${t.message}")
                     android.util.Log.e("StremBoxMPV", "LibMPV init/play failed", t)
                     val reason = (t.message ?: t.javaClass.simpleName).replace("'", "").take(48)
                     handler.post {
@@ -1739,6 +1797,7 @@ class PlayerActivity : AppCompatActivity() {
             .setUri(Uri.parse(streamUrl))
             .apply { if (mime != null) setMimeType(mime) }
             .build()
+        plog(engine, "exo start reuse=${reusePlayer != null} mime=${mime ?: "progressive"} seekMs=$seekToMs source=${PlayerLogs.safeUrl(streamUrl)}")
         if (reusePlayer != null) {
             reusePlayer.setVideoSurfaceView(exoSurface)
             reusePlayer.setPlaybackSpeed(currentSpeed)
@@ -1899,12 +1958,26 @@ class PlayerActivity : AppCompatActivity() {
                 } else {
                     "HW"
                 }
+                PlayerLogs.log(engineDisplayName(activeEngine), "video decoder=$decoderName mode=$exoDecoderMode")
                 sendState()
             }
         })
         player.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (destroyed || exoGen != playbackGeneration) return
+                if (playbackState != lastExoStateLogged) {
+                    lastExoStateLogged = playbackState
+                    plog(
+                        activeEngine,
+                        "state=" + when (playbackState) {
+                            Player.STATE_BUFFERING -> "BUFFERING"
+                            Player.STATE_READY -> "READY"
+                            Player.STATE_ENDED -> "ENDED"
+                            Player.STATE_IDLE -> "IDLE"
+                            else -> playbackState.toString()
+                        } + " bufferedMs=${player.bufferedPosition}",
+                    )
+                }
                 when (playbackState) {
                     Player.STATE_BUFFERING -> {
                         isBuffering = true
@@ -1938,6 +2011,7 @@ class PlayerActivity : AppCompatActivity() {
 
             override fun onRenderedFirstFrame() {
                 if (destroyed || exoGen != playbackGeneration) return
+                plog(activeEngine, "first frame rendered")
                 exoFirstFrameRendered = true
                 // Real frame on screen: poster is done, capture
                 // this frame for any later loading.
@@ -1951,6 +2025,10 @@ class PlayerActivity : AppCompatActivity() {
                 exoVideoW = videoSize.width
                 exoVideoH = videoSize.height
                 exoVideoRotation = videoSize.unappliedRotationDegrees
+                PlayerLogs.log(
+                    engineDisplayName(activeEngine),
+                    "video size=${videoSize.width}x${videoSize.height} rotation=${videoSize.unappliedRotationDegrees}",
+                )
                 if (videoSize.width > 0 && videoSize.height > 0) {
                     lastKnownVideoRatio = if (
                         exoVideoRotation == 90 || exoVideoRotation == 270
@@ -1971,6 +2049,7 @@ class PlayerActivity : AppCompatActivity() {
                 if ((videoGroups.isNotEmpty() && videoGroups.none { it.isSupported }) ||
                     (audioGroups.isNotEmpty() && audioGroups.none { it.isSupported })
                 ) {
+                    plog(activeEngine, "unsupported track: videoGroups=${videoGroups.size} audioGroups=${audioGroups.size}")
                     if (tryCodecFallback(max(lastPositionMs, player.currentPosition), exoGen)) return
                 }
                 // Tell the window the content is HDR so the display
@@ -2005,6 +2084,26 @@ class PlayerActivity : AppCompatActivity() {
                         }
                 }
                 exoSurroundBoost = surround
+                val selectedSummary = tracks.groups.flatMap { group ->
+                    (0 until group.mediaTrackGroup.length)
+                        .filter { group.isTrackSelected(it) }
+                        .map { i ->
+                            val f = group.mediaTrackGroup.getFormat(i)
+                            when (group.type) {
+                                C.TRACK_TYPE_VIDEO ->
+                                    "video=${f.codecs ?: f.sampleMimeType} ${f.width}x${f.height}"
+                                C.TRACK_TYPE_AUDIO ->
+                                    "audio=${f.codecs ?: f.sampleMimeType} ch=${f.channelCount}"
+                                C.TRACK_TYPE_TEXT -> "text=${f.language ?: f.label}"
+                                else -> "type${group.type}=${f.sampleMimeType}"
+                            }
+                        }
+                }.joinToString(" ")
+                val trackSummary = "$selectedSummary hdr=$hdr surround=$surround subChoice=${subChoiceLabel ?: "off"}"
+                if (trackSummary != lastExoTrackSummary) {
+                    lastExoTrackSummary = trackSummary
+                    plog(activeEngine, "tracks $trackSummary")
+                }
                 applyExoCodecGain(player, surround)
                 applyExoSubChoice(player)
                 refreshExoTracks()
@@ -2023,6 +2122,7 @@ class PlayerActivity : AppCompatActivity() {
             ) {
                 if (destroyed || exoGen != playbackGeneration) return
                 if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+                    plog(activeEngine, "seek landed ${oldPosition.positionMs} -> ${newPosition.positionMs}")
                     lastPositionMs = newPosition.positionMs
                     if (player.playbackState == Player.STATE_READY && isBuffering) {
                         isBuffering = false
@@ -2035,6 +2135,11 @@ class PlayerActivity : AppCompatActivity() {
 
             override fun onPlayerError(error: PlaybackException) {
                 if (destroyed || exoGen != playbackGeneration) return
+                plog(
+                    activeEngine,
+                    "PLAYER ERROR code=${error.errorCode} msg=${error.message} " +
+                        "cause=${error.cause?.javaClass?.simpleName}: ${error.cause?.message}",
+                )
                 android.util.Log.w("StremBoxEXO", "${engineDisplayName(engine)} error", error)
                 // Tracked position only, same as STATE_ENDED: an
                 // error-state currentPosition must not move the
@@ -2140,6 +2245,8 @@ class PlayerActivity : AppCompatActivity() {
             "time-pos" to MPVLib.MpvFormat.MPV_FORMAT_DOUBLE,
             "demuxer-cache-time" to MPVLib.MpvFormat.MPV_FORMAT_DOUBLE,
             "hwdec-current" to MPVLib.MpvFormat.MPV_FORMAT_STRING,
+            "video-codec" to MPVLib.MpvFormat.MPV_FORMAT_STRING,
+            "audio-codec" to MPVLib.MpvFormat.MPV_FORMAT_STRING,
             "track-list/count" to MPVLib.MpvFormat.MPV_FORMAT_INT64,
             "dwidth" to MPVLib.MpvFormat.MPV_FORMAT_INT64,
             "dheight" to MPVLib.MpvFormat.MPV_FORMAT_INT64,
@@ -2159,6 +2266,7 @@ class PlayerActivity : AppCompatActivity() {
             val body = text.replace(Regex("https?://\\S+"), "").trim().take(200)
             if (body.isEmpty() || body.contains("ytdl_hook", ignoreCase = true)) return
             mpv2LastErrorLog = if (prefix.isBlank()) body else "[${prefix.trim()}] $body"
+            PlayerLogs.log("MPV2", "libmpv warn [${prefix.trim()}] $body")
             android.util.Log.w("StremBoxMPV2", "mpv_log level=$level prefix=$prefix $body")
         }
     }
@@ -2169,6 +2277,7 @@ class PlayerActivity : AppCompatActivity() {
             if (destroyed || !mpv2Active || gen != playbackGeneration) return
             when (eventId) {
                 MPVLib.MpvEvent.MPV_EVENT_START_FILE -> {
+                    plog(PlayerPrefs.ENGINE_MPV2, "START_FILE (connecting)")
                     mpv2LastErrorLog = null
                     isBuffering = true
                     handler.post {
@@ -2179,6 +2288,7 @@ class PlayerActivity : AppCompatActivity() {
                     }
                 }
                 MPVLib.MpvEvent.MPV_EVENT_FILE_LOADED -> {
+                    plog(PlayerPrefs.ENGINE_MPV2, "FILE_LOADED")
                     mpv2FileLoaded = true
                     hasReportedStart = true
                     mpv2Exec { m ->
@@ -2215,6 +2325,11 @@ class PlayerActivity : AppCompatActivity() {
                             if (destroyed || !mpv2Active || gen != playbackGeneration) return@post
                             mpv2AudioTracks = tracks.first
                             mpv2SubTracks = tracks.second
+                            plog(
+                                PlayerPrefs.ENGINE_MPV2,
+                                "tracks audio=${tracks.first.size} subs=${tracks.second.size} " +
+                                    "surroundBoost=$mpv2SurroundBoost subChoice=${subChoiceLabel ?: "off"}",
+                            )
                             isBuffering = true
                             evalJs("UI.buffering(${!userPaused})")
                             syncFreezeFrame()
@@ -2223,6 +2338,7 @@ class PlayerActivity : AppCompatActivity() {
                     }
                 }
                 MPVLib.MpvEvent.MPV_EVENT_PLAYBACK_RESTART -> {
+                    plog(PlayerPrefs.ENGINE_MPV2, "PLAYBACK_RESTART (first frame / seek landed)")
                     mpv2Exec { m ->
                         if (destroyed || !mpv2Active || gen != playbackGeneration) return@mpv2Exec
                         if (mpv2PendingSeekMs > 1000L) {
@@ -2266,6 +2382,7 @@ class PlayerActivity : AppCompatActivity() {
         override fun eventEndFile(reason: Int, error: Int) {
             val gen = mpv2ActiveGen
             if (destroyed || !mpv2Active || gen != playbackGeneration) return
+            plog(PlayerPrefs.ENGINE_MPV2, "END_FILE reason=$reason error=$error lastLog=${mpv2LastErrorLog ?: "-"}")
             if (reason == MPVLib.MpvEndFileReason.MPV_END_FILE_REASON_STOP) return
             val failed = reason == MPVLib.MpvEndFileReason.MPV_END_FILE_REASON_ERROR
             android.util.Log.w("StremBoxMPV2", "END_FILE reason=$reason error=$error log=$mpv2LastErrorLog")
@@ -2318,6 +2435,7 @@ class PlayerActivity : AppCompatActivity() {
             if (destroyed || !mpv2Active || mpv2ActiveGen != playbackGeneration) return
             when (property) {
                 "seeking" -> if (!value && mpv2FileLoaded && !userPaused) {
+                    plog(PlayerPrefs.ENGINE_MPV2, "seek landed")
                     mpv2Exec { m ->
                         if (m.getPropertyBoolean("paused-for-cache") != true) {
                             handler.post {
@@ -2331,6 +2449,7 @@ class PlayerActivity : AppCompatActivity() {
                     }
                 }
                 "paused-for-cache" -> {
+                    plog(PlayerPrefs.ENGINE_MPV2, "buffering=${value} cacheMs=$mpv2CacheTimeMs")
                     isBuffering = value
                     handler.post {
                         if (!destroyed && mpv2ActiveGen == playbackGeneration) {
@@ -2344,6 +2463,9 @@ class PlayerActivity : AppCompatActivity() {
         }
 
         override fun eventProperty(property: String, value: String) {
+            if (property == "video-codec" || property == "audio-codec" || property == "hwdec-current") {
+                PlayerLogs.log("MPV2", "$property=$value")
+            }
             if (property == "hwdec-current") {
                 mpv2HwdecCurrent = value
                 handler.post { sendState() }
@@ -2405,6 +2527,7 @@ class PlayerActivity : AppCompatActivity() {
                             } else {
                                 0.0
                             }
+                            plog(PlayerPrefs.ENGINE_MPV2, "loadfile source=${PlayerLogs.safeUrl(u)} startSec=$startSec subs=off")
                             mpv2StartTimeApplied = startSec > 0.0
                             if (startSec > 0.0) {
                                 val startOption = String.format(Locale.US, "start=+%.3f", startSec)
@@ -2422,6 +2545,7 @@ class PlayerActivity : AppCompatActivity() {
                         }
                     }
                 } catch (t: Throwable) {
+                    plog(PlayerPrefs.ENGINE_MPV2, "init/play FAILED ${t.javaClass.simpleName}: ${t.message}")
                     android.util.Log.e("StremBoxMPV2", "MPV2 init/play failed", t)
                     val reason = (t.message ?: t.javaClass.simpleName).replace("'", "").take(48)
                     handler.post {
@@ -3551,6 +3675,7 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun saveProgressAndFinish() {
+        plog("finish: save progress and close player")
         saveCurrentProgress()
         finish()
     }
@@ -3599,6 +3724,7 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        plog("onPause pip=$isInPictureInPictureMode")
         super.onPause()
         if (!isInPictureInPictureMode) {
             wasPlayingBeforePause = !userPaused &&
@@ -3615,6 +3741,7 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        plog("onDestroy")
         destroyed = true
         if (::freezeView.isInitialized) freezeView.setImageBitmap(null)
         freezeBitmap?.recycle()
@@ -3699,7 +3826,10 @@ class PlayerActivity : AppCompatActivity() {
                 sendState()
             }
 
-            "back" -> saveProgressAndFinish()
+            "back" -> {
+                plog("user back")
+                saveProgressAndFinish()
+            }
 
             "controls" -> {
                 controlsVisible = value >= 0.5
@@ -3713,6 +3843,7 @@ class PlayerActivity : AppCompatActivity() {
             }
 
             "play" -> {
+                plog("user play stopped=$playbackStopped")
                 if (playbackStopped) {
                     userPaused = false
                     failedEngines.clear()
@@ -3735,6 +3866,7 @@ class PlayerActivity : AppCompatActivity() {
             }
 
             "pause" -> {
+                plog("user pause")
                 captureFreezeNow()
                 userPaused = true
                 saveCurrentProgress()
@@ -3767,6 +3899,7 @@ class PlayerActivity : AppCompatActivity() {
                     mpvFileLoaded && targetMs <= mpvCacheTimeMs &&
                         targetMs >= lastPositionMs - 32_000L
                 }
+                plog("user seek targetMs=$targetMs inBuffer=$inBuffer")
                 if (!inBuffer) captureFreezeNow()
                 isBuffering = !userPaused && !inBuffer
                 evalJs("UI.buffering(${isBuffering})")
@@ -3800,6 +3933,7 @@ class PlayerActivity : AppCompatActivity() {
                     else -> PlayerPrefs.ENGINE_MPV
                 }
                 if (next != activeEngine) {
+                    plog("user engine switch ${engineDisplayName(activeEngine)} -> ${engineDisplayName(next)}")
                     val resume = captureCurrentPosition()
                     autoEngineMode = false
                     preferredEngine = next
@@ -3865,6 +3999,14 @@ class PlayerActivity : AppCompatActivity() {
 
             "audio" -> {
                 val idx = value.roundToInt()
+                plog(
+                    "user audio pick idx=$idx label=" + when {
+                        activeEngine == PlayerPrefs.ENGINE_MPV2 ->
+                            mpv2AudioTracks.getOrNull(idx)?.label
+                        isExoFamily(activeEngine) -> exoAudioTracks.getOrNull(idx)?.label
+                        else -> mpvAudioTracks.getOrNull(idx)?.label
+                    },
+                )
                 if (activeEngine == PlayerPrefs.ENGINE_MPV2) {
                     val choice = mpv2AudioTracks.getOrNull(idx) ?: return
                     if (mpv2Active) mpv2Exec { it.setPropertyInt("aid", choice.id) }
@@ -3893,6 +4035,18 @@ class PlayerActivity : AppCompatActivity() {
 
             "subs" -> {
                 val idx = value.roundToInt()
+                plog(
+                    "user subtitle pick idx=$idx label=" + if (idx < 0) {
+                        "off"
+                    } else {
+                        when {
+                            activeEngine == PlayerPrefs.ENGINE_MPV2 ->
+                                mpv2SubTracks.getOrNull(idx)?.label
+                            isExoFamily(activeEngine) -> exoSubTracks.getOrNull(idx)?.label
+                            else -> mpvSubTracks.getOrNull(idx)?.label
+                        }
+                    },
+                )
                 // Record the panel pick (or Off) so it sticks
                 // across source/episode/engine switches; default
                 // with no pick is OFF on every engine.
@@ -3946,6 +4100,7 @@ class PlayerActivity : AppCompatActivity() {
             }
 
             "reconnect", "refresh" -> {
+                plog("user reconnect/refresh")
                 val resume = captureCurrentPosition()
                 failedEngines.clear()
                 mpvRetryCount = 0
@@ -3973,6 +4128,7 @@ class PlayerActivity : AppCompatActivity() {
             return
         }
 
+        plog("episode switch S$nextSeason E$nextEp")
         saveCurrentProgress()
 
         val reqGen = ++episodeFetchGen
@@ -4070,6 +4226,7 @@ class PlayerActivity : AppCompatActivity() {
             handler.post {
                 if (destroyed || reqGen != episodeFetchGen) return@post
                 if (chosenUrl.isBlank()) {
+                    plog("episode switch: no direct streams found S$nextSeason E$nextEp")
                     isBuffering = false
                     evalJs("UI.buffering(false)")
                     hideFreezeFrame()
@@ -4091,6 +4248,7 @@ class PlayerActivity : AppCompatActivity() {
                         .firstOrNull { it.optString(2) == chosenUrl }
                         ?.optJSONObject(4)?.toString().orEmpty()
                 } catch (_: Throwable) { "" }
+                plog("episode switch: sources=${foundSources.length()} chosen=${PlayerLogs.safeUrl(chosenUrl)}")
                 PlayerPrefs.recordLaunch(this, streamKey, streamTitle, streamPoster, streamUrl, activeSourceLabel())
                 lastPositionMs = 0L
                 lastDurationMs = 0L
@@ -4139,6 +4297,7 @@ class PlayerActivity : AppCompatActivity() {
             val nextUrl = row.optString(2).orEmpty()
             if (nextUrl.isBlank()) return
             val resume = captureCurrentPosition()
+            plog("source switch label=${row.optString(0).take(60)} source=${PlayerLogs.safeUrl(nextUrl)} resumeMs=$resume")
             streamUrl = nextUrl
             streamHeadersJson = row.optJSONObject(4)?.toString().orEmpty()
             markActiveSourceInJson(nextUrl)

@@ -1923,6 +1923,7 @@ function openSettings() {
         <span class="flex">Player<small id="playerEngineSub">${{ auto: 'Auto plays MPV first; on error EXO, N-EXO, then MPV2.', mpv: 'MPV first; on error EXO, N-EXO, then MPV2.', exo: 'EXO first; on error MPV, N-EXO, then MPV2.', exn: 'N-EXO first; on error MPV, EXO, then MPV2.', mpv2: 'MPV2 first; on error MPV, EXO, then N-EXO.' }[S.engine] || 'Auto plays MPV first; on error EXO, N-EXO, then MPV2.'}</small></span>
         <strong id="playerEngineValue">${{ auto: 'Auto', mpv: 'MPV', exo: 'EXO', exn: 'N-EXO', mpv2: 'MPV2' }[S.engine] || 'Auto'}</strong>
       </button>
+      ${btn('playerLogs', 'Player Logs', icon('rows', 22) + '<span class="flex">Player Logs<small>Engine, buffering, error and reconnect logs. Copy and share.</small></span>' + icon('right', 16), 'setting')}
     </div>
 
     <h2 class="sub">Browsing</h2>
@@ -1978,6 +1979,45 @@ function openSettings() {
   }
   wireSwitch('#tgMotion', 'reduceMotion', (on) => notify(on ? 'Reduced motion enabled' : 'Animations enabled'));
   wireSwitch('#tgHistory', 'pauseHistory', (on) => notify(on ? 'History paused' : 'History resumed'));
+}
+
+function openPlayerLogs() {
+  const readLogs = () => {
+    try { return native?.getPlayerLogs ? String(native.getPlayerLogs() || '') : ''; } catch (_) { return ''; }
+  };
+  const body = `<div class="pad">
+    <div style="display:flex;gap:8px;margin-bottom:12px;">
+      <button type="button" class="cta primary" id="copyPlayerLogs" style="flex:1;">Copy logs</button>
+      <button type="button" class="cta" id="refreshPlayerLogs" style="flex:1;">Refresh</button>
+      <button type="button" class="cta" id="clearPlayerLogs" style="flex:1;">Clear</button>
+    </div>
+    <pre id="playerLogText" style="margin:0;padding:12px;border-radius:12px;background:rgba(255,255,255,.06);font-size:11px;line-height:1.5;white-space:pre-wrap;word-break:break-word;user-select:text;-webkit-user-select:text;"></pre>
+  </div>`;
+  const layer = openPage('Player Logs', body);
+  const pre = $('#playerLogText', layer);
+  const render = () => {
+    const text = readLogs();
+    pre.textContent = text || 'No player logs yet. Play something first, then come back here.';
+    const scroller = $('.scroll', layer);
+    if (scroller) scroller.scrollTop = scroller.scrollHeight;
+  };
+  $('#copyPlayerLogs', layer)?.addEventListener('click', () => {
+    const text = readLogs();
+    if (!text) { notify('No player logs to copy'); return; }
+    if (native?.copyText) { native.copyText(text); notify('Player logs copied'); }
+    else if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(text)
+        .then(() => notify('Player logs copied'))
+        .catch(() => notify('Could not copy'));
+    } else notify('Could not copy');
+  });
+  $('#refreshPlayerLogs', layer)?.addEventListener('click', render);
+  $('#clearPlayerLogs', layer)?.addEventListener('click', () => {
+    try { native?.clearPlayerLogs?.(); } catch (_) {}
+    render();
+    notify('Player logs cleared');
+  });
+  render();
 }
 
 function renderAddonsList(root) {
@@ -2301,6 +2341,9 @@ document.addEventListener('click', async (e) => {
       break;
     case 'catalogManager':
       openCatalogManager();
+      break;
+    case 'playerLogs':
+      openPlayerLogs();
       break;
     case 'clearCache':
       Stremio.clearCaches();

@@ -26,6 +26,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        PlayerLogs.init(this)
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
@@ -290,6 +291,14 @@ class MainActivity : AppCompatActivity() {
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                 cm?.setPrimaryClip(ClipData.newPlainText("StremBox", text))
             }
+        }
+
+        @JavascriptInterface
+        fun getPlayerLogs(): String = PlayerLogs.read()
+
+        @JavascriptInterface
+        fun clearPlayerLogs() {
+            PlayerLogs.clear()
         }
 
         @JavascriptInterface
