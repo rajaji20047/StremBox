@@ -80,6 +80,7 @@ import java.net.URL
 import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.Executors
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -242,6 +243,19 @@ class PlayerActivity : AppCompatActivity() {
     private var exoDecoderMode = "HW"
     private var exoAudioTracks: List<ExoTrackChoice> = emptyList()
     private var exoSubTracks: List<ExoTrackChoice> = emptyList()
+    // EXO/N-EXO seek watch: some MKV links have no cues, so the
+    // MatroskaExtractor cannot seek them even though MPV (FFmpeg
+    // demuxer) seeks the same link fine. A big out-of-buffer seek is
+    // watched until it lands; if it lands wrong, errors, ends early
+    // or never lands, MPV takes over at the seek target. This is
+    // seek-failure detection only -- ordinary buffering with no
+    // pending seek is never timed or treated as failure.
+    private var exoSeekTargetMs = -1L
+    private var exoSeekStartedAtMs = 0L
+    private var exoSeekGen = -1
+    private var exoSeekEngine = ""
+    private var exoSeekLastBufferedMs = -1L
+    private var exoSeekLastProgressAtMs = 0L
 
     // Fourth engine: FSPlayer (ijkplayer successor, FFmpeg 8.1.2).
     private var fsPlayer: FSPlayer? = null
@@ -674,6 +688,7 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun stopPlayback() {
         playbackGeneration++
+        clearExoSeekWatch()
         captureCurrentPosition()
         // Exact stuck frame before the surface is torn down, so the
         // switch/reconnect loading sits on it, not poster/black.
@@ -799,6 +814,82 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
+
+    private fun clearExoSeekWatch() {
+        exoSeekTargetMs = -1L
+        exoSeekGen = -1
+        exoSeekEngine = ""
+        exoSeekLastBufferedMs = -1L
+    }
+
+    private fun armExoSeekWatch(engine: String, targetMs: Long, gen: Int) {
+        exoSeekTargetMs = targetMs
+        exoSeekStartedAtMs = System.currentTimeMillis()
+        exoSeekGen = gen
+        exoSeekEngine = engine
+        exoSeekLastBufferedMs = -1L
+        exoSeekLastProgressAtMs = exoSeekStartedAtMs
+    }
+
+    // Seek could not land in EXO/N-EXO: MPV takes over at the exact
+    // seek target (its FFmpeg demuxer seeks cue-less MKV fine).
+    // preferredEngine is untouched, so a manual EXO/N-EXO pick still
+    // sticks for the next source/episode; only this playback moves.
+    private fun switchToMpvForSeek(engine: String, targetMs: Long, gen: Int): Boolean {
+        if (destroyed || gen != playbackGeneration) return false
+        if (PlayerPrefs.ENGINE_MPV in failedEngines) {
+            clearExoSeekWatch()
+            return false
+        }
+        clearExoSeekWatch()
+        failedEngines.add(engine)
+        mpvRetryCount = 0
+        mpvRetryAtPosMs = -1L
+        evalJs(
+            "window._showToast&&window._showToast('${engineDisplayName(engine)} seek failed — switching to MPV')",
+        )
+        startPlayback(targetMs, PlayerPrefs.ENGINE_MPV)
+        return true
+    }
+
+    private fun checkExoSeekWatch(player: ExoPlayer) {
+        val target = exoSeekTargetMs
+        if (target < 0L || exoSeekGen != playbackGeneration) return
+        val engine = exoSeekEngine
+        val gen = exoSeekGen
+        val now = System.currentTimeMillis()
+        val elapsed = now - exoSeekStartedAtMs
+        val pos = player.currentPosition
+        val state = player.playbackState
+        if (state == Player.STATE_READY) {
+            val nearEnd = lastDurationMs > 0L && target > lastDurationMs - 25_000L
+            when {
+                abs(pos - target) <= 20_000L -> clearExoSeekWatch()
+                // Landed far from the target (snapped back / wrong
+                // cue): that is a failed seek, not buffering.
+                !nearEnd && elapsed >= 1_500L ->
+                    switchToMpvForSeek(engine, target, gen)
+            }
+            return
+        }
+        if (state != Player.STATE_BUFFERING && state != Player.STATE_IDLE) return
+        // Still loading the seek target. Buffered data advancing
+        // means the net is feeding it -- never call that failure.
+        // Only a seek whose buffered position has stopped moving
+        // for a long stretch, or that has not landed after a very
+        // generous window, hands over to MPV at the same target.
+        val buffered = player.bufferedPosition
+        if (exoSeekLastBufferedMs < 0L ||
+            abs(buffered - exoSeekLastBufferedMs) > 1_000L
+        ) {
+            exoSeekLastBufferedMs = buffered
+            exoSeekLastProgressAtMs = now
+        }
+        val stalledMs = now - exoSeekLastProgressAtMs
+        if ((elapsed >= 20_000L && stalledMs >= 12_000L) || elapsed >= 45_000L) {
+            switchToMpvForSeek(engine, target, gen)
+        }
+    }
 
     private fun tryAutoFallback(engine: String, resumeMs: Long, gen: Int): Boolean {
         if (destroyed || gen != playbackGeneration) return false
@@ -1446,6 +1537,17 @@ class PlayerActivity : AppCompatActivity() {
                         onPlaybackReadyCommon(gen)
                     }
                     Player.STATE_ENDED -> {
+                        // Ended far from the end while a seek was
+                        // still landing: the extractor gave up on
+                        // the seek, MPV takes the target instead.
+                        val seekTarget = exoSeekTargetMs
+                        if (seekTarget >= 0L && exoSeekGen == gen &&
+                            lastDurationMs > 0L &&
+                            seekTarget < lastDurationMs - 30_000L &&
+                            switchToMpvForSeek(engine, seekTarget, gen)
+                        ) {
+                            return
+                        }
                         captureCurrentPosition()
                         handleStreamEnd(engine, gen, eofReached = true)
                         return
@@ -1533,6 +1635,15 @@ class PlayerActivity : AppCompatActivity() {
             override fun onPlayerError(error: PlaybackException) {
                 if (destroyed || gen != playbackGeneration) return
                 android.util.Log.w("StremBoxEXO", "${engineDisplayName(engine)} error", error)
+                // Error while a seek was landing: go straight to
+                // MPV at the seek target instead of reconnecting
+                // the same engine at the wrong position.
+                val seekTarget = exoSeekTargetMs
+                if (seekTarget >= 0L && exoSeekGen == gen &&
+                    switchToMpvForSeek(engine, seekTarget, gen)
+                ) {
+                    return
+                }
                 captureCurrentPosition()
                 handleStreamEnd(engine, gen, failed = true)
             }
@@ -1554,6 +1665,9 @@ class PlayerActivity : AppCompatActivity() {
         if (seekToMs > 1000L) player.setMediaItem(item, seekToMs) else player.setMediaItem(item)
         player.prepare()
         player.playWhenReady = !userPaused
+        // Resume/start position is a seek too: if this engine cannot
+        // land it, MPV takes over at the same position.
+        if (seekToMs >= 30_000L) armExoSeekWatch(engine, seekToMs, gen)
     }
 
     // Fourth engine: FSPlayer. ijkplayer-style lifecycle
@@ -2458,6 +2572,7 @@ class PlayerActivity : AppCompatActivity() {
                                 mpvRetryCount = 0
                                 mpvRetryAtPosMs = -1L
                             }
+                            checkExoSeekWatch(player)
                         }
                     }
                     maybeCaptureFreezeFrame()
@@ -2825,6 +2940,7 @@ class PlayerActivity : AppCompatActivity() {
                 if (!inBuffer) captureFreezeNow()
                 isBuffering = !userPaused && !inBuffer
                 evalJs("UI.buffering(${isBuffering})")
+                var switchedToMpv = false
                 if (activeEngine == PlayerPrefs.ENGINE_FS) {
                     fsLastMoveAtMs = System.currentTimeMillis()
                     if (fsPrepared) {
@@ -2833,16 +2949,36 @@ class PlayerActivity : AppCompatActivity() {
                         fsPendingSeekMs = targetMs
                     }
                 } else if (isExoFamily(activeEngine)) {
-                    exoPlayer?.seekTo(targetMs)
+                    val player = exoPlayer
+                    if (player != null) {
+                        val fromMs = player.currentPosition
+                        val bigJump = !inBuffer && abs(targetMs - fromMs) >= 30_000L
+                        // Extractor says this item cannot seek at
+                        // all: do not even try, MPV seeks it.
+                        switchedToMpv = bigJump && !player.isCurrentMediaItemSeekable &&
+                            switchToMpvForSeek(activeEngine, targetMs, playbackGeneration)
+                        if (!switchedToMpv) {
+                            player.seekTo(targetMs)
+                            if (bigJump) {
+                                armExoSeekWatch(activeEngine, targetMs, playbackGeneration)
+                            } else {
+                                clearExoSeekWatch()
+                            }
+                        }
+                    }
                 } else if (mpvActive && mpvFileLoaded) {
                     val seekSec = value.toString()
                     mpvExec { it.command("seek", seekSec, "absolute") }
                 } else {
                     mpvPendingSeekMs = targetMs
                 }
-                if (isBuffering) showFreezeFrame() else hideFreezeFrame()
-                lastPositionMs = targetMs
-                sendState()
+                // On an MPV switch startPlayback already set the
+                // freeze frame / position / state for the target.
+                if (!switchedToMpv) {
+                    if (isBuffering) showFreezeFrame() else hideFreezeFrame()
+                    lastPositionMs = targetMs
+                    sendState()
+                }
             }
 
             "engine" -> {
