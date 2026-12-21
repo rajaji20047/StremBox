@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Asal app version native se; hardcode sirf fallback hai.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '1.5.3'; } catch (_) { return '1.5.3'; }
+  try { return native?.getAppVersion?.() || '1.5.4'; } catch (_) { return '1.5.4'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -1607,8 +1607,17 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   // (KING 2026-12-22). Same pick rules as before.
   const sheetLayer = document.createElement('section');
   sheetLayer.className = 'layer playLoading';
-  sheetLayer.innerHTML = `<div class="playLoadingInner">${spin}
-    <p class="playLoadingTitle">${html(displayTitle)}</p>
+  // Poster-first like the player itself (KING 2026-12-22):
+  // fetch happens behind the title poster, not a black screen.
+  const baseItem = getItem(playKey && playKey.includes('|') ? playKey.split('|')[0] : playKey);
+  const posterUrl = baseItem?.background || baseItem?.poster || '';
+  const logoUrl = baseItem?.logo || '';
+  sheetLayer.innerHTML = `${!logoUrl && posterUrl ? `<img class="playLoadingPoster" alt="" src="${html(posterUrl)}">` : ''}
+    <div class="playLoadingShade"></div>
+    <div class="playLoadingInner">${spin}
+    ${logoUrl
+      ? `<img class="playLoadingLogo" alt="${html(displayTitle)}" src="${html(logoUrl)}" onerror="this.outerHTML='<p class=playLoadingTitle>${html(displayTitle)}</p>'">`
+      : `<p class="playLoadingTitle">${html(displayTitle)}</p>`}
     <small id="autoPlayMsg">Finding the fastest link…</small></div>`;
   $('#layers').appendChild(sheetLayer);
   const obs = new MutationObserver(() => {
