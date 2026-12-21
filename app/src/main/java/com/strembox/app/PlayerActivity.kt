@@ -1917,17 +1917,17 @@ class PlayerActivity : AppCompatActivity() {
             // slower than the file, but a normal VOD player waits
             // for a real bank before resuming, so the ring comes
             // rarely instead of constantly: resume after rebuffer
-            // only on an 8s bank, and let the bank grow to 180s
+            // only on a real bank, and let the bank grow to 180s
             // whenever a speed burst allows (byte cap raised from
             // the 144MB muxed default, which stopped a 4K bank at
             // ~45s, to 192MB). Back buffer 30s in RAM; older
             // seek-back hits the disk cache.
-            // Start bank is 4s, not 1s: log 2026-12-21 Bad Day
-            // N-EXO went READY on a 1.1s bank and BUFFERING again
-            // 1.3s later (aheadMs=196), then waited for the 8s
-            // rebuffer bank anyway. One slightly longer first
-            // ring beats ring-play-ring.
-            .setBufferDurationsMs(60_000, 180_000, 4_000, 8_000)
+            // Start bank 2.5s (Media3 default): 1s went READY
+            // then BUFFERING 1.3s later (Bad Day log), while 4s
+            // held Kapil Show's first frame behind the ring for
+            // 3.6s after it rendered and made seek wait ~6s.
+            // Rebuffer bank 6s: real bank, shorter ring than 8s.
+            .setBufferDurationsMs(60_000, 180_000, 2_500, 6_000)
             .setTargetBufferBytes(192 * 1024 * 1024)
             .setBackBuffer(30_000, true)
             .setPrioritizeTimeOverSizeThresholds(true)
@@ -3540,12 +3540,49 @@ class PlayerActivity : AppCompatActivity() {
         val gen = ++posterLoadGen
         Thread {
             try {
-                val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 6000
-                    readTimeout = 8000
-                    setRequestProperty("User-Agent", DEFAULT_UA)
+                // Poster must not steal stream bandwidth on every
+                // play: disk-cache it, ask TMDB for w780 instead
+                // of original, and give up fast. A late poster is
+                // dropped anyway once the first frame shows.
+                val fetchUrl = url
+                    .replace("image.tmdb.org/t/p/original/", "image.tmdb.org/t/p/w780/")
+                    .replace("image.tmdb.org/t/p/w1280/", "image.tmdb.org/t/p/w780/")
+                val cacheFile = java.io.File(
+                    cacheDir,
+                    "poster-cache/" + fetchUrl.hashCode().toString(16) + ".img",
+                )
+                val bytes = if (cacheFile.isFile && cacheFile.length() in 1..2_000_000L) {
+                    cacheFile.readBytes()
+                } else {
+                    val conn = (URL(fetchUrl).openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 3000
+                        readTimeout = 4000
+                        setRequestProperty("User-Agent", DEFAULT_UA)
+                    }
+                    try {
+                        val data = conn.inputStream.use { input ->
+                            val out = java.io.ByteArrayOutputStream()
+                            val buf = ByteArray(32 * 1024)
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                out.write(buf, 0, n)
+                                if (out.size() > 2_000_000) break
+                            }
+                            out.toByteArray()
+                        }
+                        if (data.isNotEmpty() && data.size <= 2_000_000) {
+                            try {
+                                cacheFile.parentFile?.mkdirs()
+                                cacheFile.writeBytes(data)
+                            } catch (_: Throwable) {
+                            }
+                        }
+                        data
+                    } finally {
+                        try { conn.disconnect() } catch (_: Throwable) {}
+                    }
                 }
-                val bytes = conn.inputStream.use { it.readBytes() }
                 val bmp = run {
                     val bounds = android.graphics.BitmapFactory.Options()
                         .apply { inJustDecodeBounds = true }
@@ -3585,7 +3622,6 @@ class PlayerActivity : AppCompatActivity() {
                         }
                     }
                 }
-                conn.disconnect()
             } catch (_: Throwable) {
             }
         }.start()

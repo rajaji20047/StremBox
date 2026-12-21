@@ -285,22 +285,29 @@ const Stremio = (() => {
     if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.data;
 
     const eligible = addons.filter((a) => addonSupports(a, 'meta', type, id));
-    for (const addon of eligible) {
+    // Parallel, first success wins: sequential addons meant one
+    // slow meta addon held the details page (poster/logo/desc)
+    // hostage for its full timeout before the next was tried.
+    const attempts = eligible.map(async (addon) => {
       const urls = [
         `${addon.baseUrl}/meta/${encodeURIComponent(type)}/${id}.json`,
         `${addon.baseUrl}/meta/${encodeURIComponent(type)}/${encodeURIComponent(id)}.json`,
       ];
       for (const u of urls) {
         try {
-          const data = await fetchJson(u, 15000);
-          if (data?.meta && data.meta.id) {
-            cacheSet(metaCache, cacheKey, { at: Date.now(), data: data.meta }, 30);
-            return data.meta;
-          }
+          const data = await fetchJson(u, 8000);
+          if (data?.meta && data.meta.id) return data.meta;
         } catch (_) {}
       }
+      throw new Error('no meta');
+    });
+    try {
+      const meta = await Promise.any(attempts);
+      cacheSet(metaCache, cacheKey, { at: Date.now(), data: meta }, 30);
+      return meta;
+    } catch (_) {
+      return null;
     }
-    return null;
   }
 
   function sanitizeStream(s) {

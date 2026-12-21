@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Asal app version native se; hardcode sirf fallback hai.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '1.4.6'; } catch (_) { return '1.4.6'; }
+  try { return native?.getAppVersion?.() || '1.4.7'; } catch (_) { return '1.4.7'; }
 }
 function isNewerVersion(tag, cur) {
   const a = String(tag).split('.').map((n) => parseInt(n, 10) || 0);
@@ -396,7 +396,16 @@ document.addEventListener('error', (ev) => {
 
   const kind = img.dataset.imgKind || (img.classList.contains('cover') || img.classList.contains('epThumb') || img.classList.contains('cwImg') ? 'bg' : (img.classList.contains('dtLogo') || img.classList.contains('stremHeroLogo') || img.classList.contains('wideLogo') ? 'logo' : 'poster'));
   if (kind === 'logo') {
-    img.classList.add('imgDead');
+    // Dead logo must not leave a blank title: fall back to text.
+    const title = img.dataset.title || img.alt || '';
+    if (title && img.classList.contains('dtLogo')) {
+      const h = document.createElement('h1');
+      h.className = 'dtTitle';
+      h.textContent = title;
+      img.replaceWith(h);
+    } else {
+      img.classList.add('imgDead');
+    }
     return;
   }
 
@@ -423,12 +432,12 @@ document.addEventListener('error', (ev) => {
   img.setAttribute('src', cands[0]);
 }, true);
 
-function posterCard(m, rank = 0) {
+function posterCard(m, rank = 0, eager = false) {
   rememberItem(m);
   const k = itemKey(m);
   const { src: imgSrc, imdb } = resolveInitialImg(m.poster, m.background, m.id, 'poster');
   const imgHtml = imgSrc
-    ? `<img alt="${html(m.name)}" loading="lazy" decoding="async" data-img-kind="poster" ${imdb ? `data-imdb="${html(imdb)}"` : ''} src="${html(imgSrc)}">`
+    ? `<img alt="${html(m.name)}" ${eager ? 'fetchpriority="high"' : 'loading="lazy"'} decoding="async" data-img-kind="poster" ${imdb ? `data-imdb="${html(imdb)}"` : ''} src="${html(imgSrc)}">`
     : `<div style="aspect-ratio:2/3;background:#19191f;width:100%"></div>`;
   const capHtml = `<span class="stremCardTitle">${html(m.name)}</span>`;
   if (rank > 0) {
@@ -437,7 +446,7 @@ function posterCard(m, rank = 0) {
   return btn('detail', m.name, `${imgHtml}${capHtml}`, 'poster', k);
 }
 
-function wideCard(m) {
+function wideCard(m, eager = false) {
   rememberItem(m);
   const k = itemKey(m);
   const { src: imgSrc, imdb } = resolveInitialImg(m.background, m.poster, m.id, 'bg');
@@ -448,7 +457,7 @@ function wideCard(m) {
   return btn(
     'detail',
     m.name,
-    `${imgSrc ? `<img alt="${html(m.name)}" loading="lazy" decoding="async" data-img-kind="bg" ${imdb ? `data-imdb="${html(imdb)}"` : ''} src="${html(imgSrc)}">` : ''}<span class="wideShade"></span>${ratingBadge}${titleEl}`,
+    `${imgSrc ? `<img alt="${html(m.name)}" ${eager ? 'fetchpriority="high"' : 'loading="lazy"'} decoding="async" data-img-kind="bg" ${imdb ? `data-imdb="${html(imdb)}"` : ''} src="${html(imgSrc)}">` : ''}<span class="wideShade"></span>${ratingBadge}${titleEl}`,
     'wideCard',
     k,
   );
@@ -544,7 +553,7 @@ function renderHeroHtml() {
       : `<h2 class="stremHeroTitle">${html(m.name)}</h2>`;
     const saved = isSaved(k);
     return `<article class="banner" data-id="${html(k)}">
-      ${cover ? `<img class="cover" alt="" decoding="async" data-img-kind="bg" ${imdb ? `data-imdb="${html(imdb)}"` : ''} src="${html(cover)}" ${i > 0 ? 'loading="lazy"' : ''}>` : ''}
+      ${cover ? `<img class="cover" alt="" decoding="async" data-img-kind="bg" ${imdb ? `data-imdb="${html(imdb)}"` : ''} src="${html(cover)}" ${i > 0 ? 'loading="lazy"' : 'fetchpriority="high"'}>` : ''}
       <div class="shade"></div>
       ${btn('detail', m.name, '', 'heroOpen', k)}
       <div class="heroInfo">
@@ -897,8 +906,8 @@ function renderHomeShell(loading = false) {
           const label = `${r.title} · ${r.type === 'series' ? 'Series' : 'Movies'}`;
           const railCls = isRank ? 'ranking' : (isLand ? 'land' : '');
           const cardsHtml = isLand
-            ? r.items.slice(0, 16).map((m) => wideCard(m)).join('')
-            : r.items.slice(0, isRank ? 10 : 20).map((m, i) => posterCard(m, isRank ? i + 1 : 0)).join('');
+            ? r.items.slice(0, 16).map((m, i) => wideCard(m, idx === 0 && i < 4)).join('')
+            : r.items.slice(0, isRank ? 10 : 20).map((m, i) => posterCard(m, isRank ? i + 1 : 0, idx === 0 && i < 6)).join('');
           return `<section class="row">
             <h2>${btn('openCatalog', label, html(r.title) + `<span class="rowHeadMeta">${html(r.type === 'series' ? 'Series' : 'Movies')} · ${html(r.addonName)}</span>` + icon('right', 18), 'rowTitle', r.key)}</h2>
             <div class="rail ${railCls}">${cardsHtml}</div>
@@ -1193,7 +1202,7 @@ async function openDetail(key) {
   }
   const type = base.type || 'movie';
   const id = base.id;
-  const cover = base.background || base.poster || '';
+  const { src: cover, imdb: coverImdb } = resolveInitialImg(base.background, base.poster, id, 'bg');
   const saved = isSaved(key);
   const liked = isLiked(key);
   const watched = isWatched(key);
@@ -1212,10 +1221,10 @@ async function openDetail(key) {
     </div>
     <div class="scroll">
       <div class="artTop">
-        ${cover ? `<img alt="" decoding="async" data-img-kind="bg" data-imdb="${html(extractImdbId(id))}" src="${html(cover)}">` : ''}
+        ${cover ? `<img alt="" fetchpriority="high" decoding="async" data-img-kind="bg" ${coverImdb ? `data-imdb="${html(coverImdb)}"` : ''} src="${html(cover)}">` : ''}
         <div class="vignette"></div>
         <div class="dtTitleWrap">
-          ${base.logo ? `<img class="dtLogo" alt="${html(base.name)}" decoding="async" data-img-kind="logo" src="${html(base.logo)}">` : `<h1 class="dtTitle">${html(base.name)}</h1>`}
+          ${base.logo ? `<img class="dtLogo" alt="${html(base.name)}" data-title="${html(base.name)}" decoding="async" data-img-kind="logo" src="${html(base.logo)}">` : `<h1 class="dtTitle">${html(base.name)}</h1>`}
         </div>
       </div>
       <div class="dtInfo">
@@ -1258,12 +1267,37 @@ async function openDetail(key) {
     });
   }
 
-  const topImg = $('.artTop > img:first-child', layer);
-  const bg = meta.background || cover;
-  if (bg && topImg && topImg.src !== bg) topImg.src = bg;
+  const { src: bg, imdb: bgImdb } = resolveInitialImg(meta.background, meta.poster || cover, meta.id || id, 'bg');
+  if (bg) {
+    let topImg = $('.artTop > img:first-child', layer);
+    if (!topImg) {
+      // No cover at first paint: insert one now that meta arrived.
+      topImg = document.createElement('img');
+      topImg.alt = '';
+      topImg.dataset.imgKind = 'bg';
+      const art = $('.artTop', layer);
+      if (art) art.prepend(topImg);
+    }
+    if (topImg && topImg.getAttribute('src') !== bg && !deadImgUrls.has(bg)) {
+      if (bgImdb) topImg.dataset.imdb = bgImdb;
+      topImg.removeAttribute('data-fb-step');
+      topImg.classList.remove('imgDead');
+      topImg.src = bg;
+    }
+  }
   if (meta.logo && !$('.dtLogo', layer)) {
+    // Swap title -> logo only after the logo actually loads;
+    // a dead logo URL must not blank the title.
     const tw = $('.dtTitleWrap', layer);
-    if (tw) tw.innerHTML = `<img class="dtLogo" alt="${html(meta.name)}" src="${html(meta.logo)}">`;
+    if (tw) {
+      const probe = new Image();
+      probe.onload = () => {
+        if (layer.isConnected) {
+          tw.innerHTML = `<img class="dtLogo" alt="${html(meta.name)}" data-title="${html(meta.name)}" decoding="async" data-img-kind="logo" src="${html(meta.logo)}">`;
+        }
+      };
+      probe.src = meta.logo;
+    }
   }
   const ml = $('#dtMetaLine', layer);
   if (ml) ml.innerHTML = formatMetaRow(meta);
