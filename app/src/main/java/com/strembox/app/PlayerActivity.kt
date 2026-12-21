@@ -1866,8 +1866,10 @@ class PlayerActivity : AppCompatActivity() {
                     // FS reports the stream rotation metadata here
                     // (ijk heritage) and does not turn the picture
                     // itself on the SW path -- KING's screenshot:
-                    // video + subtitle 90 degrees sideways. Rotate
-                    // the surface view like EXO does.
+                    // video + subtitle 90 degrees sideways.
+                    // applyFsAspect pushes it to the native
+                    // renderer via setRotateDegrees; the surface
+                    // itself stays full landscape.
                     IMediaPlayer.MEDIA_INFO_VIDEO_ROTATION_CHANGED -> {
                         fsVideoRotation = ((extra % 360) + 360) % 360
                         applyFsAspect()
@@ -2005,35 +2007,25 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
-    // Size the FS surface itself to the target aspect (centered,
-    // container clips overflow), so every format mode works the
-    // same as MPV/EXO: Original / Fill / Stretch / 16:9 / 4:3.
+    // FS surface stays the whole landscape container for
+    // Original/Fill/Stretch: FSPlayer's native renderer already
+    // fits/covers/stretches the picture (rotation included) into
+    // its surface via setScalingMode. Also sizing the surface to
+    // a computed video-aspect box double-applied the aspect --
+    // with rotation metadata the inverted ratio made a portrait
+    // box, so controls were landscape but the video played
+    // portrait/stretched inside it (KING's FS screenshots).
+    // Only the fixed 16:9 / 4:3 modes size the surface, and that
+    // box comes from the target ratio alone, never the video's.
     private fun applyFsAspect() {
         if (!::fsSurface.isInitialized || !::videoContainer.isInitialized) return
         val viewW = videoContainer.width
         val viewH = videoContainer.height
         if (viewW <= 0 || viewH <= 0) return
-        val rotated = fsVideoRotation == 90 || fsVideoRotation == 270
-        val videoRatio = if (fsVideoW > 0 && fsVideoH > 0) {
-            val coded = fsVideoW.toFloat() * fsSarRatio / fsVideoH.toFloat()
-            if (rotated) 1f / coded else coded
-        } else {
-            16f / 9f
-        }
         val viewRatio = viewW.toFloat() / viewH.toFloat()
         var targetW = viewW
         var targetH = viewH
         when (formatMode % 5) {
-            0 -> { // Original: fit inside
-                if (videoRatio > viewRatio) targetH = (viewW / videoRatio).roundToInt()
-                else targetW = (viewH * videoRatio).roundToInt()
-            }
-            1 -> { // Fill: cover, crop overflow
-                if (videoRatio > viewRatio) targetW = (viewH * videoRatio).roundToInt()
-                else targetH = (viewW / videoRatio).roundToInt()
-            }
-            2 -> { // Stretch: whole container
-            }
             3 -> { // 16:9
                 val target = 16f / 9f
                 if (target > viewRatio) targetH = (viewW / target).roundToInt()
@@ -2044,14 +2036,16 @@ class PlayerActivity : AppCompatActivity() {
                 if (target > viewRatio) targetH = (viewW / target).roundToInt()
                 else targetW = (viewH * target).roundToInt()
             }
+            else -> { // Original / Fill / Stretch: whole container,
+                // native scaling mode below does the fitting.
+            }
         }
         // Do NOT rotate the SurfaceView itself: its surface is a
         // separate compositor layer, so view rotation + swapped
         // layout box stretched the picture sideways (KING's FS
         // screenshot). FSPlayer rotates natively via
-        // setRotateDegrees (verified in the 1.1.2 AAR); the layout
-        // box stays the visual-aspect box computed above and the
-        // native renderer fits the rotated picture into it.
+        // setRotateDegrees (verified in the 1.1.2 AAR) inside the
+        // full landscape surface.
         fsSurface.rotation = 0f
         val lp = fsSurface.layoutParams as? FrameLayout.LayoutParams ?: return
         if (lp.width != targetW || lp.height != targetH) {
