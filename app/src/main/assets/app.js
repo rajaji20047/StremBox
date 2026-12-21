@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Asal app version native se; hardcode sirf fallback hai.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '1.3.9'; } catch (_) { return '1.3.9'; }
+  try { return native?.getAppVersion?.() || '1.4.0'; } catch (_) { return '1.4.0'; }
 }
 function isNewerVersion(tag, cur) {
   const a = String(tag).split('.').map((n) => parseInt(n, 10) || 0);
@@ -59,10 +59,11 @@ function loadState() {
         if (!s.metaMap || typeof s.metaMap !== 'object') s.metaMap = {};
         if (!s.lastSeason || typeof s.lastSeason !== 'object') s.lastSeason = {};
         if (!s.lastEpisode || typeof s.lastEpisode !== 'object') s.lastEpisode = {};
-        // MPV first, EXO second, N-EXO third, FS fourth. Old
+        // MPV first, EXO second, N-EXO third, MPV2 fourth. Old
         // NEXT/VLC choices return to Auto.
         delete s.autoFallback;
-        if (!['auto', 'mpv', 'exo', 'exn', 'fs'].includes(s.engine)) s.engine = 'auto';
+        if (s.engine === 'fs') s.engine = 'mpv2';
+        if (!['auto', 'mpv', 'exo', 'exn', 'mpv2'].includes(s.engine)) s.engine = 'auto';
         // HW/SW is always auto by source; drop old manual choices.
         Object.keys(s).forEach((k) => {
           if (k.endsWith('HwDecode')) delete s[k];
@@ -134,7 +135,8 @@ function syncPrefsFromNative() {
   if (!native?.getPrefs) return;
   try {
     const p = JSON.parse(native.getPrefs() || '{}');
-    if (['auto', 'mpv', 'exo', 'exn', 'fs'].includes(p.engine)) S.engine = p.engine;
+    if (p.engine === 'fs') p.engine = 'mpv2';
+    if (['auto', 'mpv', 'exo', 'exn', 'mpv2'].includes(p.engine)) S.engine = p.engine;
   } catch (_) {}
 }
 
@@ -142,7 +144,7 @@ function savePrefsToNative() {
   if (!native?.savePrefs) return;
   try {
     native.savePrefs(JSON.stringify({
-      engine: ['auto', 'mpv', 'exo', 'exn', 'fs'].includes(S.engine) ? S.engine : 'auto',
+      engine: ['auto', 'mpv', 'exo', 'exn', 'mpv2'].includes(S.engine) ? S.engine : 'auto',
     }));
   } catch (_) {}
 }
@@ -1820,8 +1822,8 @@ function openSettings() {
     <div class="group">
       <button type="button" class="setting" id="playerEngine">
         ${icon('play', 22)}
-        <span class="flex">Player<small id="playerEngineSub">${{ auto: 'Auto plays MPV first; on error EXO, N-EXO, then FS.', mpv: 'MPV first; on error EXO, N-EXO, then FS.', exo: 'EXO first; on error MPV, N-EXO, then FS.', exn: 'N-EXO first; on error MPV, EXO, then FS.', fs: 'FS first; on error MPV, EXO, then N-EXO.' }[S.engine] || 'Auto plays MPV first; on error EXO, N-EXO, then FS.'}</small></span>
-        <strong id="playerEngineValue">${{ auto: 'Auto', mpv: 'MPV', exo: 'EXO', exn: 'N-EXO', fs: 'FS' }[S.engine] || 'Auto'}</strong>
+        <span class="flex">Player<small id="playerEngineSub">${{ auto: 'Auto plays MPV first; on error EXO, N-EXO, then MPV2.', mpv: 'MPV first; on error EXO, N-EXO, then MPV2.', exo: 'EXO first; on error MPV, N-EXO, then MPV2.', exn: 'N-EXO first; on error MPV, EXO, then MPV2.', mpv2: 'MPV2 first; on error MPV, EXO, then N-EXO.' }[S.engine] || 'Auto plays MPV first; on error EXO, N-EXO, then MPV2.'}</small></span>
+        <strong id="playerEngineValue">${{ auto: 'Auto', mpv: 'MPV', exo: 'EXO', exn: 'N-EXO', mpv2: 'MPV2' }[S.engine] || 'Auto'}</strong>
       </button>
     </div>
 
@@ -1843,7 +1845,7 @@ function openSettings() {
       <img src="logo.webp" alt="StremBox" style="width:72px;height:72px;object-fit:contain;display:block;margin:0 auto;">
       <div style="font-size:21px;font-weight:850;letter-spacing:.02em;margin-top:8px;">STREM<span style="color:#0becd3;">BOX</span></div>
       <div style="font-size:10px;font-weight:600;letter-spacing:.42em;color:var(--dim);margin-top:3px;padding-left:.42em;">STREAMING HUB</div>
-      <div style="font-size:12px;color:var(--dim);margin-top:14px;">MPV &middot; EXO &middot; N-EXO &middot; FS players</div>
+      <div style="font-size:12px;color:var(--dim);margin-top:14px;">MPV &middot; EXO &middot; N-EXO &middot; MPV2 players</div>
       <p style="font-size:11px;line-height:1.55;color:var(--dim);margin:10px auto 0;max-width:420px;padding:0 18px;">Disclaimer: This app does not host, store, or bundle any copyrighted media content. Out of the box, it connects to metadata catalogs (TMDB / Cinemeta) and lets users bring their own Stremio-compatible HTTP addons or direct media URLs.</p>
     </div>
   </div>`;
@@ -1863,16 +1865,16 @@ function openSettings() {
   const engineBtn = $('#playerEngine', layer);
   if (engineBtn) {
     engineBtn.addEventListener('click', () => {
-      const order = ['auto', 'mpv', 'exo', 'exn', 'fs'];
+      const order = ['auto', 'mpv', 'exo', 'exn', 'mpv2'];
       S.engine = order[(order.indexOf(S.engine) + 1) % order.length] || 'auto';
       save();
-      $('#playerEngineValue', layer).textContent = { auto: 'Auto', mpv: 'MPV', exo: 'EXO', exn: 'N-EXO', fs: 'FS' }[S.engine];
+      $('#playerEngineValue', layer).textContent = { auto: 'Auto', mpv: 'MPV', exo: 'EXO', exn: 'N-EXO', mpv2: 'MPV2' }[S.engine];
       $('#playerEngineSub', layer).textContent = {
-        auto: 'Auto plays MPV first; on error EXO, N-EXO, then FS.',
-        mpv: 'MPV first; on error EXO, N-EXO, then FS.',
-        exo: 'EXO first; on error MPV, N-EXO, then FS.',
-        exn: 'N-EXO first; on error MPV, EXO, then FS.',
-        fs: 'FS first; on error MPV, EXO, then N-EXO.',
+        auto: 'Auto plays MPV first; on error EXO, N-EXO, then MPV2.',
+        mpv: 'MPV first; on error EXO, N-EXO, then MPV2.',
+        exo: 'EXO first; on error MPV, N-EXO, then MPV2.',
+        exn: 'N-EXO first; on error MPV, EXO, then MPV2.',
+        mpv2: 'MPV2 first; on error MPV, EXO, then N-EXO.',
       }[S.engine];
     });
   }

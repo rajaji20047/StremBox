@@ -11,8 +11,8 @@ android {
         applicationId = "com.strembox.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 26
-        versionName = "1.3.9"
+        versionCode = 27
+        versionName = "1.4.0"
 
     }
 
@@ -108,9 +108,13 @@ dependencies {
     implementation("org.jellyfin.media3:media3-ffmpeg-decoder:1.9.0+1")
     implementation(files("libs/nextlib-exn.aar"))
 
-    // Fourth player "FS": FSPlayer (ijkplayer successor, FFmpeg
-    // 8.1.2, accurate seek). Its AAR ships only libfsplayer.so +
-    // libsmb2.so (FFmpeg statically linked), so no native lib name
-    // collides with MPV, EXN or Jellyfin.
-    implementation("io.github.debugly:fsplayer:1.1.2")
+    // Fourth player "MPV2": Stremio's libmpv-android fork (mpv
+    // 0.42.0, FFmpeg 9.0.2), vendored with every native lib
+    // renamed same-length (libmpv.so -> libstv.so, libavcodec.so
+    // -> libstcodec.so, libplayer.so -> libstayer.so,
+    // libc++_shared.so -> libst+_shared.so, etc.) so none collide
+    // with the first MPV's identically named libs. Java/JNI side
+    // is dev.jdtech.mpv, distinct from is.xyz.mpv. Rename must be
+    // redone if this AAR is ever updated.
+    implementation(files("libs/stremio-mpv2.aar"))
 }

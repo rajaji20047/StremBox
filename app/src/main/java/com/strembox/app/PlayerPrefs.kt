@@ -12,7 +12,7 @@ object PlayerPrefs {
     const val ENGINE_MPV = "mpv"
     const val ENGINE_EXO = "exo"
     const val ENGINE_EXN = "exn"
-    const val ENGINE_FS = "fs"
+    const val ENGINE_MPV2 = "mpv2"
 
     private const val KEY_ENGINE = "engine"
     // HW/SW is always auto by source; old saved manual choices
@@ -22,7 +22,9 @@ object PlayerPrefs {
         ENGINE_MPV -> ENGINE_MPV
         ENGINE_EXO -> ENGINE_EXO
         ENGINE_EXN -> ENGINE_EXN
-        ENGINE_FS -> ENGINE_FS
+        ENGINE_MPV2 -> ENGINE_MPV2
+        // FS was replaced by MPV2; a saved FS choice lands there.
+        "fs" -> ENGINE_MPV2
         // Old NEXT/VLC choices and anything unknown return to Auto,
         // which is MPV first.
         else -> ENGINE_AUTO

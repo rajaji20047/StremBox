@@ -19,7 +19,7 @@
 -keep class io.github.anilbeesetti.nextlib.** { *; }
 -dontwarn io.github.anilbeesetti.nextlib.**
 
-# FS (FSPlayer): native RegisterNatives/callbacks look Java names
-# up verbatim. The AAR also ships consumer rules; keep ours too.
--keep class com.debugly.fsplayer.** { *; }
--dontwarn com.debugly.fsplayer.**
+# MPV2 (Stremio libmpv fork): JNI names look Java names up
+# verbatim.
+-keep class dev.jdtech.mpv.** { *; }
+-dontwarn dev.jdtech.mpv.**

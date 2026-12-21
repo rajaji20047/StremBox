@@ -12,7 +12,6 @@ import android.os.Bundle
 import android.os.Handler
 import android.net.Uri
 import android.os.Looper
-import android.os.PowerManager
 import android.util.Rational
 import android.view.Gravity
 import android.view.KeyEvent
@@ -65,9 +64,7 @@ import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.ui.SubtitleView
-import com.debugly.fsplayer.player.FSPlayer
-import com.debugly.fsplayer.player.IMediaPlayer
-import com.debugly.fsplayer.player.misc.ITrackInfo
+import dev.jdtech.mpv.MPVLib
 import `is`.xyz.mpv.MPV
 import `is`.xyz.mpv.MPVNode
 import `is`.xyz.mpv.Utils
@@ -124,7 +121,7 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var root: FrameLayout
     private lateinit var videoContainer: FrameLayout
     private lateinit var mpvSurface: SurfaceView
-    private lateinit var fsSurface: SurfaceView
+    private lateinit var mpv2Surface: SurfaceView
     private lateinit var exoSurface: SurfaceView
     private lateinit var exoSubtitleView: SubtitleView
     private lateinit var freezeView: ImageView
@@ -144,6 +141,7 @@ class PlayerActivity : AppCompatActivity() {
     private var lastFreezeCaptureAtMs = 0L
     private var freezeCaptureInFlight = false
     private var mpvScreenshotInFlight = false
+    @Volatile private var mpv2ScreenshotInFlight = false
     private var pixelCopyFallbackPending = false
     private var controlsVisible = true
 
@@ -251,28 +249,41 @@ class PlayerActivity : AppCompatActivity() {
     private var exoAudioTracks: List<ExoTrackChoice> = emptyList()
     private var exoSubTracks: List<ExoTrackChoice> = emptyList()
 
-    // Fourth engine: FSPlayer (ijkplayer successor, FFmpeg 8.1.2).
-    private var fsPlayer: FSPlayer? = null
-    private var fsVideoW = 0
-    private var fsVideoH = 0
-    private var fsSarRatio = 1f
-    private var fsVideoRotation = 0
-    private var fsFirstFrameRendered = false
-    private var fsDecoderMode = "SW"
-    private var fsBufferedMs = 0L
-    private var fsPendingSeekMs = 0L
-    private var fsPrepared = false
-    private var fsAudioTracks: List<MpvTrackChoice> = emptyList()
-    private var fsSubTracks: List<MpvTrackChoice> = emptyList()
-    private var fsLastPosMs = -1L
-    private var fsLastMoveAtMs = 0L
-    private var fsSeekTargetMs = -1L
-    private var fsSeekStartedAtMs = 0L
-    private var fsSeekFromMs = -1L
-    private var fsSeekable = true
-    private var fsAudioOnly = false
-    private var fsScalingMode = -1
-    private var fsAppliedRotation = -1
+    // Fourth engine "MPV2": Stremio libmpv fork, native libs
+    // renamed (see ensureMpv2Locked). Same serialized-executor
+    // discipline as the first MPV, its own instance and surface.
+    private val mpv2Executor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "StremBoxLibmpv2").apply { isDaemon = true }
+    }
+    @Volatile private var mpv2: MPVLib? = null
+    @Volatile private var mpv2Active = false
+    @Volatile private var mpv2ActiveGen = -1
+    @Volatile private var mpv2SurfaceReady = false
+    @Volatile private var mpv2SurfaceAttached = false
+    @Volatile private var mpv2FileLoaded = false
+    @Volatile private var mpv2FirstFrameRendered = false
+    @Volatile private var mpv2PendingSeekMs = 0L
+    @Volatile private var mpv2StartTimeApplied = false
+    @Volatile private var mpv2HwdecCurrent: String? = null
+    @Volatile private var mpv2CacheTimeMs = 0L
+    @Volatile private var mpv2PendingUrl = ""
+    @Volatile private var mpv2LastErrorLog: String? = null
+    private var mpv2AudioTracks: List<MpvTrackChoice> = emptyList()
+    private var mpv2SubTracks: List<MpvTrackChoice> = emptyList()
+
+    private fun mpv2Exec(block: (MPVLib) -> Unit) {
+        try {
+            mpv2Executor.execute {
+                val m = mpv2 ?: return@execute
+                try {
+                    block(m)
+                } catch (t: Throwable) {
+                    android.util.Log.w("StremBoxMPV2", "libmpv2 operation failed", t)
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
 
     private data class ExoTrackChoice(
         val label: String,
@@ -460,44 +471,43 @@ class PlayerActivity : AppCompatActivity() {
                 },
             )
         }
-        fsSurface = SurfaceView(this).apply {
+        mpv2Surface = SurfaceView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                Gravity.CENTER,
             )
             visibility = View.GONE
             holder.addCallback(
                 object : SurfaceHolder.Callback {
                     override fun surfaceCreated(holder: SurfaceHolder) {
-                        if (activeEngine == PlayerPrefs.ENGINE_FS) {
-                            try { fsPlayer?.setDisplay(holder) } catch (_: Throwable) {}
-                            // New surface = new native renderer:
-                            // scaling/rotation applied to the old
-                            // one are gone, so forget the caches
-                            // and push them again (official example
-                            // binds display before picture controls).
-                            fsScalingMode = -1
-                            fsAppliedRotation = -1
-                            applyFsAspect()
-                            // Surface recreated (PiP/app switch): a
-                            // paused FS frame does not repaint itself.
-                            if (fsPrepared && fsFirstFrameRendered) {
-                                try { fsPlayer?.refreshPicture() } catch (_: Throwable) {}
-                            }
+                        mpv2SurfaceReady = true
+                        if (mpv2Active && holder.surface?.isValid == true) {
+                            attachMpv2SurfaceAndLoad(holder.surface, width, height)
                         }
                     }
                     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                        applyFsAspect()
+                        if (mpv2Active && mpv2SurfaceAttached && width > 0 && height > 0) {
+                            mpv2Exec { it.setPropertyString("android-surface-size", "${width}x${height}") }
+                            applyMpv2Aspect()
+                        }
                     }
                     override fun surfaceDestroyed(holder: SurfaceHolder) {
-                        try { fsPlayer?.setDisplay(null) } catch (_: Throwable) {}
-                        fsScalingMode = -1
-                        fsAppliedRotation = -1
+                        mpv2SurfaceReady = false
+                        mpv2Exec { m ->
+                            if (mpv2SurfaceAttached) {
+                                mpv2SurfaceAttached = false
+                                try {
+                                    if (mpv2Active) m.setPropertyBoolean("pause", true)
+                                    m.setPropertyString("vo", "null")
+                                    m.setPropertyString("force-window", "no")
+                                } finally {
+                                    m.detachSurface()
+                                }
+                            }
+                        }
                     }
                 },
             )
-            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyFsAspect() }
         }
         // SurfaceView, not TextureView: TextureView composites video
         // through the UI layer and HDR colour is washed out / tone
@@ -531,14 +541,13 @@ class PlayerActivity : AppCompatActivity() {
             addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyExoAspect() }
         }
         videoContainer.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-            // Container resize on rotation: EXO/FS surfaces have a
+            // Container resize on rotation: EXO surface has a
             // fixed layout box from the old orientation and would
             // stay portrait-sized in landscape without this.
             applyExoAspect()
-            applyFsAspect()
         }
         videoContainer.addView(exoSurface)
-        videoContainer.addView(fsSurface)
+        videoContainer.addView(mpv2Surface)
         videoContainer.addView(mpvSurface)
 
         overlay = WebView(this).apply {
@@ -656,8 +665,8 @@ class PlayerActivity : AppCompatActivity() {
                 Gravity.CENTER,
             )
         }
-        if (::fsSurface.isInitialized) {
-            fsSurface.layoutParams = FrameLayout.LayoutParams(
+        if (::mpv2Surface.isInitialized) {
+            mpv2Surface.layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 Gravity.CENTER,
@@ -665,7 +674,12 @@ class PlayerActivity : AppCompatActivity() {
         }
         root.post {
             applyExoAspect()
-            applyFsAspect()
+            if (mpv2Active && mpv2Surface.width > 0 && mpv2Surface.height > 0) {
+                val w = mpv2Surface.width
+                val h = mpv2Surface.height
+                mpv2Exec { it.setPropertyString("android-surface-size", "${w}x${h}") }
+                applyMpv2Aspect()
+            }
             if (mpvActive && mpvSurface.width > 0 && mpvSurface.height > 0) {
                 val w = mpvSurface.width
                 val h = mpvSurface.height
@@ -688,27 +702,15 @@ class PlayerActivity : AppCompatActivity() {
 
 
     private fun captureCurrentPosition(): Long {
-        if (activeEngine == PlayerPrefs.ENGINE_FS) {
-            fsPlayer?.let { player ->
-                try {
-                    val pos = player.currentPosition
-                    if (fsSeekTargetMs >= 0L) {
-                        lastPositionMs = fsSeekTargetMs
-                    } else if (pos > 0L) {
-                        lastPositionMs = pos
-                    }
-                    val dur = player.duration
-                    if (dur > 0L) lastDurationMs = dur
-                } catch (_: Throwable) {}
-            }
-        } else if (isExoFamily(activeEngine)) {
+        if (isExoFamily(activeEngine)) {
             exoPlayer?.let { player ->
                 if (player.currentPosition > 0L) lastPositionMs = player.currentPosition
                 if (player.duration > 0L) lastDurationMs = player.duration
             }
         }
-        // MPV position/duration come from observed properties; no
-        // synchronous mpv call here, so this cannot race its executor.
+        // MPV/MPV2 position/duration come from observed properties;
+        // no synchronous mpv call here, so this cannot race the
+        // executors.
         return lastPositionMs
     }
 
@@ -720,13 +722,13 @@ class PlayerActivity : AppCompatActivity() {
     private fun engineDisplayName(engine: String): String = when (engine) {
         PlayerPrefs.ENGINE_EXO -> "EXO"
         PlayerPrefs.ENGINE_EXN -> "N-EXO"
-        PlayerPrefs.ENGINE_FS -> "FS"
+        PlayerPrefs.ENGINE_MPV2 -> "MPV2"
         else -> "MPV"
     }
 
     private fun firstFrameRendered(): Boolean = when {
         isExoFamily(activeEngine) -> exoFirstFrameRendered
-        activeEngine == PlayerPrefs.ENGINE_FS -> fsFirstFrameRendered
+        activeEngine == PlayerPrefs.ENGINE_MPV2 -> mpv2FirstFrameRendered
         else -> true
     }
 
@@ -756,7 +758,7 @@ class PlayerActivity : AppCompatActivity() {
         activeEngine = engine
         when {
             isExoFamily(engine) -> startExo(safeSeek, gen, engine)
-            engine == PlayerPrefs.ENGINE_FS -> startFs(safeSeek, gen)
+            engine == PlayerPrefs.ENGINE_MPV2 -> startMpv2(safeSeek, gen)
             else -> startMpv(safeSeek, gen)
         }
         sendState()
@@ -801,20 +803,31 @@ class PlayerActivity : AppCompatActivity() {
             }
         }
 
-        val fs = fsPlayer
-        fsPlayer = null
-        fsPrepared = false
-        fsSeekTargetMs = -1L
-        if (fs != null) {
-            try { fs.setDisplay(null) } catch (_: Throwable) {}
-            // FSPlayer destroy is async by default (AAR README);
-            // stop() first would block the main thread waiting on
-            // the network read thread during every switch/exit.
-            try { fs.release() } catch (_: Throwable) {}
+        val hadMpv2 = mpv2Active
+        mpv2Active = false
+        mpv2ActiveGen = -1
+        mpv2FileLoaded = false
+        mpv2PendingUrl = ""
+        mpv2PendingSeekMs = 0L
+        mpv2StartTimeApplied = false
+        mpv2HwdecCurrent = null
+        if (hadMpv2) {
+            mpv2Exec { m ->
+                m.command(arrayOf("stop"))
+                if (mpv2SurfaceAttached) {
+                    mpv2SurfaceAttached = false
+                    try {
+                        m.setPropertyString("vo", "null")
+                        m.setPropertyString("force-window", "no")
+                    } finally {
+                        m.detachSurface()
+                    }
+                }
+            }
         }
-        if (::fsSurface.isInitialized) fsSurface.visibility = View.GONE
-        fsAudioTracks = emptyList()
-        fsSubTracks = emptyList()
+        if (::mpv2Surface.isInitialized) mpv2Surface.visibility = View.GONE
+        mpv2AudioTracks = emptyList()
+        mpv2SubTracks = emptyList()
 
         val exo = exoPlayer
         exoPlayer = null
@@ -882,9 +895,12 @@ class PlayerActivity : AppCompatActivity() {
             isBuffering = false
             evalJs("UI.buffering(false)")
             hideFreezeFrame()
-            val why = if (engine == PlayerPrefs.ENGINE_MPV) {
-                mpvLastErrorLog?.replace("'", "")?.take(90)?.let { ": $it" } ?: ""
-            } else {
+            val why = when (engine) {
+                PlayerPrefs.ENGINE_MPV ->
+                    mpvLastErrorLog?.replace("'", "")?.take(90)?.let { ": $it" } ?: ""
+                PlayerPrefs.ENGINE_MPV2 ->
+                    mpv2LastErrorLog?.replace("'", "")?.take(90)?.let { ": $it" } ?: ""
+                else ->
                 ""
             }
             evalJs(
@@ -901,13 +917,13 @@ class PlayerActivity : AppCompatActivity() {
         // position instead of leaving a dead player.
         val candidates = when (engine) {
             PlayerPrefs.ENGINE_MPV -> listOf(
-                PlayerPrefs.ENGINE_EXO, PlayerPrefs.ENGINE_EXN, PlayerPrefs.ENGINE_FS,
+                PlayerPrefs.ENGINE_EXO, PlayerPrefs.ENGINE_EXN, PlayerPrefs.ENGINE_MPV2,
             )
             PlayerPrefs.ENGINE_EXO -> listOf(
-                PlayerPrefs.ENGINE_MPV, PlayerPrefs.ENGINE_EXN, PlayerPrefs.ENGINE_FS,
+                PlayerPrefs.ENGINE_MPV, PlayerPrefs.ENGINE_EXN, PlayerPrefs.ENGINE_MPV2,
             )
             PlayerPrefs.ENGINE_EXN -> listOf(
-                PlayerPrefs.ENGINE_MPV, PlayerPrefs.ENGINE_EXO, PlayerPrefs.ENGINE_FS,
+                PlayerPrefs.ENGINE_MPV, PlayerPrefs.ENGINE_EXO, PlayerPrefs.ENGINE_MPV2,
             )
             else -> listOf(
                 PlayerPrefs.ENGINE_MPV, PlayerPrefs.ENGINE_EXO, PlayerPrefs.ENGINE_EXN,
@@ -946,7 +962,7 @@ class PlayerActivity : AppCompatActivity() {
             PlayerPrefs.ENGINE_MPV,
             PlayerPrefs.ENGINE_EXO,
             PlayerPrefs.ENGINE_EXN,
-            PlayerPrefs.ENGINE_FS,
+            PlayerPrefs.ENGINE_MPV2,
         ).filter { it != from && it !in failedEngines }
         val next = candidates.firstOrNull() ?: return false
         failedEngines.add(from)
@@ -960,15 +976,15 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun applyLivePreferences() {
-        if (activeEngine == PlayerPrefs.ENGINE_FS) {
-            fsPlayer?.let { player ->
-                try {
-                    player.setSpeed(currentSpeed)
-                    val v = if (muted || userPaused) 0f else 1f
-                    player.setVolume(v, v)
-                } catch (_: Throwable) {}
+        if (activeEngine == PlayerPrefs.ENGINE_MPV2) {
+            if (!mpv2Active) return
+            val speed = currentSpeed.toDouble()
+            val isMuted = muted
+            mpv2Exec { m ->
+                m.setPropertyDouble("speed", speed)
+                m.setPropertyBoolean("mute", isMuted)
             }
-            applyFsAspect()
+            applyMpv2Aspect()
             return
         }
         if (isExoFamily(activeEngine)) {
@@ -1417,7 +1433,7 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun startMpv(seekToMs: Long, gen: Int) {
-        fsSurface.visibility = View.GONE
+        mpv2Surface.visibility = View.GONE
         exoSurface.visibility = View.GONE
         exoSubtitleView.visibility = View.GONE
         mpvSurface.visibility = View.VISIBLE
@@ -1440,7 +1456,7 @@ class PlayerActivity : AppCompatActivity() {
 
     // SDR colour: COLOR_MODE_DEFAULT pins the window/display to
     // sRGB, which desaturates BT.709 video on wide-gamut AMOLED
-    // panels (KING: EXO/N-EXO/FS SDR feeka, MPV sahi -- MPV's
+    // panels (KING: EXO/N-EXO SDR feeka, MPV sahi -- MPV's
     // SurfaceControl layer is not pinned that way). Wide-gamut
     // window mode lets SurfaceFlinger map BT.709 SDR to the panel
     // gamut preserving saturation; HDR keeps COLOR_MODE_HDR.
@@ -1455,7 +1471,7 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun startExo(seekToMs: Long, gen: Int, engine: String) {
-        fsSurface.visibility = View.GONE
+        mpv2Surface.visibility = View.GONE
         exoSurface.visibility = View.VISIBLE
         // Start in SDR wide-gamut mode; onTracksChanged switches
         // to HDR only when the selected track itself is HDR.
@@ -1711,491 +1727,441 @@ class PlayerActivity : AppCompatActivity() {
         player.playWhenReady = !userPaused
     }
 
-    // Fourth engine: FSPlayer. ijkplayer-style lifecycle
-    // (setDataSource/prepareAsync/start) on FFmpeg 8.1.2.
-    // SW decode only, one straight path: on KING's phone the
-    // HW (MediaCodec) path gave green-glitch rotated video and
-    // HW/SW switching never settled (2026-12-21 video), so FS
-    // never tries HW. Label is always SW, no switch/flicker.
-    private fun startFs(seekToMs: Long, gen: Int) {
-        exoSurface.visibility = View.GONE
-        applyWindowColorMode(hdr = false)
-        exoSubtitleView.visibility = View.GONE
-        mpvSurface.visibility = View.GONE
-        fsSurface.visibility = View.VISIBLE
-        fsFirstFrameRendered = false
-        fsPrepared = false
-        fsVideoW = 0
-        fsVideoH = 0
-        fsSarRatio = 1f
-        fsSeekTargetMs = -1L
-        fsSeekable = true
-        fsAudioOnly = false
-        fsScalingMode = -1
-        fsAppliedRotation = -1
-        fsVideoRotation = 0
-        fsDecoderMode = "SW" // SW only, always; no HW/SW switch
-        fsBufferedMs = 0L
-        fsPendingSeekMs = seekToMs
-        fsLastPosMs = -1L
-        fsLastMoveAtMs = System.currentTimeMillis()
-        applyFsAspect()
+    // Fourth engine "MPV2": Stremio's libmpv-android fork (mpv
+    // 0.42.0, FFmpeg 9.0.2), vendored as app/libs/stremio-mpv2.aar
+    // with every native lib renamed same-length (libmpv.so ->
+    // libstv.so, libavcodec.so -> libstcodec.so, libplayer.so ->
+    // libstayer.so, libc++_shared.so -> libst+_shared.so, etc.;
+    // SONAME/DT_NEEDED patched in place, readelf-verified) so it
+    // cannot collide with the first MPV's identically named libs.
+    // Java side is dev.jdtech.mpv.MPVLib, distinct from the first
+    // MPV's is.xyz.mpv.MPV, and its JNI symbols are
+    // Java_dev_jdtech_mpv_* -- no Java/JNI clash either. The
+    // rename must be redone if this AAR is ever updated.
+    // Runs inside mpv2Executor only.
+    private fun ensureMpv2Locked(): MPVLib {
+        mpv2?.let { return it }
+        val m = MPVLib.create(applicationContext)
+            ?: throw IllegalStateException("MPV2 create failed")
+        m.setOptionString("gpu-context", "android")
+        m.setOptionString("vo", "gpu")
+        m.setOptionString("force-window", "no")
+        m.setOptionString("idle", "yes")
+        m.setOptionString("profile", "fast")
+        // HW/SW auto by source, same chain as MPV. No manual switch.
+        m.setOptionString("hwdec", "mediacodec,mediacodec-copy,no")
+        m.setOptionString("hwdec-codecs", "all")
+        m.setOptionString("hr-seek", "yes")
+        m.setOptionString("hr-seek-framedrop", "no")
+        m.setOptionString("framedrop", "decoder+vo")
+        m.setOptionString("vd-lavc-threads", "0")
+        m.setOptionString("demuxer-seekable-cache", "yes")
+        m.setOptionString("msg-level", "all=warn")
+        m.setOptionString("ytdl", "no")
+        m.setOptionString("demuxer-lavf-o", "protocol_whitelist=[file,crypto,data,http,https,tcp,tls]")
+        m.setOptionString("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5")
+        m.setOptionString("demuxer-max-bytes", "96MiB")
+        m.setOptionString("demuxer-max-back-bytes", "32MiB")
+        m.setOptionString("user-agent", DEFAULT_UA)
+        m.setOptionString("vd-lavc-film-grain", "cpu")
+        m.setOptionString("sub-use-margins", "yes")
+        m.setOptionString("sub-ass-force-margins", "no")
+        m.setOptionString("sub-margin-y", "24")
+        m.setOptionString("sub-margin-x", "24")
+        m.setOptionString("sub-ass-override", "no")
+        // Subtitles OFF by default: never auto-select a track.
+        m.setOptionString("sid", "no")
+        m.setOptionString("sub-auto", "no")
+        m.setOptionString("volume-max", "200")
+        m.init()
+        m.setPropertyBoolean("keep-open", true)
+        m.setPropertyBoolean("audio-fallback-to-null", true)
+        val props = mapOf(
+            "pause" to MPVLib.MpvFormat.MPV_FORMAT_FLAG,
+            "paused-for-cache" to MPVLib.MpvFormat.MPV_FORMAT_FLAG,
+            "eof-reached" to MPVLib.MpvFormat.MPV_FORMAT_FLAG,
+            "seeking" to MPVLib.MpvFormat.MPV_FORMAT_FLAG,
+            "duration" to MPVLib.MpvFormat.MPV_FORMAT_DOUBLE,
+            "time-pos" to MPVLib.MpvFormat.MPV_FORMAT_DOUBLE,
+            "demuxer-cache-time" to MPVLib.MpvFormat.MPV_FORMAT_DOUBLE,
+            "hwdec-current" to MPVLib.MpvFormat.MPV_FORMAT_STRING,
+            "track-list/count" to MPVLib.MpvFormat.MPV_FORMAT_INT64,
+        )
+        props.forEach { (name, format) -> m.observeProperty(name, format) }
+        m.addObserver(mpv2Observer)
+        m.addLogObserver(mpv2LogObserver)
+        try { m.requestLogMessages("warn") } catch (_: Throwable) {}
+        mpv2 = m
+        return m
+    }
 
-        val player = try {
-            FSPlayer()
-        } catch (t: Throwable) {
-            android.util.Log.w("StremBoxFS", "FSPlayer init failed", t)
-            handler.post { handleStreamEnd(PlayerPrefs.ENGINE_FS, gen, failed = true) }
-            return
+    private val mpv2LogObserver = object : MPVLib.LogObserver {
+        override fun logMessage(prefix: String, level: Int, text: String) {
+            if (level > MPVLib.MpvLogLevel.MPV_LOG_LEVEL_WARN) return
+            val body = text.replace(Regex("https?://\\S+"), "").trim().take(200)
+            if (body.isEmpty() || body.contains("ytdl_hook", ignoreCase = true)) return
+            mpv2LastErrorLog = if (prefix.isBlank()) body else "[${prefix.trim()}] $body"
+            android.util.Log.w("StremBoxMPV2", "mpv_log level=$level prefix=$prefix $body")
         }
-        fsPlayer = player
-        try {
-            // Player options: SW decode only (mediacodec off --
-            // the HW path green-glitches and rotates wrong on
-            // KING's phone), packet buffering so slow data rides
-            // on buffer, framedrop so late SW frames never
-            // stutter-catch-up.
-            player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec", 0L)
-            player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec-all-videos", 0L)
-            player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "mediacodec-auto-rotate", 0L)
-            player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "packet-buffering", 1L)
-            player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "max-buffer-size", 15L * 1024L * 1024L)
-            player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "framedrop", 1L)
-            // Accurate seek OFF: it decodes the whole GOP before
-            // showing a frame, so every seek stalls for seconds
-            // on network HEVC/SW (KING: seeking atak rahi hai).
-            // Keyframe seek lands at once near the target, like
-            // normal online players; official example leaves it off.
-            player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "enable-accurate-seek", 0L)
-            // We seek to the resume point then start ourselves;
-            // auto-start on prepared flashes frame 0 first.
-            player.setOption(FSPlayer.OPT_CATEGORY_PLAYER, "start-on-prepared", 0L)
-            // No direct HDR output on the SW path: FS renders to
-            // an 8-bit target and tone-maps HDR to SDR itself;
-            // direct HDR display was part of the green-glitch
-            // picture on KING's phone. SDR wide-gamut window
-            // mode (set at start) stays for the whole session.
-            try { player.setAllowHDRDirectDisplay(false) } catch (_: Throwable) {}
-            // Neutral colour preference (FSPlayer API verified in
-            // the 1.1.2 AAR; FS_COLOR_DEFAULT = 1.0f): no fake
-            // saturation/contrast boost on SDR or HDR.
-            try { player.setColorPreference(1f, 1f, 1f) } catch (_: Throwable) {}
-            // Slow mobile data: HTTP layer reconnects itself on a
-            // dropped connection instead of ending the file. No
-            // rw_timeout: loading has no time limit.
-            player.setOption(FSPlayer.OPT_CATEGORY_FORMAT, "reconnect", 1L)
-            player.setOption(FSPlayer.OPT_CATEGORY_FORMAT, "reconnect_streamed", 1L)
-            player.setOption(FSPlayer.OPT_CATEGORY_FORMAT, "reconnect_delay_max", 5L)
-            player.setOption(FSPlayer.OPT_CATEGORY_FORMAT, "multiple_requests", 1L)
+    }
 
-            val hdrs = parseStreamHeaders(streamHeadersJson)
-            val ua = hdrs.entries.firstOrNull { it.key.equals("user-agent", true) }?.value
-                ?: DEFAULT_UA
-            player.setOption(FSPlayer.OPT_CATEGORY_FORMAT, "user_agent", ua)
-            val headerMap = LinkedHashMap<String, String>()
-            // UA goes through the user_agent option above; putting
-            // it in the headers map too sends it twice.
-            for ((k, v) in hdrs) {
-                if (!k.equals("user-agent", true)) headerMap[k] = v
-            }
-
-            player.setAudioStreamType(AudioManager.STREAM_MUSIC)
-            player.setWakeMode(this, PowerManager.PARTIAL_WAKE_LOCK)
-            player.setScreenOnWhilePlaying(true)
-            player.setSpeed(currentSpeed)
-            val vol = if (muted || userPaused) 0f else 1f
-            player.setVolume(vol, vol)
-            if (fsSurface.holder.surface?.isValid == true) {
-                player.setDisplay(fsSurface.holder)
-            }
-            // Picture controls only after the display is bound
-            // (official FSPlayer example order); applied before
-            // setDisplay they are dropped by the native renderer
-            // and the caches below blocked re-applying them --
-            // stretched/sideways FS picture on the phone. If the
-            // surface is not ready yet, surfaceCreated re-applies.
-            fsScalingMode = -1
-            fsAppliedRotation = -1
-            applyFsAspect()
-
-            player.setOnPreparedListener { mp ->
-                if (destroyed || gen != playbackGeneration) return@setOnPreparedListener
-                fsPrepared = true
-                try {
-                    val dur = mp.duration
-                    if (dur > 0L) lastDurationMs = dur
-                } catch (_: Throwable) {}
-                val hasVideo = refreshFsTracks()
-                fsAudioOnly = !hasVideo
-                updateFsDecoderMode()
-                val resumeSeekMs = fsPendingSeekMs
-                fsPendingSeekMs = 0L
-                if (resumeSeekMs > 1000L) {
-                    fsSeekTargetMs = resumeSeekMs
-                    fsSeekStartedAtMs = System.currentTimeMillis()
-                    fsSeekFromMs = 0L
-                    try {
-                        mp.seekTo(resumeSeekMs)
-                    } catch (_: Throwable) {
-                        fsSeekTargetMs = -1L
-                    }
-                }
-                // Start even when user-paused so the real frame
-                // renders; VIDEO_RENDERING_START pauses it there
-                // (volume is already 0, so no audio blip). Same
-                // hold when the app was backgrounded mid-prepare:
-                // no audio playing behind another app.
-                if (wasPlayingBeforePause) {
-                    try { mp.setVolume(0f, 0f) } catch (_: Throwable) {}
-                }
-                try { mp.start() } catch (_: Throwable) {}
-                if (fsAudioOnly) {
-                    // No video track: VIDEO_RENDERING_START never
-                    // fires, so the poster/ring would stick forever
-                    // and a paused start would keep playing muted.
-                    fsFirstFrameRendered = true
-                    if (userPaused || wasPlayingBeforePause) {
-                        try { mp.pause() } catch (_: Throwable) {}
-                    }
-                    isBuffering = false
-                    evalJs("UI.buffering(false)")
-                    hideFreezeFrame()
-                    onPlaybackReadyCommon(gen)
-                }
-                // hasReportedStart waits for the first real frame
-                // (rendering/audio start): an error after prepared
-                // but before any frame must hand over to the next
-                // engine at once, not reconnect five times.
-                applyLivePreferences()
-                sendState()
-            }
-            player.setOnInfoListener { _, what, extra ->
-                if (destroyed || gen != playbackGeneration) return@setOnInfoListener true
-                when (what) {
-                    IMediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START -> {
-                        val firstFrame = !fsFirstFrameRendered
-                        fsFirstFrameRendered = true
-                        // SW path tone-maps to SDR itself; the
-                        // window stays SDR wide-gamut (no HDR
-                        // mode switch, no green-glitch colour).
-                        applyWindowColorMode(hdr = false)
-                        onRealFrameShown()
-                        if (firstFrame) onPlaybackReadyCommon(gen)
-                        if (userPaused) {
-                            try { player.pause() } catch (_: Throwable) {}
-                            val v = if (muted) 0f else 1f
-                            try { player.setVolume(v, v) } catch (_: Throwable) {}
-                            isBuffering = false
-                            evalJs("UI.buffering(false)")
-                            // Resume seek may not have landed yet:
-                            // keep the stuck frame up until it does.
-                            if (fsSeekTargetMs < 0L) hideFreezeFrame()
-                        } else if (wasPlayingBeforePause) {
-                            // Backgrounded mid-prepare: hold paused
-                            // and silent until onResume restarts it.
-                            try { player.pause() } catch (_: Throwable) {}
-                        } else {
-                            // Play was pressed before the first
-                            // frame: volume was held at 0 for the
-                            // paused start, restore it now.
-                            val v = if (muted) 0f else 1f
-                            try { player.setVolume(v, v) } catch (_: Throwable) {}
-                            if (!isBuffering) hideFreezeFrame()
+    private val mpv2Observer = object : MPVLib.EventObserver {
+        override fun event(eventId: Int) {
+            val gen = mpv2ActiveGen
+            if (destroyed || !mpv2Active || gen != playbackGeneration) return
+            when (eventId) {
+                MPVLib.MpvEvent.MPV_EVENT_START_FILE -> {
+                    mpv2LastErrorLog = null
+                    isBuffering = true
+                    handler.post {
+                        if (!destroyed && gen == playbackGeneration) {
+                            evalJs("UI.buffering(true)")
+                            showFreezeFrame()
                         }
-                        updateFsDecoderMode()
-                        refreshFsTracks()
                     }
-                    IMediaPlayer.MEDIA_INFO_AUDIO_RENDERING_START -> {
-                        if (fsAudioOnly && !hasReportedStart) {
+                }
+                MPVLib.MpvEvent.MPV_EVENT_FILE_LOADED -> {
+                    mpv2FileLoaded = true
+                    hasReportedStart = true
+                    mpv2Exec { m ->
+                        if (destroyed || !mpv2Active || gen != playbackGeneration) return@mpv2Exec
+                        if (mpv2PendingSeekMs > 1000L) {
+                            val target = mpv2PendingSeekMs
+                            mpv2PendingSeekMs = 0L
+                            val curMs = ((m.getPropertyDouble("time-pos") ?: 0.0) * 1000.0).toLong()
+                            val alreadyAtTarget = mpv2StartTimeApplied &&
+                                curMs >= (target - 8000L).coerceAtLeast(1000L)
+                            if (alreadyAtTarget) {
+                                lastPositionMs = curMs.coerceAtLeast(target)
+                            } else {
+                                m.command(arrayOf("seek", (target / 1000.0).toString(), "absolute"))
+                            }
+                        }
+                        if (currentSpeed != 1.0f) m.setPropertyDouble("speed", currentSpeed.toDouble())
+                        m.setPropertyBoolean("mute", muted)
+                        var tracks = readMpv2TracksLocked(m)
+                        // Re-apply the user's subtitle pick (label
+                        // match, unique only); no pick = stays off.
+                        val wantedSub = subChoiceLabel
+                        if (wantedSub != null) {
+                            val matches = tracks.second.filter { it.label == wantedSub }
+                            if (matches.size == 1) {
+                                m.setPropertyInt("sid", matches[0].id)
+                                tracks = tracks.first to tracks.second.map {
+                                    it.copy(selected = it.id == matches[0].id)
+                                }
+                            }
+                        }
+                        handler.post {
+                            if (destroyed || !mpv2Active || gen != playbackGeneration) return@post
+                            mpv2AudioTracks = tracks.first
+                            mpv2SubTracks = tracks.second
+                            isBuffering = true
+                            evalJs("UI.buffering(${!userPaused})")
+                            syncFreezeFrame()
                             onPlaybackReadyCommon(gen)
                         }
                     }
-                    IMediaPlayer.MEDIA_INFO_NOT_SEEKABLE -> {
-                        fsSeekable = false
-                    }
-                    IMediaPlayer.MEDIA_INFO_METADATA_UPDATE,
-                    IMediaPlayer.MEDIA_INFO_COMPONENT_OPEN -> {
-                        refreshFsTracks()
-                    }
-                    IMediaPlayer.MEDIA_INFO_BUFFERING_START -> {
-                        isBuffering = true
-                        if (fsFirstFrameRendered) captureFreezeNow()
-                        if (!userPaused) {
-                            showFreezeFrame()
-                            evalJs("UI.buffering(true)")
+                }
+                MPVLib.MpvEvent.MPV_EVENT_PLAYBACK_RESTART -> {
+                    mpv2Exec { m ->
+                        if (destroyed || !mpv2Active || gen != playbackGeneration) return@mpv2Exec
+                        if (mpv2PendingSeekMs > 1000L) {
+                            val target = mpv2PendingSeekMs
+                            mpv2PendingSeekMs = 0L
+                            val curMs = ((m.getPropertyDouble("time-pos") ?: 0.0) * 1000.0).toLong()
+                            val alreadyAtTarget = mpv2StartTimeApplied &&
+                                curMs >= (target - 8000L).coerceAtLeast(1000L)
+                            if (!alreadyAtTarget) {
+                                m.command(arrayOf("seek", (target / 1000.0).toString(), "absolute"))
+                                handler.post {
+                                    if (!destroyed && gen == playbackGeneration) {
+                                        isBuffering = true
+                                        evalJs("UI.buffering(true)")
+                                        showFreezeFrame()
+                                    }
+                                }
+                                return@mpv2Exec
+                            }
+                        }
+                        val stillCaching = m.getPropertyBoolean("paused-for-cache") == true
+                        val tracks = readMpv2TracksLocked(m)
+                        handler.post {
+                            if (destroyed || !mpv2Active || gen != playbackGeneration) return@post
+                            mpv2AudioTracks = tracks.first
+                            mpv2SubTracks = tracks.second
+                            mpv2FirstFrameRendered = true
+                            isBuffering = stillCaching
+                            onRealFrameShown()
+                            applyLivePreferences()
+                            evalJs("UI.buffering($stillCaching)")
+                            syncFreezeFrame()
+                            sendState()
                         }
                     }
-                    IMediaPlayer.MEDIA_INFO_BUFFERING_END -> {
-                        // Before the first frame this must not drop
-                        // the ring: nothing is on screen yet. After
-                        // it, buffering end means playback is
-                        // flowing again -- drop ring and seek hold
-                        // even if seek-complete never fired, else
-                        // the ring sticks forever after a seek.
-                        if (fsFirstFrameRendered) {
-                            fsSeekTargetMs = -1L
-                            if (!userPaused) {
-                                isBuffering = false
-                                evalJs("UI.buffering(false)")
-                                hideFreezeFrame()
+                }
+            }
+        }
+
+        override fun eventEndFile(reason: Int, error: Int) {
+            val gen = mpv2ActiveGen
+            if (destroyed || !mpv2Active || gen != playbackGeneration) return
+            val failed = reason == MPVLib.MpvEndFileReason.MPV_END_FILE_REASON_ERROR
+            android.util.Log.w("StremBoxMPV2", "END_FILE reason=$reason error=$error log=$mpv2LastErrorLog")
+            mpv2Exec { m ->
+                val eof = m.getPropertyBoolean("eof-reached") == true
+                handler.post {
+                    handleStreamEnd(PlayerPrefs.ENGINE_MPV2, gen, eof, failed)
+                }
+            }
+        }
+
+        override fun eventProperty(property: String) {}
+
+        override fun eventProperty(property: String, value: Long) {
+            if (property == "track-list/count" && mpv2Active && mpv2FileLoaded) {
+                refreshMpv2Tracks()
+            }
+        }
+
+        override fun eventProperty(property: String, value: Double) {
+            if (destroyed || !mpv2Active || mpv2ActiveGen != playbackGeneration) return
+            when (property) {
+                "time-pos" -> if (value >= 0.0 && mpv2FileLoaded) {
+                    lastPositionMs = (value * 1000.0).toLong()
+                    if (mpvRetryCount > 0 && mpvRetryAtPosMs >= 0L &&
+                        lastPositionMs > mpvRetryAtPosMs + 30_000L
+                    ) {
+                        mpvRetryCount = 0
+                        mpvRetryAtPosMs = -1L
+                    }
+                }
+                "duration" -> if (value > 0.0) lastDurationMs = (value * 1000.0).toLong()
+                "demuxer-cache-time" -> if (value > 0.0) mpv2CacheTimeMs = (value * 1000.0).toLong()
+            }
+        }
+
+        override fun eventProperty(property: String, value: Boolean) {
+            if (destroyed || !mpv2Active || mpv2ActiveGen != playbackGeneration) return
+            when (property) {
+                "seeking" -> if (!value && mpv2FileLoaded && !userPaused) {
+                    mpv2Exec { m ->
+                        if (m.getPropertyBoolean("paused-for-cache") != true) {
+                            handler.post {
+                                if (!destroyed && mpv2ActiveGen == playbackGeneration) {
+                                    isBuffering = false
+                                    evalJs("UI.buffering(false)")
+                                    hideFreezeFrame()
+                                }
                             }
                         }
                     }
-                    IMediaPlayer.MEDIA_INFO_VIDEO_SEEK_RENDERING_START,
-                    IMediaPlayer.MEDIA_INFO_MEDIA_ACCURATE_SEEK_COMPLETE,
-                    IMediaPlayer.MEDIA_INFO_AFTER_SEEK_FIRST_FRAME -> {
-                        fsSeekTargetMs = -1L
-                        fsLastMoveAtMs = System.currentTimeMillis()
-                        if (!userPaused) {
+                }
+                "paused-for-cache" -> {
+                    isBuffering = value
+                    handler.post {
+                        if (!destroyed && mpv2ActiveGen == playbackGeneration) {
+                            if (value) captureFreezeNow()
+                            evalJs("UI.buffering(${value && !userPaused})")
+                            syncFreezeFrame()
+                        }
+                    }
+                }
+            }
+        }
+
+        override fun eventProperty(property: String, value: String) {
+            if (property == "hwdec-current") {
+                mpv2HwdecCurrent = value
+                handler.post { sendState() }
+            }
+        }
+    }
+
+    // Runs inside mpv2Executor only. Same header rule as MPV:
+    // User-Agent split out, the rest sorted into http-header-fields.
+    private fun applyMpv2HeadersLocked(m: MPVLib) {
+        val hdrs = parseStreamHeaders(streamHeadersJson)
+        var ua: String? = null
+        val other = LinkedHashMap<String, String>()
+        hdrs.forEach { (rawKey, rawValue) ->
+            val key = rawKey.trim()
+            val value = rawValue.trim()
+            if (key.isEmpty() || value.isEmpty()) return@forEach
+            if (key.equals("User-Agent", ignoreCase = true)) ua = value else other[key] = value
+        }
+        m.setPropertyString("user-agent", ua ?: DEFAULT_UA)
+        val fields = other.entries
+            .sortedWith(compareBy({ it.key.lowercase(Locale.ROOT) }, { it.value }))
+            .joinToString(",") { (key, value) ->
+                "$key: $value".replace("\\", "\\\\").replace(",", "\\,")
+            }
+        m.setPropertyString("http-header-fields", fields)
+    }
+
+    private fun attachMpv2SurfaceAndLoad(surface: Surface, w: Int, h: Int) {
+        val gen = playbackGeneration
+        try {
+            mpv2Executor.execute {
+                if (destroyed || !mpv2Active || gen != playbackGeneration) return@execute
+                try {
+                    val m = ensureMpv2Locked()
+                    if (!mpv2SurfaceAttached && surface.isValid) {
+                        m.attachSurface(surface)
+                        mpv2SurfaceAttached = true
+                        m.setPropertyString("force-window", "yes")
+                        m.setPropertyString("vo", "gpu")
+                    }
+                    if (mpv2SurfaceAttached) {
+                        if (w > 0 && h > 0) {
+                            m.setPropertyString("android-surface-size", "${w}x${h}")
+                        }
+                        if (mpv2PendingUrl.isNotBlank()) {
+                            val u = mpv2PendingUrl
+                            mpv2PendingUrl = ""
+                            applyMpv2HeadersLocked(m)
+                            m.setPropertyString("hwdec", "mediacodec,mediacodec-copy,no")
+                            m.setPropertyBoolean("pause", userPaused)
+                            m.setPropertyBoolean("mute", muted)
+                            m.setPropertyString("aid", "auto")
+                            // Start every load with subtitles off;
+                            // FILE_LOADED re-applies a panel pick.
+                            m.setPropertyString("sid", "no")
+                            val startSec = if (mpv2PendingSeekMs > 2000L) {
+                                mpv2PendingSeekMs / 1000.0
+                            } else {
+                                0.0
+                            }
+                            mpv2StartTimeApplied = startSec > 0.0
+                            if (startSec > 0.0) {
+                                val startOption = String.format(Locale.US, "start=+%.3f", startSec)
+                                m.command(arrayOf("loadfile", u.toMpvSource(), "replace", "-1", startOption))
+                            } else {
+                                m.command(arrayOf("loadfile", u.toMpvSource(), "replace"))
+                            }
+                            m.setPropertyBoolean("pause", userPaused)
+                        } else {
+                            // Surface recreated by rotation: rebind
+                            // VO and undo the surfaceDestroyed pause,
+                            // else landscape stays frozen/black.
+                            m.setPropertyString("vo", "gpu")
+                            m.setPropertyBoolean("pause", userPaused)
+                        }
+                    }
+                } catch (t: Throwable) {
+                    android.util.Log.e("StremBoxMPV2", "MPV2 init/play failed", t)
+                    val reason = (t.message ?: t.javaClass.simpleName).replace("'", "").take(48)
+                    handler.post {
+                        if (destroyed || gen != playbackGeneration) return@post
+                        if (!tryAutoFallback(PlayerPrefs.ENGINE_MPV2, lastPositionMs, gen)) {
+                            evalJs("window._showToast&&window._showToast('MPV2: $reason')")
                             isBuffering = false
                             evalJs("UI.buffering(false)")
-                            if (fsFirstFrameRendered) hideFreezeFrame()
-                        } else {
-                            // Paused seek: repaint the landed frame
-                            // and refresh the stuck-frame capture.
-                            try { player.refreshPicture() } catch (_: Throwable) {}
                             hideFreezeFrame()
-                            captureFreezeNow()
                         }
                     }
-                    IMediaPlayer.MEDIA_INFO_VIDEO_DECODER_OPEN -> {
-                        updateFsDecoderMode()
-                        refreshFsTracks()
-                    }
-                    // FS reports the stream rotation metadata here
-                    // (ijk heritage) and does not turn the picture
-                    // itself on the SW path -- KING's screenshot:
-                    // video + subtitle 90 degrees sideways.
-                    // applyFsAspect pushes it to the native
-                    // renderer via setRotateDegrees; the surface
-                    // itself stays full landscape.
-                    IMediaPlayer.MEDIA_INFO_VIDEO_ROTATION_CHANGED -> {
-                        fsVideoRotation = ((extra % 360) + 360) % 360
-                        applyFsAspect()
-                    }
-                }
-                sendState()
-                true
-            }
-            player.setOnBufferingUpdateListener { _, percent ->
-                if (destroyed || gen != playbackGeneration) return@setOnBufferingUpdateListener
-                if (lastDurationMs > 0L && percent in 0..100) {
-                    fsBufferedMs = lastDurationMs * percent / 100L
                 }
             }
-            player.setOnSeekCompleteListener {
-                if (destroyed || gen != playbackGeneration) return@setOnSeekCompleteListener
-                fsSeekTargetMs = -1L
-                fsLastMoveAtMs = System.currentTimeMillis()
-                try {
-                    val pos = player.currentPosition
-                    if (pos > 0L) lastPositionMs = pos
-                } catch (_: Throwable) {}
-                if (!userPaused) {
-                    if (fsFirstFrameRendered) {
-                        isBuffering = false
-                        evalJs("UI.buffering(false)")
-                        hideFreezeFrame()
-                    }
-                } else {
-                    try { player.refreshPicture() } catch (_: Throwable) {}
-                    hideFreezeFrame()
-                    captureFreezeNow()
-                }
-                sendState()
-            }
-            player.setOnVideoSizeChangedListener { _, width, height, sarNum, sarDen ->
-                if (destroyed || gen != playbackGeneration) return@setOnVideoSizeChangedListener
-                if (width > 0 && height > 0) {
-                    fsVideoW = width
-                    fsVideoH = height
-                    fsSarRatio = if (sarNum > 0 && sarDen > 0) {
-                        sarNum.toFloat() / sarDen.toFloat()
-                    } else {
-                        1f
-                    }
-                    applyFsAspect()
-                }
-            }
-            player.setOnCompletionListener {
-                if (destroyed || gen != playbackGeneration) return@setOnCompletionListener
-                fsSeekTargetMs = -1L
-                captureCurrentPosition()
-                handleStreamEnd(PlayerPrefs.ENGINE_FS, gen, eofReached = true)
-            }
-            player.setOnErrorListener { _, what, extra ->
-                if (destroyed || gen != playbackGeneration) return@setOnErrorListener true
-                android.util.Log.w("StremBoxFS", "FS error what=$what extra=$extra")
-                fsSeekTargetMs = -1L
-                captureCurrentPosition()
-                handleStreamEnd(PlayerPrefs.ENGINE_FS, gen, failed = true)
-                true
-            }
-
-            player.setDataSource(streamUrl, headerMap)
-            player.prepareAsync()
-        } catch (t: Throwable) {
-            android.util.Log.w("StremBoxFS", "FS start failed", t)
-            handler.post { handleStreamEnd(PlayerPrefs.ENGINE_FS, gen, failed = true) }
-        }
-    }
-
-    private fun updateFsDecoderMode() {
-        // SW only, always: no decoder query, no HW/SW switch,
-        // no label flicker. Just make sure the renderer
-        // rotation for the SW frame is applied.
-        fsDecoderMode = "SW"
-        applyFsAspect()
-    }
-
-    // Returns true when the stream has a video track.
-    private fun refreshFsTracks(): Boolean {
-        val player = fsPlayer ?: return true
-        try {
-            val infos = player.getTrackInfo() ?: return true
-            var hasVideo = false
-            val audio = mutableListOf<MpvTrackChoice>()
-            val subs = mutableListOf<MpvTrackChoice>()
-            val selectedAudio = try {
-                player.getSelectedTrack(ITrackInfo.MEDIA_TRACK_TYPE_AUDIO)
-            } catch (_: Throwable) { -1 }
-            val selectedSub = try {
-                val sub = player.getSelectedTrack(ITrackInfo.MEDIA_TRACK_TYPE_SUBTITLE)
-                if (sub >= 0) sub
-                else player.getSelectedTrack(ITrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT)
-            } catch (_: Throwable) { -1 }
-            for (i in infos.indices) {
-                val info = infos[i] ?: continue
-                val type = info.getTrackType()
-                if (type == ITrackInfo.MEDIA_TRACK_TYPE_VIDEO) hasVideo = true
-                if (type != ITrackInfo.MEDIA_TRACK_TYPE_AUDIO &&
-                    type != ITrackInfo.MEDIA_TRACK_TYPE_SUBTITLE &&
-                    type != ITrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT
-                ) continue
-                val lang = info.getLanguage()?.uppercase(Locale.ROOT).orEmpty()
-                val inline = info.getInfoInline().orEmpty().trim()
-                val label = when {
-                    inline.isNotBlank() && lang.isNotBlank() &&
-                        !inline.contains(lang, ignoreCase = true) -> "$inline ($lang)"
-                    inline.isNotBlank() -> inline
-                    lang.isNotBlank() -> lang
-                    type == ITrackInfo.MEDIA_TRACK_TYPE_AUDIO -> "Track ${audio.size + 1}"
-                    else -> "Subtitle ${subs.size + 1}"
-                }
-                if (type == ITrackInfo.MEDIA_TRACK_TYPE_AUDIO) {
-                    audio.add(MpvTrackChoice(i, label, i == selectedAudio))
-                } else {
-                    subs.add(MpvTrackChoice(i, label, i == selectedSub))
-                }
-            }
-            fsAudioTracks = audio
-            fsSubTracks = subs
-            // Subtitles OFF by default: FS auto-selects a subtitle
-            // track on prepare, so deselect it unless the user
-            // picked that exact label in the panel. Runs on every
-            // track refresh, so late/component-open tracks cannot
-            // auto-turn subtitles on either.
-            val wantedSub = subChoiceLabel
-            val selected = subs.firstOrNull { it.selected }
-            if (wantedSub == null) {
-                if (selected != null) {
-                    try { player.deselectTrack(selected.id) } catch (_: Throwable) {}
-                    fsSubTracks = subs.map { it.copy(selected = false) }
-                }
-            } else {
-                val matches = subs.filter { it.label == wantedSub }
-                if (matches.size == 1) {
-                    if (selected?.id != matches[0].id) {
-                        try { player.selectTrack(matches[0].id) } catch (_: Throwable) {}
-                        fsSubTracks = subs.map {
-                            it.copy(selected = it.id == matches[0].id)
-                        }
-                    }
-                } else if (selected != null) {
-                    try { player.deselectTrack(selected.id) } catch (_: Throwable) {}
-                    fsSubTracks = subs.map { it.copy(selected = false) }
-                }
-            }
-            // Empty/unknown track list at prepared is not proof
-            // of audio-only; only audio-with-no-video is.
-            return hasVideo || audio.isEmpty()
         } catch (_: Throwable) {
-            return true
         }
     }
 
-    // FS surface stays the whole landscape container for
-    // Original/Fill/Stretch: FSPlayer's native renderer already
-    // fits/covers/stretches the picture (rotation included) into
-    // its surface via setScalingMode. Also sizing the surface to
-    // a computed video-aspect box double-applied the aspect --
-    // with rotation metadata the inverted ratio made a portrait
-    // box, so controls were landscape but the video played
-    // portrait/stretched inside it (KING's FS screenshots).
-    // Only the fixed 16:9 / 4:3 modes size the surface, and that
-    // box comes from the target ratio alone, never the video's.
-    private fun applyFsAspect() {
-        if (!::fsSurface.isInitialized || !::videoContainer.isInitialized) return
-        val viewW = videoContainer.width
-        val viewH = videoContainer.height
-        if (viewW <= 0 || viewH <= 0) return
-        val viewRatio = viewW.toFloat() / viewH.toFloat()
-        var targetW = viewW
-        var targetH = viewH
-        when (formatMode % 5) {
-            3 -> { // 16:9
-                val target = 16f / 9f
-                if (target > viewRatio) targetH = (viewW / target).roundToInt()
-                else targetW = (viewH * target).roundToInt()
+    private fun startMpv2(seekToMs: Long, gen: Int) {
+        exoSurface.visibility = View.GONE
+        exoSubtitleView.visibility = View.GONE
+        mpvSurface.visibility = View.GONE
+        mpv2Surface.visibility = View.VISIBLE
+        mpv2FileLoaded = false
+        mpv2FirstFrameRendered = false
+        mpv2PendingSeekMs = seekToMs
+        mpv2StartTimeApplied = false
+        mpv2HwdecCurrent = null
+        mpv2PendingUrl = streamUrl
+        mpv2Active = true
+        mpv2ActiveGen = gen
+        val output = mpv2Surface.holder.surface
+        if (mpv2SurfaceReady && output?.isValid == true) {
+            attachMpv2SurfaceAndLoad(output, mpv2Surface.width, mpv2Surface.height)
+        }
+        // If the surface is not ready yet, surfaceCreated attaches and loads.
+    }
+
+    private fun readMpv2TracksLocked(m: MPVLib): Pair<List<MpvTrackChoice>, List<MpvTrackChoice>> {
+        val count = m.getPropertyInt("track-list/count") ?: 0
+        val audio = mutableListOf<MpvTrackChoice>()
+        val subs = mutableListOf<MpvTrackChoice>()
+        for (i in 0 until count) {
+            val type = m.getPropertyString("track-list/$i/type").orEmpty()
+            val id = m.getPropertyInt("track-list/$i/id") ?: continue
+            val selected = m.getPropertyBoolean("track-list/$i/selected") ?: false
+            val title = m.getPropertyString("track-list/$i/title").orEmpty()
+            val lang = m.getPropertyString("track-list/$i/lang").orEmpty().uppercase()
+            val label = when {
+                title.isNotBlank() && lang.isNotBlank() -> "$title ($lang)"
+                title.isNotBlank() -> title
+                lang.isNotBlank() -> lang
+                type == "audio" -> "Track $id"
+                else -> "Subtitle $id"
             }
-            4 -> { // 4:3
-                val target = 4f / 3f
-                if (target > viewRatio) targetH = (viewW / target).roundToInt()
-                else targetW = (viewH * target).roundToInt()
-            }
-            else -> { // Original / Fill / Stretch: whole container,
-                // native scaling mode below does the fitting.
+            when (type) {
+                "audio" -> audio.add(MpvTrackChoice(id, label, selected))
+                "sub" -> subs.add(MpvTrackChoice(id, label, selected))
             }
         }
-        // Do NOT rotate the SurfaceView itself: its surface is a
-        // separate compositor layer, so view rotation + swapped
-        // layout box stretched the picture sideways (KING's FS
-        // screenshot). FSPlayer rotates natively via
-        // setRotateDegrees (verified in the 1.1.2 AAR) inside the
-        // full landscape surface.
-        fsSurface.rotation = 0f
-        val lp = fsSurface.layoutParams as? FrameLayout.LayoutParams ?: return
-        if (lp.width != targetW || lp.height != targetH) {
-            lp.width = max(1, targetW)
-            lp.height = max(1, targetH)
-            lp.gravity = Gravity.CENTER
-            fsSurface.layoutParams = lp
+        return audio to subs
+    }
+
+    private fun refreshMpv2Tracks() {
+        if (!mpv2Active) return
+        val gen = playbackGeneration
+        mpv2Exec { m ->
+            var tracks = readMpv2TracksLocked(m)
+            // Late tracks must not auto-turn subtitles on.
+            if (subChoiceLabel == null && tracks.second.any { it.selected }) {
+                m.setPropertyString("sid", "no")
+                tracks = tracks.first to tracks.second.map { it.copy(selected = false) }
+            }
+            handler.post {
+                if (!destroyed && gen == playbackGeneration) {
+                    mpv2AudioTracks = tracks.first
+                    mpv2SubTracks = tracks.second
+                    sendState()
+                }
+            }
         }
-        val player = fsPlayer ?: return
-        // SW frames are never turned by a decoder, so the
-        // renderer always applies the reported stream rotation
-        // itself -- video and subtitle come out straight.
-        val rotationTarget = fsVideoRotation
-        if (fsAppliedRotation != rotationTarget) {
-            fsAppliedRotation = rotationTarget
-            try {
-                player.setRotateDegrees(0f, 0f, rotationTarget.toFloat())
-            } catch (_: Throwable) {}
-        }
-        val scalingMode = when (formatMode % 5) {
-            1 -> FSPlayer.FS_SCALING_MODE_ASPECT_FILL
-            2 -> FSPlayer.FS_SCALING_MODE_FILL
-            else -> FSPlayer.FS_SCALING_MODE_ASPECT_FIT
-        }
-        // applyFsAspect runs on every layout pass; re-applying the
-        // same native scaling mode each time can flicker. Only
-        // mark it applied when a live player actually received
-        // it: startFs calls this before the new player exists,
-        // and marking it then left the new player on its default
-        // (stretch) scaling forever -- the stretched FS picture.
-        if (scalingMode != fsScalingMode) {
-            fsScalingMode = scalingMode
-            try { player.setScalingMode(scalingMode) } catch (_: Throwable) {}
+    }
+
+    private fun applyMpv2Aspect() {
+        if (!mpv2Active) return
+        val mode = formatMode % 5
+        mpv2Exec { m ->
+            when (mode) {
+                0 -> {
+                    m.setPropertyString("video-aspect-override", "no")
+                    m.setPropertyDouble("panscan", 0.0)
+                    m.setPropertyString("keepaspect", "yes")
+                }
+                1 -> {
+                    m.setPropertyString("video-aspect-override", "no")
+                    m.setPropertyDouble("panscan", 1.0)
+                    m.setPropertyString("keepaspect", "yes")
+                }
+                2 -> {
+                    m.setPropertyString("video-aspect-override", "no")
+                    m.setPropertyDouble("panscan", 0.0)
+                    m.setPropertyString("keepaspect", "no")
+                }
+                3 -> {
+                    m.setPropertyString("video-aspect-override", "16:9")
+                    m.setPropertyDouble("panscan", 0.0)
+                    m.setPropertyString("keepaspect", "yes")
+                }
+                4 -> {
+                    m.setPropertyString("video-aspect-override", "4:3")
+                    m.setPropertyDouble("panscan", 0.0)
+                    m.setPropertyString("keepaspect", "yes")
+                }
+            }
         }
     }
 
@@ -2276,7 +2242,7 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     // Size the EXO/N-EXO surface itself to the target aspect
-    // (centered, container clips overflow), same as FS. SurfaceView
+    // (centered, container clips overflow), SurfaceView
     // has no transform matrix, so rotation is the view rotation and
     // the layout box is swapped for 90/270 video.
     private fun applyExoAspect() {
@@ -2452,7 +2418,8 @@ class PlayerActivity : AppCompatActivity() {
         // surface still shows the stuck frame (the capture is
         // queued ahead of any seek/stop), so keep a stale freeze
         // off it; the capture shows itself when it lands.
-        if (mpvScreenshotInFlight && activeEngine == PlayerPrefs.ENGINE_MPV) {
+        if ((mpvScreenshotInFlight && activeEngine == PlayerPrefs.ENGINE_MPV) ||
+            (mpv2ScreenshotInFlight && activeEngine == PlayerPrefs.ENGINE_MPV2)) {
             freezeView.visibility = View.GONE
             return
         }
@@ -2583,45 +2550,50 @@ class PlayerActivity : AppCompatActivity() {
     // after it, so it grabs the frame before teardown.
     private fun captureFreezeNow() {
         if (destroyed || isInPictureInPictureMode) return
-        if (activeEngine == PlayerPrefs.ENGINE_FS) {
-            if (!fsFirstFrameRendered || fsAudioOnly) return
-            if (!::fsSurface.isInitialized ||
-                fsSurface.visibility != View.VISIBLE ||
-                fsSurface.holder.surface?.isValid != true
-            ) return
-            val player = fsPlayer ?: return
-            if (freezeCaptureInFlight) return
-            freezeCaptureInFlight = true
+        if (activeEngine == PlayerPrefs.ENGINE_MPV2) {
+            if (!mpv2Active || !mpv2FileLoaded || !realFrameShown) return
+            if (mpv2ScreenshotInFlight || mpv2 == null) return
+            mpv2ScreenshotInFlight = true
             lastFreezeCaptureAtMs = System.currentTimeMillis()
-            // getSnapshot waits for the rendering thread (official
-            // doc: call it on a worker thread). On the main thread
-            // it blocked the seek dispatch itself -- seek atakti
-            // thi. Capture in background, show on main.
-            Thread {
-                var scaled: Bitmap? = null
-                try {
-                    val snap = player.getSnapshot(FSPlayer.FS_SNAPSHOT_TYPE_SCREEN)
-                    if (snap != null) {
-                        // SCREEN snapshot is the rendered picture,
-                        // native rotation already applied.
-                        scaled = if (snap.width > 640) {
-                            val h = max(1, snap.height * 640 / snap.width)
-                            Bitmap.createScaledBitmap(snap, 640, h, true)
-                                .also { if (it !== snap) snap.recycle() }
-                        } else {
-                            snap
+            val file = java.io.File(cacheDir, "freeze-frame2.jpg")
+            try {
+                mpv2Executor.execute {
+                    var bmp: Bitmap? = null
+                    try {
+                        val m = mpv2
+                        if (m != null && mpv2Active) {
+                            m.command(arrayOf("screenshot-to-file", file.absolutePath, "video"))
+                            if (file.exists() && file.length() > 0L) {
+                                val bounds = android.graphics.BitmapFactory.Options()
+                                    .apply { inJustDecodeBounds = true }
+                                android.graphics.BitmapFactory.decodeFile(file.absolutePath, bounds)
+                                var sample = 1
+                                while (bounds.outWidth / (sample * 2) >= 640) sample *= 2
+                                bmp = android.graphics.BitmapFactory.decodeFile(
+                                    file.absolutePath,
+                                    android.graphics.BitmapFactory.Options()
+                                        .apply { inSampleSize = sample },
+                                )
+                            }
+                        }
+                    } catch (_: Throwable) {
+                    } finally {
+                        try { file.delete() } catch (_: Throwable) {}
+                        mpv2ScreenshotInFlight = false
+                        val captured = bmp?.takeUnless { isMostlyBlack(it) }
+                        if (bmp != null && captured == null) bmp.recycle()
+                        handler.post {
+                            if (destroyed) {
+                                captured?.recycle()
+                            } else if (captured != null) {
+                                setFreezeBitmap(captured)
+                            }
                         }
                     }
-                } catch (_: Throwable) {
                 }
-                handler.post {
-                    freezeCaptureInFlight = false
-                    val bmp = scaled
-                    if (bmp != null) {
-                        if (destroyed) bmp.recycle() else setFreezeBitmap(bmp)
-                    }
-                }
-            }.start()
+            } catch (_: Throwable) {
+                mpv2ScreenshotInFlight = false
+            }
             return
         }
         if (isExoFamily(activeEngine)) {
@@ -2704,7 +2676,7 @@ class PlayerActivity : AppCompatActivity() {
         if (w <= 0 || h <= 0) return
         val targetW = min(640, w)
         val targetH = max(1, h * targetW / w)
-        if (activeEngine == PlayerPrefs.ENGINE_FS) {
+        if (activeEngine == PlayerPrefs.ENGINE_MPV2) {
             captureFreezeNow()
             return
         }
@@ -2816,86 +2788,8 @@ class PlayerActivity : AppCompatActivity() {
         val r = object : Runnable {
             override fun run() {
                 if (!destroyed) {
-                    if (activeEngine == PlayerPrefs.ENGINE_FS) {
-                        fsPlayer?.let { player ->
-                            try {
-                                val pos = player.currentPosition
-                                if (fsSeekTargetMs >= 0L) {
-                                    // Seek in flight: hold the target
-                                    // so the bar does not snap back.
-                                    // Release when playback lands at
-                                    // or past it (keyframe landing can
-                                    // be seconds past, then the old
-                                    // within-2s test never cleared and
-                                    // bar+ring stuck forever), or when
-                                    // the hold is stale -- the bar must
-                                    // show the truth. This releases
-                                    // only the UI hold, loading itself
-                                    // has no time limit.
-                                    // Backward seek: old position is
-                                    // already past the target, so also
-                                    // require the position to have
-                                    // actually moved from seek start.
-                                    val landed = pos > 0L &&
-                                        pos >= fsSeekTargetMs - 2_000L &&
-                                        kotlin.math.abs(pos - fsSeekFromMs) > 1_500L
-                                    val stale = System.currentTimeMillis() -
-                                        fsSeekStartedAtMs > 12_000L
-                                    if (landed || stale) {
-                                        fsSeekTargetMs = -1L
-                                        if (pos > 0L) lastPositionMs = pos
-                                        if (stale && !userPaused &&
-                                            fsFirstFrameRendered
-                                        ) {
-                                            isBuffering = false
-                                            evalJs("UI.buffering(false)")
-                                            hideFreezeFrame()
-                                        }
-                                    } else {
-                                        lastPositionMs = fsSeekTargetMs
-                                    }
-                                } else if (pos > 0L) {
-                                    lastPositionMs = pos
-                                }
-                                val dur = player.duration
-                                if (dur > 0L) lastDurationMs = dur
-                            } catch (_: Throwable) {}
-                            if (mpvRetryCount > 0 && mpvRetryAtPosMs >= 0L &&
-                                lastPositionMs > mpvRetryAtPosMs + 30_000L
-                            ) {
-                                mpvRetryCount = 0
-                                mpvRetryAtPosMs = -1L
-                            }
-                            // Silent stall: position stuck while
-                            // playing, no buffering event. Ring on
-                            // the stuck frame; movement clears it.
-                            val nowMs = System.currentTimeMillis()
-                            if (lastPositionMs != fsLastPosMs) {
-                                fsLastPosMs = lastPositionMs
-                                fsLastMoveAtMs = nowMs
-                                if (isBuffering && hasReportedStart && !userPaused &&
-                                    fsFirstFrameRendered && fsSeekTargetMs < 0L
-                                ) {
-                                    isBuffering = false
-                                    evalJs("UI.buffering(false)")
-                                    hideFreezeFrame()
-                                }
-                            } else if (hasReportedStart && !userPaused &&
-                                !wasPlayingBeforePause &&
-                                !isBuffering && fsFirstFrameRendered &&
-                                fsSeekTargetMs < 0L &&
-                                nowMs - fsLastMoveAtMs > 2_000L &&
-                                lastDurationMs > 0L &&
-                                lastPositionMs < lastDurationMs - 3_000L
-                            ) {
-                                isBuffering = true
-                                captureFreezeNow()
-                                showFreezeFrame()
-                                evalJs("UI.buffering(true)")
-                            }
-                            updateFsDecoderMode()
-                        }
-                    } else if (isExoFamily(activeEngine)) {
+                    if (false) {
+                                        } else if (isExoFamily(activeEngine)) {
                         exoPlayer?.let { player ->
                             if (player.currentPosition > 0L) {
                                 lastPositionMs = player.currentPosition
@@ -2933,8 +2827,8 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun buildAudioJson(): JSONArray {
         val arr = JSONArray()
-        if (activeEngine == PlayerPrefs.ENGINE_FS) {
-            for (c in fsAudioTracks) {
+        if (activeEngine == PlayerPrefs.ENGINE_MPV2) {
+            for (c in mpv2AudioTracks) {
                 arr.put(JSONObject().put("name", c.label).put("on", c.selected))
             }
         } else if (isExoFamily(activeEngine)) {
@@ -2952,8 +2846,8 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun buildSubJson(): JSONArray {
         val arr = JSONArray()
-        if (activeEngine == PlayerPrefs.ENGINE_FS) {
-            for (c in fsSubTracks) {
+        if (activeEngine == PlayerPrefs.ENGINE_MPV2) {
+            for (c in mpv2SubTracks) {
                 arr.put(JSONObject().put("name", c.label).put("on", c.selected))
             }
         } else if (isExoFamily(activeEngine)) {
@@ -2992,7 +2886,12 @@ class PlayerActivity : AppCompatActivity() {
                 "decoderMode",
                 when {
                     isExoFamily(activeEngine) -> exoDecoderMode
-                    activeEngine == PlayerPrefs.ENGINE_FS -> fsDecoderMode
+                    activeEngine == PlayerPrefs.ENGINE_MPV2 -> when (mpv2HwdecCurrent?.lowercase()) {
+                        "mediacodec" -> "HW+"
+                        "mediacodec-copy" -> "HW"
+                        "no" -> "SW"
+                        else -> "HW"
+                    }
                     else -> when (mpvHwdecCurrent?.lowercase()) {
                         "mediacodec" -> "HW+"
                         "mediacodec-copy" -> "HW"
@@ -3106,12 +3005,8 @@ class PlayerActivity : AppCompatActivity() {
         applyImmersive()
         if (wasPlayingBeforePause && !userPaused) {
             wasPlayingBeforePause = false
-            if (activeEngine == PlayerPrefs.ENGINE_FS) {
-                try {
-                    val v = if (muted) 0f else 1f
-                    fsPlayer?.setVolume(v, v)
-                    fsPlayer?.start()
-                } catch (_: Throwable) {}
+            if (activeEngine == PlayerPrefs.ENGINE_MPV2) {
+                if (mpv2Active) mpv2Exec { it.setPropertyBoolean("pause", false) }
             } else if (isExoFamily(activeEngine)) {
                 exoPlayer?.play()
             } else if (mpvActive) {
@@ -3124,10 +3019,10 @@ class PlayerActivity : AppCompatActivity() {
         super.onPause()
         if (!isInPictureInPictureMode) {
             wasPlayingBeforePause = !userPaused &&
-                (hasReportedStart || mpvActive || exoPlayer != null || fsPlayer != null)
+                (hasReportedStart || mpvActive || mpv2Active || exoPlayer != null)
             saveCurrentProgress()
-            if (activeEngine == PlayerPrefs.ENGINE_FS) {
-                try { fsPlayer?.pause() } catch (_: Throwable) {}
+            if (activeEngine == PlayerPrefs.ENGINE_MPV2) {
+                if (mpv2Active) mpv2Exec { it.setPropertyBoolean("pause", true) }
             } else if (isExoFamily(activeEngine)) {
                 exoPlayer?.pause()
             } else if (mpvActive) {
@@ -3156,6 +3051,19 @@ class PlayerActivity : AppCompatActivity() {
                 mpv = null
             }
             mpvExecutor.shutdown()
+        } catch (_: Throwable) {
+        }
+        try {
+            mpv2Executor.execute {
+                try {
+                    mpv2?.removeObserver(mpv2Observer)
+                    mpv2?.removeLogObserver(mpv2LogObserver)
+                    mpv2?.destroy()
+                } catch (_: Throwable) {
+                }
+                mpv2 = null
+            }
+            mpv2Executor.shutdown()
         } catch (_: Throwable) {
         }
         if (::overlay.isInitialized) overlay.destroy()
@@ -3233,12 +3141,8 @@ class PlayerActivity : AppCompatActivity() {
                 userPaused = false
                 evalJs("UI.buffering(${isBuffering || !hasReportedStart})")
                 syncFreezeFrame()
-                if (activeEngine == PlayerPrefs.ENGINE_FS) {
-                    try {
-                        val v = if (muted) 0f else 1f
-                        fsPlayer?.setVolume(v, v)
-                        fsPlayer?.start()
-                    } catch (_: Throwable) {}
+                if (activeEngine == PlayerPrefs.ENGINE_MPV2) {
+                    if (mpv2Active) mpv2Exec { it.setPropertyBoolean("pause", false) }
                 } else if (isExoFamily(activeEngine)) {
                     exoPlayer?.play()
                 } else if (mpvActive) {
@@ -3253,14 +3157,8 @@ class PlayerActivity : AppCompatActivity() {
                 saveCurrentProgress()
                 evalJs("UI.buffering(false)")
                 hideFreezeFrame()
-                if (activeEngine == PlayerPrefs.ENGINE_FS) {
-                    try {
-                        // Pausing during prepare: prepared start()
-                        // would blip audio before the first frame
-                        // pause lands. Hold volume at 0 until then.
-                        if (!fsFirstFrameRendered) fsPlayer?.setVolume(0f, 0f)
-                        fsPlayer?.pause()
-                    } catch (_: Throwable) {}
+                if (activeEngine == PlayerPrefs.ENGINE_MPV2) {
+                    if (mpv2Active) mpv2Exec { it.setPropertyBoolean("pause", true) }
                 } else if (isExoFamily(activeEngine)) {
                     exoPlayer?.pause()
                 } else if (mpvActive) {
@@ -3273,21 +3171,9 @@ class PlayerActivity : AppCompatActivity() {
                 val targetMs = max(0L, (value * 1000.0).toLong())
                 // Jump inside already-buffered media is instant in
                 // normal players: no ring, no freeze frame over it.
-                val inBuffer = if (activeEngine == PlayerPrefs.ENGINE_FS) {
-                    // Forward cache from the native player itself;
-                    // the buffering percent is stale after a seek.
-                    val cachedMs = try {
-                        fsPlayer?.getVideoCachedDuration() ?: 0L
-                    } catch (_: Throwable) { 0L }
-                    // getPlayableDuration is the official buffered-
-                    // up-to position; the buffering percent of the
-                    // whole duration goes stale after a seek.
-                    val playableMs = try {
-                        fsPlayer?.playableDuration ?: 0L
-                    } catch (_: Throwable) { 0L }
-                    fsPrepared &&
-                        targetMs <= max(playableMs, lastPositionMs + cachedMs) &&
-                        targetMs >= lastPositionMs - 60_000L
+                val inBuffer = if (activeEngine == PlayerPrefs.ENGINE_MPV2) {
+                    mpv2FileLoaded && targetMs <= mpv2CacheTimeMs &&
+                        targetMs >= lastPositionMs - 32_000L
                 } else if (isExoFamily(activeEngine)) {
                     val player = exoPlayer
                     player != null &&
@@ -3301,29 +3187,12 @@ class PlayerActivity : AppCompatActivity() {
                 if (!inBuffer) captureFreezeNow()
                 isBuffering = !userPaused && !inBuffer
                 evalJs("UI.buffering(${isBuffering})")
-                if (activeEngine == PlayerPrefs.ENGINE_FS) {
-                    fsLastMoveAtMs = System.currentTimeMillis()
-                    if (!fsSeekable) {
-                        evalJs(
-                            "window._showToast&&window._showToast('Seek not supported in this link')",
-                        )
-                        isBuffering = false
-                        evalJs("UI.buffering(false)")
-                        hideFreezeFrame()
-                        sendState()
-                        return
-                    }
-                    if (fsPrepared) {
-                        fsSeekTargetMs = targetMs
-                        fsSeekStartedAtMs = System.currentTimeMillis()
-                        fsSeekFromMs = lastPositionMs
-                        try {
-                            fsPlayer?.seekTo(targetMs)
-                        } catch (_: Throwable) {
-                            fsSeekTargetMs = -1L
-                        }
+                if (activeEngine == PlayerPrefs.ENGINE_MPV2) {
+                    if (mpv2Active && mpv2FileLoaded) {
+                        val seekSec = value.toString()
+                        mpv2Exec { it.command(arrayOf("seek", seekSec, "absolute")) }
                     } else {
-                        fsPendingSeekMs = targetMs
+                        mpv2PendingSeekMs = targetMs
                     }
                 } else if (isExoFamily(activeEngine)) {
                     exoPlayer?.seekTo(targetMs)
@@ -3344,7 +3213,7 @@ class PlayerActivity : AppCompatActivity() {
                 val next = when (value.roundToInt()) {
                     1 -> PlayerPrefs.ENGINE_EXO
                     2 -> PlayerPrefs.ENGINE_EXN
-                    3 -> PlayerPrefs.ENGINE_FS
+                    3 -> PlayerPrefs.ENGINE_MPV2
                     else -> PlayerPrefs.ENGINE_MPV
                 }
                 if (next != activeEngine) {
@@ -3398,19 +3267,10 @@ class PlayerActivity : AppCompatActivity() {
 
             "audio" -> {
                 val idx = value.roundToInt()
-                if (activeEngine == PlayerPrefs.ENGINE_FS) {
-                    val choice = fsAudioTracks.getOrNull(idx) ?: return
-                    try { fsPlayer?.selectTrack(choice.id) } catch (_: Throwable) {}
-                    refreshFsTracks()
-                    val gen = playbackGeneration
-                    handler.postDelayed({
-                        if (!destroyed && gen == playbackGeneration &&
-                            activeEngine == PlayerPrefs.ENGINE_FS
-                        ) {
-                            refreshFsTracks()
-                            sendState()
-                        }
-                    }, 400)
+                if (activeEngine == PlayerPrefs.ENGINE_MPV2) {
+                    val choice = mpv2AudioTracks.getOrNull(idx) ?: return
+                    if (mpv2Active) mpv2Exec { it.setPropertyInt("aid", choice.id) }
+                    refreshMpv2Tracks()
                 } else if (isExoFamily(activeEngine)) {
                     val choice = exoAudioTracks.getOrNull(idx) ?: return
                     exoPlayer?.let { player ->
@@ -3440,32 +3300,21 @@ class PlayerActivity : AppCompatActivity() {
                 // with no pick is OFF on every engine.
                 subChoiceLabel = when {
                     idx < 0 -> null
-                    activeEngine == PlayerPrefs.ENGINE_FS ->
-                        fsSubTracks.getOrNull(idx)?.label
+                    activeEngine == PlayerPrefs.ENGINE_MPV2 ->
+                        mpv2SubTracks.getOrNull(idx)?.label
                     isExoFamily(activeEngine) ->
                         exoSubTracks.getOrNull(idx)?.label
                     else -> mpvSubTracks.getOrNull(idx)?.label
                 }
-                if (activeEngine == PlayerPrefs.ENGINE_FS) {
-                    try {
-                        if (idx < 0) {
-                            val cur = fsSubTracks.firstOrNull { it.selected }
-                            if (cur != null) fsPlayer?.deselectTrack(cur.id)
-                        } else {
-                            val choice = fsSubTracks.getOrNull(idx) ?: return
-                            fsPlayer?.selectTrack(choice.id)
+                if (activeEngine == PlayerPrefs.ENGINE_MPV2) {
+                    if (mpv2Active) {
+                        val subId = if (idx < 0) null else mpv2SubTracks.getOrNull(idx)?.id
+                        mpv2Exec { m ->
+                            if (subId == null) m.setPropertyString("sid", "no")
+                            else m.setPropertyInt("sid", subId)
                         }
-                    } catch (_: Throwable) {}
-                    refreshFsTracks()
-                    val gen = playbackGeneration
-                    handler.postDelayed({
-                        if (!destroyed && gen == playbackGeneration &&
-                            activeEngine == PlayerPrefs.ENGINE_FS
-                        ) {
-                            refreshFsTracks()
-                            sendState()
-                        }
-                    }, 400)
+                    }
+                    refreshMpv2Tracks()
                 } else if (isExoFamily(activeEngine)) {
                     exoPlayer?.let { player ->
                         val builder = player.trackSelectionParameters.buildUpon()
