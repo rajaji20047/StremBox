@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
-import android.graphics.Matrix
 import android.content.pm.ActivityInfo
 import android.media.AudioManager
 import android.os.Build
@@ -264,6 +263,7 @@ class PlayerActivity : AppCompatActivity() {
     private var fsSeekable = true
     private var fsAudioOnly = false
     private var fsScalingMode = -1
+    private var fsAppliedRotation = -1
 
     private data class ExoTrackChoice(
         val label: String,
@@ -1652,6 +1652,7 @@ class PlayerActivity : AppCompatActivity() {
         fsSeekable = true
         fsAudioOnly = false
         fsScalingMode = -1
+        fsAppliedRotation = -1
         fsVideoRotation = 0
         fsDecoderMode = "HW" // auto: HW first, label follows actual decoder
         fsBufferedMs = 0L
@@ -1668,6 +1669,9 @@ class PlayerActivity : AppCompatActivity() {
             return
         }
         fsPlayer = player
+        // Push scaling/rotation onto THIS player now; the
+        // applyFsAspect above ran before it existed.
+        applyFsAspect()
         try {
             // Player options: HW decode auto, accurate seek, packet
             // buffering so slow data rides on buffer, framedrop so
@@ -2041,28 +2045,42 @@ class PlayerActivity : AppCompatActivity() {
                 else targetW = (viewH * target).roundToInt()
             }
         }
-        // SurfaceView has no transform matrix: rotate the view
-        // itself and swap the layout box for 90/270, same as EXO.
-        fsSurface.rotation = fsVideoRotation.toFloat()
-        val layoutW = if (rotated) targetH else targetW
-        val layoutH = if (rotated) targetW else targetH
+        // Do NOT rotate the SurfaceView itself: its surface is a
+        // separate compositor layer, so view rotation + swapped
+        // layout box stretched the picture sideways (KING's FS
+        // screenshot). FSPlayer rotates natively via
+        // setRotateDegrees (verified in the 1.1.2 AAR); the layout
+        // box stays the visual-aspect box computed above and the
+        // native renderer fits the rotated picture into it.
+        fsSurface.rotation = 0f
         val lp = fsSurface.layoutParams as? FrameLayout.LayoutParams ?: return
-        if (lp.width != layoutW || lp.height != layoutH) {
-            lp.width = max(1, layoutW)
-            lp.height = max(1, layoutH)
+        if (lp.width != targetW || lp.height != targetH) {
+            lp.width = max(1, targetW)
+            lp.height = max(1, targetH)
             lp.gravity = Gravity.CENTER
             fsSurface.layoutParams = lp
         }
-        val scalingMode = if (formatMode % 5 == 2) {
-            FSPlayer.FS_SCALING_MODE_FILL
-        } else {
-            FSPlayer.FS_SCALING_MODE_ASPECT_FIT
+        val player = fsPlayer ?: return
+        if (fsAppliedRotation != fsVideoRotation) {
+            fsAppliedRotation = fsVideoRotation
+            try {
+                player.setRotateDegrees(0f, 0f, fsVideoRotation.toFloat())
+            } catch (_: Throwable) {}
+        }
+        val scalingMode = when (formatMode % 5) {
+            1 -> FSPlayer.FS_SCALING_MODE_ASPECT_FILL
+            2 -> FSPlayer.FS_SCALING_MODE_FILL
+            else -> FSPlayer.FS_SCALING_MODE_ASPECT_FIT
         }
         // applyFsAspect runs on every layout pass; re-applying the
-        // same native scaling mode each time can flicker.
+        // same native scaling mode each time can flicker. Only
+        // mark it applied when a live player actually received
+        // it: startFs calls this before the new player exists,
+        // and marking it then left the new player on its default
+        // (stretch) scaling forever -- the stretched FS picture.
         if (scalingMode != fsScalingMode) {
             fsScalingMode = scalingMode
-            try { fsPlayer?.setScalingMode(scalingMode) } catch (_: Throwable) {}
+            try { player.setScalingMode(scalingMode) } catch (_: Throwable) {}
         }
     }
 
@@ -2420,24 +2438,10 @@ class PlayerActivity : AppCompatActivity() {
             try {
                 val rawSnap = player.getSnapshot(FSPlayer.FS_SNAPSHOT_TYPE_SCREEN)
                 if (rawSnap != null) {
-                    // Snapshot comes from the native renderer, before
-                    // the surface-view rotation above: turn it upright
-                    // so the freeze frame is not sideways.
-                    val snap = if (fsVideoRotation != 0) {
-                        try {
-                            val matrix = Matrix().apply {
-                                postRotate(fsVideoRotation.toFloat())
-                            }
-                            Bitmap.createBitmap(
-                                rawSnap, 0, 0, rawSnap.width, rawSnap.height,
-                                matrix, true,
-                            ).also { if (it !== rawSnap) rawSnap.recycle() }
-                        } catch (_: Throwable) {
-                            rawSnap
-                        }
-                    } else {
-                        rawSnap
-                    }
+                    // SCREEN snapshot is the rendered picture, native
+                    // rotation already applied -- rotating it again
+                    // here would double-turn the freeze frame.
+                    val snap = rawSnap
                     val scaled = if (snap.width > 640) {
                         val h = max(1, snap.height * 640 / snap.width)
                         Bitmap.createScaledBitmap(snap, 640, h, true)
