@@ -858,8 +858,28 @@ async function loadHomeCatalogs(force = false) {
   }
   renderHomeShell(true);
 
+  // Slow data: render each catalog row as it arrives instead of
+  // waiting for the slowest addon before showing anything.
+  const partialRows = new Array(entries.length).fill(null);
+  const publishPartial = () => {
+    homeRows = partialRows.filter((r) => r && r.items.length);
+    if (!homeRows.length) return;
+    const withBg = homeRows.flatMap((r) => r.items).filter((m) => m.background || m.poster);
+    const seenBg = new Set();
+    heroItems = [];
+    for (const m of withBg) {
+      const k = itemKey(m);
+      if (!seenBg.has(k)) {
+        seenBg.add(k);
+        heroItems.push(m);
+        if (heroItems.length >= 6) break;
+      }
+    }
+    heroIdx = 0;
+    if (tab === 'home') renderHomeShell(false);
+  };
   const results = await Promise.allSettled(
-    entries.map(async ({ addon, cat }) => {
+    entries.map(async ({ addon, cat }, entryIdx) => {
       const canGenre = selectedGenre && Stremio.hasGenreExtra(cat);
       const extraObj = canGenre ? { genre: selectedGenre } : null;
       let items = await Stremio.fetchCatalog(addon, cat.type, cat.id, extraObj, !force);
@@ -868,7 +888,7 @@ async function loadHomeCatalogs(force = false) {
         items = items.filter((m) => Array.isArray(m.genres) && m.genres.some((g) => String(g).toLowerCase() === gLow));
       }
       const niceName = cat.name || cat.id;
-      return {
+      const row = {
         key: `${addon.id}|${cat.type}|${cat.id}`,
         title: selectedGenre ? `${niceName} · ${selectedGenre}` : niceName,
         addonName: addon.name,
@@ -878,6 +898,9 @@ async function loadHomeCatalogs(force = false) {
         genre: canGenre ? selectedGenre : '',
         items,
       };
+      partialRows[entryIdx] = row;
+      publishPartial();
+      return row;
     }),
   );
 
@@ -1319,8 +1342,27 @@ function streamSizeBytes(s) {
   return /g/i.test(m[2]) ? n * 1024 * 1024 * 1024 : n * 1024 * 1024;
 }
 
+function isSlowConnection() {
+  const c = navigator.connection;
+  if (!c) return false;
+  if (c.saveData) return true;
+  if (c.effectiveType === 'slow-2g' || c.effectiveType === '2g' || c.effectiveType === '3g') return true;
+  return typeof c.downlink === 'number' && c.downlink > 0 && c.downlink < 2;
+}
+
 function autoPlayScore(s) {
   const txt = [s.name, s.title, s.description, s.behaviorHints?.filename].filter(Boolean).join(' ');
+  if (isSlowConnection()) {
+    // Slow mobile data: smaller file first so it can actually stream;
+    // Hindi preference stays on top, CAM stays out.
+    let score = -(streamSizeBytes(s) / (1024 * 1024 * 1024)) * 4;
+    if (/\b(2160p|4k)\b/i.test(txt)) score -= 10;
+    else if (/\b1080p\b/i.test(txt)) score += 4;
+    else if (/\b720p\b/i.test(txt)) score += 10;
+    if (/\bhindi\b/i.test(txt)) score += 15;
+    if (/\b(cam|hdcam|hdts|telesync|predvd)\b/i.test(txt)) score -= 100;
+    return score;
+  }
   let score = streamSizeBytes(s) / (1024 * 1024 * 1024); // bigger within the cap = better bitrate
   if (/\b(2160p|4k)\b/i.test(txt)) score += 30;
   else if (/\b1080p\b/i.test(txt)) score += 20;

@@ -123,6 +123,7 @@ const Stremio = (() => {
       const res = await fetch(url, {
         signal: ac.signal,
         credentials: 'omit',
+        cache: 'no-store',
         headers: { Accept: 'application/json' },
       });
       if (!res.ok) {

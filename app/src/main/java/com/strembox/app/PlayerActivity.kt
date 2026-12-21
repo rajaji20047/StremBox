@@ -60,6 +60,8 @@ import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.ui.SubtitleView
@@ -844,11 +846,18 @@ class PlayerActivity : AppCompatActivity() {
         // Cache exactly like Nuvio: demuxer byte caps only, no cache /
         // cache-secs / readahead / cache-pause options. Those extra
         // options made MPV stall and rebuffer on device (phone-proven
-        // 2026-12-20). Forward cap is Nuvio's exact 64 MiB; 32 MiB back
+        // 2026-12-20). Forward cap was Nuvio's 64 MiB; 32 MiB back
         // is about 10 seconds. A 20 GB remux still streams: cache size
         // is not a file-size limit, range requests feed it continuously.
         m.setOptionString("demuxer-lavf-o", "protocol_whitelist=[file,crypto,data,http,https,tcp,tls]")
-        m.setOptionString("demuxer-max-bytes", "64MiB")
+        // Slow mobile data: FFmpeg HTTP layer reconnects itself on a
+        // dropped connection (streamed + delay cap) instead of ending
+        // the file; no rw_timeout, loading has no time limit.
+        m.setOptionString("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5")
+        // Forward cap raised 64 -> 96 MiB so a burst of signal banks
+        // more ahead-buffer to ride out slow patches. Back stays
+        // 32 MiB (about 10 seconds, KING's order).
+        m.setOptionString("demuxer-max-bytes", "96MiB")
         m.setOptionString("demuxer-max-back-bytes", "32MiB")
         m.setOptionString("user-agent", DEFAULT_UA)
         // Remaining Nuvio initOptions.
@@ -1205,7 +1214,10 @@ class PlayerActivity : AppCompatActivity() {
         exoDecoderMode = if (PlayerPrefs.isExoHwDecode(this)) "HW" else "SW"
 
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(20_000, 60_000, 1_000, 2_000)
+            // Slow mobile data: start on 0.8s, resume after rebuffer
+            // on 1.5s, but bank up to 90s ahead whenever signal allows
+            // so slow patches ride on buffer instead of the ring.
+            .setBufferDurationsMs(30_000, 90_000, 800, 1_500)
             .setBackBuffer(60_000, true)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
@@ -1270,8 +1282,24 @@ class PlayerActivity : AppCompatActivity() {
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
             .setAllowedVideoJoiningTimeMs(5_000)
 
+        // HLS/DASH on slow data: start from a low bandwidth estimate
+        // so the first segments are a quality the net can feed, then
+        // adapt up/down freely (mixed-mime + non-seamless switches
+        // allowed, never forced to the highest bitrate).
+        val bandwidthMeter = DefaultBandwidthMeter.Builder(this)
+            .setInitialBitrateEstimate(600_000L)
+            .build()
+        val trackSelector = DefaultTrackSelector(this).apply {
+            parameters = buildUponParameters()
+                .setForceHighestSupportedBitrate(false)
+                .setAllowVideoMixedMimeTypeAdaptiveness(true)
+                .setAllowVideoNonSeamlessAdaptiveness(true)
+                .build()
+        }
         val player = ExoPlayer.Builder(this, renderers)
             .setLoadControl(loadControl)
+            .setBandwidthMeter(bandwidthMeter)
+            .setTrackSelector(trackSelector)
             .setMediaSourceFactory(mediaSourceFactory)
             .build()
         exoPlayer = player
