@@ -18,7 +18,12 @@ import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
@@ -192,6 +197,42 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun sharePlayerLogsFile(text: String) {
+        try {
+            val dir = File(cacheDir, "shared-logs").apply { mkdirs() }
+            val cutoff = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
+            dir.listFiles()?.forEach { old ->
+                if (old.name.startsWith("strembox-player-logs-") &&
+                    old.lastModified() < cutoff
+                ) {
+                    old.delete()
+                }
+            }
+            val stamp = SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.US).format(Date())
+            val file = File(dir, "strembox-player-logs-$stamp.txt")
+            file.writeText(text, Charsets.UTF_8)
+            val uri = FileProvider.getUriForFile(
+                this,
+                "$packageName.fileprovider",
+                file,
+            )
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, "StremBox Player Logs")
+                clipData = ClipData.newUri(contentResolver, file.name, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(intent, "Share player logs .txt"))
+        } catch (_: Throwable) {
+            Toast.makeText(
+                this,
+                "Could not share player logs",
+                Toast.LENGTH_LONG,
+            ).show()
+        }
+    }
+
     inner class Bridge {
 
         @JavascriptInterface
@@ -295,6 +336,14 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun getPlayerLogs(): String = PlayerLogs.read()
+
+        @JavascriptInterface
+        fun sharePlayerLogs(): Boolean {
+            val text = PlayerLogs.read()
+            if (text.isBlank()) return false
+            runOnUiThread { sharePlayerLogsFile(text) }
+            return true
+        }
 
         @JavascriptInterface
         fun clearPlayerLogs() {
