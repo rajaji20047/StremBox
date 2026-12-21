@@ -97,6 +97,12 @@ class PlayerActivity : AppCompatActivity() {
         private const val DEFAULT_UA =
             "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
 
+        // Nuvio PlayerPlaybackNetworking.DEFAULT_USER_AGENT, used by
+        // the first MPV only (MPV2/EXO keep DEFAULT_UA).
+        private const val NUVIO_UA =
+            "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+
         private val launchEpisodesCache = LinkedHashMap<String, String>()
 
         fun storeLaunchEpisodes(key: String, json: String): String {
@@ -1039,28 +1045,17 @@ class PlayerActivity : AppCompatActivity() {
         // Copies cacert.pem + fonts.conf into filesDir (library asset).
         Utils.copyAssets(applicationContext)
         val m = MPV(applicationContext)
+        // Nuvio MpvSurfaceView.initialize order: config/cache dirs,
+        // vo, initOptions, force-window no, idle yes, observe.
         m.setConfigDir(filesDir.path)
         m.setCacheDir(cacheDir.path)
         m.setOptionString("vo", "gpu-next")
-        m.setOptionString("force-window", "no")
-        // Keep libmpv alive after an end-file error so reconnect retries
-        // can loadfile again on the same instance.
-        m.setOptionString("idle", "yes")
+        // Nuvio initOptions, in its order.
         m.command("apply-profile", "fast")
-        // HW/SW is always auto by source: mpvEx hwdec chain
-        // HW+ -> HW(copy) -> SW, all codecs. No manual switch.
-        m.setOptionString("hwdec", "mediacodec,mediacodec-copy,no")
-        m.setOptionString("hwdec-codecs", "all")
-        // mpvEx precise seeking.
-        m.setOptionString("hr-seek", "yes")
-        m.setOptionString("hr-seek-framedrop", "no")
-        // Smooth playback: drop late frames (decoder + VO) instead of
-        // stuttering to catch up; SW decode uses all cores.
-        m.setOptionString("framedrop", "decoder+vo")
-        m.setOptionString("vd-lavc-threads", "0")
-        // Seek inside the demuxer cache stays instant even when the
-        // server does not advertise range support well.
-        m.setOptionString("demuxer-seekable-cache", "yes")
+        // Nuvio hwdec rule: hardware decoding on = "auto" (libmpv
+        // picks mediacodec/mediacodec-copy itself, SW fallback
+        // included). No manual switch; label follows hwdec-current.
+        m.setOptionString("hwdec", "auto")
         m.setOptionString("msg-level", "all=warn")
         m.setOptionString("ytdl", "no")
         // Real CA bundle ships in the library, so TLS verify can stay on.
@@ -1082,7 +1077,7 @@ class PlayerActivity : AppCompatActivity() {
         // 32 MiB (about 10 seconds, KING's order).
         m.setOptionString("demuxer-max-bytes", "96MiB")
         m.setOptionString("demuxer-max-back-bytes", "32MiB")
-        m.setOptionString("user-agent", DEFAULT_UA)
+        m.setOptionString("user-agent", NUVIO_UA)
         // Remaining Nuvio initOptions.
         m.setOptionString("vd-lavc-film-grain", "cpu")
         m.setOptionString("sub-use-margins", "yes")
@@ -1098,6 +1093,10 @@ class PlayerActivity : AppCompatActivity() {
         m.setPropertyBoolean("keep-open", true)
         m.setPropertyBoolean("input-default-bindings", true)
         m.setPropertyBoolean("audio-fallback-to-null", true)
+        m.setOptionString("force-window", "no")
+        // Keep libmpv alive after an end-file error so reconnect
+        // retries can loadfile again on the same instance.
+        m.setOptionString("idle", "yes")
         // Nuvio observeProperties, minus the subtitle-overlay ones
         // (sid/sub-text feed its Compose overlay, which StremBox lacks).
         val props = mapOf(
@@ -1345,7 +1344,7 @@ class PlayerActivity : AppCompatActivity() {
             if (key.isEmpty() || value.isEmpty()) return@forEach
             if (key.equals("User-Agent", ignoreCase = true)) ua = value else other[key] = value
         }
-        m.setPropertyString("user-agent", ua ?: DEFAULT_UA)
+        m.setPropertyString("user-agent", ua ?: NUVIO_UA)
         val fields = other.entries
             .sortedWith(compareBy({ it.key.lowercase(Locale.ROOT) }, { it.value }))
             .joinToString(",") { (key, value) ->
@@ -1381,7 +1380,7 @@ class PlayerActivity : AppCompatActivity() {
                             val u = mpvPendingUrl
                             mpvPendingUrl = ""
                             applyMpvHeadersLocked(m)
-                            m.setPropertyString("hwdec", "mediacodec,mediacodec-copy,no")
+                            m.setPropertyString("hwdec", "auto")
                             m.setPropertyBoolean("pause", userPaused)
                             m.setPropertyBoolean("mute", muted)
                             m.setPropertyString("aid", "auto")
