@@ -202,7 +202,20 @@ const Stremio = (() => {
       resources: Array.isArray(m.resources) ? m.resources : [],
       types: Array.isArray(m.types) ? m.types : [],
       idPrefixes: Array.isArray(m.idPrefixes) ? m.idPrefixes : null,
-      catalogs: Array.isArray(m.catalogs) ? m.catalogs : [],
+      // Ek manifest me ek hi catalog (type + id) do baar aaye to
+      // pehla hi rakho, duplicate row nahi banegi.
+      catalogs: (() => {
+        const seen = new Set();
+        const out = [];
+        for (const c of (Array.isArray(m.catalogs) ? m.catalogs : [])) {
+          if (!c || !c.type || !c.id) continue;
+          const k = `${c.type}|${c.id}`;
+          if (seen.has(k)) continue;
+          seen.add(k);
+          out.push(c);
+        }
+        return out;
+      })(),
       enabled: true,
       addedAt: Date.now(),
     };
@@ -252,7 +265,16 @@ const Stremio = (() => {
       if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.data;
     }
     const data = await fetchJson(url, 15000);
-    const metas = Array.isArray(data?.metas) ? data.metas.filter((m) => m && m.id && m.name) : [];
+    // Row ke andar ek hi title (type + id) ek hi baar; addon
+    // duplicate bheje to pehla rakho, order waise hi rahega.
+    const seenMeta = new Set();
+    const metas = (Array.isArray(data?.metas) ? data.metas : []).filter((m) => {
+      if (!m || !m.id || !m.name) return false;
+      const k = `${m.type || type}:${String(m.id).trim()}`;
+      if (seenMeta.has(k)) return false;
+      seenMeta.add(k);
+      return true;
+    });
     cacheSet(catalogCache, url, { at: Date.now(), data: metas }, 40);
     return metas;
   }

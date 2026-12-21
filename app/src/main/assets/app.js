@@ -37,13 +37,64 @@ function cloneCinemeta() {
   return JSON.parse(JSON.stringify(Stremio.DEFAULT_CINEMETA));
 }
 
+// Catalog duplication protection: ek addon ki pehchan URL ke
+// chhote fark (http/https, www, trailing slash, manifest.json)
+// se nahi badalti, isliye wahi addon dobara add nahi hoga.
+function canonicalAddonKey(raw) {
+  try {
+    const u = new URL(Stremio.normalizeAddonUrl(raw));
+    const host = u.hostname.toLowerCase().replace(/^www\./, '');
+    const port = u.port && u.port !== '80' && u.port !== '443' ? ':' + u.port : '';
+    const path = u.pathname.replace(/\/manifest\.json$/i, '').replace(/\/+$/, '');
+    return host + port + path;
+  } catch (_) {
+    return String(raw || '').trim().toLowerCase();
+  }
+}
+
+function sameAddon(a, b) {
+  if (!a || !b) return false;
+  const aUrl = canonicalAddonKey(a.url || a.baseUrl);
+  const bUrl = canonicalAddonKey(b.url || b.baseUrl);
+  if (aUrl && aUrl === bUrl) return true;
+  return !!(a.id && b.id && a.id === b.id
+    && canonicalAddonKey(a.baseUrl || a.url) === canonicalAddonKey(b.baseUrl || b.url));
+}
+
+function dedupeAddonCatalogs(addon) {
+  if (!addon || !Array.isArray(addon.catalogs)) return addon;
+  const seen = new Set();
+  addon.catalogs = addon.catalogs.filter((c) => {
+    if (!c || !c.type || !c.id) return false;
+    const k = `${c.type}|${c.id}`;
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+  return addon;
+}
+
+function dedupeAddons(list) {
+  const out = [];
+  for (const addon of (Array.isArray(list) ? list : [])) {
+    if (!addon || typeof addon !== 'object') continue;
+    dedupeAddonCatalogs(addon);
+    const idx = out.findIndex((a) => sameAddon(a, addon));
+    if (idx < 0) out.push(addon);
+    // Duplicate me enabled wala rakho taaki catalogs gayab na hon.
+    else if (out[idx].enabled === false && addon.enabled !== false) out[idx] = addon;
+  }
+  return out;
+}
+
 function loadState() {
   try {
     const raw = localStorage.getItem(STORE_KEY);
     if (raw) {
       const s = JSON.parse(raw);
       if (s && typeof s === 'object') {
-        if (!Array.isArray(s.addons) || !s.addons.length) s.addons = [cloneCinemeta()];
+        s.addons = dedupeAddons(s.addons);
+        if (!s.addons.length) s.addons = [cloneCinemeta()];
         if (!Array.isArray(s.saved)) s.saved = [];
         if (!Array.isArray(s.liked)) s.liked = [];
         if (!Array.isArray(s.watched)) s.watched = [];
@@ -55,6 +106,8 @@ function loadState() {
         }
         if (!Array.isArray(s.catalogPrefs.order)) s.catalogPrefs.order = [];
         if (!Array.isArray(s.catalogPrefs.hidden)) s.catalogPrefs.hidden = [];
+        s.catalogPrefs.order = [...new Set(s.catalogPrefs.order)];
+        s.catalogPrefs.hidden = [...new Set(s.catalogPrefs.hidden)];
         if (!s.catalogPrefs.layout || typeof s.catalogPrefs.layout !== 'object') s.catalogPrefs.layout = {};
         if (!s.metaMap || typeof s.metaMap !== 'object') s.metaMap = {};
         if (!s.lastSeason || typeof s.lastSeason !== 'object') s.lastSeason = {};
@@ -430,7 +483,10 @@ function renderDock() {
 // Home Screen — 100% Live from Stremio Catalog Addons
 // ---------------------------------------------------------------------------
 function catalogKey(addon, cat) {
-  return `${addon.id}|${cat.type}|${cat.id}`;
+  // Ek hi catalog (addon + type + id) ek hi baar. Purane saved
+  // addon me id na ho to URL pehchan banegi, alag addon ke
+  // catalog aapas me nahi takrayenge.
+  return `${addon.id || canonicalAddonKey(addon.url || addon.baseUrl)}|${cat.type}|${cat.id}`;
 }
 
 function getAllCatalogEntries() {
@@ -859,7 +915,11 @@ function renderHomeShell(loading = false) {
   startHeroRotation();
 }
 
+let homeLoadGen = 0;
 async function loadHomeCatalogs(force = false) {
+  // Sirf sabse naya load hi rows publish karega; purana load
+  // der se aakar duplicate/stale rows nahi chadhayega.
+  const gen = ++homeLoadGen;
   if (force) Stremio.clearCaches();
   const entries = getCatalogEntries().slice(0, 14);
   if (!entries.length) {
@@ -875,6 +935,7 @@ async function loadHomeCatalogs(force = false) {
   const partialRows = new Array(entries.length).fill(null);
   let publishTimer = 0;
   const publishPartialNow = () => {
+    if (gen !== homeLoadGen) return;
     homeRows = partialRows.filter((r) => r && r.items.length);
     if (!homeRows.length) return;
     const withBg = homeRows.flatMap((r) => r.items).filter((m) => m.background || m.poster);
@@ -908,7 +969,7 @@ async function loadHomeCatalogs(force = false) {
       }
       const niceName = cat.name || cat.id;
       const row = {
-        key: `${addon.id}|${cat.type}|${cat.id}`,
+        key: catalogKey(addon, cat),
         title: selectedGenre ? `${niceName} · ${selectedGenre}` : niceName,
         addonName: addon.name,
         addonUrl: addon.url,
@@ -923,6 +984,7 @@ async function loadHomeCatalogs(force = false) {
     }),
   );
 
+  if (gen !== homeLoadGen) return;
   homeRows = results
     .filter((r) => r.status === 'fulfilled' && r.value.items.length)
     .map((r) => r.value);
@@ -985,10 +1047,15 @@ async function runSearch(query) {
   const box = $('#searchResults');
   if (!box) return;
   const targets = [];
+  const seenTargets = new Set();
   for (const addon of S.addons) {
     if (addon.enabled === false) continue;
     for (const c of (addon.catalogs || [])) {
-      if (c && c.type && c.id && Stremio.hasSearchExtra(c)) targets.push({ addon, cat: c });
+      if (!c || !c.type || !c.id || !Stremio.hasSearchExtra(c)) continue;
+      const k = catalogKey(addon, c);
+      if (seenTargets.has(k)) continue;
+      seenTargets.add(k);
+      targets.push({ addon, cat: c });
     }
   }
   if (!targets.length) {
@@ -2067,8 +2134,11 @@ function openAddonsPage() {
     msg.textContent = '';
     try {
       const addon = await Stremio.fetchManifest(raw);
-      const existing = S.addons.findIndex((a) => a.url === addon.url || (a.id === addon.id && a.baseUrl === addon.baseUrl));
+      const existing = S.addons.findIndex((a) => sameAddon(a, addon));
       if (existing >= 0) {
+        // Wahi addon dobara add nahi hoga; purani duplicate
+        // entry bhi saath saaf ho jayegi, jagah wahi rahegi.
+        S.addons = S.addons.filter((a, i) => i === existing || !sameAddon(a, addon));
         S.addons[existing] = addon;
         notify('Updated ' + addon.name);
       } else {
@@ -2107,6 +2177,7 @@ async function openCatalogPage(rowKey) {
       <div style="text-align:center;margin:20px 0;">${btn('catMore', 'Load more', 'Load more', 'cta')}</div></div>`,
   );
   let skip = row.items.length;
+  const seenItems = new Set(row.items.map((m) => itemKey(m)));
   const moreBtn = $('[data-do="catMore"]', layer);
   if (moreBtn) {
     moreBtn.addEventListener('click', async () => {
@@ -2123,7 +2194,17 @@ async function openCatalogPage(rowKey) {
           return;
         }
         skip += next.length;
-        $('#catGrid', layer).insertAdjacentHTML('beforeend', next.map((m) => posterCard(m)).join(''));
+        // Agla page purana title dobara bheje to grid me
+        // duplicate card nahi banega; skip phir bhi aage badhega.
+        const fresh = next.filter((m) => {
+          const k = itemKey(m);
+          if (seenItems.has(k)) return false;
+          seenItems.add(k);
+          return true;
+        });
+        if (fresh.length) {
+          $('#catGrid', layer).insertAdjacentHTML('beforeend', fresh.map((m) => posterCard(m)).join(''));
+        }
         moreBtn.disabled = false;
         moreBtn.textContent = 'Load more';
       } catch (_) {
