@@ -278,6 +278,9 @@
         padding: 9px 15px;
         pointer-events: none;
       }
+      #skipBtn {position:absolute;right:5vw;bottom:18vh;z-index:30;background:rgba(20,20,20,.55);
+        color:#fff;border:1px solid rgba(255,255,255,.85);padding:10px 22px;font-size:15px;font-weight:600;cursor:pointer}
+      #skipBtn:active {background:#fff;color:#000}
       #tip {
         bottom: 28%;
         font-variant-numeric: tabular-nums;
@@ -884,15 +887,16 @@
       #options .seasonHeader {display:flex;align-items:center;justify-content:space-between;
         padding:1.3vh var(--edge) 3.4vh;min-height:17vh;flex:none}
       #options .seasonHeader button {width:auto;border:0;font-size:1.1em;font-weight:700;justify-content:flex-start}
+      #options .seasonHeader #seasonSwitch {background:#333;border-radius:0;padding:12px 18px;gap:24px}
       #options .seasonHeader #episodeClose {min-width:44px;min-height:44px;}
       #options .seasonHeader svg {width:1.6em;height:1.6em}
       #options .seasonHeader #seasonSwitch svg {width:1em;height:1em;transform:rotate(90deg)}
       #options .gallery {display:flex;overflow:auto;gap:2.3vw;flex:1;scroll-snap-type:x proximity;
         scroll-padding-inline-start:var(--edge);padding:0 var(--edge) 2vh;scrollbar-width:none;overscroll-behavior-x:contain}
       #options .gallery .episodeCard{align-self:flex-start;display:flex;flex-direction:column;gap:0;
-        width:21vw;min-width:158px;align-items:stretch;color:white;border:none;padding:0 0 1em;
+        width:31vw;min-width:220px;align-items:stretch;color:white;border:none;padding:0 0 1em;
         white-space:normal;justify-content:flex-start;scroll-snap-align:start;}
-      .episodeCard .scene {width:100%;position:relative;padding-top:56.25%;background:#1c1c20;border-radius:.29em;overflow:hidden;}
+      .episodeCard .scene {width:100%;position:relative;padding-top:56.25%;background:#1c1c20;border-radius:0;overflow:hidden;}
       .scene img {position:absolute;left:0;top:0;width:100%;height:100%;object-fit:cover;transition:opacity .26s;opacity:0}
       .scene img.live {opacity:1}
       .scene>i{position:absolute;inset:0;top:0;right:0;bottom:0;left:0;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.13)}
@@ -906,7 +910,7 @@
         overflow:hidden;white-space:nowrap;text-overflow:ellipsis;border-bottom:1px solid #2c2c2f}
       .episodeCard small{padding-top:.84em;font-size:.79em;color:#aaa;font-weight:520}
       .episodeCard .description {padding-top:.48em;font-weight:400;color:#c6c6c9;letter-spacing:0;
-        font-size:.88em;line-height:1.29;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+        font-size:.88em;line-height:1.35;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
       #options .episodeCard.on small{color:white}
       @media (max-width:720px){
         #actions button {font-size:10.9px;gap:.38em}
@@ -1362,6 +1366,7 @@
     </div>
     <button id="retryStream" aria-label="Reload video from current position" hidden></button>
     <div id="buffer" role="status" aria-label="Buffering" hidden></div>
+    <button id="skipBtn" hidden></button>
     <div id="tip" hidden></div>
     <div id="feedback" role="status"></div>
     <button id="unlock" hidden aria-label="Unlock screen"></button>
@@ -1679,6 +1684,16 @@
       }
       function update(data) {
         if (typeof data === 'number') { if (window._syncVol) window._syncVol(data); return; }
+        // Skip Intro/Credits from chapters.
+        const sk = data && data.skip;
+        const sb = $('skipBtn');
+        if (sb) {
+          if (sk && sk.label && sk.target > 0) {
+            sb.textContent = sk.label;
+            sb.hidden = false;
+            sb.onclick = () => { sb.hidden = true; seekTo(sk.target); };
+          } else sb.hidden = true;
+        }
         if (!data || !Number.isFinite(data.d) || data.d <= 0) {
           if (data) {
             if (data.engine) state.engine = data.engine;
@@ -2288,9 +2303,9 @@
             btn.onclick = () => {
               if (i === window._streamSrcIdx) { closeMenu(); return; }
               window._streamSrcIdx = i;
-              closeMenu();
               if (window._showToast) window._showToast('Switching source…', 2000);
               send('source', i);
+              closeMenu();
             };
             $('options').appendChild(btn);
           });

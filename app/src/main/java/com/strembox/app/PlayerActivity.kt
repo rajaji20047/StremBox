@@ -230,6 +230,7 @@ class PlayerActivity : AppCompatActivity() {
     private var preferredEngine = PlayerPrefs.ENGINE_MPV
     private var autoEngineMode = true
     private var playbackStopped = false
+    @Volatile private var chapters: List<Pair<String, Double>> = emptyList()
     private val failedEngines = mutableSetOf<String>()
     // Sources already tried in this title/episode session. When
     // every engine fails before the first frame, the source
@@ -1088,10 +1089,13 @@ class PlayerActivity : AppCompatActivity() {
                 "playMs=${System.currentTimeMillis() - playbackStartedAtMs} retry=$mpvRetryCount " +
                 "failedEngines=${failedEngines.joinToString(",") { engineDisplayName(it) }}",
         )
+        // Auto-exit guard (KING 2026-12-22): band sirf tab jab
+        // position sach me aakhiri 2 second me ho. Galat chhoti
+        // duration / adhoori stream ka EOF band nahi karega,
+        // reconnect/fallback chalega.
         val realEnd = !failed && hasReportedStart && lastDurationMs > 60_000L &&
             System.currentTimeMillis() - playbackStartedAtMs > 10_000L &&
-            (eofReached || lastPositionMs >= lastDurationMs - 2_000L) &&
-            lastPositionMs >= lastDurationMs - 5_000L &&
+            lastPositionMs >= lastDurationMs - 2_000L &&
             lastPositionMs <= lastDurationMs + 5_000L
         // Reconnect/fallback resume point: never at/past the known
         // duration, where startPlayback would restart from 0.
@@ -1670,6 +1674,14 @@ class PlayerActivity : AppCompatActivity() {
                         if (currentSpeed != 1.0f) m.setPropertyDouble("speed", currentSpeed.toDouble())
                         m.setPropertyBoolean("mute", muted)
                         val stillCaching = m.getPropertyBoolean("paused-for-cache") == true
+                        chapters = try {
+                            val n = m.getPropertyInt("chapter-list/count") ?: 0
+                            (0 until n).mapNotNull { i ->
+                                val t = m.getPropertyString("chapter-list/$i/title") ?: return@mapNotNull null
+                                val at = m.getPropertyDouble("chapter-list/$i/time") ?: return@mapNotNull null
+                                t to at
+                            }
+                        } catch (_: Throwable) { emptyList() }
                         var tracks = readMpvTracksLocked(m)
                         mpvSurroundBoost = mpvSurroundBoostLocked(m)
                         // Re-apply the user's subtitle pick (label
@@ -2610,6 +2622,14 @@ class PlayerActivity : AppCompatActivity() {
                         }
                         if (currentSpeed != 1.0f) m.setPropertyDouble("speed", currentSpeed.toDouble())
                         m.setPropertyBoolean("mute", muted)
+                        chapters = try {
+                            val n = m.getPropertyInt("chapter-list/count") ?: 0
+                            (0 until n).mapNotNull { i ->
+                                val t = m.getPropertyString("chapter-list/$i/title") ?: return@mapNotNull null
+                                val at = m.getPropertyDouble("chapter-list/$i/time") ?: return@mapNotNull null
+                                t to at
+                            }
+                        } catch (_: Throwable) { emptyList() }
                         var tracks = readMpv2TracksLocked(m)
                         mpv2SurroundBoost = mpv2SurroundBoostLocked(m)
                         // Re-apply the user's subtitle pick (label
@@ -3983,6 +4003,24 @@ class PlayerActivity : AppCompatActivity() {
             )
             .put("audio", buildAudioJson())
             .put("subs", buildSubJson())
+            .put("skip", run {
+                val posSec = posMs / 1000.0
+                val sorted = chapters.sortedBy { it.second }
+                var label = ""
+                var target = -1.0
+                for ((i, ch) in sorted.withIndex()) {
+                    val end = sorted.getOrNull(i + 1)?.second ?: (durMs / 1000.0)
+                    if (posSec >= ch.second && posSec < end - 1.0) {
+                        val name = ch.first.lowercase()
+                        when {
+                            name.contains("intro") || name.contains("opening") -> { label = "Skip Intro"; target = end }
+                            name.contains("credit") || name.contains("outro") || name.contains("ending") -> { label = "Skip Credits"; target = end }
+                            name.contains("recap") -> { label = "Skip Recap"; target = end }
+                        }
+                    }
+                }
+                JSONObject().put("label", label).put("target", target)
+            })
             .put("nativeVideo", true)
         evalJs("UI.update($obj)")
     }
@@ -4081,6 +4119,43 @@ class PlayerActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         applyImmersive()
+        // Screen-off/minimize ke baad surface mar jata hai:
+        // dobara bandho warna audio chalega, video black
+        // (KING 2026-12-22).
+        handler.postDelayed({
+            if (destroyed || isFinishing) return@postDelayed
+            when {
+                activeEngine == PlayerPrefs.ENGINE_MPV2 -> {
+                    val surf = mpv2Surface.holder.surface
+                    if (mpv2Active && surf?.isValid == true && !mpv2SurfaceAttached) {
+                        attachMpv2SurfaceAndLoad(surf, mpv2Surface.width, mpv2Surface.height)
+                    } else if (mpv2Active) {
+                        mpv2Exec {
+                            it.setPropertyString("vo", "gpu-next")
+                            if (!userPaused) it.setPropertyBoolean("pause", false)
+                        }
+                    }
+                }
+                isExoFamily(activeEngine) -> {
+                    val surf = exoSurface.holder.surface
+                    if (surf?.isValid == true) {
+                        try { exoPlayer?.setVideoSurface(surf) } catch (_: Throwable) {}
+                    }
+                    applyExoAspect()
+                }
+                mpvActive -> {
+                    val out = mpvLayerSurface ?: mpvSurface.holder.surface
+                    if (out?.isValid == true && !mpvSurfaceAttached) {
+                        attachMpvSurfaceAndLoad(out, mpvSurface.width, mpvSurface.height)
+                    } else {
+                        mpvExec {
+                            it.setPropertyString("vo", "gpu-next")
+                            if (!userPaused) it.setPropertyBoolean("pause", false)
+                        }
+                    }
+                }
+            }
+        }, 350)
         if (wasPlayingBeforePause && !userPaused) {
             wasPlayingBeforePause = false
             if (activeEngine == PlayerPrefs.ENGINE_MPV2) {
@@ -4703,6 +4778,9 @@ class PlayerActivity : AppCompatActivity() {
             triedSourceUrls.add(nextUrl)
             mpvRetryCount = 0
             mpvRetryAtPosMs = -1L
+            // Manual source change = play karo (KING 2026-12-22):
+            // pause state purane source ki thi, nayi link khud chalegi.
+            userPaused = false
             startPlayback(if (lastDurationMs > 0L) min(resume, lastDurationMs) else resume, activeEngine)
         } catch (_: Throwable) {
         }

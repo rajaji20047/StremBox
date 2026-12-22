@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Asal app version native se; hardcode sirf fallback hai.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '1.5.9'; } catch (_) { return '1.5.9'; }
+  try { return native?.getAppVersion?.() || '1.6.0'; } catch (_) { return '1.6.0'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -1027,6 +1027,7 @@ async function loadHomeCatalogs(force = false) {
         type: cat.type,
         catalogId: cat.id,
         genre: canGenre ? selectedGenre : '',
+        hasSkip: (cat.extraSupported || []).includes('skip') || (cat.extra || []).some((e) => e && e.name === 'skip'),
         items,
       };
       partialRows[entryIdx] = row;
@@ -2246,6 +2247,11 @@ function openSettings() {
         <span class="flex">Reduce motion<small>Use fewer animations.</small></span>
         <i class="switch${S.reduceMotion ? ' yes' : ''}"></i>
       </button>
+      <button type="button" class="setting" id="tgHistory" role="switch" aria-checked="${!!S.pauseHistory}">
+        ${icon('clock', 22)}
+        <span class="flex">Pause history<small>Stop saving watch and search history.</small></span>
+        <i class="switch${S.pauseHistory ? ' yes' : ''}"></i>
+      </button>
       ${btn('clearCache', 'Clear WebView cache', icon('folder', 22) + '<span class="flex">Clear WebView cache<small>WebView, catalog and poster cache.</small></span>' + icon('right', 16), 'setting')}
     </div>
 
@@ -2592,7 +2598,7 @@ async function openCatalogPage(rowKey) {
   const layer = openPage(
     `${row.title} (${row.addonName})`,
     `<div class="pad"><div class="grid" id="catGrid">${row.items.map((m) => posterCard(m)).join('')}</div>
-      <div style="text-align:center;margin:20px 0;">${btn('catMore', 'Load more', 'Load more', 'cta catMoreBtn')}</div></div>`,
+      ${row.hasSkip === false ? '' : `<div style="text-align:center;margin:20px 0;">${btn('catMore', 'Load more', 'Load more', 'cta catMoreBtn')}</div>`}</div>`,
   );
   let skip = row.items.length;
   const seenItems = new Set(row.items.map((m) => itemKey(m)));
@@ -2610,7 +2616,7 @@ async function openCatalogPage(rowKey) {
         // arrive instead of looking dead (KING 2026-12-21).
         let next = [];
         let freshCount = 0;
-        for (let attempt = 0; attempt < 4; attempt++) {
+        for (let attempt = 0; attempt < 12; attempt++) {
           const extra = { skip };
           if (row.genre) extra.genre = row.genre;
           next = await Stremio.fetchCatalog(addon, row.type, row.catalogId, extra, false);
