@@ -316,7 +316,7 @@ const Cs3 = (() => {
         stream: {
           url: l.url,
           name: l.name || l.source || provider,
-          title: [l.quality ? l.quality + 'p' : '', l.source || '', text].filter(Boolean).join(' · '),
+          title: [l.quality ? l.quality + 'p' : '', l.type === 'm3u8' ? 'HLS' : (l.type === 'dash' ? 'DASH' : ''), l.source || '', text].filter(Boolean).join(' · '),
           behaviorHints: {
             proxyHeaders: {
               request: Object.assign({}, l.headers || {}, l.referer ? { Referer: l.referer } : {}),
@@ -330,8 +330,12 @@ const Cs3 = (() => {
         cs3: { pluginId: plugin.id, pluginName: plugin.name, provider },
       });
     }
-    if (linksCache.size > 60) linksCache.delete(linksCache.keys().next().value);
-    linksCache.set(cacheKey, { at: Date.now(), entries });
+    // Khali result cache nahi: agli baar phir try hoga,
+    // dead/empty 90s tak chipka nahi rahega.
+    if (entries.length) {
+      if (linksCache.size > 60) linksCache.delete(linksCache.keys().next().value);
+      linksCache.set(cacheKey, { at: Date.now(), entries });
+    }
     return entries;
   }
 
@@ -350,11 +354,11 @@ function openCs3Page() {
     <div class="group" id="cs3Repos">
       ${st.repos.length ? st.repos.map((r) => `<div class="setting">${icon('link', 22)}<span class="flex">${html(r.name)}<small>${html(r.url)}</small></span></div>`).join('') : '<div class="setting"><span class="flex">No repository added<small>Add a CS3 repo URL below</small></span></div>'}
     </div>
-    <div style="display:flex;gap:8px;margin:12px 0;">
-      <input id="cs3RepoUrl" type="url" placeholder="Repo URL (plugins.json / repo.json)" style="flex:1;padding:12px;border-radius:12px;border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.06);color:#fff;">
-      <button type="button" class="cta primary" id="cs3AddRepo">Add</button>
+    <div style="display:flex;gap:10px;margin:14px 0;">
+      <input id="cs3RepoUrl" type="url" placeholder="Repo URL (plugins.json / repo.json)" style="flex:1;min-width:0;padding:14px 16px;border-radius:12px;font-size:15px;border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.06);color:#fff;">
+      <button type="button" class="cta primary" id="cs3AddRepo" style="padding:0 22px;flex:none;">Add</button>
     </div>
-    <button type="button" class="cta" id="cs3Refresh" style="width:100%;">Check updates</button>
+    <button type="button" class="cta" id="cs3Refresh" style="width:100%;padding:0 20px;">Check updates</button>
     <h2 class="sub">Plugins</h2>
     <div class="group" id="cs3List"></div>
   </div>`;
@@ -365,13 +369,13 @@ function openCs3Page() {
     const plugins = Cs3.state().plugins;
     box.innerHTML = plugins.length ? plugins.map((p) => `
       <div class="setting">
-        ${p.iconUrl ? `<img src="${html(p.iconUrl)}" alt="" style="width:34px;height:34px;border-radius:8px;object-fit:cover;">` : icon('link', 22)}
+        ${p.iconUrl ? `<img src="${html(p.iconUrl)}" alt="" style="width:40px;height:40px;border-radius:10px;object-fit:cover;flex:none;">` : icon('link', 22)}
         <span class="flex">${html(p.name)}<small>v${html(String(p.version))}${p.language ? ' · ' + html(p.language) : ''}${p.installed ? ' · Installed' : ''}${Cs3.state().active === p.id ? ' · Active' : ''}</small></span>
         ${p.installed
           ? `<button type="button" class="addonToggle" data-cs3-toggle="${html(p.id)}" role="switch" aria-checked="${p.enabled !== false}" aria-label="Toggle ${html(p.name)}"><i class="switch${p.enabled !== false ? ' yes' : ''}"></i></button>
-             <button type="button" class="cta" data-cs3-settings="${html(p.id)}">Settings</button>
-             <button type="button" class="cta" data-cs3-remove="${html(p.id)}">Remove</button>`
-          : `<button type="button" class="cta primary" data-cs3-install="${html(p.id)}">Install</button>`}
+             <button type="button" class="cta" style="padding:0 16px;flex:none;" data-cs3-settings="${html(p.id)}">Settings</button>
+             <button type="button" class="cta" style="padding:0 16px;flex:none;" data-cs3-remove="${html(p.id)}">Remove</button>`
+          : `<button type="button" class="cta primary" style="padding:0 20px;flex:none;" data-cs3-install="${html(p.id)}">Install</button>`}
       </div>`).join('')
       : '<div class="setting"><span class="flex">No plugins yet<small>Add a repository first</small></span></div>';
     $$('[data-cs3-install]', box).forEach((b) => b.addEventListener('click', async () => {

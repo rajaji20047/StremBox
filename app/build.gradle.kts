@@ -13,8 +13,8 @@ android {
         applicationId = "com.strembox.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 59
-        versionName = "1.9.0"
+        versionCode = 60
+        versionName = "1.9.1"
         // TMDB key from GitHub secret, XOR-obfuscated at build
         // time so it is not a plain string in the APK (KING
         // 2026-12-22); empty in local builds.
@@ -117,9 +117,21 @@ dependencies {
     implementation("org.jsoup:jsoup:1.22.1")
     implementation("org.jetbrains.kotlinx:kotlinx-datetime:0.8.0")
     implementation("com.github.Blatzar:NiceHttp:0.4.18")
-    implementation("org.conscrypt:conscrypt-android:2.5.3")
+    implementation("org.conscrypt:conscrypt-android:2.5.2") // 2.5.3 crashes (upstream note)
     implementation("me.xdrop:fuzzywuzzy:1.4.0")
     implementation("org.mozilla:rhino:1.8.1")
     implementation("com.uwetrottmann.tmdb2:tmdb-java:2.13.0")
     implementation(kotlin("reflect"))
+    // CS3 runtime AAR + plugins in host libs ko naam se
+    // dhoondhte hain; ye sab host me hona zaroori hai warna
+    // install/load par NoClassDefFoundError aata hai.
+    // Versions upstream CloudStream ke barabar.
+    implementation("io.ktor:ktor-http:3.5.0")
+    implementation("io.ktor:ktor-client-android:3.5.0")
+    implementation("dev.whyoleg.cryptography:cryptography-core:0.6.0")
+    implementation("dev.whyoleg.cryptography:cryptography-provider-optimal:0.6.0")
+    implementation("com.fleeksoft.ksoup:ksoup:0.2.6")
+    implementation("com.github.teamnewpipe:NewPipeExtractor:v0.26.3")
+    implementation("com.squareup.retrofit2:retrofit:2.11.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.11.0")
 }

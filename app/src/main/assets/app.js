@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Asal app version native se; hardcode sirf fallback hai.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '1.9.0'; } catch (_) { return '1.9.0'; }
+  try { return native?.getAppVersion?.() || '1.9.1'; } catch (_) { return '1.9.1'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -556,9 +556,60 @@ function catalogSummaryText() {
   return hiddenCount > 0 ? `${vis} visible · ${hiddenCount} hidden · ${all.length} total` : `${vis} visible · ${all.length} total`;
 }
 
+
+// Hero wahi posters jo trending sections par hain (KING
+// 2026-12-23): trending/popular/top rows pehle, minimum 10.
+const HERO_MIN = 10;
+const HERO_MAX = 12;
+function pickHeroItems(rows) {
+  const isTrend = (r) => /trend|popular|top|hot|featured|now/i.test(
+    `${r.title || ''} ${r.catalogId || ''} ${r.addonName || ''}`);
+  const trendRows = rows.filter(isTrend);
+  const otherRows = rows.filter((r) => !isTrend(r));
+  const seen = new Set();
+  const out = [];
+  const take = (m) => {
+    if (!m || !(m.background || m.poster)) return;
+    const k = itemKey(m);
+    if (seen.has(k)) return;
+    seen.add(k);
+    out.push(m);
+  };
+  // Trending rows round-robin: har trending section ke top
+  // posters hero me, ek hi row poora hero na bhare.
+  const pools = trendRows.map((r) => [...(r.items || [])]);
+  while (out.length < HERO_MAX && pools.some((a) => a.length)) {
+    for (const a of pools) {
+      if (a.length) take(a.shift());
+      if (out.length >= HERO_MAX) break;
+    }
+  }
+  // Trending se 10 na bane to baki rows se poora karo.
+  if (out.length < HERO_MIN) {
+    for (const r of otherRows) {
+      for (const m of r.items || []) {
+        take(m);
+        if (out.length >= HERO_MIN) break;
+      }
+      if (out.length >= HERO_MIN) break;
+    }
+  }
+  return out;
+}
+function setHeroFromRows(rows) {
+  const next = pickHeroItems(rows);
+  const sig = next.map((m) => itemKey(m)).join('|');
+  const curSig = heroItems.map((m) => itemKey(m)).join('|');
+  if (sig === curSig) return; // same hero: no re-render jump
+  const curKey = heroItems[heroIdx] ? itemKey(heroItems[heroIdx]) : '';
+  heroItems = next;
+  const keep = next.findIndex((m) => itemKey(m) === curKey);
+  heroIdx = keep >= 0 ? keep : Math.min(heroIdx, Math.max(0, next.length - 1));
+}
+
 function renderHeroHtml() {
   if (!heroItems.length) return '';
-  const slides = heroItems.slice(0, 6);
+  const slides = heroItems.slice(0, HERO_MAX);
   const slidesHtml = slides.map((m, i) => {
     rememberItem(m);
     const k = itemKey(m);
@@ -571,7 +622,7 @@ function renderHeroHtml() {
       : `<h2 class="stremHeroTitle">${html(m.name)}</h2>`;
     const saved = isSaved(k);
     return `<article class="banner" data-id="${html(k)}">
-      ${cover ? `<img class="cover" alt="" decoding="async" data-img-kind="bg" ${imdb ? `data-imdb="${html(imdb)}"` : ''} src="${html(cover)}" ${i > 0 ? 'loading="lazy"' : 'fetchpriority="high"'}>` : ''}
+      ${cover ? `<img class="cover" alt="" decoding="async" data-img-kind="bg" ${imdb ? `data-imdb="${html(imdb)}"` : ''} src="${html(cover)}" ${i === 0 ? 'fetchpriority="high"' : i < 3 ? 'loading="eager"' : 'loading="lazy"'}>` : ''}
       <div class="shade"></div>
       ${btn('detail', m.name, '', 'heroOpen', k)}
       <div class="heroInfo">
@@ -585,22 +636,37 @@ function renderHeroHtml() {
     </article>`;
   }).join('');
 
+  // Seamless loop: pehli slide ki copy aakhir me, last se
+  // first par reverse-scroll glitch nahi (KING 2026-12-23).
+  const loopHtml = slides.length > 1 ? slidesHtml + slidesHtml.split('</article>')[0] + '</article>' : slidesHtml;
   const cur = heroIdx % slides.length;
   const dots = slides.length > 1
     ? `<div class="heroDotsFixed">${slides.map((_, i) => `<button type="button" data-hero-dot="${i}" class="${i === cur ? 'on' : ''}" aria-label="Slide ${i + 1}"></button>`).join('')}</div>`
     : '';
 
-  return `<div class="heroWrap"><div class="heroTrack" id="heroTrack">${slidesHtml}</div>${dots}</div>`;
+  return `<div class="heroWrap"><div class="heroTrack" id="heroTrack">${loopHtml}</div>${dots}</div>`;
 }
 
 function wireHeroCarousel() {
   clearInterval(heroTimer);
   const track = $('#heroTrack');
   if (!track) return;
-  const slidesCount = track.children.length;
+  // Aakhri child pehli slide ki copy hai (seamless loop).
+  const slidesCount = Math.max(0, track.children.length - 1);
   if (slidesCount <= 1) return;
 
+  // Saare hero posters peeche se preload+decode: slide aane
+  // par flash/jump nahi (KING 2026-12-23).
+  track.querySelectorAll('img.cover').forEach((img, i) => {
+    if (i < 3 || !img.src) return;
+    const pre = new Image();
+    pre.decoding = 'async';
+    pre.src = img.src;
+    if (pre.decode) pre.decode().catch(() => {});
+  });
+
   let touching = false;
+  let animating = false;
   let scrollDebounce = null;
   const dots = $$('[data-hero-dot]');
 
@@ -609,25 +675,47 @@ function wireHeroCarousel() {
     dots.forEach((d, i) => d.classList.toggle('on', i === heroIdx));
   };
 
+  const snapTo = (pos) => {
+    const w = track.clientWidth;
+    if (w > 0) track.scrollLeft = pos * w;
+  };
+
   const goTo = (idx, smooth = true) => {
+    const w = track.clientWidth;
+    if (w <= 0) return;
+    // Last se aage: copy wali slide tak smooth, phir chup-chaap
+    // asli pehli slide par snap — reverse scroll glitch nahi.
+    if (smooth && idx >= slidesCount) {
+      syncDots(0);
+      animating = true;
+      track.classList.add('noSnap');
+      track.scrollTo({ left: slidesCount * w, behavior: 'smooth' });
+      setTimeout(() => {
+        track.classList.remove('noSnap');
+        snapTo(0);
+        animating = false;
+      }, 680);
+      return;
+    }
     const target = ((idx % slidesCount) + slidesCount) % slidesCount;
     syncDots(target);
-    const w = track.clientWidth;
-    if (w > 0) track.scrollTo({ left: target * w, behavior: smooth ? 'smooth' : 'auto' });
+    if (!smooth) { snapTo(target); return; }
+    animating = true;
+    track.classList.add('noSnap');
+    track.scrollTo({ left: target * w, behavior: 'smooth' });
+    setTimeout(() => { track.classList.remove('noSnap'); animating = false; }, 680);
   };
 
   const resetAuto = () => {
     clearInterval(heroTimer);
     heroTimer = setInterval(() => {
-      if (tab !== 'home' || topLayer() || touching || !track.isConnected) return;
+      if (tab !== 'home' || topLayer() || touching || animating || !track.isConnected) return;
       goTo(heroIdx + 1, true);
     }, 5500);
   };
 
-  // Restore position on re-render
-  if (heroIdx > 0 && heroIdx < slidesCount) {
-    requestAnimationFrame(() => goTo(heroIdx, false));
-  }
+  // Restore position on re-render, paint se pehle sync.
+  if (heroIdx > 0 && heroIdx < slidesCount) snapTo(heroIdx);
 
   track.addEventListener('touchstart', () => { touching = true; clearInterval(heroTimer); }, { passive: true });
   track.addEventListener('touchend', () => { touching = false; resetAuto(); }, { passive: true });
@@ -636,14 +724,18 @@ function wireHeroCarousel() {
   track.addEventListener('pointerup', () => { touching = false; resetAuto(); }, { passive: true });
 
   track.addEventListener('scroll', () => {
+    if (animating) return;
     clearTimeout(scrollDebounce);
     scrollDebounce = setTimeout(() => {
       const w = track.clientWidth;
       if (w > 0) {
         const idx = Math.round(track.scrollLeft / w);
-        if (idx !== heroIdx) syncDots(idx);
+        // Copy wali slide par swipe karke pahunche to asli
+        // pehli slide par snap, dot pehla.
+        if (idx >= slidesCount) { snapTo(0); syncDots(0); }
+        else if (idx !== heroIdx) syncDots(idx);
       }
-    }, 60);
+    }, 80);
   }, { passive: true });
 
   dots.forEach((d) => {
@@ -994,18 +1086,7 @@ async function loadHomeCatalogs(force = false) {
       localStorage.setItem('strembox_home_cache', JSON.stringify(homeRows.slice(0, 14)));
     } catch (_) {}
     if (!homeRows.length) return;
-    const withBg = homeRows.flatMap((r) => r.items).filter((m) => m.background || m.poster);
-    const seenBg = new Set();
-    heroItems = [];
-    for (const m of withBg) {
-      const k = itemKey(m);
-      if (!seenBg.has(k)) {
-        seenBg.add(k);
-        heroItems.push(m);
-        if (heroItems.length >= 6) break;
-      }
-    }
-    heroIdx = 0;
+    setHeroFromRows(homeRows);
     if (tab === 'home') renderHomeShell(false);
   };
   // Tez aane wale catalog ek render me merge karo; slow data par
@@ -1089,20 +1170,7 @@ async function loadHomeCatalogs(force = false) {
     });
   }, 600);
 
-  heroItems = [];
-  if (homeRows.length) {
-    const withBg = homeRows.flatMap((r) => r.items).filter((m) => m.background || m.poster);
-    const seen = new Set();
-    for (const m of withBg) {
-      const k = itemKey(m);
-      if (!seen.has(k)) {
-        seen.add(k);
-        heroItems.push(m);
-        if (heroItems.length >= 6) break;
-      }
-    }
-  }
-  heroIdx = 0;
+  setHeroFromRows(homeRows);
   if (tab === 'home') renderHomeShell(false);
 }
 
@@ -1573,6 +1641,7 @@ function isLandingPageUrl(raw) {
     // the player source list and failed as not-media.
     // Any non-media hubcloud/drive URL is a landing page.
     if (/(^|\.)hubcloud\./.test(host)) return true;
+    if (/(^|\.)(hubdrive|gdflix|gdtot|filepress|driveleech)\./.test(host)) return true;
     if (host === 'drive.google.com') return true;
     return false;
   } catch (_) {
@@ -2393,7 +2462,21 @@ function buildSeriesLaunchPayload(entry) {
 // ---------------------------------------------------------------------------
 // Settings & Stremio Addons Manager
 // ---------------------------------------------------------------------------
+function decoderSubText() {
+  let mode = '';
+  try { mode = native?.getDecoderMode?.() || ''; } catch (_) {}
+  if (mode === 'hw') return 'Decoder · HW';
+  if (mode === 'sw') return 'Decoder · SW';
+  if (mode === 'auto') return 'Decoder · Auto';
+  return S.hwDecodeMpv !== false ? 'Decoder · Auto' : 'Decoder · SW';
+}
+
 function openSettings() {
+  // Player par decoder pick badla ho to Settings switch sync.
+  try {
+    const mode = native?.getDecoderMode?.();
+    if (mode) { S.hwDecodeMpv = mode !== 'sw'; save(); }
+  } catch (_) {}
   const addonSub = `${S.addons.filter((a) => a.enabled !== false).length} enabled · ${S.addons.length} total`;
   const body = `<div class="pad addonsPage">
     <h2 class="sub">Stremio Addons</h2>
@@ -2411,7 +2494,7 @@ function openSettings() {
     <div class="group">
       <button type="button" class="setting" id="tgHwDecodeMpv" role="switch" aria-checked="${S.hwDecodeMpv !== false}">
         ${icon('play', 22)}
-        <span class="flex">MPV hardware decoding<small id="hwMpvSub">MPV · ${S.hwDecodeMpv !== false ? 'HW on' : 'SW on'}</small></span>
+        <span class="flex">MPV hardware decoding<small id="hwMpvSub">${decoderSubText()}</small></span>
         <i class="switch${S.hwDecodeMpv !== false ? ' yes' : ''}"></i>
       </button>
     </div>
@@ -2459,8 +2542,8 @@ function openSettings() {
   wireSwitch('#tgHwDecodeMpv', 'hwDecodeMpv', (on) => {
     try { native?.setHwDecodeMpv?.(on); } catch (_) {}
     const sub = $('#hwMpvSub', layer);
-    if (sub) sub.textContent = 'MPV · ' + (on ? 'HW on' : 'SW on');
-    notify(on ? 'MPV HW on' : 'MPV SW on');
+    if (sub) sub.textContent = decoderSubText();
+    notify(on ? 'Decoder Auto' : 'Decoder SW');
   });
   wireSwitch('#tgMotion', 'reduceMotion', (on) => notify(on ? 'Reduced motion enabled' : 'Animations enabled'));
   wireSwitch('#tgHistory', 'pauseHistory', (on) => notify(on ? 'History paused' : 'History resumed'));
@@ -3147,8 +3230,7 @@ try {
   const cachedRows = JSON.parse(localStorage.getItem('strembox_home_cache') || '[]');
   if (Array.isArray(cachedRows) && cachedRows.length) {
     homeRows = cachedRows;
-    const withBg = homeRows.flatMap((r) => r.items || []).filter((m) => m.background || m.poster);
-    heroItems = withBg.slice(0, 6);
+    setHeroFromRows(homeRows);
     renderHomeShell(false);
   }
 } catch (_) {}

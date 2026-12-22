@@ -564,7 +564,8 @@ const Stremio = (() => {
         const rawList = Array.isArray(data?.streams) ? data.streams : [];
         const clean = rawList.map(sanitizeStream).filter(Boolean);
         if (clean.length || i === urls.length - 1) {
-          cacheSet(streamCache, cacheKey, { at: Date.now(), streams: clean }, 60);
+          // Khali result cache nahi: agli play par phir try.
+          if (clean.length) cacheSet(streamCache, cacheKey, { at: Date.now(), streams: clean }, 60);
           return { addonName: addon.name, streams: clean, cached: false };
         }
       } catch (e) {

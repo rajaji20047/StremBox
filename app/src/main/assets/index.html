@@ -107,7 +107,8 @@
         overflow-x: auto;
         overflow-y: hidden;
         scroll-snap-type: x mandatory;
-        scroll-behavior: smooth;
+        scroll-behavior: auto;
+        will-change: scroll-position;
         -webkit-overflow-scrolling: touch;
         border-radius: 14px;
         border: 1px solid rgba(255,255,255,.08);
@@ -115,6 +116,7 @@
         touch-action: pan-x pan-y;
       }
       .heroTrack::-webkit-scrollbar { display: none; }
+      .heroTrack.noSnap { scroll-snap-type: none; }
       .banner {
         width: 100%;
         min-width: 100%;
@@ -141,7 +143,7 @@
         border: none;
       }
       .heroDotsFixed button.on { width: 18px; background: var(--red); }
-      .banner .cover { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: center 20%; }
+      .banner .cover { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: center 20%; transform: translateZ(0); backface-visibility: hidden; }
       .banner .shade {
         position: absolute; inset: 0;
         background: linear-gradient(180deg, rgba(0,0,0,.06) 0%, rgba(0,0,0,.18) 42%, rgba(7,7,8,.88) 82%, rgba(7,7,8,.98) 100%);
