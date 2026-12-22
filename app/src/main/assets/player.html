@@ -1209,7 +1209,9 @@
         overflow-y: auto !important;
         overflow-x: hidden !important;
         box-sizing: border-box !important;
-        max-height: calc(100vh - 54px) !important;
+        max-height: none !important;
+        flex: 1 !important;
+        min-height: 0 !important;
         height: auto !important;
         background: transparent !important;
       }
@@ -1330,7 +1332,13 @@
       #modal #options .grid { grid-template-columns: 1fr 1fr !important; column-gap: 8px !important; }
       #modal #options .cells { flex-wrap: wrap !important; }
       #modal #options .cells button { flex: 1 1 22% !important; width: auto !important; }
-      #modal #options .gallery { display: grid !important; grid-template-columns: 1fr 1fr !important; }
+      #modal #options .gallery { display: flex !important; flex-direction: column !important; overflow-y: auto !important; overflow-x: hidden !important; }
+      #modal #options .gallery .episodeCard { width: 100% !important; min-width: 0 !important; padding: 11px 13px !important; margin-bottom: 8px !important; background: rgba(255,255,255,0.07) !important; border: 1px solid rgba(255,255,255,0.12) !important; border-radius: 14px !important; display: grid !important; grid-template-columns: 92px 1fr !important; column-gap: 12px !important; align-items: start !important; }
+      #modal #options .episodeCard .scene { grid-row: 1 / span 4 !important; padding-top: 56.25% !important; }
+      #modal #options .episodeCard .played { display: none !important; }
+      #modal #options .gallery .episodeCard.on { background: rgba(250,21,43,0.16) !important; border-color: rgba(250,21,43,0.62) !important; }
+      #modal #options .episodeCard .scene { border-radius: 10px !important; }
+      #modal #options .episodeCard strong { white-space: normal !important; overflow: visible !important; text-overflow: clip !important; border-bottom: 0 !important; }
       #modal #options .ccFooter { display: flex !important; gap: 8px !important; }
       #modal #options .ccHeader { display: flex !important; align-items: center !important; gap: 8px !important; }
       #modal #options .ccBody { flex-direction: column !important; }

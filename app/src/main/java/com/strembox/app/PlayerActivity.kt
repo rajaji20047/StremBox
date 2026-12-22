@@ -708,6 +708,26 @@ class PlayerActivity : AppCompatActivity() {
                     // Player overlay kabhi bahar navigate nahi hoga.
                     return !(url?.startsWith("file:///android_asset/") ?: false)
                 }
+
+                override fun onRenderProcessGone(
+                    view: WebView?,
+                    detail: android.webkit.RenderProcessGoneDetail?,
+                ): Boolean {
+                    // Overlay renderer marne par poori app band ho
+                    // jati thi (auto-close). Video chalta rahe,
+                    // overlay dobara bane.
+                    plog("overlay render gone crashed=${detail?.didCrash()}")
+                    overlayReady = false
+                    handler.post {
+                        if (destroyed) return@post
+                        try {
+                            (overlay.parent as? ViewGroup)?.removeView(overlay)
+                            overlay.destroy()
+                        } catch (_: Throwable) {}
+                        buildOverlayAgain()
+                    }
+                    return true
+                }
             }
         }
 
@@ -744,6 +764,32 @@ class PlayerActivity : AppCompatActivity() {
         root.addView(exoSubtitleView)
         root.addView(overlay)
         setContentView(root)
+        overlay.loadUrl("file:///android_asset/player.html")
+    }
+
+    private fun buildOverlayAgain() {
+        overlay = WebView(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = false
+                allowFileAccess = true
+                allowContentAccess = false
+                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                cacheMode = android.webkit.WebSettings.LOAD_NO_CACHE
+            }
+            addJavascriptInterface(DeckBridge(), "Deck")
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+                    return !(url?.startsWith("file:///android_asset/") ?: false)
+                }
+            }
+        }
+        root.addView(overlay)
         overlay.loadUrl("file:///android_asset/player.html")
     }
 
@@ -1125,8 +1171,8 @@ class PlayerActivity : AppCompatActivity() {
         // position sach me aakhiri 2 second me ho. Galat chhoti
         // duration / adhoori stream ka EOF band nahi karega,
         // reconnect/fallback chalega.
-        val realEnd = !failed && hasReportedStart && lastDurationMs > 60_000L &&
-            System.currentTimeMillis() - playbackStartedAtMs > 10_000L &&
+        val realEnd = !failed && eofReached && hasReportedStart && lastDurationMs > 60_000L &&
+            System.currentTimeMillis() - playbackStartedAtMs > 60_000L &&
             lastPositionMs >= lastDurationMs - 2_000L &&
             lastPositionMs <= lastDurationMs + 5_000L
         // Reconnect/fallback resume point: never at/past the known
