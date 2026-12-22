@@ -35,6 +35,7 @@ const DEFAULT_CINEMETA = {
 const Stremio = (() => {
   const catalogCache = new Map();
   const metaCache = new Map();
+  const metaInflight = new Map();
   const streamCache = new Map();
   const inflight = new Map();
   const CACHE_TTL_MS = 10 * 60 * 1000;
@@ -45,6 +46,24 @@ const Stremio = (() => {
     while (map.size > cap) map.delete(map.keys().next().value);
   }
   const STREAM_CACHE_TTL_MS = 90 * 1000;
+  // Persistent meta cache kept in memory: parsing + stringifying
+  // the whole 300-entry cache on every fetchMeta (96-title home
+  // prefetch) blocked the main thread and made home lag while
+  // catalogs loaded (KING 2026-12-23). Load once, write debounced.
+  let savedMetaCache = null;
+  let savedMetaTimer = 0;
+  function loadSavedMeta() {
+    if (savedMetaCache) return savedMetaCache;
+    try { savedMetaCache = JSON.parse(localStorage.getItem('strembox_meta_cache') || '{}') || {}; }
+    catch (_) { savedMetaCache = {}; }
+    return savedMetaCache;
+  }
+  function persistSavedMeta() {
+    clearTimeout(savedMetaTimer);
+    savedMetaTimer = setTimeout(() => {
+      try { localStorage.setItem('strembox_meta_cache', JSON.stringify(loadSavedMeta())); } catch (_) {}
+    }, 800);
+  }
 
   function normalizeAddonUrl(raw) {
     let u = String(raw || '').trim();
@@ -360,6 +379,7 @@ const Stremio = (() => {
     if (!tmdbKey()) return null;
     const kind = type === 'series' ? 'tv' : 'movie';
     let tmdbId = null;
+    let searchHit = null;
     let yearRelaxed = false;
     const m = String(id).match(/^tmdb:(\d+)$/i) || String(id).match(/^(\d+)$/);
     if (m) tmdbId = m[1];
@@ -403,18 +423,39 @@ const Stremio = (() => {
         const hit = opts.strict
           ? pickStrict(results)
           : (exact[0] || results.find((r) => norm(r.title || r.name).startsWith(norm(clean))));
-        if (hit) { tmdbId = hit.id; break; }
+        if (hit) { tmdbId = hit.id; searchHit = hit; break; }
       }
       // If year filter finds nothing, retry without it (TMDB
       // year is sometimes off, series hint year is season year).
       if (!tmdbId && opts.strict && opts.year) {
         const found = await tmdbFetch(`/search/${kind}?query=${encodeURIComponent(clean)}`).catch(() => null);
         const hit = pickStrict(found?.results || []);
-        if (hit) tmdbId = hit.id;
+        if (hit) { tmdbId = hit.id; searchHit = hit; }
       }
     }
     if (!tmdbId) return null;
-    const d = await tmdbFetch(`/${kind}/${tmdbId}?append_to_response=images,credits,videos,external_ids&include_image_language=en,hi,null`);
+    // Search hit already carries poster/background/rating:
+    // show it at once instead of waiting for the detail
+    // round trip (CS3 metadata felt late, KING 2026-12-23).
+    if (opts.strict && opts.onPartial && searchHit) {
+      const img0 = (path, size) => (path ? `https://image.tmdb.org/t/p/${size}${path}` : '');
+      try {
+        opts.onPartial({
+          id: String(id), type,
+          name: searchHit.title || searchHit.name || nameHint || '',
+          altName: searchHit.original_title || searchHit.original_name || '',
+          poster: img0(searchHit.poster_path, 'w500'),
+          background: img0(searchHit.backdrop_path, 'w1280'),
+          logo: '',
+          description: searchHit.overview || '',
+          imdbRating: searchHit.vote_average ? searchHit.vote_average.toFixed(1) : '',
+          releaseInfo: String(searchHit.release_date || searchHit.first_air_date || '').slice(0, 4),
+          runtime: '', genres: [], cast: [], director: [],
+          imdbId: '', _yearRelaxed: yearRelaxed,
+        });
+      } catch (_) {}
+    }
+    const d = await tmdbFetch(`/${kind}/${tmdbId}?append_to_response=images,credits,external_ids&include_image_language=en,hi,null`);
     if (!d) return null;
     const img = (p, size) => (p ? `https://image.tmdb.org/t/p/${size}${p}` : '');
     const logos = d.images?.logos || [];
@@ -438,20 +479,58 @@ const Stremio = (() => {
       // Trailers only: episodes come from IMDb/addons, TMDB
       // trailer list must not block the episode list.
       imdbId: d.external_ids?.imdb_id || (/^tt\d+$/.test(String(id)) ? String(id) : ''),
-      trailers: (d.videos?.results || []).filter((v) => v.site === 'YouTube')
-        .map((v) => ({ id: v.key, title: v.name, ytId: v.key })),
       _yearRelaxed: yearRelaxed,
     };
   }
 
-  async function fetchMeta(addons, type, id, nameHint, opts = {}) {
-    const cacheKey = `${type}:${id}${opts.strict ? ':strict' : ''}`;
+  function metaCacheKey(type, id, nameHint, opts = {}) {
+    // Strict key carries the cleaned title/year: the detail
+    // retry uses a different name/year and must not read the
+    // catalog attempt's cached miss.
+    return opts.strict
+      ? `${type}:${id}:strict:${cleanTitleHint(nameHint).toLowerCase()}:${opts.year || ''}`
+      : `${type}:${id}`;
+  }
+  // Sync cached metadata for the first details paint: no
+  // waiting for the native plugin load when a match is
+  // already on the phone.
+  function cachedMeta(type, id, nameHint, opts = {}) {
+    const cacheKey = metaCacheKey(type, id, nameHint, opts);
     const hit = metaCache.get(cacheKey);
-    if (hit) return hit.data;
+    if (hit?.data) return hit.data;
+    return loadSavedMeta()[cacheKey] || null;
+  }
+  async function fetchMeta(addons, type, id, nameHint, opts = {}) {
+    const cacheKey = metaCacheKey(type, id, nameHint, opts);
+    // Prefetch + tap share one fetch; without this the tap
+    // started a second identical TMDB/Cinemeta race. Partial
+    // subscribers fan out: a tap joining a prefetch-started
+    // fetch still gets progressive meta paint (it used to be
+    // silently dropped, so details logo/cast came late).
+    const existing = metaInflight.get(cacheKey);
+    if (existing) {
+      if (opts.onPartial) existing.subs.add(opts.onPartial);
+      return existing.task;
+    }
+    const subs = new Set(opts.onPartial ? [opts.onPartial] : []);
+    const wrapped = {
+      ...opts,
+      onPartial: (meta) => { subs.forEach((fn) => { try { fn(meta); } catch (_) {} }); },
+    };
+    const task = fetchMetaOnce(addons, type, id, nameHint, wrapped, cacheKey)
+      .finally(() => metaInflight.delete(cacheKey));
+    metaInflight.set(cacheKey, { task, subs });
+    return task;
+  }
+  async function fetchMetaOnce(addons, type, id, nameHint, opts, cacheKey) {
+    const hit = metaCache.get(cacheKey);
+    // Positive hit: forever. Miss: 10 minutes, so a title
+    // with no match does not refetch on every open.
+    if (hit && (hit.data || Date.now() - hit.at < 10 * 60 * 1000)) return hit.data;
     // Once fetched, never background-refetch (KING 2026-12-22):
     // persistent cache survives app restart.
     try {
-      const saved = JSON.parse(localStorage.getItem('strembox_meta_cache') || '{}');
+      const saved = loadSavedMeta();
       if (saved[cacheKey]) {
         cacheSet(metaCache, cacheKey, { at: Date.now(), data: saved[cacheKey] }, 60);
         return saved[cacheKey];
@@ -464,11 +543,11 @@ const Stremio = (() => {
     const saveMeta = (out) => {
       cacheSet(metaCache, cacheKey, { at: Date.now(), data: out }, 60);
       try {
-        const saved = JSON.parse(localStorage.getItem('strembox_meta_cache') || '{}');
+        const saved = loadSavedMeta();
         saved[cacheKey] = out;
         const keys = Object.keys(saved);
         while (keys.length > 300) delete saved[keys.shift()];
-        localStorage.setItem('strembox_meta_cache', JSON.stringify(saved));
+        persistSavedMeta();
       } catch (_) {}
       return out;
     };
@@ -476,7 +555,7 @@ const Stremio = (() => {
       if (/^tt\d+$/.test(String(id))) {
         try {
           const d = await fetchJson(
-            `https://v3-cinemeta.strem.io/meta/${encodeURIComponent(type)}/${id}.json`, 10000);
+            `https://v3-cinemeta.strem.io/meta/${encodeURIComponent(type)}/${id}.json`, 6000, { retries: 0 });
           if (d?.meta && d.meta.id) return d.meta;
         } catch (_) {}
         return null;
@@ -489,7 +568,7 @@ const Stremio = (() => {
       for (const t of types) {
         try {
           const found = await fetchJson(
-            `https://v3-cinemeta.strem.io/catalog/${t}/top/search=${encodeURIComponent(clean)}.json`, 10000);
+            `https://v3-cinemeta.strem.io/catalog/${t}/top/search=${encodeURIComponent(clean)}.json`, 6000, { retries: 0 });
           const metas = Array.isArray(found?.metas) ? found.metas : [];
           let relaxed = false;
           let hitM;
@@ -505,8 +584,13 @@ const Stremio = (() => {
               metas.find((m) => norm(m.name).startsWith(norm(clean)));
           }
           if (!hitM || !/^tt\d+$/.test(String(hitM.id))) continue;
+          // Catalog hit already has art/logo/rating: paint it
+          // now, full meta (cast/episodes) follows behind.
+          if (opts.strict && opts.onPartial) {
+            try { opts.onPartial({ ...hitM, imdbId: String(hitM.id) }); } catch (_) {}
+          }
           const d = await fetchJson(
-            `https://v3-cinemeta.strem.io/meta/${t}/${hitM.id}.json`, 10000);
+            `https://v3-cinemeta.strem.io/meta/${t}/${hitM.id}.json`, 6000, { retries: 0 });
           if (d?.meta && d.meta.id) {
             if (relaxed) d.meta._yearRelaxed = true;
             return d.meta;
@@ -547,41 +631,58 @@ const Stremio = (() => {
     const pImdb = tagged(imdbFetch(), 'imdb');
     const pAddon = tagged(addonFetch(), 'addon');
     if (opts.strict) {
-      // CS3 strict match: TMDB and Cinemeta/IMDb both finish
-      // (they run in parallel and the page already rendered
-      // from plugin data). The old first-hit race threw the
-      // other source away, so a rejected/slow first reply
-      // left the details page with no metadata at all even
-      // when the second source had the title. Merge instead:
-      // TMDB art/cast first, Cinemeta fills logo, IMDb id,
-      // real IMDb rating and series episodes.
-      const [rt, ri] = await Promise.all([pTmdb, pImdb]);
+      // CS3 strict match, progressive (KING 2026-12-23 late
+      // metadata): Promise.all waited for the slower source,
+      // so a fast TMDB reply still painted late behind a slow
+      // Cinemeta search+meta chain. Now the first valid source
+      // paints at once through onPartial; the other merges in
+      // behind it. Merge order stays: TMDB art/cast first,
+      // Cinemeta fills logo, IMDb id, real IMDb rating and
+      // series episodes. Neither source is thrown away.
       const clean = cleanTitleHint(nameHint);
       const okMeta = (m) => !!m &&
         (titleMatch(m.name, clean, m.releaseInfo, opts.year) ||
          titleMatch(m.altName, clean, m.releaseInfo, opts.year)) &&
         (yearOk(m.releaseInfo, opts.year) || m._yearRelaxed);
-      const tmdb = okMeta(rt.v) ? rt.v : null;
-      const imdbMeta = okMeta(ri.v) ? ri.v : null;
-      if (!tmdb && !imdbMeta) return null;
-      if (!tmdb) return saveMeta(imdbMeta);
-      if (imdbMeta) {
-        tmdb.logo = tmdb.logo || imdbMeta.logo || '';
-        tmdb.background = tmdb.background || imdbMeta.background || '';
-        tmdb.poster = tmdb.poster || imdbMeta.poster || '';
-        tmdb.description = tmdb.description || imdbMeta.description || '';
-        tmdb.imdbId = tmdb.imdbId ||
+      const mergeStrict = (tmdb, imdbMeta) => {
+        if (!tmdb && !imdbMeta) return null;
+        if (!tmdb) return imdbMeta;
+        if (!imdbMeta) return tmdb;
+        const out = { ...tmdb };
+        out.imdbId = tmdb.imdbId ||
           (/^tt\d+$/.test(String(imdbMeta.id)) ? String(imdbMeta.id) : '');
-        if (imdbMeta.imdbRating) tmdb.imdbRating = imdbMeta.imdbRating;
-        tmdb.runtime = tmdb.runtime || imdbMeta.runtime || '';
-        if (!tmdb.genres?.length) tmdb.genres = imdbMeta.genres || imdbMeta.genre || [];
-        if (!tmdb.cast?.length) tmdb.cast = imdbMeta.cast || [];
-        if (!tmdb.director?.length) tmdb.director = imdbMeta.director || [];
-        tmdb.writer = imdbMeta.writer || [];
-        tmdb.country = imdbMeta.country || '';
-        if (type === 'series' && imdbMeta.videos?.length) tmdb.videos = imdbMeta.videos;
+        out.logo = tmdb.logo || imdbMeta.logo ||
+          (out.imdbId ? `https://images.metahub.space/logo/medium/${out.imdbId}/img` : '');
+        out.background = tmdb.background || imdbMeta.background || '';
+        out.poster = tmdb.poster || imdbMeta.poster || '';
+        out.description = tmdb.description || imdbMeta.description || '';
+        if (imdbMeta.imdbRating) out.imdbRating = imdbMeta.imdbRating;
+        out.runtime = tmdb.runtime || imdbMeta.runtime || '';
+        if (!out.genres?.length) out.genres = imdbMeta.genres || imdbMeta.genre || [];
+        if (!out.cast?.length) out.cast = imdbMeta.cast || [];
+        if (!out.director?.length) out.director = imdbMeta.director || [];
+        out.writer = imdbMeta.writer || [];
+        out.country = imdbMeta.country || '';
+        if (type === 'series' && imdbMeta.videos?.length) out.videos = imdbMeta.videos;
+        return out;
+      };
+      let tmdb = null; let imdbMeta = null;
+      let tmdbDone = false; let imdbDone = false;
+      const emitPartial = () => {
+        if (tmdbDone && imdbDone) return;
+        const m = mergeStrict(tmdb, imdbMeta);
+        if (m && opts.onPartial) { try { opts.onPartial(m); } catch (_) {} }
+      };
+      await Promise.all([
+        pTmdb.then((r) => { tmdb = okMeta(r.v) ? r.v : null; tmdbDone = true; emitPartial(); }),
+        pImdb.then((r) => { imdbMeta = okMeta(r.v) ? r.v : null; imdbDone = true; emitPartial(); }),
+      ]);
+      const out = mergeStrict(tmdb, imdbMeta);
+      if (!out) {
+        cacheSet(metaCache, cacheKey, { at: Date.now(), data: null }, 60);
+        return null;
       }
-      return saveMeta(tmdb);
+      return saveMeta(out);
     }
     let tmdb = null; let imdbMeta = null; let meta = null;
     // Recheck 2026-12-22: even if first reply is null (addon
@@ -831,6 +932,7 @@ const Stremio = (() => {
   function clearCaches() {
     catalogCache.clear();
     metaCache.clear();
+    metaInflight.clear();
     streamCache.clear();
     streamInflight.clear();
   }
@@ -850,6 +952,7 @@ const Stremio = (() => {
     fetchManifest,
     fetchCatalog,
     fetchMeta,
+    cachedMeta,
     fetchStreamsFromAddon,
     buildMagnet,
     streamFormatBadges,

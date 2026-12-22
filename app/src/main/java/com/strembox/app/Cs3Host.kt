@@ -325,8 +325,12 @@ object Cs3Host {
                     ) {
                         outDir.mkdirs()
                         val out = File(outDir, parts[2])
-                        zip.getInputStream(e).use { input ->
-                            out.outputStream().use { input.copyTo(it) }
+                        // Cold plugin load copied every .so again;
+                        // same-size file already there is enough.
+                        if (!(out.isFile && e.size > 0 && out.length() == e.size)) {
+                            zip.getInputStream(e).use { input ->
+                                out.outputStream().use { input.copyTo(it) }
+                            }
                         }
                         out.setExecutable(true, false)
                         found = true

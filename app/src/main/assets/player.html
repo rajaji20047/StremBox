@@ -573,10 +573,6 @@
         min-width: 0;
         text-align: left;
       }
-      #picker > header #return {
-        margin-left: -11px;
-        margin-right: 7px;
-      }
       #picker {
         width: 100%;
         max-height: min(88vh, 530px);
@@ -885,14 +881,10 @@
       #options .speeds button.on {font-weight:730;color:white;background:none}
       #options .speeds small {font-size:.9em;font-weight:650;visibility:hidden}
       #options .speeds .on small {visibility:visible}
-      #options #speedClose {position:absolute;bottom:30vh;top:0;width:100%;height:auto;justify-content:flex-start;
-        align-items:flex-start;padding:3vh var(--edge);border:none}
-      #options #speedClose svg {width:1.85em;height:1.85em}
       #options .seasonHeader {display:flex;align-items:center;justify-content:space-between;
         padding:1.3vh var(--edge) 3.4vh;min-height:17vh;flex:none}
       #options .seasonHeader button {width:auto;border:0;font-size:1.1em;font-weight:700;justify-content:flex-start}
       #options .seasonHeader #seasonSwitch {background:#333;border-radius:0;padding:12px 18px;gap:24px}
-      #options .seasonHeader #episodeClose {min-width:44px;min-height:44px;}
       #options .seasonHeader svg {width:1.6em;height:1.6em}
       #options .seasonHeader #seasonSwitch svg {width:1em;height:1em;transform:rotate(90deg)}
       #options .gallery {display:flex;overflow:auto;gap:2.3vw;flex:1;scroll-snap-type:x proximity;
@@ -954,8 +946,6 @@
       #options .ccHeader h2{margin:0 auto 0 0;color:white;font-size:1.38em;letter-spacing:-.025em;font-weight:700}
       #options .ccHeader button,#options .ccFooter button {width:auto;justify-content:center;min-height:39px;
         gap:.52em;border:0;white-space:nowrap;color:white;padding:.42em .4em;font-weight:630;}
-      #options .ccHeader #ccBack {width:42px;margin-left:-9px}
-      #options #ccBack svg{width:1.68em;height:1.68em}
       #options .ccHeader svg,#options .ccFooter svg {width:1.28em;height:1.28em}
       #options .ccBody {display:flex;flex:1;min-height:0;gap:0;padding:1.5vh 0}
       #options .ccList,#options .ccVersions {position:relative;overflow-y:auto;overflow-x:hidden;min-height:0;
@@ -1307,7 +1297,6 @@
       #modal #options .speeds button { margin-bottom: 0 !important; flex: none !important; width: 100% !important; flex-direction: row !important; justify-content: space-between !important; padding: 13px 14px !important; }
       #modal #picker > header button { width: auto !important; flex: none !important; }
       #modal #options .ccFooter button { width: auto !important; flex: 1 !important; }
-      #modal #options #speedClose { position: relative !important; top: auto !important; bottom: auto !important; width: auto !important; min-height: 36px !important; padding: 4px 10px !important; margin-bottom: 8px !important; }
       #modal #options .ccHeader button, #modal #options .ccFooter button, #modal #options .seasonHeader button { margin-bottom: 0 !important; }
       #modal #options { display: flex !important; flex-direction: column !important; }
       #modal #options > button { width: 100% !important; }
@@ -1333,14 +1322,6 @@
       #modal #options .ccFooter #apply { background: #fff !important; color: #111 !important; font-weight: 700 !important; }
       #modal #options .ccFooter #apply:disabled { opacity: 0.45 !important; }
       #modal #options .ccFooter #cancel { background: rgba(255,255,255,0.1) !important; }
-      #modal #return, #modal #options #ccBack, #modal #options #speedClose, #modal #options #episodeClose {
-        width: 42px !important; min-width: 42px !important; height: 42px !important; min-height: 42px !important;
-        padding: 0 !important; margin: 0 !important; flex: none !important;
-        display: flex !important; align-items: center !important; justify-content: center !important;
-        background: rgba(255,255,255,0.08) !important; border: 1px solid rgba(255,255,255,0.14) !important;
-        border-radius: 12px !important;
-        position: relative !important; z-index: 5 !important; pointer-events: auto !important;
-      }
 
       /* Center controls: clean plain icons, no rounded pill */
       #center button {
@@ -1389,7 +1370,7 @@
         </div>
         <div id="actions">
           <button id="tempo" hidden></button><button id="episodes" hidden></button
-          ><button id="quality"></button><button id="sources" hidden></button><button id="audio" hidden></button><button id="tracks"></button><button id="next" hidden></button>
+          ><button id="quality"></button><button id="qualityOpt" hidden></button><button id="sources" hidden></button><button id="audio" hidden></button><button id="tracks"></button><button id="next" hidden></button>
         </div>
       </div>
     </div>
@@ -1397,7 +1378,7 @@
     <div id="modal" class="full" hidden>
       <div id="picker" role="dialog" aria-modal="true" aria-labelledby="heading">
         <header>
-          <button id="return" aria-label="Previous menu" hidden></button><span id="heading"></span
+          <span id="heading"></span
           ><button id="dismiss" aria-label="Close"></button>
         </header>
         <div id="options"></div>
@@ -1457,7 +1438,6 @@
       ['back', 'lock', 'unlock', 'sun', 'prev', 'skip', 'dismiss'].forEach((id) => label(id));
       for(const id of ['prev','skip']) $(id).insertAdjacentHTML('beforeend','<span class="skipDelta" aria-hidden="true"></span>');
       $('unlock').innerHTML='<i>'+icon('lock')+'</i><span>Screen Locked</span><small>Tap to Unlock</small>';
-      label('return', '', 'back');
       label('retryStream', 'Reload', 'reload');
       label('episodes', 'Episodes');
       label('next', 'Next Ep.');
@@ -1974,7 +1954,6 @@
         resetPanel();
         pane = '';
         previousPane = '';
-        $('return').hidden = true;
         $('options').scrollTop = 0;
         clearTimeout(hideTimer);
         hide();
@@ -2081,7 +2060,7 @@
       let pending = {}, rejected = {};
       let lastLevels=[],levelExpiry=0,hadLevels=false;
       function rememberLevels(data){
-        if(prefs.local)return;
+        if(prefs.local&&!data.nativeVideo)return;
         const rows=data.quality||[];
         if(rows.length>1){
           hadLevels=true;
@@ -2103,7 +2082,7 @@
       const hasSpeed = () => true;
       const hasQuality = () => {
         const q = available('quality');
-        return !prefs.local && q.length>1;
+        return q.length>1;
       };
       const activeSubtitle = () => external && external.on ? external.name : activeName(available('subs'));
       const hasTiming = () => !!(!rejected.delay && state.timing && activeSubtitle());
@@ -2113,13 +2092,24 @@
       function syncActions() {
         const staging=false;
         const tracks=staging?'Subtitles':trackLabel();
-        for(const name of ['tracks','quality','sources','audio','tempo'])$(name).disabled=false;
+        for(const name of ['tracks','quality','qualityOpt','sources','audio','tempo'])$(name).disabled=false;
         $('quality').hidden=!staging&&!videoAction();
         const shortFmt=['Original','Fill','Stretch','16:9','4:3'];
         const labelQuality=shortFmt[(state.formatMode||0)%5];
         $('quality').hidden = false;
         if($('quality').textContent!==labelQuality)
           label('quality',labelQuality,'format');
+        // Quality option in the nav only when the stream
+        // really offers variants (HLS/DASH), KING 2026-12-23.
+        const qBtn = $('qualityOpt');
+        if (qBtn) {
+          qBtn.hidden = !hasQuality();
+          if (!qBtn.hidden) {
+            const cur = state.height ? Math.round(state.height) + 'p' : '';
+            const qLabel = cur ? 'Quality ' + cur : 'Quality';
+            if (qBtn.textContent !== qLabel) label('qualityOpt', qLabel, 'quality');
+          }
+        }
         $('tempo').hidden=!staging&&!hasSpeed();
         const tempo='Speed ('+Number(speedPending||state.rate||1)+'×)';
         if(!$('tempo').hidden&&$('tempo').textContent!==tempo)label('tempo',tempo,'speed');
@@ -2262,7 +2252,6 @@
         pane = id;
         previousPane = from;
         menuVersion = signature();
-        $('return').hidden = !from;
         const sub = activeSubtitle();
         if(id==='decoder'){
           const pick = state.decoderPick || 'auto';
@@ -2499,8 +2488,6 @@
       function speedRail() {
         $('modal').className='full wide speedPane';
         const host=$('options'), values=[.5,.75,1,1.25,1.5,1.75,2];
-        const backBtn=action('speedClose','',host,back);
-        backBtn.innerHTML=icon('back');backBtn.setAttribute('aria-label','Back');
         const area=make('div','speedControl',null,host);
         const rail=make('div','',null,area);rail.id='speedRail';
         const line=make('div','',null,rail);line.id='speedLine';
@@ -2585,8 +2572,6 @@
           if(online&&!searchPhase){searchPhase='searching';send('findSubs');}
         }
         const head=make('div','ccHeader',null,host);
-        const backBtn=action('ccBack','',head,closeMenu);
-        backBtn.innerHTML=icon('back');backBtn.setAttribute('aria-label','Close subtitles');
         const title=make('h2','','Subtitles',head);title.id='label-subs';
         if(hasTiming())action('timing','Timing',head,()=>openPanel('timing','tracks')).insertAdjacentHTML('afterbegin',icon('sync'));
         if(external&&external.on || state.nativeVideo&&activeSubtitle()&&!state.systemCaptions)
@@ -2734,9 +2719,6 @@
         $('modal').className='full wide episodePane';
         const host=$('options');
         const bar=make('div','seasonHeader',null,host);
-        const leave=action('episodeClose','',bar,closeMenu);
-        leave.setAttribute('aria-label','Back to player');
-        leave.innerHTML=icon('back');
         const pick=action('seasonSwitch','Season '+season,bar,()=>{
           menu('Seasons');
           seasons.forEach(s=>row('Season '+s,s===season,()=>episodes(s)));
@@ -2870,14 +2852,14 @@
             if (window._showToast) window._showToast(names[nextFmt], 1100);
             break;
           }
+          case 'qualityOpt':
+            openPanel('resolution');
+            break;
           case 'sources':
             openPanel('sources');
             break;
           case 'audio':
             openPanel('audio');
-            break;
-          case 'return':
-            if (previousPane) openPanel(previousPane);
             break;
           case 'retryStream':
             if ((waiting || !state.d) && !prefs.local) {

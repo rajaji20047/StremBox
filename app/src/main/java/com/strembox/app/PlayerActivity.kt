@@ -3,7 +3,6 @@ package com.strembox.app
 import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.res.Configuration
-import android.graphics.Bitmap
 import android.graphics.Color
 import android.content.pm.ActivityInfo
 import android.media.AudioAttributes as AndroidAudioAttributes
@@ -17,7 +16,6 @@ import android.os.Looper
 import android.util.Rational
 import android.view.Gravity
 import android.view.KeyEvent
-import android.view.PixelCopy
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -58,9 +56,6 @@ class PlayerActivity : AppCompatActivity() {
         const val EXTRA_SOURCES = "sources"
         const val EXTRA_IMDB = "imdb"
         const val EXTRA_POSTER = "poster"
-        // Freeze bitmap kinds (see freezeBitmapKind).
-        private const val FREEZE_KIND_WINDOW = 2 // surface capture, borders included
-        private const val FREEZE_KIND_POSTER = 3
         const val EXTRA_HEADERS = "headers"
         const val EXTRA_EPISODES_TOKEN = "episodes_token"
         const val EXTRA_RESUME_MS = "resume_ms"
@@ -95,21 +90,10 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var freezeView: ImageView
     private lateinit var overlay: WebView
 
-    // Last captured video frame, shown under the buffering ring whenever
-    // loading/buffering starts so the screen never goes black mid-playback
-    // (KING's order 2026-12-20). Captured periodically while playing.
-    private var freezeBitmap: Bitmap? = null
-    // KING's rule (2026-12-21): poster only on the very first load.
-    // Once a real frame has been on screen, every later loading
-    // (buffering/seek/reconnect/switch) shows that stuck frame under
-    // the ring -- the poster must never come back, and never black.
-    private var freezeIsPoster = false
-    private var freezeBitmapKind = FREEZE_KIND_POSTER
+    // Loading backdrop only: no freeze frame / poster swap
+    // (KING 2026-12-23, default loading like Stremio).
     private var lastKnownVideoRatio = 0f
     private var realFrameShown = false
-    private var posterLoadGen = 0
-    private var lastFreezeCaptureAtMs = 0L
-    private var freezeCaptureInFlight = false
     private var controlsVisible = true
 
     private val handler = Handler(Looper.getMainLooper())
@@ -195,6 +179,8 @@ class PlayerActivity : AppCompatActivity() {
     @Volatile private var mpvLastErrorLog: String? = null
     private var mpvAudioTracks: List<MpvTrackChoice> = emptyList()
     private var mpvSubTracks: List<MpvTrackChoice> = emptyList()
+    private var mpvVideoTracks: List<MpvTrackChoice> = emptyList()
+    private var mpvQualityAuto = true
     @Volatile private var mpvSurroundBoost = false
 
     private fun mpvExec(block: (MPVLib) -> Unit) {
@@ -215,6 +201,7 @@ class PlayerActivity : AppCompatActivity() {
         val id: Int,
         val label: String,
         val selected: Boolean,
+        val height: Int = 0,
     )
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -687,6 +674,8 @@ class PlayerActivity : AppCompatActivity() {
         if (::mpvSurface.isInitialized) mpvSurface.visibility = View.GONE
         mpvAudioTracks = emptyList()
         mpvSubTracks = emptyList()
+        mpvVideoTracks = emptyList()
+        mpvQualityAuto = true
     }
 
 
@@ -1471,11 +1460,30 @@ class PlayerActivity : AppCompatActivity() {
         return audio to subs
     }
 
+    // HLS/DASH variants surface as separate video tracks in
+    // mpv; more than one distinct height means the stream
+    // really offers a quality choice (KING 2026-12-23).
+    private fun readMpvVideoTracksLocked(m: MPVLib): Pair<List<MpvTrackChoice>, Boolean> {
+        val count = m.getPropertyInt("track-list/count") ?: 0
+        val video = mutableListOf<MpvTrackChoice>()
+        for (i in 0 until count) {
+            if (m.getPropertyString("track-list/$i/type") != "video") continue
+            val id = m.getPropertyInt("track-list/$i/id") ?: continue
+            val selected = m.getPropertyBoolean("track-list/$i/selected") ?: false
+            val h = m.getPropertyInt("track-list/$i/demux-h") ?: 0
+            if (h <= 0) continue
+            video.add(MpvTrackChoice(id, "${h}p", selected, h))
+        }
+        val auto = m.getPropertyString("vid")?.lowercase() == "auto"
+        return video to auto
+    }
+
     private fun refreshMpvTracks() {
         if (!mpvActive) return
         val gen = playbackGeneration
         mpvExec { m ->
             var tracks = readMpvTracksLocked(m)
+            val video = readMpvVideoTracksLocked(m)
             mpvSurroundBoost = mpvSurroundBoostLocked(m)
             // Late tracks must not auto-turn subtitles on.
             if (subChoiceLabel == null && tracks.second.any { it.selected }) {
@@ -1486,6 +1494,8 @@ class PlayerActivity : AppCompatActivity() {
                 if (!destroyed && gen == playbackGeneration) {
                     mpvAudioTracks = tracks.first
                     mpvSubTracks = tracks.second
+                    mpvVideoTracks = video.first
+                    mpvQualityAuto = video.second
                     applyLivePreferences()
                     sendState()
                 }
@@ -1560,30 +1570,30 @@ class PlayerActivity : AppCompatActivity() {
         return super.onKeyDown(keyCode, event)
     }
 
-    // ------------------------------------------------------------------
-    // Freeze frame: poster only on the first load. After the first
-    // real frame, capture the exact stuck frame at every loading
-    // start (buffering, seek, pause, switch, reconnect) and show
-    // it under the ring -- never the poster again, never black.
-    // ------------------------------------------------------------------
+    // Loading backdrop: plain dark, default like Stremio.
+    // No freeze frame / poster swap (KING 2026-12-23).
     private fun showFreezeFrame() {
         if (destroyed || !::freezeView.isInitialized) return
         if (isInPictureInPictureMode) {
             freezeView.visibility = View.GONE
             return
         }
-        if (freezeBitmap != null && !(freezeIsPoster && realFrameShown)) {
-            applyFreezeAspect()
-            freezeView.visibility = View.VISIBLE
-        } else if (freezeBitmap == null) {
-            // KING 2026-12-21: never a black screen. Even if the poster
-            // is still downloading, no empty black
-            // surface will show -- the app's dark gradient
-            // background will stay behind the ring.
-            freezeView.setImageDrawable(null)
-            freezeView.setBackgroundColor(0xFF101820.toInt())
-            freezeView.visibility = View.VISIBLE
+        // Default loading like Stremio (KING 2026-12-23): no
+        // freeze frame, no poster swap while loading -- those
+        // swaps were the flash. Just the plain dark backdrop
+        // under the breathing logo; the live surface keeps
+        // whatever frame mpv itself holds.
+        freezeView.setImageDrawable(null)
+        freezeView.setBackgroundColor(0xFF101820.toInt())
+        val lp = freezeView.layoutParams as? FrameLayout.LayoutParams
+        if (lp != null && (lp.width != FrameLayout.LayoutParams.MATCH_PARENT ||
+                lp.height != FrameLayout.LayoutParams.MATCH_PARENT)) {
+            lp.width = FrameLayout.LayoutParams.MATCH_PARENT
+            lp.height = FrameLayout.LayoutParams.MATCH_PARENT
+            lp.gravity = Gravity.CENTER
+            freezeView.layoutParams = lp
         }
+        freezeView.visibility = View.VISIBLE
     }
 
     private fun hideFreezeFrame() {
@@ -1591,301 +1601,36 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun syncFreezeFrame() {
-        // Poster/last frame stays until a real frame is on screen,
-        // including a paused switch; only the ring is pause-gated.
         val loading = isBuffering || !hasReportedStart || !firstFrameRendered()
         if (loading) showFreezeFrame() else hideFreezeFrame()
     }
 
-    // A black capture must never replace a real frame: a
-    // PixelCopy can come back black, and that black bitmap was
-    // then shown as the "freeze frame" -- the black screen on
-    // switch.
-    private fun isMostlyBlack(bmp: Bitmap): Boolean {
-        return try {
-            var dark = 0
-            var total = 0
-            var y = bmp.height / 4
-            while (y < bmp.height * 3 / 4) {
-                var x = bmp.width / 4
-                while (x < bmp.width * 3 / 4) {
-                    val px = bmp.getPixel(x, y)
-                    val lum = (android.graphics.Color.red(px) +
-                        android.graphics.Color.green(px) +
-                        android.graphics.Color.blue(px)) / 3
-                    if (lum < 12) dark++
-                    total++
-                    x += max(1, bmp.width / 16)
-                }
-                y += max(1, bmp.height / 16)
-            }
-            total > 0 && dark * 100 / total >= 92
-        } catch (_: Throwable) {
-            false
-        }
+
+    private fun applyFreezeAspect() {
+        // No freeze bitmap any more: nothing to lay out.
     }
 
-    private fun setFreezeBitmap(bmp: Bitmap, kind: Int = FREEZE_KIND_WINDOW) {
-        if (destroyed || isMostlyBlack(bmp)) {
-            bmp.recycle()
-            return
-        }
-        val old = freezeBitmap
-        freezeBitmap = bmp
-        freezeBitmapKind = kind
-        freezeIsPoster = false
+
+    private fun onRealFrameShown() {
         realFrameShown = true
-        if (::freezeView.isInitialized) {
-            freezeView.setImageBitmap(bmp)
-            applyFreezeAspect()
-        }
-        if (old != null && old !== bmp) old.recycle()
         syncFreezeFrame()
     }
 
-
-    // Lay the poster bitmap on the exact box the live video
-    // occupies under the manual format mode, so loading never
-    // changes the frame size KING set by hand: Original = fit
-    // inside, Fill = cover (box larger than the screen, root
-    // clips the overflow, same crop as live), Stretch = whole
-    // screen, 16:9/4:3 = that box fit inside. A surface
-    // capture already contains the borders/crop, so it stays
-    // full-screen; a poster is center-cropped into the box.
-    private fun applyFreezeAspect() {
-        if (!::freezeView.isInitialized || !::videoContainer.isInitialized) return
-        val bmp = freezeBitmap ?: return
-        val viewW = videoContainer.width
-        val viewH = videoContainer.height
-        if (viewW <= 0 || viewH <= 0 || bmp.width <= 0 || bmp.height <= 0) return
-        freezeView.rotation = 0f
-        if (freezeBitmapKind == FREEZE_KIND_WINDOW) {
-            freezeView.scaleType = ImageView.ScaleType.FIT_XY
-            setFreezeBox(viewW, viewH)
-            return
-        }
-        val visualRatio = if (lastKnownVideoRatio > 0f) {
-            lastKnownVideoRatio
-        } else {
-            bmp.width.toFloat() / bmp.height.toFloat()
-        }
-        val viewRatio = viewW.toFloat() / viewH.toFloat()
-        var targetW = viewW
-        var targetH = viewH
-        when (formatMode % 5) {
-            0 -> { // Original: fit inside
-                if (visualRatio > viewRatio) targetH = (viewW / visualRatio).roundToInt()
-                else targetW = (viewH * visualRatio).roundToInt()
-            }
-            1 -> { // Fill: cover, crop overflow
-                if (visualRatio > viewRatio) targetW = (viewH * visualRatio).roundToInt()
-                else targetH = (viewW / visualRatio).roundToInt()
-            }
-            2 -> { // Stretch: whole container
-            }
-            3 -> { // 16:9
-                val target = 16f / 9f
-                if (target > viewRatio) targetH = (viewW / target).roundToInt()
-                else targetW = (viewH * target).roundToInt()
-            }
-            4 -> { // 4:3
-                val target = 4f / 3f
-                if (target > viewRatio) targetH = (viewW / target).roundToInt()
-                else targetW = (viewH * target).roundToInt()
-            }
-        }
-        freezeView.scaleType = ImageView.ScaleType.CENTER_CROP
-        setFreezeBox(targetW, targetH)
-    }
-
-    private fun setFreezeBox(w: Int, h: Int) {
-        val lp = freezeView.layoutParams as? FrameLayout.LayoutParams ?: return
-        if (lp.width != w || lp.height != h || lp.gravity != Gravity.CENTER) {
-            lp.width = w
-            lp.height = h
-            lp.gravity = Gravity.CENTER
-            freezeView.layoutParams = lp
-        }
-    }
-
-    // A real video frame is on screen now. Retire the poster for
-    // good (this title/episode) and capture the frame itself, so
-    // every later loading sits on the stuck frame. Until the
-    // capture lands, the live surface under the ring already shows
-    // that frame, so hiding the poster cannot flash black.
-    private fun onRealFrameShown() {
-        realFrameShown = true
-        if (freezeIsPoster) {
-            freezeIsPoster = false
-            val old = freezeBitmap
-            freezeBitmap = null
-            if (::freezeView.isInitialized) {
-                freezeView.setImageBitmap(null)
-                freezeView.visibility = View.GONE
-            }
-            old?.recycle()
-        }
-        captureFreezeNow()
-    }
-
-    // MPV freeze frame: this libmpv build has no screenshot
-    // encoder (log evidence 2026-12-21: every screenshot-to-file
-    // failed with "Could not open libavcodec encoder"), so the
-    // stuck frame never landed and the warn trio flooded the
-    // log every 5s. MPV renders into a classic full-screen
-    // SurfaceView (letterbox/panscan inside it), so PixelCopy
-    // of that surface is exactly the live display, manual
-    // aspect size and borders included -- FREEZE_KIND_WINDOW
-    // lays it back full-screen, no size jump on loading.
-    // A failed copy keeps the previous freeze -- never
-    // poster/black.
     private fun captureFreezeNow() {
-        if (destroyed || isInPictureInPictureMode) return
-        if (!mpvActive || !mpvFileLoaded || !realFrameShown) return
-        if (!::mpvSurface.isInitialized) return
-        val surface = mpvSurface
-        if (surface.visibility != View.VISIBLE) return
-        if (surface.holder.surface?.isValid != true) return
-        if (freezeCaptureInFlight) return
-        val w = surface.width
-        val h = surface.height
-        if (w <= 0 || h <= 0) return
-        val targetW = min(640, w)
-        val targetH = max(1, h * targetW / w)
-        val bmp = try {
-            Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-        } catch (_: Throwable) {
-            return
-        }
-        freezeCaptureInFlight = true
-        lastFreezeCaptureAtMs = System.currentTimeMillis()
-        try {
-            PixelCopy.request(surface, bmp, { result ->
-                freezeCaptureInFlight = false
-                if (destroyed || result != PixelCopy.SUCCESS) {
-                    bmp.recycle()
-                } else {
-                    setFreezeBitmap(bmp, FREEZE_KIND_WINDOW)
-                }
-            }, handler)
-        } catch (_: Throwable) {
-            freezeCaptureInFlight = false
-            bmp.recycle()
-        }
+        // Freeze-frame capture is off (KING 2026-12-23):
+        // loading is the plain default backdrop, no flash.
     }
 
-    // Called from the 500ms ticker; captures at most every 5s and only
-    // while actually playing, scaled down so playback pays almost nothing.
     private fun maybeCaptureFreezeFrame() {
-        if (destroyed || isInPictureInPictureMode || freezeCaptureInFlight) return
-        val now = System.currentTimeMillis()
-        if (now - lastFreezeCaptureAtMs < 5_000L) return
-        // No real freeze yet (poster already retired): keep retrying
-        // the exact-frame capture even while buffering/paused, so a
-        // later switch never falls back to poster or black.
-        if (freezeBitmap == null && realFrameShown) {
-            captureFreezeNow()
-            return
-        }
-        if (!hasReportedStart || isBuffering || userPaused) return
-        captureFreezeNow()
+        // Off with the freeze frame (KING 2026-12-23).
     }
 
 
-    // First load only: show the poster under the ring instead of
-    // black, like normal online players. Once a real frame has
-    // been shown the poster is retired and never comes back; a
-    // poster that arrives late (after the first frame) is dropped.
-    // A new episode is a new first load, so its thumbnail/poster
-    // may replace the previous episode's last frame.
     private fun loadPosterFreeze(
         url: String = streamPoster,
         replaceExisting: Boolean = false,
     ) {
-        if (url.isBlank() || !url.startsWith("http")) return
-        val gen = ++posterLoadGen
-        Thread {
-            try {
-                // Poster must not steal stream bandwidth on every
-                // play: disk-cache it, ask TMDB for w780 instead
-                // of original, and give up fast. A late poster is
-                // dropped anyway once the first frame shows.
-                val fetchUrl = url
-                    .replace("image.tmdb.org/t/p/original/", "image.tmdb.org/t/p/w780/")
-                    .replace("image.tmdb.org/t/p/w1280/", "image.tmdb.org/t/p/w780/")
-                val cacheFile = java.io.File(
-                    cacheDir,
-                    "poster-cache/" + fetchUrl.hashCode().toString(16) + ".img",
-                )
-                val bytes = if (cacheFile.isFile && cacheFile.length() in 1..2_000_000L) {
-                    cacheFile.readBytes()
-                } else {
-                    val conn = (URL(fetchUrl).openConnection() as HttpURLConnection).apply {
-                        connectTimeout = 3000
-                        readTimeout = 4000
-                        setRequestProperty("User-Agent", DEFAULT_UA)
-                    }
-                    try {
-                        val data = conn.inputStream.use { input ->
-                            val out = java.io.ByteArrayOutputStream()
-                            val buf = ByteArray(32 * 1024)
-                            while (true) {
-                                val n = input.read(buf)
-                                if (n < 0) break
-                                out.write(buf, 0, n)
-                                if (out.size() > 2_000_000) break
-                            }
-                            out.toByteArray()
-                        }
-                        if (data.isNotEmpty() && data.size <= 2_000_000) {
-                            try {
-                                cacheFile.parentFile?.mkdirs()
-                                cacheFile.writeBytes(data)
-                            } catch (_: Throwable) {
-                            }
-                        }
-                        data
-                    } finally {
-                        try { conn.disconnect() } catch (_: Throwable) {}
-                    }
-                }
-                val bmp = run {
-                    val bounds = android.graphics.BitmapFactory.Options()
-                        .apply { inJustDecodeBounds = true }
-                    android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-                    var sample = 1
-                    while (bounds.outWidth / (sample * 2) >= 1280) sample *= 2
-                    android.graphics.BitmapFactory.decodeByteArray(
-                        bytes, 0, bytes.size,
-                        android.graphics.BitmapFactory.Options().apply { inSampleSize = sample },
-                    )
-                }
-                run {
-                    if (bmp != null) {
-                        handler.post {
-                            val usable = !destroyed && gen == posterLoadGen &&
-                                !realFrameShown &&
-                                (replaceExisting || freezeBitmap == null)
-                            if (usable) {
-                                val old = freezeBitmap
-                                freezeBitmap = bmp
-                                freezeBitmapKind = FREEZE_KIND_POSTER
-                                freezeIsPoster = true
-                                if (::freezeView.isInitialized) {
-                                    freezeView.setImageBitmap(bmp)
-                                    applyFreezeAspect()
-                                    freezeView.visibility = View.VISIBLE
-                                }
-                                if (old != null && old !== bmp) old.recycle()
-                            } else {
-                                bmp.recycle()
-                            }
-                        }
-                    }
-                }
-            } catch (_: Throwable) {
-            }
-        }.start()
+        // Poster-as-loading-frame is off (KING 2026-12-23).
     }
 
     private fun startTicker() {
@@ -1932,6 +1677,23 @@ class PlayerActivity : AppCompatActivity() {
     }
 
 
+    private fun buildQualityJson(): JSONArray {
+        val arr = JSONArray()
+        // One entry per height, highest first; a single height
+        // is not a choice, so the Quality option stays hidden.
+        val byHeight = mpvVideoTracks.groupBy { it.height }
+        if (byHeight.size <= 1) return arr
+        arr.put(
+            JSONObject().put("name", "Auto").put("height", 0)
+                .put("on", mpvQualityAuto),
+        )
+        for (h in byHeight.keys.sortedDescending()) {
+            val on = !mpvQualityAuto && byHeight[h].orEmpty().any { it.selected }
+            arr.put(JSONObject().put("name", "${h}p").put("height", h).put("on", on))
+        }
+        return arr
+    }
+
     private fun sendState() {
         if (!overlayReady) return
         val posMs = max(0L, lastPositionMs)
@@ -1965,6 +1727,10 @@ class PlayerActivity : AppCompatActivity() {
             .put("decoderPick", PlayerPrefs.getDecoderMode(this))
             .put("audio", buildAudioJson())
             .put("subs", buildSubJson())
+            .put("quality", buildQualityJson())
+            .put("height", mpvVideoTracks.firstOrNull { it.selected }?.height ?: 0)
+            .put("hasMenu", buildQualityJson().length() > 1)
+            .put("checked", true)
             .put("skip", run {
                 val posSec = posMs / 1000.0
                 val sorted = chapters.sortedBy { it.second }
@@ -2139,9 +1905,7 @@ class PlayerActivity : AppCompatActivity() {
         abandonAudioFocus()
         plog("onDestroy finishing=$isFinishing")
         destroyed = true
-        if (::freezeView.isInitialized) freezeView.setImageBitmap(null)
-        freezeBitmap?.recycle()
-        freezeBitmap = null
+        if (::freezeView.isInitialized) freezeView.setImageDrawable(null)
         episodeFetchGen++
         tickRunnable?.let { handler.removeCallbacks(it) }
         stopPlayback()
@@ -2418,6 +2182,26 @@ class PlayerActivity : AppCompatActivity() {
                 // Live apply: mpv reinitializes the decoder;
                 // the manual pick also sticks on later sources/episodes.
                 if (mpvActive) mpvExec { it.setPropertyString("hwdec", PlayerPrefs.hwdecValue(this)) }
+                sendState()
+            }
+
+            "qualityHeight" -> {
+                val h = value.roundToInt()
+                plog("user quality pick height=$h")
+                if (mpvActive) {
+                    if (h <= 0) {
+                        mpvExec { it.setPropertyString("vid", "auto") }
+                    } else {
+                        val choice = mpvVideoTracks.firstOrNull { it.height == h }
+                        if (choice != null) mpvExec { it.setPropertyInt("vid", choice.id) }
+                    }
+                }
+                refreshMpvTracks()
+                sendState()
+            }
+
+            "discover" -> {
+                refreshMpvTracks()
                 sendState()
             }
 

@@ -14,6 +14,31 @@ const Cs3 = (() => {
   let seq = 0;
   const pending = new Map();
   const detailCache = new Map();
+  // Detail cache survives restart (KING 2026-12-23 CS3 details
+  // slow): reopening a title paints episodes/description from
+  // disk at once, fresh plugin load refreshes behind. Without
+  // this every restart paid the full native load again.
+  const DETAIL_CACHE_KEY = 'strembox_cs3_detail_cache';
+  let detailPersistTimer = 0;
+  try {
+    const savedDetails = JSON.parse(localStorage.getItem(DETAIL_CACHE_KEY) || '{}');
+    for (const [k, v] of Object.entries(savedDetails)) {
+      if (v && v.ok) detailCache.set(k, v);
+    }
+  } catch (_) {}
+  function persistDetailCache() {
+    clearTimeout(detailPersistTimer);
+    detailPersistTimer = setTimeout(() => {
+      try {
+        const out = {};
+        for (const [k, v] of [...detailCache.entries()].slice(-40)) {
+          const { metaPromise, metaReady, plugin, ...rest } = v;
+          out[k] = rest;
+        }
+        localStorage.setItem(DETAIL_CACHE_KEY, JSON.stringify(out));
+      } catch (_) {}
+    }, 800);
+  }
   const linksCache = new Map();
   const linksInflight = new Map();
   const searchCache = new Map();
@@ -34,7 +59,8 @@ const Cs3 = (() => {
   }
 
   function state() {
-    if (!S.cs3 || typeof S.cs3 !== 'object') S.cs3 = { repos: [], plugins: [], active: '', catalogs: [] };
+    if (!S.cs3 || typeof S.cs3 !== 'object') S.cs3 = { repos: [], plugins: [], active: '', activeProvider: '', catalogs: [] };
+    if (typeof S.cs3.activeProvider !== 'string') S.cs3.activeProvider = '';
     if (!Array.isArray(S.cs3.repos)) S.cs3.repos = [];
     if (!Array.isArray(S.cs3.plugins)) S.cs3.plugins = [];
     if (!Array.isArray(S.cs3.catalogs)) S.cs3.catalogs = [];
@@ -50,7 +76,16 @@ const Cs3 = (() => {
   const providerEnabled = (pluginId, name) =>
     providerOn(state().plugins.find((x) => x.id === pluginId), name);
   const activePlugin = () => installed().find((p) => p.id === state().active) || installed()[0] || null;
-  function clearCaches() { detailCache.clear(); linksCache.clear(); detailInflight.clear(); searchCache.clear(); crossLaunch.clear(); }
+  // Home switch is per provider (KING 2026-12-23): one plugin
+  // can carry three providers and each one is its own switch
+  // entry; picking one makes the home catalog that provider's
+  // alone. '' = never picked, legacy all-providers home.
+  const activeProvider = () => state().activeProvider || '';
+  function clearCaches() {
+    detailCache.clear(); linksCache.clear(); detailInflight.clear();
+    searchCache.clear(); crossLaunch.clear();
+    try { localStorage.removeItem(DETAIL_CACHE_KEY); } catch (_) {}
+  }
 
   // Repo URL: both plugins.json and repo.json work.
   async function fetchRepo(rawUrl) {
@@ -141,7 +176,7 @@ const Cs3 = (() => {
     state().catalogs = state().catalogs.filter((c) => c.pluginId !== p.id);
     try { localStorage.removeItem('strembox_cs3_home_cache'); } catch (_) {}
     clearCaches();
-    if (state().active === p.id) state().active = installed()[0]?.id || '';
+    if (state().active === p.id) { state().active = installed()[0]?.id || ''; state().activeProvider = ''; }
     save();
   }
 
@@ -175,12 +210,12 @@ const Cs3 = (() => {
     return out;
   }
 
-  async function providersOf(p) {
-    if (p.providers?.length) return p.providers;
+  async function providersOf(p, force = false) {
+    if (!force && p.providers?.length) return p.providers;
     const r = await call({ op: 'providers', id: p.id, name: p.name });
-    p.providers = r.providers || [];
-    save();
-    return p.providers;
+    // A failed fetch must not wipe the saved provider list.
+    if (r.ok && r.providers?.length) { p.providers = r.providers; save(); }
+    return p.providers || [];
   }
 
   function registerCatalog(row) {
@@ -206,14 +241,27 @@ const Cs3 = (() => {
       const rows = JSON.parse(localStorage.getItem(HOME_CACHE_KEY) || '[]');
       const p = activePlugin();
       if (!p || !Array.isArray(rows)) return [];
+      const want = activeProvider();
       return rows.filter((r) => r && r.cs3Plugin === p.id && r.items?.length &&
-        providerOn(p, r.cs3Provider));
+        providerOn(p, r.cs3Provider) && (!want || r.cs3Provider === want));
     } catch (_) { return []; }
   }
   async function fetchHomeRowsOnce(p) {
-    const providers = await providersOf(p);
-    const perProvider = await Promise.all(providers
-      .filter((x) => x.hasMainPage && providerOn(p, x.name))
+    const providers = await providersOf(p, true);
+    let eligible = providers.filter((x) => x.hasMainPage && providerOn(p, x.name));
+    const want = activeProvider();
+    if (want) {
+      const chosen = eligible.find((x) => x.name === want);
+      if (chosen) eligible = [chosen];
+      else if (eligible.length) {
+        // Chosen provider vanished (turned off / plugin update):
+        // stay in single-provider home on the first eligible one
+        // instead of silently mixing every provider back in.
+        state().activeProvider = eligible[0].name;
+        eligible = [eligible[0]];
+      }
+    }
+    const perProvider = await Promise.all(eligible
       .map(async (prov) => {
         const r = await call({ op: 'mainPage', id: p.id, name: p.name, provider: prov.name, page: 1 }, 120000);
         if (!r.ok) return [];
@@ -247,6 +295,18 @@ const Cs3 = (() => {
     const p = activePlugin();
     if (!p) return [];
     let rows = await fetchHomeRowsOnce(p).catch(() => []);
+    if (!rows.length && cachedHomeRows().length) {
+      // Cached rows paint now; the retry runs behind and only
+      // refreshes the cache — home must not wait a second full
+      // catalog fetch when it already has rows to show.
+      p.providers = [];
+      fetchHomeRowsOnce(p).then((fresh) => {
+        if (fresh.length) {
+          try { localStorage.setItem(HOME_CACHE_KEY, JSON.stringify(fresh.slice(0, 14))); } catch (_) {}
+        }
+      }).catch(() => {});
+      return cachedHomeRows();
+    }
     if (!rows.length) {
       // If the first load after restart fails/times out, fetch providers
       // fresh and try once more (the plugin will have loaded by then,
@@ -293,7 +353,7 @@ const Cs3 = (() => {
       // providersOf in parallel: serial await meant one slow
       // plugin load delayed every other plugin's search.
       const perPlugin = await Promise.all(installed().map(async (p) => {
-        const providers = await providersOf(p).catch(() => []);
+        const providers = await providersOf(p, true).catch(() => []);
         return providers.filter((x) => providerOn(p, x.name)).map((prov) =>
           call({ op: 'search', id: p.id, name: p.name, provider: prov.name, query }, 45000)
             .then((r) => (r.ok ? cleanItems(r.items, keepNoPoster) : []))
@@ -326,10 +386,48 @@ const Cs3 = (() => {
     return y > 1900 ? y : 0;
   }
   const detailInflight = new Map();
-  function loadDetail(item, force = false) {
+  // Meta paint subscribers: fast TMDB/Cinemeta match must paint
+  // the open details page even while the native plugin load
+  // (serial site scrape) is still running (KING 2026-12-23).
+  const detailMetaSubs = new Map();
+  function notifyDetailMeta(cacheKey, meta) {
+    if (!meta) return;
+    detailMetaSubs.get(cacheKey)?.forEach((fn) => { try { fn(meta); } catch (_) {} });
+  }
+  function loadDetail(item, force = false, onMeta = null) {
+    if (onMeta) {
+      const ck = item.type + ':' + item.id;
+      if (!detailMetaSubs.has(ck)) detailMetaSubs.set(ck, new Set());
+      detailMetaSubs.get(ck).add(onMeta);
+    }
     const cacheKey = item.type + ':' + item.id;
     const cachedDetail = detailCache.get(cacheKey);
     if (!force && cachedDetail && Date.now() - (cachedDetail._cachedAt || 0) < 15 * 60 * 1000) {
+      return Promise.resolve(cachedDetail);
+    }
+    if (!force && cachedDetail) {
+      // Stale-while-revalidate: paint now, refresh behind; the
+      // open page re-applies when metaReady/metaPromise land.
+      if (!detailInflight.has(cacheKey)) {
+        const p = loadDetailOnce(item, cacheKey)
+          .then((fresh) => {
+            // A fresh load whose match has not landed yet must
+            // not erase the logo/art already known.
+            const keepLogo = cachedDetail.logo;
+            const keepBg = cachedDetail.background;
+            Object.assign(cachedDetail, fresh);
+            if (!cachedDetail.logo && keepLogo) cachedDetail.logo = keepLogo;
+            if (!cachedDetail.background && keepBg) cachedDetail.background = keepBg;
+            cachedDetail.metaReady = fresh.metaReady;
+            cachedDetail.metaPromise = fresh.metaPromise;
+            return cachedDetail;
+          })
+          .catch(() => cachedDetail)
+          .finally(() => detailInflight.delete(cacheKey));
+        detailInflight.set(cacheKey, p);
+        cachedDetail.metaPromise = p;
+        cachedDetail.metaReady = p;
+      }
       return Promise.resolve(cachedDetail);
     }
     // Prefetch + tap share one native load; two parallel plugin
@@ -347,7 +445,22 @@ const Cs3 = (() => {
     if (!p) throw new Error('Plugin not installed');
     if (!providerOn(p, item.cs3Provider)) throw new Error('Provider is off');
     const addons = S.addons.filter((a) => a.enabled !== false);
-    const matchOpts = { strict: true, year: yearFrom(item, null) };
+    // Progressive metadata (KING 2026-12-23): the first valid
+    // source (or even a search hit) paints at once through
+    // onPartial; the full merge follows. metaReady resolves
+    // on the first paint so the open page updates then, not
+    // only when the slowest source finishes.
+    let detailRef = null;
+    const pendingMetas = [];
+    let metaReadyResolve;
+    const metaReady = new Promise((res) => { metaReadyResolve = res; });
+    const onPartial = (meta) => {
+      if (!meta) return;
+      pendingMetas.push(meta);
+      notifyDetailMeta(cacheKey, meta);
+      if (detailRef) { applyMeta(meta, detailRef); metaReadyResolve(); }
+    };
+    const matchOpts = { strict: true, year: yearFrom(item, null), onPartial };
     // Some providers carry the IMDb id in the title URL; that
     // id is authoritative, no title match needed at all.
     const ttInUrl = String(item.cs3Url || '').match(/\btt\d{7,8}\b/)?.[0] || '';
@@ -356,6 +469,8 @@ const Cs3 = (() => {
       : Stremio.fetchMeta(addons, item.type, item.id, item.name, matchOpts))
       .catch(() => null);
     const r = await call({ op: 'load', id: p.id, name: p.name, provider: item.cs3Provider, url: item.cs3Url });
+    detailRef = r;
+    r.metaReady = metaReady;
     if (!r.ok) throw new Error(r.error || 'Load failed');
     r.plugin = p;
     r.provider = item.cs3Provider;
@@ -376,24 +491,32 @@ const Cs3 = (() => {
     // (cached detail had none). Now the page renders from plugin
     // data at once; the match merges in whenever it lands and
     // the open page re-applies logo/background/meta then.
-    const applyMeta = (meta) => {
-      if (!meta) return;
+    const applyMeta = (meta, r) => {
+      if (!meta || !r) return;
       r.meta = meta;
-      r.imdbId = meta.imdbId || (/^tt\d+$/.test(String(meta.id)) ? String(meta.id) : '');
+      const foundImdb = meta.imdbId || (/^tt\d+$/.test(String(meta.id)) ? String(meta.id) : '');
+      if (foundImdb) r.imdbId = foundImdb;
       // Stremio-like look: background/logo/rating/cast from the
       // match, plugin art as fallback. Name stays the plugin's.
       r.background = meta.background || r.background || meta.poster || '';
       r.poster = meta.poster || r.poster || '';
       r.logo = meta.logo || r.logo || '';
+      // IMDb id known but neither source gave a logo: the
+      // Stremio logo CDN has one by id, use it instead of
+      // leaving the details page with plain text.
+      if (!r.logo && r.imdbId) {
+        r.logo = 'https://images.metahub.space/logo/medium/' + r.imdbId + '/img';
+      }
       if (!r.plot && meta.description) r.plot = meta.description;
       if (!r.year && meta.releaseInfo) r.year = Number(String(meta.releaseInfo).slice(0, 4)) || 0;
-      if (!r.tags?.length && meta.genres?.length) r.tags = meta.genres;
+      const metaGenres = meta.genres?.length ? meta.genres : meta.genre;
+      if (!r.tags?.length && metaGenres?.length) r.tags = metaGenres;
       r.rating = meta.imdbRating || r.rating || '';
       r.runtime = meta.runtime || r.runtime || '';
       if (Array.isArray(meta.cast) && meta.cast.length) r.cast = meta.cast;
       if (Array.isArray(meta.director) && meta.director.length) r.director = meta.director;
-      r.writer = Array.isArray(meta.writer) ? meta.writer : [];
-      r.country = meta.country || '';
+      if (Array.isArray(meta.writer) && meta.writer.length) r.writer = meta.writer;
+      if (meta.country) r.country = meta.country;
       // From the episode thumb/title/overview match, fill only
       // the empty spots — CS3 episode data/order stays as-is.
       if (Array.isArray(meta.videos) && r.episodes.length) {
@@ -410,6 +533,7 @@ const Cs3 = (() => {
         }
       }
     };
+    if (pendingMetas.length) { pendingMetas.forEach((m) => applyMeta(m, r)); metaReadyResolve(); }
     r.metaPromise = (async () => {
       try {
       let meta = await metaPromise;
@@ -423,21 +547,22 @@ const Cs3 = (() => {
           (r.name !== item.name || detailYear !== matchOpts.year ||
            detailType !== item.type)) {
         meta = await Stremio.fetchMeta(addons, detailType, item.id, r.name,
-          { strict: true, year: detailYear }).catch(() => null);
+          { strict: true, year: detailYear, onPartial }).catch(() => null);
       }
-      applyMeta(meta);
+      applyMeta(meta, r);
+      persistDetailCache();
+      notifyDetailMeta(cacheKey, meta);
+      metaReadyResolve();
       } catch (_) {}
       return r;
     })();
-    // Fast match joins the first render; a slow one updates the
-    // open page through metaPromise instead of blocking it.
-    await Promise.race([
-      r.metaPromise,
-      new Promise((res) => setTimeout(res, 250)),
-    ]);
+    // No fixed wait for the match: plugin data renders at
+    // once, meta merges in through metaReady/metaPromise.
+    // (The old 250ms race taxed every details open.)
     if (detailCache.size > 60) detailCache.delete(detailCache.keys().next().value);
     r._cachedAt = Date.now();
     detailCache.set(cacheKey, r);
+    persistDetailCache();
     return r;
   }
 
@@ -689,7 +814,7 @@ const Cs3 = (() => {
   return {
     call, state, installed, activePlugin, addRepo, refreshRepos,
     installPlugin, removePlugin, homeRows, homeRowPage, searchAll,
-    loadDetail, linkEntries, mergedEntries, crossEntries, getCrossLaunch, toItem, cleanItems, clearCaches, providersOf, cachedHomeRows, providerEnabled,
+    loadDetail, linkEntries, mergedEntries, crossEntries, getCrossLaunch, toItem, cleanItems, clearCaches, providersOf, cachedHomeRows, providerEnabled, activeProvider,
   };
 })();
 
@@ -717,7 +842,7 @@ function openCs3Page() {
     box.innerHTML = plugins.length ? plugins.map((p) => `
       <div class="setting">
         ${p.iconUrl ? `<img src="${html(p.iconUrl)}" alt="" style="width:40px;height:40px;border-radius:10px;object-fit:cover;flex:none;">` : icon('link', 22)}
-        <span class="flex">${html(p.name)}<small>v${html(String(p.version))}${p.language ? ' · ' + html(p.language) : ''}${p.installed ? ' · Installed' : ''}${Cs3.state().active === p.id ? ' · Active' : ''}</small></span>
+        <span class="flex">${html(p.name)}<small>v${html(String(p.version))}${p.language ? ' · ' + html(p.language) : ''}${p.installed ? ' · Installed' : ''}${Cs3.state().active === p.id ? ' · Active' + (Cs3.activeProvider() ? ' · ' + html(Cs3.activeProvider()) : '') : ''}</small></span>
         ${p.installed ? '' : `<button type="button" class="cta primary" style="padding:0 20px;flex:none;" data-cs3-install="${html(p.id)}">Install</button>`}
       </div>
       ${p.installed ? `<div style="display:flex;align-items:center;gap:10px;padding:0 0 15px 53px;">
@@ -738,6 +863,7 @@ function openCs3Page() {
       p.enabled = p.enabled === false;
       if (!p.enabled && Cs3.state().active === p.id) {
         Cs3.state().active = Cs3.installed()[0]?.id || '';
+        Cs3.state().activeProvider = '';
       }
       save(); Cs3.clearCaches(); renderList(); loadHomeCatalogs(false);
     }));
@@ -806,13 +932,19 @@ async function openCs3PluginSettings(p) {
       p.disabledProviders = p.disabledProviders.includes(prov.name)
         ? p.disabledProviders.filter((n) => n !== prov.name)
         : [...p.disabledProviders, prov.name];
+      if (Cs3.state().active === p.id && Cs3.activeProvider() === prov.name &&
+          p.disabledProviders.includes(prov.name)) {
+        const next = providers.find((x) => x.hasMainPage &&
+          !p.disabledProviders.includes(x.name));
+        Cs3.state().activeProvider = next ? next.name : '';
+      }
       save(); Cs3.clearCaches();
       try { localStorage.removeItem('strembox_cs3_home_cache'); } catch (_) {}
       render(); loadHomeCatalogs(false);
     }));
   };
   render();
-  providers = await Cs3.providersOf(p).catch(() => providers);
+  providers = await Cs3.providersOf(p, true).catch(() => providers);
   if (layer.isConnected) render();
   $('#cs3OwnSettings', layer)?.addEventListener('click', async () => {
     const r = await Cs3.call({ op: 'settings', id: p.id, name: p.name });
@@ -820,14 +952,46 @@ async function openCs3PluginSettings(p) {
   });
 }
 
-// --- Home button long press: plugin switch list (no button) ---
-function openCs3Switch() {
+// --- Home button long press: provider switch list (no button) ---
+// One entry per enabled provider (KING 2026-12-23): a plugin
+// with three providers shows all three entries, not one
+// plugin row. Picking a provider makes the home catalog
+// that provider's alone.
+async function openCs3Switch() {
   const plugins = Cs3.installed();
   if (!plugins.length) { notify('No CS3 plugin installed — add one from Settings'); return; }
-  const layer = openSheet('CS3 Plugin', `<div class="group">${plugins.map((p) =>
-    `<button type="button" class="setting" data-cs3-pick="${html(p.id)}"><span class="flex">${html(p.name)}<small>${(p.providers || []).filter((x) => !(p.disabledProviders || []).includes(x.name)).map((x) => html(x.name)).join(' · ')}</small></span>${Cs3.state().active === p.id ? '<strong>✓</strong>' : ''}</button>`).join('')}</div>`);
-  $$('[data-cs3-pick]', layer).forEach((b) => b.addEventListener('click', () => {
+  const layer = openSheet('CS3 Plugin',
+    '<div class="group" id="cs3SwitchList"><div class="setting"><span class="flex">Loading providers…</span></div></div>');
+  // Saved provider lists can be stale/partial (only one of the
+  // three showed); fetch every plugin's providers fresh in
+  // parallel so all enabled providers appear.
+  await Promise.all(plugins.map((p) =>
+    Cs3.providersOf(p, true).catch(() => [])));
+  if (!layer.isConnected) return;
+  const box = $('#cs3SwitchList', layer);
+  if (!box) return;
+  const entries = [];
+  for (const p of plugins) {
+    const enabled = (p.providers || []).filter((x) =>
+      !(p.disabledProviders || []).includes(x.name));
+    // Home catalog comes from main-page providers; a plugin
+    // with none still gets its providers listed so the switch
+    // never hides a provider the Settings switches show.
+    const main = enabled.filter((x) => x.hasMainPage);
+    const list = main.length ? main : enabled;
+    if (!list.length) entries.push({ p, prov: null });
+    else for (const prov of list) entries.push({ p, prov });
+  }
+  box.innerHTML = entries.map(({ p, prov }) => {
+    const title = prov ? prov.name : p.name;
+    const sub = prov && prov.name !== p.name ? p.name : '';
+    const on = Cs3.state().active === p.id &&
+      Cs3.activeProvider() === (prov ? prov.name : '');
+    return `<button type="button" class="setting" data-cs3-pick="${html(p.id)}" data-cs3-provider="${html(prov ? prov.name : '')}"><span class="flex">${html(title)}${sub ? `<small>${html(sub)}</small>` : ''}</span>${on ? '<strong>✓</strong>' : ''}</button>`;
+  }).join('');
+  $$('[data-cs3-pick]', box).forEach((b) => b.addEventListener('click', () => {
     Cs3.state().active = b.dataset.cs3Pick;
+    Cs3.state().activeProvider = b.dataset.cs3Provider || '';
     save(); pop(true);
     tab = 'home'; renderDock();
     loadHomeCatalogs(false);
@@ -984,7 +1148,8 @@ function cs3DetailMeta(item, detail) {
     name: detail?.name || item.name,
     poster: detail?.poster || item.poster || '',
     background: detail?.background || detail?.poster || item.background || item.poster || '',
-    logo: detail?.logo || item.logo || '',
+    logo: detail?.logo || item.logo ||
+      (detail?.imdbId ? 'https://images.metahub.space/logo/medium/' + detail.imdbId + '/img' : ''),
     description: detail?.plot || item.description || '',
     releaseInfo: detail?.year ? String(detail.year) : '',
     runtime: detail?.runtime || (detail?.duration ? detail.duration + ' min' : ''),
@@ -1035,9 +1200,34 @@ async function openCs3Detail(key) {
   const liked = isLiked(key);
   const watched = isWatched(key);
   let currentMeta = cs3DetailMeta(item, null);
+  // Cached match paints in the first frame: logo/background/
+  // rating/cast must not wait for the native plugin load
+  // when the metadata is already on the phone.
+  try {
+    const cm = Stremio.cachedMeta(item.type, item.id, item.name,
+      { strict: true, year: Number(String(item.name || '').match(/\b(19|20)\d{2}\b/)?.[0]) || 0 });
+    if (cm) {
+      currentMeta = {
+        ...currentMeta,
+        poster: cm.poster || currentMeta.poster,
+        background: cm.background || currentMeta.background,
+        logo: cm.logo || currentMeta.logo,
+        description: cm.description || currentMeta.description,
+        releaseInfo: cm.releaseInfo || currentMeta.releaseInfo,
+        runtime: cm.runtime || currentMeta.runtime,
+        imdbRating: cm.imdbRating || currentMeta.imdbRating,
+        genres: cm.genres?.length ? cm.genres : (cm.genre?.length ? cm.genre : currentMeta.genres),
+        cast: cm.cast?.length ? cm.cast : currentMeta.cast,
+        director: cm.director?.length ? cm.director : currentMeta.director,
+        writer: cm.writer?.length ? cm.writer : currentMeta.writer,
+        country: cm.country || currentMeta.country,
+        imdbId: cm.imdbId || (/^tt\d+$/.test(String(cm.id)) ? String(cm.id) : currentMeta.imdbId),
+      };
+    }
+  } catch (_) {}
   let isSeries = item.type === 'series';
   let activeTab = isSeries ? 'episodes' : 'similar';
-  const cover = item.background || item.poster || '';
+  const cover = currentMeta.background || item.background || item.poster || '';
   const genreText = currentMeta.genres.length
     ? currentMeta.genres.slice(0, 4).map(html).join(' &bull; ')
     : (isSeries ? 'TV Series' : 'Movie');
@@ -1052,7 +1242,7 @@ async function openCs3Detail(key) {
         ${cover ? `<img alt="" fetchpriority="high" decoding="async" data-img-kind="bg" src="${html(cover)}">` : ''}
         <div class="vignette"></div>
         <div class="dtTitleWrap">
-          ${item.logo ? `<img class="dtLogo" alt="${html(item.name)}" data-title="${html(item.name)}" fetchpriority="high" decoding="async" data-img-kind="logo" src="${html(item.logo)}">` : `<h1 class="dtTitle">${html(item.name)}</h1>`}
+          ${currentMeta.logo ? `<img class="dtLogo" alt="${html(item.name)}" data-title="${html(item.name)}" fetchpriority="high" decoding="async" data-img-kind="logo" src="${html(currentMeta.logo)}">` : `<h1 class="dtTitle">${html(item.name)}</h1>`}
         </div>
       </div>
       <div class="dtInfo">
@@ -1060,7 +1250,10 @@ async function openCs3Detail(key) {
         <p class="dtGenreText" id="dtGenreText">${genreText}</p>
         ${btn('playTitle', 'Play', icon('play', 20, true) + '<span>Play</span>', 'dtPlayBtn', key)}
         <p class="dtOverview" id="dtDesc">${html(currentMeta.description || 'Loading details…')}</p>
-        <div id="dtCreditsBox"></div>
+        <div id="dtCreditsBox">${[
+          currentMeta.cast.length ? `<div class="dtCredits"><b>Cast</b>${html(currentMeta.cast.slice(0, 6).join(', '))}</div>` : '',
+          currentMeta.director.length ? `<div class="dtCredits"><b>Directed by</b>${html(currentMeta.director.slice(0, 3).join(', '))}</div>` : '',
+        ].join('')}</div>
         <div class="dtActionBar">
           ${btn('toggleSave', 'My List', icon(saved ? 'tick' : 'plus', 25) + '<span>My List</span>', 'dtActBtn' + (saved ? ' on' : ''), key)}
           ${btn('toggleLike', 'Like', icon('like', 24, liked) + '<span>Like</span>', 'dtActBtn' + (liked ? ' on' : ''), key)}
@@ -1090,8 +1283,63 @@ async function openCs3Detail(key) {
   renderTabs();
   renderDetailTab(layer, currentMeta, activeTab);
 
+  // Early meta paint: the match paints logo/background/meta
+  // as soon as it lands, even while the native plugin load
+  // is still running. Without this subscriber the logo only
+  // appeared after the whole load finished (or never, when
+  // the load was slow/failed).
+  const paintMetaEarly = (meta) => {
+    if (!layer.isConnected || !meta) return;
+    const imdbId = meta.imdbId || (/^tt\d+$/.test(String(meta.id)) ? String(meta.id) : currentMeta.imdbId);
+    currentMeta = {
+      ...currentMeta,
+      poster: meta.poster || currentMeta.poster,
+      background: meta.background || currentMeta.background,
+      logo: meta.logo || currentMeta.logo ||
+        (imdbId ? 'https://images.metahub.space/logo/medium/' + imdbId + '/img' : ''),
+      description: meta.description || currentMeta.description,
+      releaseInfo: meta.releaseInfo || currentMeta.releaseInfo,
+      runtime: meta.runtime || currentMeta.runtime,
+      imdbRating: meta.imdbRating || currentMeta.imdbRating,
+      genres: meta.genres?.length ? meta.genres : (meta.genre?.length ? meta.genre : currentMeta.genres),
+      cast: meta.cast?.length ? meta.cast : currentMeta.cast,
+      director: meta.director?.length ? meta.director : currentMeta.director,
+      writer: meta.writer?.length ? meta.writer : currentMeta.writer,
+      country: meta.country || currentMeta.country,
+      imdbId,
+    };
+    const bgImg = $('.artTop > img:first-child', layer);
+    if (bgImg && currentMeta.background && bgImg.getAttribute('src') !== currentMeta.background) {
+      bgImg.src = currentMeta.background;
+    }
+    if (currentMeta.logo && !$('.dtLogo', layer)) {
+      const tw = $('.dtTitleWrap', layer);
+      if (tw) {
+        const probe = new Image();
+        probe.onload = () => {
+          if (layer.isConnected && !$('.dtLogo', layer)) {
+            tw.innerHTML = `<img class="dtLogo" alt="${html(item.name)}" data-title="${html(item.name)}" fetchpriority="high" decoding="async" data-img-kind="logo" src="${html(currentMeta.logo)}">`;
+          }
+        };
+        probe.src = currentMeta.logo;
+      }
+    }
+    const ml = $('#dtMetaLine', layer);
+    if (ml) ml.innerHTML = formatMetaRow(currentMeta);
+    const gt = $('#dtGenreText', layer);
+    if (gt && currentMeta.genres.length) gt.innerHTML = currentMeta.genres.slice(0, 4).map(html).join(' &bull; ');
+    const descEl = $('#dtDesc', layer);
+    if (descEl && currentMeta.description) descEl.textContent = currentMeta.description;
+    const credits = $('#dtCreditsBox', layer);
+    if (credits && (currentMeta.cast.length || currentMeta.director.length)) {
+      credits.innerHTML = [
+        currentMeta.cast.length ? `<div class="dtCredits"><b>Cast</b>${html(currentMeta.cast.slice(0, 6).join(', '))}</div>` : '',
+        currentMeta.director.length ? `<div class="dtCredits"><b>Directed by</b>${html(currentMeta.director.slice(0, 3).join(', '))}</div>` : '',
+      ].join('');
+    }
+  };
   let detail;
-  try { detail = await Cs3.loadDetail(item); }
+  try { detail = await Cs3.loadDetail(item, false, paintMetaEarly); }
   catch (e) {
     if (!layer.isConnected) return;
     const d0 = $('#dtDesc', layer);
@@ -1100,7 +1348,11 @@ async function openCs3Detail(key) {
   }
   if (!layer.isConnected) return;
   const applyDetail = () => {
+  const earlyLogo = currentMeta.logo;
+  const earlyBg = currentMeta.background;
   currentMeta = cs3DetailMeta(item, detail);
+  if (!currentMeta.logo && earlyLogo) currentMeta.logo = earlyLogo;
+  if (!currentMeta.background && earlyBg) currentMeta.background = earlyBg;
   isSeries = currentMeta.type === 'series';
   if (isSeries && activeTab === 'similar' && !detail.recommendations?.length) {
     activeTab = 'episodes';
@@ -1167,5 +1419,6 @@ async function openCs3Detail(key) {
   applyDetail();
   // Match landed after first render: logo/background/rating/
   // cast update in place instead of staying missing.
+  detail.metaReady?.then(() => { if (layer.isConnected) applyDetail(); }).catch(() => {});
   detail.metaPromise?.then(() => { if (layer.isConnected) applyDetail(); }).catch(() => {});
 }

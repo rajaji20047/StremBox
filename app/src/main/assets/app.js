@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '1.9.3'; } catch (_) { return '1.9.3'; }
+  try { return native?.getAppVersion?.() || '1.9.4'; } catch (_) { return '1.9.4'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -316,13 +316,14 @@ function rememberItem(m) {
   if (!m || !m.id) return;
   const k = itemKey(m);
   const hadKey = k in S.metaMap;
+  const prevItem = S.metaMap[k] || {};
   S.metaMap[k] = {
     id: m.id,
     type: m.type || 'movie',
     name: m.name || m.id,
-    poster: m.poster || '',
-    background: m.background || '',
-    logo: m.logo || '',
+    poster: m.poster || prevItem.poster || '',
+    background: m.background || prevItem.background || '',
+    logo: m.logo || prevItem.logo || '',
     releaseInfo: m.releaseInfo || (m.year ? String(m.year) : ''),
     imdbRating: m.imdbRating || '',
     genres: Array.isArray(m.genres) ? m.genres.slice(0, 4) : [],
@@ -647,6 +648,52 @@ function setHeroFromRows(rows) {
   heroIdx = keep >= 0 ? keep : Math.min(heroIdx, Math.max(0, next.length - 1));
 }
 
+// Hero title logo (KING 2026-12-23): catalog items carry no
+// logo, only full metadata does, and the home prefetch threw
+// its result away — so hero slides always showed plain text.
+// Enrich in place: cached meta first (restart, no network),
+// then fetchMeta with the prefetch's own opts so inflight and
+// cache are shared. DOM swap only, carousel never rebuilds.
+const heroLogoTried = new Set();
+function enrichHeroLogos() {
+  if (!heroItems.length || tab !== 'home') return;
+  const addons = S.addons.filter((a) => a.enabled !== false);
+  for (const m of heroItems) {
+    if (m.logo) continue;
+    const k = itemKey(m);
+    const pfYear = Number(String(m.name || '').match(/\b(19|20)\d{2}\b/)?.[0]) || 0;
+    const opts = m.cs3Plugin ? { strict: true, year: pfYear } : undefined;
+    const apply = (meta) => {
+      if (!meta?.logo) return;
+      m.logo = meta.logo;
+      if (!m.background && meta.background) m.background = meta.background;
+      rememberItem(m);
+      document.querySelectorAll(`.banner[data-id="${CSS.escape(k)}"] .stremHeroTitle`).forEach((t) => {
+        const probe = new Image();
+        probe.onload = () => {
+          if (!t.isConnected) return;
+          const img = document.createElement('img');
+          img.className = 'stremHeroLogo';
+          img.alt = m.name || '';
+          img.decoding = 'async';
+          img.dataset.imgKind = 'logo';
+          img.src = meta.logo;
+          t.replaceWith(img);
+        };
+        probe.src = meta.logo;
+      });
+    };
+    try {
+      const cm = Stremio.cachedMeta(m.type || 'movie', m.id, m.name, opts);
+      if (cm?.logo) { apply(cm); continue; }
+    } catch (_) {}
+    if (heroLogoTried.has(k)) continue;
+    heroLogoTried.add(k);
+    Stremio.fetchMeta(addons, m.type || 'movie', m.id, m.name, opts)
+      .then(apply).catch(() => {});
+  }
+}
+
 function renderHeroHtml() {
   if (!heroItems.length) return '';
   const slides = heroItems.slice(0, HERO_MAX);
@@ -662,7 +709,7 @@ function renderHeroHtml() {
       : `<h2 class="stremHeroTitle">${html(m.name)}</h2>`;
     const saved = isSaved(k);
     return `<article class="banner" data-id="${html(k)}">
-      ${cover ? `<img class="cover" alt="" decoding="async" data-img-kind="bg" ${imdb ? `data-imdb="${html(imdb)}"` : ''} src="${html(cover)}" ${i === 0 ? 'fetchpriority="high"' : i < 3 ? 'loading="eager"' : 'loading="lazy"'}>` : ''}
+      ${cover ? `<img class="cover" alt="" decoding="async" data-img-kind="bg" ${imdb ? `data-imdb="${html(imdb)}"` : ''} src="${html(cover)}" ${i === 0 ? 'fetchpriority="high"' : 'loading="eager" fetchpriority="low"'}>` : ''}
       <div class="shade"></div>
       ${btn('detail', m.name, '', 'heroOpen', k)}
       <div class="heroInfo">
@@ -694,11 +741,15 @@ function wireHeroCarousel() {
   // Last child is a copy of the first slide (seamless loop).
   const slidesCount = Math.max(0, track.children.length - 1);
   if (slidesCount <= 1) return;
+  // Same hero node transplanted across home re-renders: do not
+  // stack listeners or re-decode every cover again (home lag).
+  if (track.dataset.wired) { track._resetAuto?.(); return; }
+  track.dataset.wired = '1';
 
   // Preload+decode all hero posters in the background: no
   // flash/jump when a slide arrives (KING 2026-12-23).
   track.querySelectorAll('img.cover').forEach((img, i) => {
-    if (i < 3 || !img.src) return;
+    if (!img.src) return;
     const pre = new Image();
     pre.decoding = 'async';
     pre.src = img.src;
@@ -720,36 +771,60 @@ function wireHeroCarousel() {
     if (w > 0) track.scrollLeft = pos * w;
   };
 
+  let tweenRaf = 0;
+  const cancelTween = () => {
+    if (tweenRaf) cancelAnimationFrame(tweenRaf);
+    tweenRaf = 0;
+    animating = false;
+    track.classList.remove('noSnap');
+  };
+  track._cancelTween = cancelTween;
   const goTo = (idx, smooth = true) => {
     const w = track.clientWidth;
     if (w <= 0) return;
-    // Past the last: smooth to the copy slide, then quietly
-    // snap to the real first slide — no reverse glitch.
-    if (smooth && idx >= slidesCount) {
-      syncDots(0);
-      animating = true;
-      track.classList.add('noSnap');
-      track.scrollTo({ left: slidesCount * w, behavior: 'smooth' });
-      setTimeout(() => {
-        track.classList.remove('noSnap');
-        snapTo(0);
-        animating = false;
-      }, 680);
-      return;
-    }
-    const target = ((idx % slidesCount) + slidesCount) % slidesCount;
-    syncDots(target);
-    if (!smooth) { snapTo(target); return; }
+    // Past the last: slide to the copy of the first, then
+    // snap to the real first in the same frame — identical
+    // slide, no reverse-scroll glitch.
+    const wrap = smooth && idx >= slidesCount;
+    const target = wrap ? slidesCount
+      : ((idx % slidesCount) + slidesCount) % slidesCount;
+    syncDots(wrap ? 0 : target);
+    if (!smooth) { cancelTween(); snapTo(target); return; }
+    // Own rAF tween: native smooth scrolling plus scroll-snap
+    // fought each other and the fixed timer re-enabled snap
+    // mid-animation — that was the auto-slide glitch.
+    cancelTween();
     animating = true;
     track.classList.add('noSnap');
-    track.scrollTo({ left: target * w, behavior: 'smooth' });
-    setTimeout(() => { track.classList.remove('noSnap'); animating = false; }, 680);
+    const from = track.scrollLeft;
+    const to = target * w;
+    const dist = Math.abs(to - from);
+    if (dist < 1) { cancelTween(); if (wrap) snapTo(0); return; }
+    const dur = Math.min(650, 380 + dist / Math.max(1, w) * 220);
+    const t0 = performance.now();
+    const step = (now) => {
+      const p = Math.min(1, (now - t0) / dur);
+      const e = 1 - Math.pow(1 - p, 3);
+      track.scrollLeft = from + (to - from) * e;
+      if (p < 1) { tweenRaf = requestAnimationFrame(step); return; }
+      tweenRaf = 0;
+      if (wrap) snapTo(0);
+      else snapTo(target);
+      animating = false;
+      track.classList.remove('noSnap');
+    };
+    tweenRaf = requestAnimationFrame(step);
   };
 
   const resetAuto = () => {
     clearInterval(heroTimer);
     heroTimer = setInterval(() => {
       if (tab !== 'home' || topLayer() || touching || animating || !track.isConnected) return;
+      if (document.hidden) return;
+      // Hero scrolled off screen: do not slide unseen and
+      // jump back into view mid-animation.
+      const r = track.getBoundingClientRect();
+      if (r.bottom < 0 || r.top > window.innerHeight) return;
       goTo(heroIdx + 1, true);
     }, 5500);
   };
@@ -757,10 +832,10 @@ function wireHeroCarousel() {
   // Restore position on re-render, sync before paint.
   if (heroIdx > 0 && heroIdx < slidesCount) snapTo(heroIdx);
 
-  track.addEventListener('touchstart', () => { touching = true; clearInterval(heroTimer); }, { passive: true });
+  track.addEventListener('touchstart', () => { touching = true; clearInterval(heroTimer); cancelTween(); }, { passive: true });
   track.addEventListener('touchend', () => { touching = false; resetAuto(); }, { passive: true });
   track.addEventListener('touchcancel', () => { touching = false; resetAuto(); }, { passive: true });
-  track.addEventListener('pointerdown', () => { touching = true; clearInterval(heroTimer); }, { passive: true });
+  track.addEventListener('pointerdown', () => { touching = true; clearInterval(heroTimer); cancelTween(); }, { passive: true });
   track.addEventListener('pointerup', () => { touching = false; resetAuto(); }, { passive: true });
 
   track.addEventListener('scroll', () => {
@@ -785,6 +860,7 @@ function wireHeroCarousel() {
     });
   });
 
+  track._resetAuto = resetAuto;
   resetAuto();
 }
 
@@ -822,6 +898,7 @@ function cwEntry(pk) {
   };
 }
 
+const cwPrefetched = new Set();
 function renderContinueRow() {
   refreshProgress();
   const entries = Object.entries(progressMap)
@@ -829,16 +906,19 @@ function renderContinueRow() {
     .sort((a, b) => (b[1].at || 0) - (a[1].at || 0))
     .slice(0, 30);
   if (!entries.length) return '';
+  // CW meta warm once per session, not on every home render.
   entries.forEach(([pk], i) => {
+    if (cwPrefetched.has(pk)) return;
+    cwPrefetched.add(pk);
     const e = cwEntry(pk);
     const metaId = e.imdb || (e.item?.cs3Plugin ? e.item.id : '');
     if (metaId) setTimeout(() => {
       Stremio.fetchMeta(S.addons.filter((a) => a.enabled !== false), pk.includes('|') ? 'series' : 'movie', metaId, e.title).catch(() => {});
-    }, i * 80);
+    }, 1500 + i * 150);
   });
   const cards = entries.map(([pk]) => {
     const e = cwEntry(pk);
-    return `<div class="cwItem">${btn(
+    return `<div class="cwItem" data-cw-pk="${html(pk)}">${btn(
       'playKey',
       e.title,
       `${e.img ? `<img class="cwImg" alt="${html(e.title)}" loading="lazy" decoding="async" data-img-kind="bg" ${e.imdb ? `data-imdb="${html(e.imdb)}"` : ''} src="${html(e.img)}">` : ''}<span class="wideShade"></span>${e.left ? `<span class="cwLeft">${html(e.left)}</span>` : ''}<span class="wideTitle">${html(e.title)}</span><span class="progBar"><i style="width:${e.pct}%"></i></span>`,
@@ -881,6 +961,42 @@ function clearContinue(pk) {
 function rerenderContinue() {
   if (tab === 'mine') renderLibrary();
   else if (tab === 'home') renderHomeShell(false);
+}
+
+// CW delete (KING 2026-12-23): only that card leaves,
+// smoothly — the whole home page must not refresh.
+function removeContinueCard(pk) {
+  const card = document.querySelector(`.cwItem[data-cw-pk="${CSS.escape(pk)}"]`);
+  if (!card) { rerenderContinue(); return; }
+  const section = card.closest('section.row');
+  const rail = card.parentElement;
+  const w = card.getBoundingClientRect().width;
+  card.style.flex = '0 0 auto';
+  card.style.width = w + 'px';
+  card.style.overflow = 'hidden';
+  card.style.transition = 'width .32s ease, opacity .25s ease, margin .32s ease';
+  requestAnimationFrame(() => {
+    card.style.width = '0px';
+    card.style.opacity = '0';
+    card.style.marginRight = '-10px';
+  });
+  setTimeout(() => {
+    card.remove();
+    // Last card gone: the row itself folds away, still
+    // without touching the rest of the page.
+    if (section && rail && !rail.querySelector('.cwItem')) {
+      const h = section.getBoundingClientRect().height;
+      section.style.height = h + 'px';
+      section.style.overflow = 'hidden';
+      section.style.transition = 'height .3s ease, opacity .25s ease, margin .3s ease';
+      requestAnimationFrame(() => {
+        section.style.height = '0px';
+        section.style.opacity = '0';
+        section.style.margin = '0';
+      });
+      setTimeout(() => section.remove(), 340);
+    }
+  }, 340);
 }
 
 // Long-press menu, same layout as the reference screenshot.
@@ -1089,6 +1205,14 @@ function renderHomeShell(loading = false) {
           </section>`;
         }).join(''));
 
+  // Re-render while catalogs stream in must not restart the
+  // hero carousel or lose scroll (home lag, KING 2026-12-23):
+  // keep the live hero node when the hero set is unchanged and
+  // restore scroll position after the swap.
+  const prevScroller = $('#main .view.scroll');
+  const prevScroll = prevScroller ? prevScroller.scrollTop : 0;
+  const prevHero = !loading ? $('#main .heroWrap') : null;
+  const prevHeroSig = prevHero ? prevHero.dataset.sig || '' : '';
   $('#main').innerHTML = `<div class="view scroll">
     <header class="bar home">
       ${btn('refreshHome', 'StremBox Home', '<img class="brand" alt="StremBox" src="brand.webp" style="height:30px;width:auto;">')}
@@ -1096,7 +1220,20 @@ function renderHomeShell(loading = false) {
     ${bodyHtml}
     <div style="height:calc(var(--dock) + 28px)"></div>
   </div>`;
+  const newHero = $('#main .heroWrap');
+  if (newHero) {
+    const sig = heroItems.map((m) => itemKey(m)).join('|');
+    newHero.dataset.sig = sig;
+    if (prevHero && prevHeroSig && prevHeroSig === sig) {
+      newHero.replaceWith(prevHero);
+    }
+  }
+  if (prevScroll > 0) {
+    const sc = $('#main .view.scroll');
+    if (sc) sc.scrollTop = prevScroll;
+  }
   startHeroRotation();
+  enrichHeroLogos();
   // Top logo bar scrolls away on scroll down, returns on
   // scroll up (KING 2026-12-22).
   const scroller = $('#main .view.scroll');
@@ -1113,6 +1250,31 @@ function renderHomeShell(loading = false) {
   }
 }
 
+// CS3 rows: Catalog Manager hidden/order, Movies/TV mode and
+// genre filter apply the same as addon rows. Stremio rows up,
+// CS3 below; manager order inside the group (KING 2026-12-23).
+function filterCs3HomeRows(cs3Rows) {
+  const hiddenSet = new Set(Array.isArray(S.catalogPrefs?.hidden) ? S.catalogPrefs.hidden : []);
+  const order = Array.isArray(S.catalogPrefs?.order) ? S.catalogPrefs.order : [];
+  const orderIdx = new Map(order.map((k, i) => [k, i]));
+  return (cs3Rows || [])
+    .filter((r) => r && !hiddenSet.has(r.key))
+    .map((r) => {
+      let items = r.items || [];
+      if (mode) items = items.filter((m) => m.type === mode);
+      if (selectedGenre) {
+        const gLow = selectedGenre.toLowerCase();
+        items = items.filter((m) => Array.isArray(m.genres) && m.genres.some((g) => String(g).toLowerCase() === gLow));
+      }
+      return { ...r, items };
+    })
+    .filter((r) => r.items.length)
+    .sort((a, b) =>
+      (orderIdx.has(a.key) ? orderIdx.get(a.key) : 100000) -
+      (orderIdx.has(b.key) ? orderIdx.get(b.key) : 100000))
+    .slice(0, 14);
+}
+
 let homeLoadGen = 0;
 async function loadHomeCatalogs(force = false) {
   // Only the newest load publishes rows; an old load
@@ -1127,30 +1289,53 @@ async function loadHomeCatalogs(force = false) {
     renderHomeShell(false);
     return;
   }
-  renderHomeShell(true);
+  // Cached rows already painted: skeleton must not wipe them
+  // (extra rebuild + image restart + flash). Skeleton only
+  // on a truly empty first load.
+  if (!homeRows.length) renderHomeShell(true);
+  // CS3 catalog fetch starts NOW, in parallel with Stremio —
+  // it used to start only after every addon catalog settled,
+  // so CS3 rows (and the final re-render) landed seconds late.
+  const cs3Promise = hasCs3
+    ? Cs3.homeRows().catch(() => [])
+    : Promise.resolve([]);
+  let cs3FreshRows = null;
+  cs3Promise.then((rows) => { cs3FreshRows = rows; publishPartial(); });
 
   // Slow data: render each catalog row as it arrives instead of
   // waiting for the slowest addon before showing anything.
   const partialRows = new Array(entries.length).fill(null);
   let publishTimer = 0;
+  let lastPublishAt = 0;
+  let lastPublishSig = '';
   const publishPartialNow = () => {
     if (gen !== homeLoadGen) return;
     const stremioPart = partialRows.filter((r) => r && r.items.length);
-    const cachedCs3 = (typeof Cs3 !== 'undefined' && Cs3.cachedHomeRows)
-      ? Cs3.cachedHomeRows() : [];
-    homeRows = [...stremioPart, ...cachedCs3];
+    const cs3Part = cs3FreshRows && cs3FreshRows.length
+      ? filterCs3HomeRows(cs3FreshRows)
+      : ((typeof Cs3 !== 'undefined' && Cs3.cachedHomeRows)
+        ? Cs3.cachedHomeRows() : []);
+    const nextRows = [...stremioPart, ...cs3Part];
+    if (!nextRows.length) return;
+    // Same rows as last paint: no full-page rebuild. Rebuilding
+    // hero + every row on each catalog arrival was the home lag.
+    const sig = nextRows.map((r) => r.key + ':' + r.items.length).join('|');
+    if (sig === lastPublishSig) return;
+    lastPublishSig = sig;
+    lastPublishAt = Date.now();
+    homeRows = nextRows;
     try {
       localStorage.setItem('strembox_home_cache', JSON.stringify(stremioPart.slice(0, 14)));
     } catch (_) {}
-    if (!homeRows.length) return;
     setHeroFromRows(homeRows);
     if (tab === 'home') renderHomeShell(false);
   };
-  // Merge fast-arriving catalogs into one render; on slow
-  // data the first row still shows almost instantly.
+  // Merge fast-arriving catalogs into one render, at most
+  // ~2 paints/sec while loading; first row still shows fast.
   const publishPartial = () => {
     clearTimeout(publishTimer);
-    publishTimer = setTimeout(publishPartialNow, 220);
+    const wait = Math.max(120, 500 - (Date.now() - lastPublishAt));
+    publishTimer = setTimeout(publishPartialNow, lastPublishAt ? wait : 120);
   };
   const results = await Promise.allSettled(
     entries.map(async ({ addon, cat }, entryIdx) => {
@@ -1180,63 +1365,98 @@ async function loadHomeCatalogs(force = false) {
   );
 
   if (gen !== homeLoadGen) return;
-  homeRows = results
+  clearTimeout(publishTimer);
+  const stremioRows = results
     .filter((r) => r.status === 'fulfilled' && r.value.items.length)
     .map((r) => r.value);
   // CS3 rows in one list with addon rows: Catalog
   // Manager hidden/order, Movies/TV mode and genre filter
-  // apply the same to all (KING 2026-12-22).
+  // apply the same to all (KING 2026-12-22). The CS3 fetch
+  // already ran in parallel above; this only joins it.
+  let visibleCs3 = [];
   try {
-    const cs3Rows = await Cs3.homeRows();
+    const cs3Rows = cs3FreshRows || await cs3Promise;
     if (gen !== homeLoadGen) return;
-    const hiddenSet = new Set(Array.isArray(S.catalogPrefs?.hidden) ? S.catalogPrefs.hidden : []);
-    const order = Array.isArray(S.catalogPrefs?.order) ? S.catalogPrefs.order : [];
-    const orderIdx = new Map(order.map((k, i) => [k, i]));
-    const visibleCs3 = cs3Rows
-      .filter((r) => !hiddenSet.has(r.key))
-      .map((r) => {
-        let items = r.items;
-        if (mode) items = items.filter((m) => m.type === mode);
-        if (selectedGenre) {
-          const gLow = selectedGenre.toLowerCase();
-          items = items.filter((m) => Array.isArray(m.genres) && m.genres.some((g) => String(g).toLowerCase() === gLow));
-        }
-        return { ...r, items };
-      })
-      .filter((r) => r.items.length);
-    // KING 2026-12-23: Stremio rows up, CS3 rows below;
-    // Catalog Manager order inside each group. Both groups
-    // keep their place, neither cuts the other.
-    const byManagerOrder = (a, b) =>
-      (orderIdx.has(a.key) ? orderIdx.get(a.key) : 100000) -
-      (orderIdx.has(b.key) ? orderIdx.get(b.key) : 100000);
-    homeRows = [
-      ...homeRows.sort(byManagerOrder).slice(0, 14),
-      ...visibleCs3.sort(byManagerOrder).slice(0, 14),
-    ];
+    visibleCs3 = filterCs3HomeRows(cs3Rows || []);
   } catch (_) {}
+  const order = Array.isArray(S.catalogPrefs?.order) ? S.catalogPrefs.order : [];
+  const orderIdx = new Map(order.map((k, i) => [k, i]));
+  const byManagerOrder = (a, b) =>
+    (orderIdx.has(a.key) ? orderIdx.get(a.key) : 100000) -
+    (orderIdx.has(b.key) ? orderIdx.get(b.key) : 100000);
+  homeRows = [
+    ...stremioRows.sort(byManagerOrder).slice(0, 14),
+    ...visibleCs3.slice(0, 14),
+  ];
 
   // Metadata prefetch (KING 2026-12-22 slow): fetch the
   // first home titles' metadata in background, instant open.
-  setTimeout(() => {
+  // Round-robin across rows (KING 2026-12-23 CS3 metadata
+  // late): Stremio rows sit above CS3 rows, so a flat
+  // first-96 slice was all Stremio and CS3 metadata was
+  // never prefetched at all. Every row's head titles now
+  // get in, CS3 included.
+  // Idle + capped concurrency: firing 96 metadata races at
+  // 30ms stagger while rows/images load starved the main
+  // thread and the network (home lag, KING 2026-12-23).
+  // Hero titles go first (their logos), then round-robin.
+  const startPrefetch = () => {
+    if (gen !== homeLoadGen) return;
     const seenPf = new Set();
-    homeRows.flatMap((r) => r.items).slice(0, 96).forEach((m, i) => {
+    const pfItems = [];
+    for (const m of heroItems) {
       const k = itemKey(m);
-      if (seenPf.has(k)) return;
-      seenPf.add(k);
-      setTimeout(() => {
-        const pfYear = Number(String(m.name || '').match(/\b(19|20)\d{2}\b/)?.[0]) || 0;
-        Stremio.fetchMeta(S.addons.filter((a) => a.enabled !== false), m.type || 'movie', m.id, m.name,
-          m.cs3Plugin ? { strict: true, year: pfYear } : undefined).catch(() => {});
-        // Cache CS3 details in background too (first 12), so
-        // details open instantly — like addon metadata prefetch.
-        if (m.cs3Plugin && i < 12) Cs3.loadDetail(m).catch(() => {});
-      }, i * 80);
+      if (!seenPf.has(k)) { seenPf.add(k); pfItems.push(m); }
+    }
+    for (let idx = 0; pfItems.length < 96; idx++) {
+      let added = false;
+      for (const row of homeRows) {
+        const m = row.items[idx];
+        if (!m) continue;
+        added = true;
+        const k = itemKey(m);
+        if (seenPf.has(k)) continue;
+        seenPf.add(k);
+        pfItems.push(m);
+        if (pfItems.length >= 96) break;
+      }
+      if (!added) break;
+    }
+    let cs3Pf = 0;
+    const queue = pfItems.map((m) => {
+      const warmDetail = !!m.cs3Plugin && cs3Pf < 12;
+      if (warmDetail) cs3Pf++;
+      return { m, warmDetail };
     });
-  }, 600);
+    let running = 0;
+    const pump = () => {
+      while (running < 4 && queue.length) {
+        if (gen !== homeLoadGen) { queue.length = 0; return; }
+        const { m, warmDetail } = queue.shift();
+        running++;
+        const pfYear = Number(String(m.name || '').match(/\b(19|20)\d{2}\b/)?.[0]) || 0;
+        const metaP = Stremio.fetchMeta(S.addons.filter((a) => a.enabled !== false), m.type || 'movie', m.id, m.name,
+          m.cs3Plugin ? { strict: true, year: pfYear } : undefined).catch(() => null);
+        // Hero logo lands as soon as its meta does.
+        metaP.then((meta) => {
+          if (meta?.logo && !m.logo && heroItems.includes(m)) enrichHeroLogos();
+        });
+        // Cache CS3 details in background too (first 12 CS3
+        // titles), so details open instantly — like addon
+        // metadata prefetch.
+        const detailP = warmDetail ? Cs3.loadDetail(m).catch(() => null) : Promise.resolve();
+        Promise.allSettled([metaP, detailP]).then(() => { running--; pump(); });
+      }
+    };
+    pump();
+  };
+  if (window.requestIdleCallback) requestIdleCallback(startPrefetch, { timeout: 1500 });
+  else setTimeout(startPrefetch, 600);
 
   setHeroFromRows(homeRows);
-  if (tab === 'home') renderHomeShell(false);
+  const finalSig = homeRows.map((r) => r.key + ':' + r.items.length).join('|');
+  if (tab === 'home' && finalSig !== lastPublishSig) renderHomeShell(false);
+  else if (tab === 'home') enrichHeroLogos();
 }
 
 // ---------------------------------------------------------------------------
@@ -3207,6 +3427,21 @@ document.addEventListener('pointerdown', (e) => {
 document.addEventListener('pointerup', () => clearTimeout(homePressTimer));
 document.addEventListener('pointercancel', () => clearTimeout(homePressTimer));
 
+// Touch-down prefetch (KING 2026-12-23 CS3 details slow): the
+// native plugin load starts on finger-down, not on click, so
+// by the time the tap lands the detail is already moving.
+// Inflight sharing makes the click join the same load.
+document.addEventListener('pointerdown', (e) => {
+  const b = e.target.closest('[data-do="detail"],[data-do="heroOpen"]');
+  if (!b || !b.dataset.key) return;
+  try {
+    const item = getItem(b.dataset.key);
+    if (item?.cs3Plugin && typeof Cs3 !== 'undefined') {
+      Cs3.loadDetail(item).catch(() => {});
+    }
+  } catch (_) {}
+}, { passive: true });
+
 document.addEventListener('click', async (e) => {
   if (homeLongPressed && e.target.closest('[data-do="tab"][data-key="home"]')) {
     homeLongPressed = false;
@@ -3395,7 +3630,7 @@ document.addEventListener('click', async (e) => {
       if (b.closest('.cwMenuLayer')) pop(true);
       clearContinue(k);
       notify('Removed from Continue Watching');
-      rerenderContinue();
+      removeContinueCard(k);
       break;
     }
     case 'cwDetails': {
@@ -3419,7 +3654,7 @@ document.addEventListener('click', async (e) => {
       save();
       clearContinue(k);
       notify('Marked watched');
-      rerenderContinue();
+      removeContinueCard(k);
       break;
     }
     case 'pickStream':
