@@ -95,17 +95,16 @@ dependencies {
 
     // The one player: MPV (Stremio's libmpv-android fork,
     // mpv 0.42.0, FFmpeg 9.0.2), vendored in
-    // app/libs/stremio-mpv2.aar with its native libs renamed
-    // same-length (libmpv.so -> libstv.so, libavcodec.so ->
-    // libstcodec.so, libplayer.so -> libstayer.so,
-    // libc++_shared.so -> libst+_shared.so, etc.). Java/JNI
-    // side is dev.jdtech.mpv. Its AAR metadata minCompileSdk
-    // is lowered 37 -> 36: the AAR has no resources or API 37
-    // references (classes use Context only, native libs
-    // target API 24), while this project and AGP 8.13 compile
-    // against SDK 36. Rename and metadata patch must be
-    // redone if this AAR is ever updated.
-    implementation(files("libs/stremio-mpv2.aar"))
+    // app/libs/libmpv.aar with original official native lib
+    // names (libmpv.so, libavcodec.so, libplayer.so,
+    // libc++_shared.so, etc.), jaisa official me add hota
+    // hai (KING 2026-12-22). Java/JNI side is dev.jdtech.mpv.
+    // Its AAR metadata minCompileSdk is lowered 37 -> 36:
+    // the AAR has no resources or API 37 references (classes
+    // use Context only, native libs target API 24), while
+    // this project and AGP 8.13 compile against SDK 36.
+    // Metadata patch must be redone if this AAR is updated.
+    implementation(files("libs/libmpv.aar"))
 
     // CS3 (CloudStream) runtime: user khud repo/provider add
     // karta hai, pehle se kuch bundle nahi (KING 2026-12-22).
@@ -118,6 +117,7 @@ dependencies {
     implementation("org.jsoup:jsoup:1.22.1")
     implementation("org.jetbrains.kotlinx:kotlinx-datetime:0.8.0")
     implementation("com.github.Blatzar:NiceHttp:0.4.18")
+    implementation("org.conscrypt:conscrypt-android:2.5.3")
     implementation("me.xdrop:fuzzywuzzy:1.4.0")
     implementation("org.mozilla:rhino:1.8.1")
     implementation("com.uwetrottmann.tmdb2:tmdb-java:2.13.0")

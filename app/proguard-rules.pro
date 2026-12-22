@@ -19,3 +19,4 @@
 -dontwarn com.lagradost.**
 -dontwarn org.mozilla.**
 -dontwarn com.github.Blatzar.**
+-dontwarn com.google.re2j.**
