@@ -348,13 +348,20 @@ const Stremio = (() => {
   // tags, only the real title stays, no wrong match.
   function cleanTitleHint(nameHint) {
     return String(nameHint || '')
+      .replace(/\.(mkv|mp4|avi|mov|webm|m4v)$/i, ' ')
       .replace(/\([^)]*\)/g, ' ').replace(/\[[^\]]*\]/g, ' ')
+      .replace(/\b(ddp|eac3|ac3|aac|dd)\s?\d[.\s]\d\b/gi, ' ')
+      .replace(/\bh[.\s]?(264|265)\b/gi, ' ')
+      .replace(/[._]+/g, ' ')
       .replace(/\b(19|20)\d{2}\b/g, ' ')
-      .replace(/\b(hindi|dubbed|dual audio|multi audio|english|web[- ]?dl|webrip|hdrip|bluray|brrip|dvdrip|hdtv|camrip|predvd|4k|2160p|1080p|720p|480p|hdr|dolby|atmos|remastered|extended|unrated|director'?s cut|season \d+|season|s\d{1,2}e\d{1,3}|s\d{1,2}|complete|full movie)\b/gi, ' ')
+      .replace(/\b(hindi|dubbed|dual[- ]audio|multi[- ]audio|english|web[- ]?dl|webrip|hdrip|bluray|blu[- ]ray|brrip|dvdrip|dvdscr|hdtv|camrip|hdcam|hdts|predvd|4k|uhd|2160p|1080p|720p|480p|360p|hdr10|hdr|dolby|atmos|hevc|x264|x265|h264|h265|10bit|aac|ac3|ddp|esubs?|subs?|org|amzn|nf|dsnp|hotstar|zee5|sonyliv|jiocinema|prime video|netflix|remastered|extended|unrated|uncut|proper|repack|internal|limited|director'?s cut|season \d+|season|s\d{1,2}e\d{1,3}|s\d{1,2}|complete pack|complete|full movie)\b/gi, ' ')
       .replace(/\s+/g, ' ').trim();
   }
+  // Accents fold (Amelie == Amélie) and non-Latin titles keep
+  // their letters instead of normalising to an empty string.
   const normTitle = (x) => String(x || '').toLowerCase()
-    .replace(/&/g, ' and ').replace(/[^a-z0-9]+/g, ' ').trim();
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/&/g, ' and ').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
   function yearOk(candidateYear, wantYear) {
     if (!wantYear) return true;
     const y = Number(String(candidateYear || '').slice(0, 4));
@@ -399,11 +406,11 @@ const Stremio = (() => {
         ? (kind === 'tv' ? `&first_air_date_year=${opts.year}` : `&year=${opts.year}`) : '';
       const searches = await Promise.all(kinds.map((k) =>
         tmdbFetch(`/search/${k}?query=${encodeURIComponent(clean)}${opts.strict ? yearQ : ''}`).catch(() => null)));
-      const pickStrict = (results) => {
+      const pickStrict = (results, target = clean) => {
         const yr = (r) => r.release_date || r.first_air_date;
         const exact = results.filter((r) =>
-          norm(r.title || r.name) === norm(clean) ||
-          norm(r.original_title || r.original_name) === norm(clean));
+          norm(r.title || r.name) === norm(target) ||
+          norm(r.original_title || r.original_name) === norm(target));
         const byYear = exact.find((r) => yearOk(yr(r), opts.year));
         if (byYear) return byYear;
         // One exact title only: the hint year is a season or
@@ -412,8 +419,8 @@ const Stremio = (() => {
         if (exact.length === 1) { yearRelaxed = true; return exact[0]; }
         if (exact.length > 1) return null;
         return results.find((r) =>
-          titleMatch(r.title || r.name, clean, yr(r), opts.year) ||
-          titleMatch(r.original_title || r.original_name, clean, yr(r), opts.year)) || null;
+          titleMatch(r.title || r.name, target, yr(r), opts.year) ||
+          titleMatch(r.original_title || r.original_name, target, yr(r), opts.year)) || null;
       };
       for (const found of searches) {
         const results = found?.results || [];
@@ -431,6 +438,22 @@ const Stremio = (() => {
         const found = await tmdbFetch(`/search/${kind}?query=${encodeURIComponent(clean)}`).catch(() => null);
         const hit = pickStrict(found?.results || []);
         if (hit) { tmdbId = hit.id; searchHit = hit; }
+      }
+      // Subtitle / leading-The variants: "Pushpa 2: The Rule"
+      // is filed as "Pushpa 2" by some providers and the other
+      // way round; "The Family Man" drops its The. Retry with
+      // the short form, same strict year/exact rules.
+      if (!tmdbId && opts.strict) {
+        const alts = [...new Set([
+          clean.split(':')[0].trim(),
+          clean.replace(/^the\s+/i, '').trim(),
+        ])].filter((a) => a && a !== clean && a.length >= 3);
+        for (const alt of alts) {
+          const found = await tmdbFetch(
+            `/search/${kind}?query=${encodeURIComponent(alt)}${yearQ}`).catch(() => null);
+          const hit = pickStrict(found?.results || [], alt);
+          if (hit) { tmdbId = hit.id; searchHit = hit; break; }
+        }
       }
     }
     if (!tmdbId) return null;
@@ -458,24 +481,47 @@ const Stremio = (() => {
     const d = await tmdbFetch(`/${kind}/${tmdbId}?append_to_response=images,credits,external_ids&include_image_language=en,hi,null`);
     if (!d) return null;
     const img = (p, size) => (p ? `https://image.tmdb.org/t/p/${size}${p}` : '');
-    const logos = d.images?.logos || [];
-    const logo = logos.find((l) => l.iso_639_1 === 'en') || logos.find((l) => l.iso_639_1 === 'hi') || logos[0];
+    // Best-voted art wins, not whichever the API lists first:
+    // en logo first, then hi, then language-neutral.
+    const bestArt = (list, langs) => {
+      const pool = (list || []).filter((x) => x?.file_path);
+      for (const lang of langs) {
+        const inLang = pool.filter((x) => (x.iso_639_1 || null) === lang);
+        if (inLang.length) return inLang.sort((a, b) =>
+          (b.vote_average || 0) - (a.vote_average || 0) ||
+          (b.width || 0) - (a.width || 0))[0];
+      }
+      return pool[0] || null;
+    };
+    const logo = bestArt(d.images?.logos, ['en', 'hi', null]);
+    const posterArt = bestArt(d.images?.posters, ['en', null, 'hi']);
+    const backdropArt = bestArt(d.images?.backdrops, [null, 'en']);
     const year = String(d.release_date || d.first_air_date || '').slice(0, 4);
     return {
       id: String(id),
       type,
       name: d.title || d.name || nameHint || '',
       altName: d.original_title || d.original_name || '',
-      poster: img(d.poster_path, 'w500'),
-      background: img(d.backdrop_path, 'w1280'),
+      poster: img(posterArt?.file_path || d.poster_path, 'w780'),
+      background: img(backdropArt?.file_path || d.backdrop_path, 'w1280'),
       logo: logo ? img(logo.file_path, 'w500') : '',
       description: d.overview || '',
       imdbRating: d.vote_average ? d.vote_average.toFixed(1) : '',
       releaseInfo: year,
-      runtime: d.runtime ? `${d.runtime} min` : (d.episode_run_time?.[0] ? `${d.episode_run_time[0]} min` : ''),
+      runtime: d.runtime ? `${d.runtime} min`
+        : (d.episode_run_time?.length
+          ? `${Math.round(d.episode_run_time.reduce((a, b) => a + b, 0) / d.episode_run_time.length)} min` : ''),
       genres: (d.genres || []).map((g) => g.name),
-      cast: (d.credits?.cast || []).slice(0, 12).map((c) => c.name),
-      director: (d.credits?.crew || []).filter((c) => c.job === 'Director').map((c) => c.name),
+      cast: (d.credits?.cast || []).slice(0, 15).map((c) => c.name),
+      director: [...new Set([
+        ...(d.credits?.crew || []).filter((c) => c.job === 'Director').map((c) => c.name),
+        ...(d.created_by || []).map((c) => c.name),
+      ])],
+      writer: [...new Set((d.credits?.crew || [])
+        .filter((c) => ['Writer', 'Screenplay', 'Story', 'Novel'].includes(c.job))
+        .map((c) => c.name))],
+      country: (d.origin_country || []).join(', ') ||
+        (d.production_countries || []).map((c) => c.name).join(', '),
       // Trailers only: episodes come from IMDb/addons, TMDB
       // trailer list must not block the episode list.
       imdbId: d.external_ids?.imdb_id || (/^tt\d+$/.test(String(id)) ? String(id) : ''),
@@ -488,8 +534,8 @@ const Stremio = (() => {
     // retry uses a different name/year and must not read the
     // catalog attempt's cached miss.
     return opts.strict
-      ? `${type}:${id}:strict:${cleanTitleHint(nameHint).toLowerCase()}:${opts.year || ''}`
-      : `${type}:${id}`;
+      ? `${type}:${id}:strict2:${cleanTitleHint(nameHint).toLowerCase()}:${opts.year || ''}`
+      : `${type}:${id}:v2`;
   }
   // Sync cached metadata for the first details paint: no
   // waiting for the native plugin load when a match is
@@ -658,11 +704,16 @@ const Stremio = (() => {
         out.description = tmdb.description || imdbMeta.description || '';
         if (imdbMeta.imdbRating) out.imdbRating = imdbMeta.imdbRating;
         out.runtime = tmdb.runtime || imdbMeta.runtime || '';
-        if (!out.genres?.length) out.genres = imdbMeta.genres || imdbMeta.genre || [];
-        if (!out.cast?.length) out.cast = imdbMeta.cast || [];
-        if (!out.director?.length) out.director = imdbMeta.director || [];
-        out.writer = imdbMeta.writer || [];
-        out.country = imdbMeta.country || '';
+        const union = (...lists) => [...new Set(lists.flatMap((l) => l || []).filter(Boolean))];
+        out.genres = union(tmdb.genres, imdbMeta.genres, imdbMeta.genre);
+        out.cast = (tmdb.cast?.length || 0) >= (imdbMeta.cast?.length || 0)
+          ? (tmdb.cast || []) : imdbMeta.cast;
+        out.director = union(tmdb.director, imdbMeta.director);
+        out.writer = union(tmdb.writer, imdbMeta.writer);
+        out.country = tmdb.country || imdbMeta.country || '';
+        if ((imdbMeta.description || '').length > (out.description || '').length)
+          out.description = imdbMeta.description;
+        out.altName = tmdb.altName || imdbMeta.altName || '';
         if (type === 'series' && imdbMeta.videos?.length) out.videos = imdbMeta.videos;
         return out;
       };

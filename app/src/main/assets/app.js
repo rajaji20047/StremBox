@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '1.9.4'; } catch (_) { return '1.9.4'; }
+  try { return native?.getAppVersion?.() || '1.9.5'; } catch (_) { return '1.9.5'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -265,13 +265,14 @@ function topLayer() {
 function pop(immediate = false) {
   const el = topLayer();
   if (!el) return false;
-  if (immediate) {
+  if (immediate || el.classList.contains('closing')) {
     el.remove();
     return true;
   }
-  el.style.opacity = '0';
-  el.style.transition = 'opacity 140ms ease';
-  setTimeout(() => el.remove(), 145);
+  // Exit the way it entered: page slides right, sheet drops,
+  // layer sinks, all with the shade fading (CSS .closing).
+  el.classList.add('closing');
+  setTimeout(() => el.remove(), 270);
   return true;
 }
 

@@ -94,6 +94,9 @@ class PlayerActivity : AppCompatActivity() {
     // (KING 2026-12-23, default loading like Stremio).
     private var lastKnownVideoRatio = 0f
     private var realFrameShown = false
+    // Last surface size sent to mpv: re-sending the same size
+    // reconfigures the VO and the frame jumps (KING 2026-12-23).
+    @Volatile private var lastSurfaceSize = ""
     private var controlsVisible = true
 
     private val handler = Handler(Looper.getMainLooper())
@@ -143,6 +146,11 @@ class PlayerActivity : AppCompatActivity() {
     private var hasReportedStart = false
     private var pendingResumeMs = 0L
     private var panelOpen = false
+    // Smooth playback (KING 2026-12-23): video fps drives the
+    // surface frame-rate hint so the display refresh matches
+    // the content instead of juddering against it.
+    @Volatile private var mpvVideoFps = 0.0
+    private var lastTickSendAtMs = 0L
     private lateinit var backCallback: OnBackPressedCallback
     @Volatile private var destroyed = false
 
@@ -151,6 +159,9 @@ class PlayerActivity : AppCompatActivity() {
     // a subtitle; only a panel pick sets a label, and that
     // label then sticks across source/episode switches.
     @Volatile private var subChoiceLabel: String? = null
+    // Manual audio pick sticks across source/episode switches;
+    // with no pick, Hindi auto-selects (KING 2026-12-23).
+    @Volatile private var audioChoiceLabel: String? = null
 
     // The one player: MPV (Stremio's libmpv-android fork, as
     // ported, original native lib names). Every
@@ -181,6 +192,18 @@ class PlayerActivity : AppCompatActivity() {
     private var mpvSubTracks: List<MpvTrackChoice> = emptyList()
     private var mpvVideoTracks: List<MpvTrackChoice> = emptyList()
     private var mpvQualityAuto = true
+    // HLS quality choice (KING 2026-12-23): ffmpeg's HLS
+    // demuxer exposes only the one selected variant as a
+    // video track, so mpv track-list never carries the other
+    // heights and the Quality button stayed hidden on every
+    // quality-selection link. The master playlist is parsed
+    // here instead; a pick loads that variant playlist at
+    // the same position, Auto reloads the master.
+    private data class HlsVariant(val height: Int, val bandwidth: Long, val url: String)
+    @Volatile private var hlsVariants: List<HlsVariant> = emptyList()
+    @Volatile private var hlsMasterUrl = ""
+    @Volatile private var hlsPickedHeight = 0
+    @Volatile private var qualityLoadUrl: String? = null
     @Volatile private var mpvSurroundBoost = false
 
     private fun mpvExec(block: (MPVLib) -> Unit) {
@@ -202,6 +225,9 @@ class PlayerActivity : AppCompatActivity() {
         val label: String,
         val selected: Boolean,
         val height: Int = 0,
+        val lang: String = "",
+        val title: String = "",
+        val channels: Int = 0,
     )
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -303,6 +329,26 @@ class PlayerActivity : AppCompatActivity() {
         onBackPressedDispatcher.addCallback(this, backCallback)
     }
 
+    // Ask the display to run at a refresh matching the video
+    // fps (24/25/30 content on a 120Hz panel judders when the
+    // panel stays at an unrelated rate). Hint only: the system
+    // picks the closest mode it has.
+    private fun applySurfaceFrameRate() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        val fps = mpvVideoFps
+        if (fps !in 10.0..120.0 || !::mpvSurface.isInitialized) return
+        try {
+            val surface = mpvSurface.holder.surface
+            if (surface?.isValid == true) {
+                surface.setFrameRate(
+                    fps.toFloat(),
+                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                )
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun buildViews() {
         root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -326,13 +372,15 @@ class PlayerActivity : AppCompatActivity() {
                 object : SurfaceHolder.Callback {
                     override fun surfaceCreated(holder: SurfaceHolder) {
                         mpvSurfaceReady = true
+                        applySurfaceFrameRate()
                         if (mpvActive && holder.surface?.isValid == true) {
                             attachMpvSurfaceAndLoad(holder.surface, width, height)
                         }
                     }
                     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                        if (mpvActive && mpvSurfaceAttached && width > 0 && height > 0) {
-                            mpvExec { it.setPropertyString("android-surface-size", "${width}x${height}") }
+                        if (mpvActive && mpvSurfaceAttached && width > 0 && height > 0 &&
+                            sendSurfaceSize(width, height)
+                        ) {
                             applyMpvAspect()
                         }
                     }
@@ -519,8 +567,7 @@ class PlayerActivity : AppCompatActivity() {
             if (mpvActive && mpvSurface.width > 0 && mpvSurface.height > 0) {
                 val w = mpvSurface.width
                 val h = mpvSurface.height
-                mpvExec { it.setPropertyString("android-surface-size", "${w}x${h}") }
-                applyMpvAspect()
+                if (sendSurfaceSize(w, h)) applyMpvAspect()
             }
             syncFreezeFrame()
             sendState()
@@ -612,6 +659,13 @@ class PlayerActivity : AppCompatActivity() {
             showFreezeFrame()
         }
         val gen = playbackGeneration
+        if (hlsMasterUrl != streamUrl) {
+            hlsMasterUrl = streamUrl
+            hlsVariants = emptyList()
+            hlsPickedHeight = 0
+            qualityLoadUrl = null
+            discoverHlsVariants(streamUrl, streamHeadersJson)
+        }
         // Seek bar must show the resume point we are connecting at, not
         // a stale position from the previous source (full bar + 00:00 bug).
         lastPositionMs = safeSeek
@@ -743,6 +797,18 @@ class PlayerActivity : AppCompatActivity() {
             plog("decision: resume past end, restart from 0")
             evalJs("window._showToast&&window._showToast('Starting from beginning')")
             startPlayback(0L)
+        } else if (!hasReportedStart && qualityLoadUrl != null &&
+            qualityLoadUrl != streamUrl
+        ) {
+            // The picked variant playlist would not load: back
+            // to the master (Auto) instead of losing the source.
+            plog("decision: quality variant failed, back to master")
+            qualityLoadUrl = null
+            hlsPickedHeight = 0
+            evalJs(
+                "window._showToast&&window._showToast('Quality unavailable — Auto')",
+            )
+            startPlayback(resumeMs)
         } else if (!hasReportedStart && tryNextSource(resumeMs, gen)) {
             // Failed before the first frame: this source is dead
             // (landing page / expired / not media). Move to the
@@ -995,6 +1061,21 @@ class PlayerActivity : AppCompatActivity() {
         m.setOptionString("hr-seek-framedrop", "yes")
         m.setOptionString("framedrop", "decoder+vo")
         m.setOptionString("vd-lavc-threads", "0")
+        // Smooth playback (KING 2026-12-23), normal-player
+        // settings only: display-vdrop paces frames to the
+        // display (drop/repeat) instead of audio-clock judder;
+        // interpolation stays OFF (expensive, stutters on
+        // phone GPU). Direct rendering avoids a frame copy in
+        // SW / hwdec-copy. Every codec may try hardware in
+        // Auto. Bigger network reads + audio buffer ride out
+        // small network dips without a stall.
+        m.setOptionString("video-sync", "display-vdrop")
+        m.setOptionString("interpolation", "no")
+        m.setOptionString("vd-lavc-dr", "yes")
+        m.setOptionString("ad-lavc-threads", "0")
+        m.setOptionString("hwdec-codecs", "all")
+        m.setOptionString("stream-buffer-size", "1MiB")
+        m.setOptionString("audio-buffer", "0.4")
         m.setOptionString("demuxer-seekable-cache", "yes")
         m.setOptionString("msg-level", "all=warn")
         m.setOptionString("ytdl", "no")
@@ -1019,6 +1100,10 @@ class PlayerActivity : AppCompatActivity() {
         m.setOptionString("sub-ass-force-margins", "yes")
         m.setOptionString("sub-margin-y", "24")
         m.setOptionString("sub-margin-x", "24")
+        // Auto Hindi audio (KING 2026-12-23): mpv prefers a
+        // Hindi track on load; FILE_LOADED also picks by title
+        // for tracks whose lang tag is missing/wrong.
+        m.setOptionString("alang", "hi,hin,hindi")
         // Subtitles OFF by default: never auto-select a track.
         m.setOptionString("sid", "no")
         m.setOptionString("sub-auto", "no")
@@ -1054,6 +1139,7 @@ class PlayerActivity : AppCompatActivity() {
             "dwidth" to MPVLib.MpvFormat.MPV_FORMAT_INT64,
             "dheight" to MPVLib.MpvFormat.MPV_FORMAT_INT64,
             "video-params/rotate" to MPVLib.MpvFormat.MPV_FORMAT_INT64,
+            "container-fps" to MPVLib.MpvFormat.MPV_FORMAT_DOUBLE,
         )
         props.forEach { (name, format) -> m.observeProperty(name, format) }
         m.addObserver(mpvObserver)
@@ -1120,6 +1206,8 @@ class PlayerActivity : AppCompatActivity() {
                             }
                         } catch (_: Throwable) { emptyList() }
                         var tracks = readMpvTracksLocked(m)
+                        tracks = applyAudioChoiceLocked(m, tracks.first) to tracks.second
+                        val video = readMpvVideoTracksLocked(m)
                         mpvSurroundBoost = mpvSurroundBoostLocked(m)
                         // Re-apply the user's subtitle pick (label
                         // match, unique only); no pick = stays off.
@@ -1137,8 +1225,11 @@ class PlayerActivity : AppCompatActivity() {
                             if (destroyed || !mpvActive || gen != playbackGeneration) return@post
                             mpvAudioTracks = tracks.first
                             mpvSubTracks = tracks.second
+                            mpvVideoTracks = video.first
+                            mpvQualityAuto = video.second
                             plog(
                                 "tracks audio=${tracks.first.size} subs=${tracks.second.size} " +
+                                    "video=${video.first.size} hlsVariants=${hlsVariants.size} " +
                                     "surroundBoost=$mpvSurroundBoost subChoice=${subChoiceLabel ?: "off"}",
                             )
                             isBuffering = true
@@ -1173,12 +1264,16 @@ class PlayerActivity : AppCompatActivity() {
                         val stillCaching = m.getPropertyBoolean("paused-for-cache") == true
                         val durSec2 = m.getPropertyDouble("duration") ?: 0.0
                         if (durSec2 > 0.0) lastDurationMs = (durSec2 * 1000.0).toLong()
-                        val tracks = readMpvTracksLocked(m)
+                        var tracks = readMpvTracksLocked(m)
+                        tracks = applyAudioChoiceLocked(m, tracks.first) to tracks.second
+                        val video = readMpvVideoTracksLocked(m)
                         mpvSurroundBoost = mpvSurroundBoostLocked(m)
                         handler.post {
                             if (destroyed || !mpvActive || gen != playbackGeneration) return@post
                             mpvAudioTracks = tracks.first
                             mpvSubTracks = tracks.second
+                            mpvVideoTracks = video.first
+                            mpvQualityAuto = video.second
                             mpvFirstFrameRendered = true
                             isBuffering = stillCaching
                             onRealFrameShown()
@@ -1268,6 +1363,12 @@ class PlayerActivity : AppCompatActivity() {
                 }
                 "duration" -> if (value > 0.0) lastDurationMs = (value * 1000.0).toLong()
                 "demuxer-cache-time" -> if (value > 0.0) mpvCacheTimeMs = (value * 1000.0).toLong()
+                "container-fps" -> if (value in 10.0..120.0 &&
+                    kotlin.math.abs(value - mpvVideoFps) > 0.5
+                ) {
+                    mpvVideoFps = value
+                    handler.post { applySurfaceFrameRate() }
+                }
             }
         }
 
@@ -1348,8 +1449,9 @@ class PlayerActivity : AppCompatActivity() {
                         m.setPropertyString("vo", "gpu-next")
                     }
                     if (mpvSurfaceAttached) {
-                        if (w > 0 && h > 0) {
-                            m.setPropertyString("android-surface-size", "${w}x${h}")
+                        if (w > 0 && h > 0 && lastSurfaceSize != "${w}x${h}") {
+                            lastSurfaceSize = "${w}x${h}"
+                            m.setPropertyString("android-surface-size", lastSurfaceSize)
                         }
                         if (mpvPendingUrl.isNotBlank()) {
                             val u = mpvPendingUrl
@@ -1358,6 +1460,7 @@ class PlayerActivity : AppCompatActivity() {
                             m.setPropertyString("hwdec", PlayerPrefs.hwdecValue(this))
                             m.setPropertyBoolean("pause", userPaused)
                             m.setPropertyBoolean("mute", muted)
+                            m.setPropertyString("alang", "hi,hin,hindi")
                             m.setPropertyString("aid", "auto")
                             // Start every load with subtitles off;
                             // FILE_LOADED re-applies a panel pick.
@@ -1412,7 +1515,7 @@ class PlayerActivity : AppCompatActivity() {
         mpvPendingSeekMs = seekToMs
         mpvStartTimeApplied = false
         mpvHwdecCurrent = null
-        mpvPendingUrl = streamUrl
+        mpvPendingUrl = qualityLoadUrl ?: streamUrl
         mpvActive = true
         mpvActiveGen = gen
         val output = mpvSurface.holder.surface
@@ -1452,12 +1555,55 @@ class PlayerActivity : AppCompatActivity() {
                 type == "audio" -> "Track $id"
                 else -> "Subtitle $id"
             }
+            val channels = if (type == "audio") {
+                m.getPropertyInt("track-list/$i/demux-channel-count") ?: 0
+            } else {
+                0
+            }
             when (type) {
-                "audio" -> audio.add(MpvTrackChoice(id, label, selected))
-                "sub" -> subs.add(MpvTrackChoice(id, label, selected))
+                "audio" -> audio.add(
+                    MpvTrackChoice(id, label, selected, 0, lang, title, channels),
+                )
+                "sub" -> subs.add(MpvTrackChoice(id, label, selected, 0, lang, title))
             }
         }
         return audio to subs
+    }
+
+    // Auto Hindi audio (KING 2026-12-23): a manual panel pick
+    // sticks; otherwise the Hindi track wins -- lang tag first,
+    // then title, more channels first among equals. Runs on
+    // the mpv executor; returns tracks with selected updated.
+    private fun applyAudioChoiceLocked(
+        m: MPVLib,
+        audio: List<MpvTrackChoice>,
+    ): List<MpvTrackChoice> {
+        if (audio.isEmpty()) return audio
+        val wanted = audioChoiceLabel
+        val manual = if (wanted != null) {
+            audio.filter { it.label == wanted }.singleOrNull()
+        } else {
+            null
+        }
+        fun hindiScore(t: MpvTrackChoice): Int = when {
+            t.lang.lowercase(Locale.ROOT) in setOf("hi", "hin", "hindi") -> 2
+            Regex("(?i)\\b(hindi|hin)\\b").containsMatchIn(t.title) -> 1
+            else -> 0
+        }
+        val pick = manual ?: audio.filter { hindiScore(it) > 0 }
+            .sortedWith(
+                compareByDescending<MpvTrackChoice> { hindiScore(it) }
+                    .thenByDescending { it.channels },
+            )
+            .firstOrNull()
+            ?: return audio
+        if (audio.any { it.id == pick.id && it.selected }) return audio
+        m.setPropertyInt("aid", pick.id)
+        plog(
+            "audio auto-pick id=${pick.id} label=${pick.label} " +
+                "manual=${manual != null}",
+        )
+        return audio.map { it.copy(selected = it.id == pick.id) }
     }
 
     // HLS/DASH variants surface as separate video tracks in
@@ -1483,6 +1629,7 @@ class PlayerActivity : AppCompatActivity() {
         val gen = playbackGeneration
         mpvExec { m ->
             var tracks = readMpvTracksLocked(m)
+            tracks = applyAudioChoiceLocked(m, tracks.first) to tracks.second
             val video = readMpvVideoTracksLocked(m)
             mpvSurroundBoost = mpvSurroundBoostLocked(m)
             // Late tracks must not auto-turn subtitles on.
@@ -1501,6 +1648,17 @@ class PlayerActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    // True only when the size really changed: the frame keeps
+    // its exact size/position through loading and resume, no
+    // VO reconfigure jump on a same-size callback.
+    private fun sendSurfaceSize(w: Int, h: Int): Boolean {
+        val size = "${w}x${h}"
+        if (size == lastSurfaceSize) return false
+        lastSurfaceSize = size
+        mpvExec { it.setPropertyString("android-surface-size", size) }
+        return true
     }
 
     private fun applyMpvAspect() {
@@ -1578,11 +1736,16 @@ class PlayerActivity : AppCompatActivity() {
             freezeView.visibility = View.GONE
             return
         }
-        // Default loading like Stremio (KING 2026-12-23): no
-        // freeze frame, no poster swap while loading -- those
-        // swaps were the flash. Just the plain dark backdrop
-        // under the breathing logo; the live surface keeps
-        // whatever frame mpv itself holds.
+        // Loading sits on the frame as it is (KING
+        // 2026-12-23): once a real frame has shown, nothing
+        // covers it -- the breathing logo overlays the stuck
+        // frame itself, no dark swap, no flash. The plain
+        // dark backdrop is only for before the first frame,
+        // when there is no frame to sit on.
+        if (realFrameShown) {
+            freezeView.visibility = View.GONE
+            return
+        }
         freezeView.setImageDrawable(null)
         freezeView.setBackgroundColor(0xFF101820.toInt())
         val lp = freezeView.layoutParams as? FrameLayout.LayoutParams
@@ -1641,7 +1804,13 @@ class PlayerActivity : AppCompatActivity() {
                     syncFreezeFrame()
                 }
                 if (!destroyed && overlayReady) {
-                    sendState()
+                    val nowMs = System.currentTimeMillis()
+                    val fastCadence = panelOpen || userPaused ||
+                        isBuffering || !hasReportedStart || chapters.isNotEmpty()
+                    if (fastCadence || nowMs - lastTickSendAtMs >= 1_000L) {
+                        lastTickSendAtMs = nowMs
+                        sendState()
+                    }
                     // Save resume point every 5s while playing, so a crash
                     // or force-stop does not lose the whole session.
                     val now = System.currentTimeMillis()
@@ -1677,12 +1846,131 @@ class PlayerActivity : AppCompatActivity() {
     }
 
 
+    // Background probe: only a master playlist body
+    // (#EXTM3U + #EXT-X-STREAM-INF) yields variants; a media
+    // playlist, a direct file or a dead link yields none and
+    // the button stays hidden, as it should. Range-capped so
+    // probing a direct file never pulls the whole thing.
+    private fun discoverHlsVariants(url: String, headersJson: String) {
+        if (!url.startsWith("http://") && !url.startsWith("https://")) return
+        Thread {
+            var conn: HttpURLConnection? = null
+            try {
+                val hdrs = parseStreamHeaders(headersJson)
+                conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 6000
+                    readTimeout = 8000
+                    requestMethod = "GET"
+                    instanceFollowRedirects = true
+                    setRequestProperty("Range", "bytes=0-262143")
+                    setRequestProperty(
+                        "User-Agent",
+                        hdrs.entries.firstOrNull {
+                            it.key.equals("User-Agent", ignoreCase = true)
+                        }?.value ?: DEFAULT_UA,
+                    )
+                    hdrs.forEach { (k, v) ->
+                        if (!k.equals("User-Agent", ignoreCase = true) &&
+                            !k.equals("Range", ignoreCase = true)
+                        ) {
+                            setRequestProperty(k, v)
+                        }
+                    }
+                }
+                val code = conn.responseCode
+                if (code !in 200..299) return@Thread
+                val body = conn.inputStream.use { input ->
+                    val buf = ByteArray(262144)
+                    var total = 0
+                    while (total < buf.size) {
+                        val n = input.read(buf, total, buf.size - total)
+                        if (n < 0) break
+                        total += n
+                    }
+                    String(buf, 0, total, Charsets.UTF_8)
+                }
+                val variants = parseHlsMaster(body, conn.url.toString())
+                if (variants.size < 2) return@Thread
+                handler.post {
+                    if (!destroyed && hlsMasterUrl == url) {
+                        hlsVariants = variants
+                        plog(
+                            "hls variants heights=" +
+                                variants.joinToString(",") { "${it.height}p" },
+                        )
+                        sendState()
+                    }
+                }
+            } catch (_: Throwable) {
+            } finally {
+                try { conn?.disconnect() } catch (_: Throwable) {}
+            }
+        }.apply { isDaemon = true; start() }
+    }
+
+    private fun parseHlsMaster(body: String, baseUrl: String): List<HlsVariant> {
+        val text = body.trimStart('\uFEFF', ' ', '\r', '\n', '\t')
+        if (!text.startsWith("#EXTM3U") || !text.contains("#EXT-X-STREAM-INF")) {
+            return emptyList()
+        }
+        val byHeight = LinkedHashMap<Int, HlsVariant>()
+        var pendingAttrs: String? = null
+        for (rawLine in text.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.startsWith("#EXT-X-STREAM-INF")) {
+                pendingAttrs = line.substringAfter(':', "")
+                continue
+            }
+            if (line.isEmpty() || line.startsWith("#")) continue
+            val attrs = pendingAttrs ?: continue
+            pendingAttrs = null
+            val resolution = Regex("RESOLUTION=(\d+)x(\d+)", RegexOption.IGNORE_CASE)
+                .find(attrs)
+            val nameAttr = Regex("NAME=\"([^\"]+)\"", RegexOption.IGNORE_CASE)
+                .find(attrs)?.groupValues?.get(1).orEmpty()
+            val height = resolution?.groupValues?.get(2)?.toIntOrNull()
+                ?: Regex("(\d{3,4})p\b", RegexOption.IGNORE_CASE)
+                    .find(nameAttr + " " + line)?.groupValues?.get(1)?.toIntOrNull()
+                ?: continue
+            if (height <= 0) continue
+            val bandwidth = Regex("BANDWIDTH=(\d+)", RegexOption.IGNORE_CASE)
+                .find(attrs)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+            val variantUrl = try {
+                URL(URL(baseUrl), line).toString()
+            } catch (_: Throwable) {
+                continue
+            }
+            val old = byHeight[height]
+            if (old == null || bandwidth > old.bandwidth) {
+                byHeight[height] = HlsVariant(height, bandwidth, variantUrl)
+            }
+        }
+        return byHeight.values.sortedByDescending { it.height }
+    }
+
     private fun buildQualityJson(): JSONArray {
         val arr = JSONArray()
         // One entry per height, highest first; a single height
         // is not a choice, so the Quality option stays hidden.
         val byHeight = mpvVideoTracks.groupBy { it.height }
-        if (byHeight.size <= 1) return arr
+        if (byHeight.size <= 1) {
+            // HLS: variants come from the master playlist, not
+            // from mpv tracks (see hlsVariants).
+            val variants = hlsVariants
+            if (variants.size < 2) return arr
+            arr.put(
+                JSONObject().put("name", "Auto").put("height", 0)
+                    .put("on", hlsPickedHeight <= 0),
+            )
+            for (v in variants) {
+                arr.put(
+                    JSONObject().put("name", "${v.height}p")
+                        .put("height", v.height)
+                        .put("on", hlsPickedHeight == v.height),
+                )
+            }
+            return arr
+        }
         arr.put(
             JSONObject().put("name", "Auto").put("height", 0)
                 .put("on", mpvQualityAuto),
@@ -1702,6 +1990,7 @@ class PlayerActivity : AppCompatActivity() {
         if (posMs > 0) lastPositionMs = posMs
         if (durMs > 0) lastDurationMs = durMs
 
+        val qualityJson = buildQualityJson()
         val obj = JSONObject()
             .put("t", posMs / 1000.0)
             .put("d", if (durMs > 0) durMs / 1000.0 else 0.0)
@@ -1727,9 +2016,13 @@ class PlayerActivity : AppCompatActivity() {
             .put("decoderPick", PlayerPrefs.getDecoderMode(this))
             .put("audio", buildAudioJson())
             .put("subs", buildSubJson())
-            .put("quality", buildQualityJson())
-            .put("height", mpvVideoTracks.firstOrNull { it.selected }?.height ?: 0)
-            .put("hasMenu", buildQualityJson().length() > 1)
+            .put("quality", qualityJson)
+            .put(
+                "height",
+                mpvVideoTracks.firstOrNull { it.selected }?.height
+                    ?.takeIf { it > 0 } ?: hlsPickedHeight,
+            )
+            .put("hasMenu", qualityJson.length() > 1)
             .put("checked", true)
             .put("skip", run {
                 val posSec = posMs / 1000.0
@@ -2128,6 +2421,7 @@ class PlayerActivity : AppCompatActivity() {
                         mpvAudioTracks.getOrNull(idx)?.label,
                 )
                 val choice = mpvAudioTracks.getOrNull(idx) ?: return
+                audioChoiceLabel = choice.label
                 if (mpvActive) mpvExec { it.setPropertyInt("aid", choice.id) }
                 refreshMpvTracks()
                 sendState()
@@ -2188,15 +2482,30 @@ class PlayerActivity : AppCompatActivity() {
             "qualityHeight" -> {
                 val h = value.roundToInt()
                 plog("user quality pick height=$h")
-                if (mpvActive) {
+                val mpvHeights = mpvVideoTracks.map { it.height }.distinct()
+                if (mpvHeights.size <= 1 && hlsVariants.size >= 2) {
+                    // HLS pick: load the variant playlist (or the
+                    // master for Auto) at the same position, on
+                    // the frame as it is -- no source change.
+                    val variant = hlsVariants.firstOrNull { it.height == h }
+                    if (h > 0 && variant == null) {
+                        evalJs(
+                            "window._showToast&&window._showToast('Quality unavailable')",
+                        )
+                    } else if (h != hlsPickedHeight) {
+                        hlsPickedHeight = if (h <= 0) 0 else h
+                        qualityLoadUrl = variant?.url
+                        startPlayback(captureCurrentPosition())
+                    }
+                } else if (mpvActive) {
                     if (h <= 0) {
                         mpvExec { it.setPropertyString("vid", "auto") }
                     } else {
                         val choice = mpvVideoTracks.firstOrNull { it.height == h }
                         if (choice != null) mpvExec { it.setPropertyInt("vid", choice.id) }
                     }
+                    refreshMpvTracks()
                 }
-                refreshMpvTracks()
                 sendState()
             }
 
