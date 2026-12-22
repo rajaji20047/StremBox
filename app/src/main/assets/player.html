@@ -774,13 +774,10 @@
         display: block;
         flex: none;
         box-sizing: border-box;
-        width: 40px;
-        height: 40px;
-        border-radius: 50%;
-        border: 3px solid rgba(255, 255, 255, 0.149);
-        border-top-color: var(--red);
-        border-right-color: var(--red);
-        animation: spin .82s linear infinite;
+        width: 72px;
+        height: 72px;
+        background: url('logo.webp') center/contain no-repeat;
+        animation: beat 0.9s ease-in-out infinite;
       }
       body.starting #controls button:disabled:not(#play),
       body.starting #timeline { opacity: .46; }
