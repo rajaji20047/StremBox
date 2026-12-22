@@ -84,7 +84,7 @@ const Cs3 = (() => {
   }
 
   async function addRepo(rawUrl) {
-    const url = String(rawUrl || '').trim();
+    const url = String(rawUrl || '').trim().replace(/^cloudstreamrepo:\/\//i, 'https://');
     const repo = await fetchRepo(url);
     const st = state();
     // Wahi repo dobara add nahi hoga (addon dedupe rule).
@@ -130,6 +130,7 @@ const Cs3 = (() => {
     p.installed = false;
     p.providers = [];
     state().catalogs = state().catalogs.filter((c) => c.pluginId !== p.id);
+    try { localStorage.removeItem('strembox_cs3_home_cache'); } catch (_) {}
     clearCaches();
     if (state().active === p.id) state().active = installed()[0]?.id || '';
     save();
@@ -150,12 +151,12 @@ const Cs3 = (() => {
   }
 
   // Dead poster hide + duplicate bahar (addon catalog rule).
-  function cleanItems(list) {
+  function cleanItems(list, keepNoPoster = false) {
     const seen = new Set();
     const out = [];
     for (const m of list || []) {
       if (!m || !m.name || !m.url) continue;
-      if (!m.poster) continue;
+      if (!m.poster && !keepNoPoster) continue;
       const item = toItem(m);
       const k = item.type + ':' + item.id;
       if (seen.has(k)) continue;
@@ -186,14 +187,25 @@ const Cs3 = (() => {
 
   // Active plugin ke catalog rows (home). Providers parallel,
   // ek slow provider baki rows nahi rokega (addon rule).
-  async function homeRows() {
-    const p = activePlugin();
-    if (!p) return [];
+  // Restart fix (KING 2026-12-23): pehli baar plugin load +
+  // catalog sections me samay lagta hai, isliye lamba timeout,
+  // ek retry, aur rows ka cache — restart par catalog gayab
+  // na hon, cache se turant dikhen, peeche se fresh aayen.
+  const HOME_CACHE_KEY = 'strembox_cs3_home_cache';
+  function cachedHomeRows() {
+    try {
+      const rows = JSON.parse(localStorage.getItem(HOME_CACHE_KEY) || '[]');
+      const p = activePlugin();
+      if (!p || !Array.isArray(rows)) return [];
+      return rows.filter((r) => r && r.cs3Plugin === p.id && r.items?.length);
+    } catch (_) { return []; }
+  }
+  async function fetchHomeRowsOnce(p) {
     const providers = await providersOf(p);
     const perProvider = await Promise.all(providers
       .filter((x) => x.hasMainPage)
       .map(async (prov) => {
-        const r = await call({ op: 'mainPage', id: p.id, name: p.name, provider: prov.name, page: 1 }, 60000);
+        const r = await call({ op: 'mainPage', id: p.id, name: p.name, provider: prov.name, page: 1 }, 120000);
         if (!r.ok) return [];
         const rows = [];
         for (const row of r.rows || []) {
@@ -218,8 +230,28 @@ const Cs3 = (() => {
         }
         return rows;
       }));
-    save();
     return perProvider.flat();
+  }
+  async function homeRows() {
+    const p = activePlugin();
+    if (!p) return [];
+    let rows = await fetchHomeRowsOnce(p).catch(() => []);
+    if (!rows.length) {
+      // Restart par pehla load fail/timeout ho to providers
+      // fresh lekar ek baar phir try (plugin ab load ho chuka
+      // hoga, dusri baar tez aayega).
+      p.providers = [];
+      rows = await fetchHomeRowsOnce(p).catch(() => []);
+    }
+    if (rows.length) {
+      try {
+        localStorage.setItem(HOME_CACHE_KEY, JSON.stringify(rows.slice(0, 14)));
+      } catch (_) {}
+    } else {
+      rows = cachedHomeRows();
+    }
+    save();
+    return rows;
   }
 
   // Catalog page Load more: agli page ke wahi row ke titles.
@@ -236,13 +268,13 @@ const Cs3 = (() => {
   // Search: sab enabled plugins/providers parallel (addon rule),
   // dead poster + duplicate bahar. Matching/ranking runSearch me
   // addon results ke saath ek hi rule se hota hai.
-  async function searchAll(query) {
+  async function searchAll(query, keepNoPoster = false) {
     const jobs = [];
     for (const p of installed()) {
       const providers = await providersOf(p).catch(() => []);
       for (const prov of providers) {
         jobs.push(call({ op: 'search', id: p.id, name: p.name, provider: prov.name, query }, 45000)
-          .then((r) => (r.ok ? cleanItems(r.items) : []))
+          .then((r) => (r.ok ? cleanItems(r.items, keepNoPoster) : []))
           .catch(() => []));
       }
     }
@@ -256,15 +288,23 @@ const Cs3 = (() => {
     });
   }
 
-  // Detail: ek baar fetch, cache; metadata race (TMDB > IMDb >
-  // addon) saath-saath, CS3 episodes/data hi asal rahenge.
+  // Detail: ek baar fetch, cache. Title/saal/type se TMDB/IMDb
+  // strict match (Stremio details jaisa), episodes/sources CS3
+  // ke hi asal rahenge. Match na mile to plugin data hi UI me.
+  function yearFrom(item, detail) {
+    const y = Number(detail?.year) ||
+      Number(String(item?.name || '').match(/\b(19|20)\d{2}\b/)?.[0]) ||
+      Number(String(detail?.name || '').match(/\b(19|20)\d{2}\b/)?.[0]) || 0;
+    return y > 1900 ? y : 0;
+  }
   async function loadDetail(item, force = false) {
     const cacheKey = item.type + ':' + item.id;
     if (!force && detailCache.has(cacheKey)) return detailCache.get(cacheKey);
     const p = installed().find((x) => x.id === item.cs3Plugin) || activePlugin();
     if (!p) throw new Error('Plugin not installed');
+    const matchOpts = { strict: true, year: yearFrom(item, null) };
     const metaPromise = Stremio.fetchMeta(
-      S.addons.filter((a) => a.enabled !== false), item.type, item.id, item.name,
+      S.addons.filter((a) => a.enabled !== false), item.type, item.id, item.name, matchOpts,
     ).catch(() => null);
     const r = await call({ op: 'load', id: p.id, name: p.name, provider: item.cs3Provider, url: item.cs3Url });
     if (!r.ok) throw new Error(r.error || 'Load failed');
@@ -272,17 +312,52 @@ const Cs3 = (() => {
     r.provider = item.cs3Provider;
     r.recommendations = cleanItems(r.recommendations);
     r.episodes = (r.episodes || []).filter((e) => e && e.data);
-    const meta = await Promise.race([
+    let meta = await Promise.race([
       metaPromise,
-      new Promise((res) => setTimeout(() => res(null), 2500)),
+      new Promise((res) => setTimeout(() => res(null), 4000)),
     ]);
+    // Catalog naam se match na mile aur plugin naam alag ho to
+    // plugin naam + uske saal se ek aur strict try.
+    if (!meta && r.name && r.name !== item.name) {
+      meta = await Promise.race([
+        Stremio.fetchMeta(S.addons.filter((a) => a.enabled !== false),
+          item.type, item.id, r.name,
+          { strict: true, year: yearFrom(item, r) }).catch(() => null),
+        new Promise((res) => setTimeout(() => res(null), 3000)),
+      ]);
+    }
     if (meta) {
       r.meta = meta;
-      if (!r.poster && (meta.background || meta.poster)) r.poster = meta.background || meta.poster;
+      r.imdbId = meta.imdbId || (/^tt\d+$/.test(String(meta.id)) ? String(meta.id) : '');
+      // Stremio jaisa look: background/logo/rating/cast match se,
+      // plugin poster fallback. Naam plugin wala hi (source wahi).
+      r.background = meta.background || r.poster || meta.poster || '';
+      r.poster = meta.poster || r.poster || '';
       if (meta.logo) r.logo = meta.logo;
       if (!r.plot && meta.description) r.plot = meta.description;
       if (!r.year && meta.releaseInfo) r.year = Number(String(meta.releaseInfo).slice(0, 4)) || 0;
       if (!r.tags?.length && meta.genres?.length) r.tags = meta.genres;
+      r.rating = meta.imdbRating || '';
+      r.runtime = meta.runtime || '';
+      r.cast = Array.isArray(meta.cast) ? meta.cast : [];
+      r.director = Array.isArray(meta.director) ? meta.director : [];
+      // Episode thumb/title/overview match se sirf khali jagah
+      // bharo — CS3 episode data/order bilkul nahi badlega.
+      if (Array.isArray(meta.videos) && r.episodes.length) {
+        const bySE = new Map(meta.videos.map((v) => [
+          (Number(v.season ?? 1)) + ':' + (Number(v.episode ?? v.number ?? 0)), v]));
+        for (const e of r.episodes) {
+          const v = bySE.get((e.season || 1) + ':' + (e.episode || 0));
+          if (!v) continue;
+          if (!e.poster && v.thumbnail) e.poster = v.thumbnail;
+          if (!e.description && v.overview) e.description = v.overview;
+          if ((!e.name || /^episode \d+$/i.test(e.name)) && (v.title || v.name)) {
+            e.name = v.title || v.name;
+          }
+        }
+      }
+    } else {
+      r.background = r.poster || '';
     }
     if (detailCache.size > 60) detailCache.delete(detailCache.keys().next().value);
     detailCache.set(cacheKey, r);
@@ -312,11 +387,21 @@ const Cs3 = (() => {
         if (m && (Number(m[1]) !== Number(epMatch[1]) || Number(m[2]) !== Number(epMatch[2]))) continue;
       }
       seen.add(l.url);
+      // Neeche wali detail me naam dobara nahi (KING 2026-12-23):
+      // sirf wo hissa jo upar wale naam me pehle se nahi hai.
+      const linkName = l.name || l.source || provider;
+      const nameLow = String(linkName).toLowerCase();
+      const detail = [
+        l.quality && !nameLow.includes(l.quality + 'p') ? l.quality + 'p' : '',
+        l.type === 'm3u8' && !nameLow.includes('hls') ? 'HLS'
+          : (l.type === 'dash' && !nameLow.includes('dash') ? 'DASH' : ''),
+        l.source && !nameLow.includes(String(l.source).toLowerCase()) ? l.source : '',
+      ].filter(Boolean).join(' · ');
       entries.push({
         stream: {
           url: l.url,
-          name: l.name || l.source || provider,
-          title: [l.quality ? l.quality + 'p' : '', l.type === 'm3u8' ? 'HLS' : (l.type === 'dash' ? 'DASH' : ''), l.source || '', text].filter(Boolean).join(' · '),
+          name: linkName,
+          title: detail,
           behaviorHints: {
             proxyHeaders: {
               request: Object.assign({}, l.headers || {}, l.referer ? { Referer: l.referer } : {}),
@@ -339,10 +424,98 @@ const Cs3 = (() => {
     return entries;
   }
 
+
+  // --- Cross links: Stremio <-> CS3 dono taraf (KING 2026-12-23) ---
+  const crossLaunch = new Map();
+  const normT = (x) => String(x || '').toLowerCase()
+    .replace(/\b(hindi|dubbed|dual audio|multi audio|web[- ]?dl|bluray|hdrip)\b/g, ' ')
+    .replace(/\b(19|20)\d{2}\b/g, ' ').replace(/[^a-z0-9]+/g, ' ').trim();
+  const cleanT = (x) => String(x || '').replace(/\s*·\s*S\d+\s*E\d+.*$/i, '').trim();
+
+  // CS3 detail par IMDb match mila to addon streams bhi.
+  async function addonEntries(detail, title, playKey, force = false) {
+    const imdb = detail?.imdbId || '';
+    if (!/^tt\d+$/.test(imdb)) return [];
+    const eps = detail.episodes || [];
+    const m = String(playKey || '').match(/\|s(\d+)e(\d+)$/i);
+    const type = eps.length ? 'series' : 'movie';
+    const sid = type === 'series' && m ? `${imdb}:${m[1]}:${m[2]}` : imdb;
+    const eligible = S.addons.filter((a) => Stremio.addonSupports(a, 'stream', type, sid));
+    const out = [];
+    await Promise.all(eligible.map(async (addon) => {
+      try {
+        const r = await Stremio.fetchStreamsFromAddon(addon, type, sid, { force, imdbId: imdb });
+        for (const st of r.streams || []) {
+          out.push({ stream: st, addonName: r.addonName, playKey, displayTitle: title, imdbId: imdb });
+        }
+      } catch (_) {}
+    }));
+    return out;
+  }
+
+  // Stremio detail par title strict match se CS3 links bhi.
+  async function crossEntries(opts) {
+    const { type, title, year, season, episode, playKey, displayTitle, imdbId, force } = opts || {};
+    if (!installed().length || !title) return [];
+    const clean = cleanT(title);
+    const want = normT(clean);
+    if (!want) return [];
+    const found = await searchAll(clean, true).catch(() => []);
+    const matches = found.filter((m) =>
+      m.type === type && normT(m.name) === want).slice(0, 8);
+    const out = [];
+    await Promise.all(matches.map(async (item) => {
+      try {
+        const detail = await loadDetail(item, !!force);
+        if (normT(detail.name) !== want && normT(item.name) !== want) return;
+        const dy = Number(detail.year) || 0;
+        if (year && dy && Math.abs(dy - Number(year)) > 1) return;
+        let data = detail.data;
+        if (type === 'series') {
+          const ep = (detail.episodes || []).find((e) =>
+            (e.season || 1) === Number(season) && (e.episode || 0) === Number(episode));
+          if (!ep) return;
+          data = ep.data;
+          const baseKey = String(playKey || '').split('|')[0];
+          if (baseKey) crossLaunch.set(baseKey, {
+            pluginId: detail.plugin.id, pluginName: detail.plugin.name,
+            provider: detail.provider, imdbId: imdbId || detail.imdbId || '',
+            episodes: Object.fromEntries((detail.episodes || []).map((e) => [
+              's' + (e.season || 1) + 'e' + (e.episode || 0), e.data])),
+          });
+        }
+        const entries = await linkEntries(detail.plugin, detail.provider, data,
+          displayTitle || title, playKey, !!force);
+        for (const e of entries) {
+          e.imdbId = imdbId || detail.imdbId || '';
+          e.displayTitle = displayTitle || title;
+          e.playKey = playKey;
+          out.push(e);
+        }
+      } catch (_) {}
+    }));
+    return out;
+  }
+  const getCrossLaunch = (baseKey) => crossLaunch.get(baseKey) || null;
+
+  // CS3 + addon merged, dedupe shared picker/pick karega.
+  async function mergedEntries(detail, data, title, playKey, force = false) {
+    const [cs3, addon] = await Promise.allSettled([
+      linkEntries(detail.plugin, detail.provider, data, title, playKey, force),
+      addonEntries(detail, title, playKey, force),
+    ]);
+    const out = [
+      ...(cs3.status === 'fulfilled' ? cs3.value : []),
+      ...(addon.status === 'fulfilled' ? addon.value : []),
+    ];
+    if (!out.length && cs3.status === 'rejected') throw cs3.reason;
+    return out;
+  }
+
   return {
     call, state, installed, activePlugin, addRepo, refreshRepos,
     installPlugin, removePlugin, homeRows, homeRowPage, searchAll,
-    loadDetail, linkEntries, toItem, cleanItems, clearCaches, providersOf,
+    loadDetail, linkEntries, mergedEntries, crossEntries, getCrossLaunch, toItem, cleanItems, clearCaches, providersOf, cachedHomeRows,
   };
 })();
 
@@ -371,12 +544,13 @@ function openCs3Page() {
       <div class="setting">
         ${p.iconUrl ? `<img src="${html(p.iconUrl)}" alt="" style="width:40px;height:40px;border-radius:10px;object-fit:cover;flex:none;">` : icon('link', 22)}
         <span class="flex">${html(p.name)}<small>v${html(String(p.version))}${p.language ? ' · ' + html(p.language) : ''}${p.installed ? ' · Installed' : ''}${Cs3.state().active === p.id ? ' · Active' : ''}</small></span>
-        ${p.installed
-          ? `<button type="button" class="addonToggle" data-cs3-toggle="${html(p.id)}" role="switch" aria-checked="${p.enabled !== false}" aria-label="Toggle ${html(p.name)}"><i class="switch${p.enabled !== false ? ' yes' : ''}"></i></button>
-             <button type="button" class="cta" style="padding:0 16px;flex:none;" data-cs3-settings="${html(p.id)}">Settings</button>
-             <button type="button" class="cta" style="padding:0 16px;flex:none;" data-cs3-remove="${html(p.id)}">Remove</button>`
-          : `<button type="button" class="cta primary" style="padding:0 20px;flex:none;" data-cs3-install="${html(p.id)}">Install</button>`}
-      </div>`).join('')
+        ${p.installed ? '' : `<button type="button" class="cta primary" style="padding:0 20px;flex:none;" data-cs3-install="${html(p.id)}">Install</button>`}
+      </div>
+      ${p.installed ? `<div style="display:flex;align-items:center;gap:10px;padding:0 0 15px 53px;">
+        <button type="button" class="addonToggle" data-cs3-toggle="${html(p.id)}" role="switch" aria-checked="${p.enabled !== false}" aria-label="Toggle ${html(p.name)}"><i class="switch${p.enabled !== false ? ' yes' : ''}"></i></button>
+        <button type="button" class="cta" style="padding:0 16px;flex:1;" data-cs3-settings="${html(p.id)}">Settings</button>
+        <button type="button" class="cta" style="padding:0 16px;flex:1;" data-cs3-remove="${html(p.id)}">Remove</button>
+      </div>` : ''}`).join('')
       : '<div class="setting"><span class="flex">No plugins yet<small>Add a repository first</small></span></div>';
     $$('[data-cs3-install]', box).forEach((b) => b.addEventListener('click', async () => {
       const p = Cs3.state().plugins.find((x) => x.id === b.dataset.cs3Install);
@@ -445,13 +619,13 @@ function openCs3Switch() {
 async function cs3Play(detail, data, title, playKey, manual) {
   if (manual) {
     await openEntriesPicker(title, playKey, (force) =>
-      Cs3.linkEntries(detail.plugin, detail.provider, data, title, playKey, force));
+      Cs3.mergedEntries(detail, data, title, playKey, force));
     return;
   }
   const sheetLayer = makePlayLoading(title, playKey);
   let entries;
   try {
-    entries = await Cs3.linkEntries(detail.plugin, detail.provider, data, title, playKey);
+    entries = await Cs3.mergedEntries(detail, data, title, playKey);
   } catch (e) {
     if (sheetLayer.isConnected) pop(true);
     notify(e.message || 'No sources found');
@@ -465,7 +639,7 @@ async function cs3Play(detail, data, title, playKey, manual) {
   }
   await pickFastestAndLaunch(entries, sheetLayer, playKey, Promise.resolve(), () =>
     openEntriesPicker(title, playKey, (force) =>
-      Cs3.linkEntries(detail.plugin, detail.provider, data, title, playKey, force)));
+      Cs3.mergedEntries(detail, data, title, playKey, force)));
 }
 
 function cs3EpisodeId(e) { return 's' + (e.season || 1) + 'e' + (e.episode || 0); }
@@ -490,6 +664,7 @@ function rememberCs3Episodes(item, detail) {
       pluginId: detail.plugin.id,
       pluginName: detail.plugin.name,
       provider: detail.provider,
+      imdbId: detail.imdbId || '',
       episodes: Object.fromEntries(detail.episodes.map((e) => [cs3EpisodeId(e), e.data])),
     },
   });
@@ -538,7 +713,54 @@ async function playContinueCs3(pk, manual) {
   }
 }
 
-// --- CS3 details + sources ---
+// --- CS3 details: bilkul Stremio details page jaisa ---
+// Wahi artTop/logo/meta/Play/action-bar/tabs. Match mila to
+// poster/background/logo/cast/rating wahan se, na mile to
+// plugin data se wahi UI. Sources/episodes CS3 se hi.
+function cs3DetailMeta(item, detail) {
+  const eps = detail?.episodes || [];
+  return {
+    id: item.id,
+    type: eps.length ? 'series' : item.type,
+    name: detail?.name || item.name,
+    poster: detail?.poster || item.poster || '',
+    background: detail?.background || detail?.poster || item.background || item.poster || '',
+    logo: detail?.logo || '',
+    description: detail?.plot || '',
+    releaseInfo: detail?.year ? String(detail.year) : '',
+    runtime: detail?.runtime || '',
+    imdbRating: detail?.rating || '',
+    genres: detail?.tags?.length ? detail.tags : (item.genres || []),
+    cast: detail?.cast || [],
+    director: detail?.director || [],
+    cs3Provider: detail?.provider || item.cs3Provider || '',
+    recommendations: detail?.recommendations || [],
+    videos: eps.map((e) => ({
+      id: cs3EpisodeId(e),
+      season: e.season || 1,
+      episode: e.episode || 0,
+      title: e.name || '',
+      overview: e.description || '',
+      thumbnail: e.poster || '',
+    })),
+  };
+}
+
+async function playCs3EpisodeByKey(epKey, manual) {
+  const baseKey = epKey.includes('|') ? epKey.split('|')[0] : epKey;
+  const item = getItem(baseKey);
+  if (!item) return;
+  let detail;
+  try { detail = await Cs3.loadDetail(item); }
+  catch (e) { notify(e.message); return; }
+  rememberCs3Episodes(item, detail);
+  const epId = epKey.split('|')[1] || '';
+  const ep = (detail.episodes || []).find((e) => cs3EpisodeId(e) === epId);
+  if (!ep) { notify('Episode not found'); return; }
+  const title = detail.name + ' · S' + (ep.season || 1) + ' E' + (ep.episode || 0);
+  await cs3Play(detail, ep.data, title, epKey, manual);
+}
+
 async function openCs3Detail(key) {
   const item = getItem(key);
   if (!item) return;
@@ -547,108 +769,134 @@ async function openCs3Detail(key) {
     S.history = [item.name, ...S.history.filter((h) => h !== item.name)].slice(0, 30);
     save();
   }
-  const layer = openPage(item.name, `<div class="pad"><div class="streamLoading">${spin}<small>Loading…</small></div></div>`);
-  let detail;
-  try { detail = await Cs3.loadDetail(item); }
-  catch (e) { layer.querySelector('.pad').innerHTML = `<p style="color:var(--dim);text-align:center;padding:40px 0;">${html(e.message)}</p>`; return; }
-  if (!layer.isConnected) return;
-  rememberItem({
-    ...item,
-    name: detail.name,
-    poster: detail.poster || item.poster,
-    background: detail.poster || item.background,
-    logo: detail.logo || '',
-    releaseInfo: detail.year ? String(detail.year) : '',
-    genres: detail.tags || [],
-    description: detail.plot || '',
-  });
-  rememberCs3Episodes(item, detail);
-  const eps = detail.episodes || [];
   const saved = isSaved(key);
   const liked = isLiked(key);
   const watched = isWatched(key);
-  const metaLine = [
-    detail.year || '',
-    detail.meta?.runtime || '',
-    detail.meta?.imdbRating ? '★ ' + detail.meta.imdbRating : '',
-    detail.provider,
-  ].filter(Boolean).join(' · ');
-  const recHtml = detail.recommendations?.length
-    ? `<h2 class="sub">More Like This</h2><div class="grid">${detail.recommendations.map((m) => posterCard(m)).join('')}</div>` : '';
-  layer.querySelector('.pad').innerHTML = `
-    ${detail.poster ? `<img src="${html(detail.poster)}" alt="" data-img-kind="bg" style="width:100%;max-height:46vh;object-fit:cover;border-radius:16px;">` : ''}
-    ${detail.logo
-      ? `<img class="dtLogo" src="${html(detail.logo)}" alt="${html(detail.name)}" data-title="${html(detail.name)}" data-img-kind="logo" style="max-width:70%;margin:14px 0 4px;">`
-      : `<h1 style="margin:14px 0 4px;">${html(detail.name)}</h1>`}
-    <p style="color:var(--dim);">${html(metaLine)}${detail.tags?.length ? ' · ' + detail.tags.map(html).join(' · ') : ''}</p>
-    <button type="button" class="cta primary" id="cs3Play" style="width:100%;margin:14px 0;">${icon('play', 20, true)}<span>Play</span></button>
-    <p class="overview">${html(detail.plot || '')}</p>
-    <div class="dtActionBar">
-      ${btn('toggleSave', 'My List', icon(saved ? 'tick' : 'plus', 25) + '<span>My List</span>', 'dtActBtn' + (saved ? ' on' : ''), key)}
-      ${btn('toggleLike', 'Like', icon('like', 24, liked) + '<span>Like</span>', 'dtActBtn' + (liked ? ' on' : ''), key)}
-      ${btn('toggleWatched', 'Mark watched', icon('seen', 25, watched) + '<span>' + (watched ? 'Watched' : 'Mark watched') + '</span>', 'dtActBtn' + (watched ? ' on' : ''), key)}
-      ${btn('shareTitle', 'Share', icon('share', 23) + '<span>Share</span>', 'dtActBtn', key)}
+  let currentMeta = cs3DetailMeta(item, null);
+  let isSeries = item.type === 'series';
+  let activeTab = isSeries ? 'episodes' : 'similar';
+  const cover = item.background || item.poster || '';
+  const genreText = currentMeta.genres.length
+    ? currentMeta.genres.slice(0, 4).map(html).join(' &bull; ')
+    : (isSeries ? 'TV Series' : 'Movie');
+
+  const layer = document.createElement('section');
+  layer.className = 'layer detail';
+  layer.innerHTML = `<div class="dtFloating">
+      ${tool('back', 'closeLayer', 'Back', '', 'dtBack', 24)}
     </div>
-    <div id="cs3Episodes"></div>${recHtml}`;
+    <div class="scroll">
+      <div class="artTop">
+        ${cover ? `<img alt="" fetchpriority="high" decoding="async" data-img-kind="bg" src="${html(cover)}">` : ''}
+        <div class="vignette"></div>
+        <div class="dtTitleWrap">
+          ${item.logo ? `<img class="dtLogo" alt="${html(item.name)}" data-title="${html(item.name)}" fetchpriority="high" decoding="async" data-img-kind="logo" src="${html(item.logo)}">` : `<h1 class="dtTitle">${html(item.name)}</h1>`}
+        </div>
+      </div>
+      <div class="dtInfo">
+        <div class="dtMetaLine" id="dtMetaLine">${formatMetaRow(currentMeta)}</div>
+        <p class="dtGenreText" id="dtGenreText">${genreText}</p>
+        ${btn('playTitle', 'Play', icon('play', 20, true) + '<span>Play</span>', 'dtPlayBtn', key)}
+        <p class="dtOverview" id="dtDesc">Loading details…</p>
+        <div id="dtCreditsBox"></div>
+        <div class="dtActionBar">
+          ${btn('toggleSave', 'My List', icon(saved ? 'tick' : 'plus', 25) + '<span>My List</span>', 'dtActBtn' + (saved ? ' on' : ''), key)}
+          ${btn('toggleLike', 'Like', icon('like', 24, liked) + '<span>Like</span>', 'dtActBtn' + (liked ? ' on' : ''), key)}
+          ${btn('toggleWatched', 'Mark watched', icon('seen', 25, watched) + '<span>' + (watched ? 'Watched' : 'Mark watched') + '</span>', 'dtActBtn' + (watched ? ' on' : ''), key)}
+          ${btn('shareTitle', 'Share', icon('share', 23) + '<span>Share</span>', 'dtActBtn', key)}
+        </div>
+      </div>
+      <div class="dtTabs" id="dtTabs"></div>
+      <div class="dtTabPane" id="dtTabPane"></div>
+    </div>`;
+  $('#layers').appendChild(layer);
 
-  const wireHold = (el, manualFn, tapFn) => {
-    if (!el) return;
-    let timer = 0;
-    let held = false;
-    el.addEventListener('pointerdown', () => {
-      held = false;
-      timer = setTimeout(() => { held = true; manualFn(); }, 480);
-    });
-    ['pointerup', 'pointercancel', 'pointerleave'].forEach((ev) =>
-      el.addEventListener(ev, () => clearTimeout(timer)));
-    el.addEventListener('click', () => { if (!held) tapFn(); });
-    el.addEventListener('contextmenu', (e) => e.preventDefault());
-  };
-
-  wireHold($('#cs3Play', layer),
-    () => playTitleCs3(key, true),
-    () => playTitleCs3(key, false));
-
-  if (eps.length) {
-    const box = $('#cs3Episodes', layer);
-    const seasons = [...new Set(eps.map((e) => e.season || 1))].sort((a, b) => a - b);
-    const lastEpId = getLastPlayedEpisodeId(key);
-    const lastEp = eps.find((e) => cs3EpisodeId(e) === lastEpId);
-    let curSeason = lastEp ? (lastEp.season || 1) : (seasons.includes(1) ? 1 : seasons[0]);
-    const renderEps = () => {
-      const list = eps.filter((e) => (e.season || 1) === curSeason)
-        .sort((a, b) => (a.episode || 0) - (b.episode || 0));
-      box.innerHTML = `
-        ${seasons.length > 1
-          ? `<div class="seasonPills">${seasons.map((sn) => `<button type="button" class="pill${sn === curSeason ? ' sel' : ''}" data-cs3-season="${sn}">${sn === 0 ? 'Specials' : 'Season ' + sn}</button>`).join('')}</div>`
-          : `<h2 class="sub">Season ${curSeason}</h2>`}
-        <div>${list.map((e) => {
-          const epKey = key + '|' + cs3EpisodeId(e);
-          const prog = progressForKey(epKey);
-          const isLast = cs3EpisodeId(e) === lastEpId;
-          return `<button type="button" class="epRow${isLast ? ' lastEp' : ''}" data-cs3-ep="${html(cs3EpisodeId(e))}">
-            ${e.poster ? `<img class="epThumb" loading="lazy" decoding="async" data-img-kind="bg" alt="" src="${html(e.poster)}">` : '<div class="epThumb"></div>'}
-            <div class="epMeta">
-              <strong>${e.episode || 0}. ${html(e.name || 'Episode ' + (e.episode || 0))}${isLast ? ' <span class="epLastTag">Last played</span>' : ''}</strong>
-              ${e.description ? `<small>${html(e.description)}</small>` : ''}
-              ${prog ? `<span class="progBar"><i style="width:${Math.round(prog.p * 100)}%"></i></span>` : ''}
-            </div>
-            <span class="epPlay">${icon('play', 16, true)}</span>
-          </button>`;
-        }).join('')}</div>`;
-      $$('[data-cs3-season]', box).forEach((b) => b.addEventListener('click', () => {
-        curSeason = Number(b.dataset.cs3Season);
-        renderEps();
-      }));
-      $$('[data-cs3-ep]', box).forEach((b) => {
-        const e = eps.find((x) => cs3EpisodeId(x) === b.dataset.cs3Ep);
-        const title = detail.name + ' · S' + (e.season || 1) + ' E' + (e.episode || 0);
-        const playKey = key + '|' + cs3EpisodeId(e);
-        wireHold(b,
-          () => cs3Play(detail, e.data, title, playKey, true),
-          () => cs3Play(detail, e.data, title, playKey, false));
+  const renderTabs = () => {
+    const tabs = $('#dtTabs', layer);
+    if (!tabs) return;
+    tabs.innerHTML = `
+      ${isSeries ? `<button type="button" class="dtTabBtn${activeTab === 'episodes' ? ' on' : ''}" data-dtab="episodes">Episodes</button>` : ''}
+      <button type="button" class="dtTabBtn${activeTab === 'similar' ? ' on' : ''}" data-dtab="similar">More Like This</button>
+      <button type="button" class="dtTabBtn${activeTab === 'details' ? ' on' : ''}" data-dtab="details">Details</button>`;
+    $$('.dtTabBtn', tabs).forEach((tb) => {
+      tb.addEventListener('click', () => {
+        activeTab = tb.dataset.dtab;
+        renderDetailTab(layer, currentMeta, activeTab);
       });
-    };
-    renderEps();
+    });
+  };
+  renderTabs();
+  renderDetailTab(layer, currentMeta, activeTab);
+
+  let detail;
+  try { detail = await Cs3.loadDetail(item); }
+  catch (e) {
+    if (!layer.isConnected) return;
+    const d0 = $('#dtDesc', layer);
+    if (d0) d0.textContent = e.message || 'Details not available for this title yet.';
+    return;
   }
+  if (!layer.isConnected) return;
+  currentMeta = cs3DetailMeta(item, detail);
+  isSeries = currentMeta.type === 'series';
+  if (isSeries && activeTab === 'similar' && !detail.recommendations?.length) {
+    activeTab = 'episodes';
+  }
+  rememberItem({
+    ...currentMeta,
+    cs3Plugin: item.cs3Plugin,
+    cs3Provider: item.cs3Provider,
+    cs3Url: item.cs3Url,
+  });
+  rememberCs3Episodes(item, detail);
+
+  const bg = currentMeta.background;
+  if (bg && !deadImgUrls.has(bg)) {
+    let topImg = $('.artTop > img:first-child', layer);
+    if (!topImg) {
+      topImg = document.createElement('img');
+      topImg.alt = '';
+      topImg.dataset.imgKind = 'bg';
+      $('.artTop', layer)?.prepend(topImg);
+    }
+    if (topImg && topImg.getAttribute('src') !== bg) {
+      topImg.removeAttribute('data-fb-step');
+      topImg.classList.remove('imgDead');
+      topImg.src = bg;
+    }
+  }
+  if (currentMeta.logo && !$('.dtLogo', layer)) {
+    const tw = $('.dtTitleWrap', layer);
+    if (tw) {
+      const probe = new Image();
+      probe.onload = () => {
+        if (layer.isConnected) {
+          tw.innerHTML = `<img class="dtLogo" alt="${html(currentMeta.name)}" data-title="${html(currentMeta.name)}" fetchpriority="high" decoding="async" data-img-kind="logo" src="${html(currentMeta.logo)}">`;
+        }
+      };
+      probe.src = currentMeta.logo;
+    }
+  } else if (!currentMeta.logo) {
+    const t = $('.dtTitle', layer);
+    if (t) t.textContent = currentMeta.name;
+  }
+  const ml = $('#dtMetaLine', layer);
+  if (ml) ml.innerHTML = formatMetaRow(currentMeta);
+  const gt = $('#dtGenreText', layer);
+  if (gt && currentMeta.genres.length) {
+    gt.innerHTML = currentMeta.genres.slice(0, 4).map(html).join(' &bull; ');
+  }
+  const descEl = $('#dtDesc', layer);
+  if (descEl) descEl.textContent = currentMeta.description || 'No description available.';
+  const credits = $('#dtCreditsBox', layer);
+  if (credits) {
+    const cast = currentMeta.cast.slice(0, 6).join(', ');
+    const dirs = currentMeta.director.slice(0, 3).join(', ');
+    credits.innerHTML = [
+      cast ? `<div class="dtCredits"><b>Cast</b>${html(cast)}</div>` : '',
+      dirs ? `<div class="dtCredits"><b>Directed by</b>${html(dirs)}</div>` : '',
+    ].join('');
+  }
+  renderTabs();
+  renderDetailTab(layer, currentMeta, activeTab);
 }

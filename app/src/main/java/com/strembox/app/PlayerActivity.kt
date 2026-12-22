@@ -378,7 +378,7 @@ class PlayerActivity : AppCompatActivity() {
                 allowFileAccess = true
                 allowContentAccess = false
                 @Suppress("DEPRECATION")
-                allowFileAccessFromFileURLs = false
+                allowFileAccessFromFileURLs = true
                 @Suppress("DEPRECATION")
                 allowUniversalAccessFromFileURLs = false
                 mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
@@ -414,7 +414,7 @@ class PlayerActivity : AppCompatActivity() {
         }
 
         // Freeze frame sits above the video but below the overlay WebView,
-        // so the buffering ring and controls always draw over it.
+        // so the loading logo and controls always draw over it.
         freezeView = ImageView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -453,6 +453,9 @@ class PlayerActivity : AppCompatActivity() {
                 domStorageEnabled = false
                 allowFileAccess = true
                 allowContentAccess = false
+                // Loading logo asset se aata hai.
+                @Suppress("DEPRECATION")
+                allowFileAccessFromFileURLs = true
                 mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                 cacheMode = android.webkit.WebSettings.LOAD_NO_CACHE
             }
@@ -2419,12 +2422,13 @@ class PlayerActivity : AppCompatActivity() {
         val fallbackEp = if (baseId.isNotBlank()) "$baseId:$nextSeason:$nextEp" else ""
 
         Thread {
+            val cs3Rows = mutableListOf<JSONArray>()
             if (cs3 != null) {
                 // CS3 episode switch: addon wale hi rules —
                 // dedupe, PAGE bahar, remembered last link pehle,
                 // cap 60, headers saath.
-                val epData = cs3.optJSONObject("episodes")?.optString(nextEpId, "").orEmpty()
-                val rows = mutableListOf<JSONArray>()
+                val epData = cs3.optJSONObject("episodes")?.let { it.optString(nextEpId, "").ifBlank { it.optString("s${nextSeason}e$nextEp", "") } }.orEmpty()
+                val rows = cs3Rows
                 if (epData.isNotBlank()) {
                     runCatching {
                         val links = Cs3Host.fetchLinks(
@@ -2464,60 +2468,6 @@ class PlayerActivity : AppCompatActivity() {
                         }
                     }
                 }
-                // CAM last, quality pehle: pehla link hi
-                // chalega to wahi sabse sahi ho.
-                rows.sortWith(compareBy(
-                    { r: JSONArray ->
-                        if (Regex("(?i)\\b(cam|hdcam|hdts|telesync|predvd)\\b")
-                                .containsMatchIn(r.optString(0) + " " + r.optString(1))) 1 else 0
-                    },
-                    { r: JSONArray ->
-                        -(Regex("(\\d{3,4})p").find(r.optString(1))
-                            ?.groupValues?.get(1)?.toIntOrNull() ?: 0)
-                    },
-                ))
-                if (destroyed || reqGen != episodeFetchGen) return@Thread
-                val foundSources = JSONArray()
-                rows.forEach { foundSources.put(it) }
-                val firstUrl = rows.firstOrNull()?.optString(2).orEmpty()
-                val chosenUrl = if (rememberedUrl.isNotBlank() &&
-                    rows.any { it.optString(2) == rememberedUrl }) rememberedUrl else firstUrl
-                handler.post {
-                    if (destroyed || reqGen != episodeFetchGen) return@post
-                    if (chosenUrl.isBlank()) {
-                        isBuffering = false
-                        playbackStopped = true
-                        evalJs("UI.buffering(false)")
-                        showFreezeFrame()
-                        evalJs("window._showToast&&window._showToast('No direct streams found for S$nextSeason E$nextEp', 2600)")
-                        return@post
-                    }
-                    curSeason = nextSeason
-                    curEpisode = nextEp
-                    curEpId = nextEpId
-                    streamKey = nextKey
-                    streamTitle = "$baseTitle · S$nextSeason E$nextEp"
-                    streamPoster = nextThumb
-                    streamUrl = chosenUrl
-                    sourcesJson = foundSources.toString()
-                    markActiveSourceInJson(chosenUrl)
-                    streamHeadersJson = rows.firstOrNull { it.optString(2) == chosenUrl }
-                        ?.optJSONObject(4)?.toString().orEmpty()
-                    PlayerPrefs.recordLaunch(this, streamKey, streamTitle, streamPoster, streamUrl, activeSourceLabel())
-                    lastPositionMs = 0L
-                    lastDurationMs = 0L
-                    triedSourceUrls.clear()
-                    triedSourceUrls.add(chosenUrl)
-                    mpvRetryCount = 0
-                    mpvRetryAtPosMs = -1L
-                    pendingResumeMs = PlayerPrefs.getPositionMs(this, streamKey)
-                    userPaused = false
-                    realFrameShown = false
-                    loadPosterFreeze(nextThumb, replaceExisting = true)
-                    evalJs("UI.setup(${buildSetupConfig()})")
-                    startPlayback(pendingResumeMs)
-                }
-                return@Thread
             }
             // Fetch every addon in parallel: sequential fetching
             // meant one slow addon (8s connect + 12s read timeout)
@@ -2532,7 +2482,12 @@ class PlayerActivity : AppCompatActivity() {
                     val adName = ad.optString("name", "Addon")
                     val baseUrl = ad.optString("baseUrl", "").trimEnd('/')
                     if (baseUrl.isBlank()) return@Thread
+                    val addonEpId = if (nextEpId.startsWith("tt")) nextEpId
+                        else cs3?.optString("imdbId", "")?.takeIf { it.isNotBlank() }
+                            ?.let { "$it:$nextSeason:$nextEp" } ?: nextEpId
                     val candidates = linkedSetOf(
+                        "$baseUrl/stream/series/$addonEpId.json",
+                        "$baseUrl/stream/series/${URLEncoder.encode(addonEpId, "UTF-8")}.json",
                         "$baseUrl/stream/series/$nextEpId.json",
                         "$baseUrl/stream/series/$encodedEp.json",
                     )
@@ -2552,6 +2507,12 @@ class PlayerActivity : AppCompatActivity() {
                                         !directUrl.startsWith("https://") &&
                                         !directUrl.startsWith("rtsp://")) ||
                                     isLandingPageUrl(directUrl)
+                                ) continue
+                                val epText = st.optString("name", "") + " " + st.optString("title", "")
+                                val epM = Regex("(?i)\\bs(\\d{1,2})[ ._-]?e(\\d{1,3})\\b").find(epText)
+                                if (epM != null &&
+                                    (epM.groupValues[1].toInt() != nextSeason ||
+                                        epM.groupValues[2].toInt() != nextEp)
                                 ) continue
                                 val lbl = st.optString("name", adName)
                                     .replace(Regex("\\s+"), " ").trim().take(300)
@@ -2577,7 +2538,29 @@ class PlayerActivity : AppCompatActivity() {
             val foundSources = JSONArray()
             val seenUrls = HashSet<String>()
             var firstUrl = ""
-            for (rows in perAddon) {
+            // Cross links: CS3 + addon ek hi list, CAM last,
+            // quality pehle, dedupe, remembered pehle (neeche).
+            val mergedRows = mutableListOf<JSONArray>()
+            mergedRows.addAll(cs3Rows)
+            for (rows in perAddon) if (rows != null) mergedRows.addAll(rows)
+            mergedRows.sortWith(compareBy(
+                { r: JSONArray ->
+                    if (Regex("(?i)\\b(cam|hdcam|hdts|telesync|predvd)\\b")
+                            .containsMatchIn(r.optString(0) + " " + r.optString(1))) 1 else 0
+                },
+                { r: JSONArray ->
+                    -(Regex("(\\d{3,4})p").find(r.optString(1))
+                        ?.groupValues?.get(1)?.toIntOrNull() ?: 0)
+                },
+            ))
+            for (srcRow in mergedRows) {
+                val directUrl = srcRow.optString(2)
+                if (!seenUrls.add(directUrl)) continue
+                if (firstUrl.isBlank()) firstUrl = directUrl
+                foundSources.put(srcRow)
+                if (foundSources.length() >= 60) break
+            }
+            for (rows in emptyList<List<JSONArray>>()) {
                 if (rows == null) continue
                 for (srcRow in rows) {
                     val directUrl = srcRow.optString(2)

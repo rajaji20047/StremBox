@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Asal app version native se; hardcode sirf fallback hai.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '1.9.1'; } catch (_) { return '1.9.1'; }
+  try { return native?.getAppVersion?.() || '1.9.2'; } catch (_) { return '1.9.2'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -204,8 +204,30 @@ function applyMotionPref() {
 function save() {
   try {
     localStorage.setItem(STORE_KEY, JSON.stringify(S));
+  } catch (_) {
+    // Quota full: purana meta cache kaat kar phir save, warna
+    // CS3 plugin state restart par gayab ho jata tha.
+    try {
+      const keys = Object.keys(S.metaMap || {});
+      keys.slice(0, Math.max(0, keys.length - 100)).forEach((k) => delete S.metaMap[k]);
+      localStorage.setItem(STORE_KEY, JSON.stringify(S));
+    } catch (_) {}
+  }
+  try {
+    if (S.cs3) native?.setCs3State?.(JSON.stringify(S.cs3));
   } catch (_) {}
   applyMotionPref();
+}
+
+// Restart par CS3 state native backup se wapas (localStorage
+// me na mile ya purana ho to bhi catalog bache rahen).
+function restoreCs3State() {
+  try {
+    const raw = native?.getCs3State?.();
+    if (!raw) { if (S.cs3) save(); return; }
+    const st = JSON.parse(raw);
+    if (st && (st.plugins?.length || st.repos?.length)) S.cs3 = st;
+  } catch (_) {}
 }
 
 function notify(msg) {
@@ -534,7 +556,13 @@ function getAllCatalogEntries() {
   }
   const order = Array.isArray(S.catalogPrefs?.order) ? S.catalogPrefs.order : [];
   const orderIdx = new Map(order.map((k, i) => [k, i]));
+  // KING 2026-12-23: home par Stremio poster upar, CS3 neeche.
+  // Catalog Manager bhi isi order me dikhega; group ke andar
+  // manager wala order chalega.
   raw.sort((a, b) => {
+    const ga = a.cs3 ? 1 : 0;
+    const gb = b.cs3 ? 1 : 0;
+    if (ga !== gb) return ga - gb;
     const ia = orderIdx.has(a.key) ? orderIdx.get(a.key) : 100000;
     const ib = orderIdx.has(b.key) ? orderIdx.get(b.key) : 100000;
     return ia - ib;
@@ -924,6 +952,8 @@ document.addEventListener('pointerdown', (e) => {
     cwSuppressClickUntil = Date.now() + 700;
     if (btnEl.dataset.do === 'playTitle') {
       playTitleAction(btnEl.dataset.key || '', true);
+    } else if (getItem((btnEl.dataset.key || '').split('|')[0])?.cs3Plugin) {
+      playCs3EpisodeByKey(btnEl.dataset.key || '', true);
     } else {
       openStreamPicker('series', btnEl.dataset.ep || '', btnEl.dataset.title || '', btnEl.dataset.key || '', btnEl.dataset.imdb || '');
     }
@@ -1081,9 +1111,12 @@ async function loadHomeCatalogs(force = false) {
   let publishTimer = 0;
   const publishPartialNow = () => {
     if (gen !== homeLoadGen) return;
-    homeRows = partialRows.filter((r) => r && r.items.length);
+    const stremioPart = partialRows.filter((r) => r && r.items.length);
+    const cachedCs3 = (typeof Cs3 !== 'undefined' && Cs3.cachedHomeRows)
+      ? Cs3.cachedHomeRows() : [];
+    homeRows = [...stremioPart, ...cachedCs3];
     try {
-      localStorage.setItem('strembox_home_cache', JSON.stringify(homeRows.slice(0, 14)));
+      localStorage.setItem('strembox_home_cache', JSON.stringify(stremioPart.slice(0, 14)));
     } catch (_) {}
     if (!homeRows.length) return;
     setHeroFromRows(homeRows);
@@ -1147,10 +1180,16 @@ async function loadHomeCatalogs(force = false) {
         return { ...r, items };
       })
       .filter((r) => r.items.length);
-    homeRows = [...visibleCs3, ...homeRows]
-      .sort((a, b) => (orderIdx.has(a.key) ? orderIdx.get(a.key) : 100000) -
-        (orderIdx.has(b.key) ? orderIdx.get(b.key) : 100000))
-      .slice(0, 14);
+    // KING 2026-12-23: Stremio rows upar, CS3 rows neeche;
+    // har group ke andar Catalog Manager order. Dono group
+    // apni jagah rakhen, ek dusre ko kaate nahi.
+    const byManagerOrder = (a, b) =>
+      (orderIdx.has(a.key) ? orderIdx.get(a.key) : 100000) -
+      (orderIdx.has(b.key) ? orderIdx.get(b.key) : 100000);
+    homeRows = [
+      ...homeRows.sort(byManagerOrder).slice(0, 14),
+      ...visibleCs3.sort(byManagerOrder).slice(0, 14),
+    ];
   } catch (_) {}
 
   // Metadata prefetch (KING 2026-12-22 slow): home ke pehle
@@ -1370,7 +1409,8 @@ function renderDetailTab(layer, meta, activeTab) {
     if (Array.isArray(meta.videos) && meta.videos.length) renderEpisodes(layer, meta);
     else pane.innerHTML = '<p style="color:var(--dim);padding:16px 0;">No episodes found from installed meta addons.</p>';
   } else if (activeTab === 'similar') {
-    const sims = getSimilarItems(meta);
+    const sims = Array.isArray(meta.recommendations) && meta.recommendations.length
+      ? meta.recommendations : getSimilarItems(meta);
     pane.innerHTML = sims.length
       ? `<div class="dtGrid3">${sims.map((m) => posterCard(m)).join('')}</div>`
       : '<p style="color:var(--dim);padding:16px 0;">No similar titles loaded yet.</p>';
@@ -1385,7 +1425,8 @@ function renderDetailTab(layer, meta, activeTab) {
       ['Directed by', Array.isArray(meta.director) && meta.director.length ? meta.director.join(', ') : '—'],
       ['Writer', Array.isArray(meta.writer) && meta.writer.length ? meta.writer.join(', ') : '—'],
       ['Country', meta.country || '—'],
-      ['IMDb ID', meta.id || '—'],
+      ...(meta.cs3Provider ? [['Provider', meta.cs3Provider]] : []),
+      ['IMDb ID', /^tt\d+$/.test(String(meta.id || '')) ? meta.id : '—'],
     ];
     pane.innerHTML = `<div class="dtInfoTable">${rows.map(([k, v]) => `<div class="dtInfoRow"><span>${html(k)}</span><span>${html(v)}</span></div>`).join('')}</div>`;
   }
@@ -1668,7 +1709,10 @@ function renderStreamCardHtml(e, i, lastUrl = '') {
   const isLast = !!(lastUrl && s.url && s.url === lastUrl);
   const lastBadge = isLast ? '<span class="streamKind last">LAST</span>' : '';
   const badges = Stremio.streamFormatBadges(s).map((b) => `<span class="streamKind ${b.cls}">${b.label}</span>`).join('');
+  // Chip ke beech me top par label: link kiski hai (KING 2026-12-23).
+  const origin = e.cs3 ? 'CloudStream' : 'Stremio';
   return `<div class="streamItem${isLast ? ' isLast' : ''}">
+    <span class="streamOrigin ${e.cs3 ? 'cs3' : 'addon'}">${origin}</span>
     <button type="button" class="streamPick" data-do="pickStream" data-key="${i}">
       <div class="streamHead">
         <span class="streamName">${html(title)}</span>
@@ -1865,9 +1909,29 @@ async function openEntriesPicker(displayTitle, playKey, fetchEntries) {
 }
 
 
+
+// Stremio detail par CS3 links bhi (KING 2026-12-23): title
+// strict match, saal/type check cs3.js me hota hai.
+function cs3CrossOpts(mediaType, stremioId, displayTitle, playKey, imdbId, force = false) {
+  const baseItem = getItem(playKey && playKey.includes('|') ? playKey.split('|')[0] : playKey);
+  let season = 0; let episode = 0;
+  const m1 = String(stremioId || '').match(/:(\d+):(\d+)$/);
+  const m2 = String(playKey || '').match(/\|s(\d+)e(\d+)$/i);
+  if (m1) { season = Number(m1[1]); episode = Number(m1[2]); }
+  else if (m2) { season = Number(m2[1]); episode = Number(m2[2]); }
+  return {
+    type: mediaType,
+    title: baseItem?.name || displayTitle,
+    year: Number(String(baseItem?.releaseInfo || baseItem?.year || '').slice(0, 4)) || 0,
+    season, episode, playKey, displayTitle,
+    imdbId: imdbId || (/^tt\d+$/.test(String(baseItem?.id || '')) ? baseItem.id : ''),
+    force,
+  };
+}
+
 async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   const eligible = S.addons.filter((a) => Stremio.addonSupports(a, 'stream', mediaType, stremioId));
-  if (!eligible.length) {
+  if (!eligible.length && !Cs3.installed().length) {
     openStreamPicker(mediaType, stremioId, displayTitle, playKey, imdbId);
     return;
   }
@@ -1933,7 +1997,22 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   let done = 0;
   let firstPickableAt = 0;
   const startedAt = Date.now();
-  const allDone = Promise.all(eligible.map(async (addon) => {
+  const totalJobs = eligible.length + (Cs3.installed().length ? 1 : 0);
+  const cs3Job = Cs3.installed().length ? (async () => {
+    try {
+      const cross = await Cs3.crossEntries(cs3CrossOpts(mediaType, stremioId, displayTitle, playKey, imdbId));
+      if (!ctrl.signal.aborted) {
+        for (const e of cross) {
+          const dk = streamDedupKey(e.stream);
+          if (!dk || seen.has(dk)) continue;
+          seen.add(dk);
+          entries.push(e);
+        }
+      }
+    } catch (_) {}
+    done++;
+  })() : Promise.resolve();
+  const allDone = Promise.all([cs3Job, ...eligible.map(async (addon) => {
     try {
       const r = await Stremio.fetchStreamsFromAddon(addon, mediaType, stremioId, {
         force: false, signal: ctrl.signal, imdbId,
@@ -1949,8 +2028,8 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
     } catch (_) { /* one addon failing must not block auto play */ }
     done++;
     const msg = $('#autoPlayMsg', sheetLayer);
-    if (msg && done < eligible.length) msg.textContent = `Finding the fastest link… (${done}/${eligible.length})`;
-  }));
+    if (msg && done < totalJobs) msg.textContent = `Finding the fastest link… (${done}/${totalJobs})`;
+  })]);
   // Pick as soon as a playable link is in and a short grace
   // window for better links has passed: waiting for every addon
   // meant one slow addon (18s timeout + retry) held playback
@@ -1963,7 +2042,7 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   await Promise.race([
     allDone,
     (async () => {
-      while (done < eligible.length && !ctrl.signal.aborted) {
+      while (done < totalJobs && !ctrl.signal.aborted) {
         if (hasPickable()) {
           if (!firstPickableAt) firstPickableAt = Date.now();
           if (Date.now() - firstPickableAt >= 3500) return;
@@ -2149,7 +2228,7 @@ async function playTitleAction(key, manual) {
 
 async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imdbId, force = false) {
   const eligible = S.addons.filter((a) => Stremio.addonSupports(a, 'stream', mediaType, stremioId));
-  if (!eligible.length) {
+  if (!eligible.length && !Cs3.installed().length) {
     openSheet(
       'No Streaming Addon',
       `<p class="overview">Add a Stremio streaming addon in Settings to load streams for <strong>${html(displayTitle)}</strong>.</p>
@@ -2215,13 +2294,13 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
     // must still repaint (KING 2026-12-22).
     if (!sheetLayer.isConnected || !content) return;
     if (activeStreamAbort && abortCtrl && activeStreamAbort !== abortCtrl) return;
-    const stillLoading = doneCount < eligible.length;
+    const stillLoading = doneCount < eligible.length + (Cs3.installed().length ? 1 : 0);
 
     const refBtn = $('#streamRefreshBtn', sheetLayer);
     if (refBtn) refBtn.classList.toggle('spinning', stillLoading);
 
     const progressHtml = stillLoading
-      ? `<div class="streamProgressRow">${spin}<span>Loaded ${doneCount}/${eligible.length} addon${eligible.length === 1 ? '' : 's'}…</span></div>`
+      ? `<div class="streamProgressRow">${spin}<span>Loaded ${doneCount}/${eligible.length + (Cs3.installed().length ? 1 : 0)} sources…</span></div>`
       : '';
 
     const warnHtml = errors.length
@@ -2291,8 +2370,23 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
     errors = [];
     doneCount = 0;
     paintSheet();
-    await Promise.all(
-      eligible.map(async (addon) => {
+    const cs3Job = Cs3.installed().length ? (async () => {
+      try {
+        const cross = await Cs3.crossEntries(
+          cs3CrossOpts(mediaType, stremioId, displayTitle, playKey, imdbId, forceFetch));
+        if (!ctrl.signal.aborted && activeStreamAbort === ctrl) {
+          for (const e of cross) {
+            const dk = streamDedupKey(e.stream);
+            if (!dk || seenKeys.has(dk)) continue;
+            seenKeys.add(dk);
+            streamChoices.push(e);
+          }
+        }
+      } catch (_) {}
+      if (activeStreamAbort === ctrl) { doneCount++; paintSheet(); }
+    })() : Promise.resolve();
+    await Promise.all([cs3Job,
+      ...eligible.map(async (addon) => {
         try {
           const r = await Stremio.fetchStreamsFromAddon(addon, mediaType, stremioId, {
             force: forceFetch,
@@ -2317,8 +2411,7 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
             paintSheet();
           }
         }
-      }),
-    );
+      })]);
     if (activeStreamAbort === ctrl) activeStreamAbort = null;
   };
 
@@ -2439,8 +2532,10 @@ function buildSeriesLaunchPayload(entry) {
       return [sn, en, ttl, rel, ov, pct, String(v.id), thumb];
     });
 
+    const addonEpId = /^tt\d+:/.test(epId) ? epId
+      : (cached.cs3?.imdbId ? `${cached.cs3.imdbId}:${curS}:${curE}` : epId);
     const streamAddons = S.addons
-      .filter((a) => Stremio.addonSupports(a, 'stream', 'series', epId))
+      .filter((a) => Stremio.addonSupports(a, 'stream', 'series', addonEpId))
       .map((a) => ({ name: a.name || '', baseUrl: a.baseUrl || '' }))
       .filter((a) => a.baseUrl);
 
@@ -2452,7 +2547,7 @@ function buildSeriesLaunchPayload(entry) {
       epId,
       episodes,
       streamAddons,
-      cs3: entry.cs3 || cached.cs3 || null,
+      cs3: cached.cs3 || Cs3.getCrossLaunch(baseKey) || null,
     });
   } catch (_) {
     return '';
@@ -3087,6 +3182,7 @@ document.addEventListener('click', async (e) => {
       break;
     case 'playEp': {
       if (Date.now() < cwSuppressClickUntil) break;
+      if (getItem(k.split('|')[0])?.cs3Plugin) { playCs3EpisodeByKey(k, false); break; }
       const epId = b.dataset.ep || '';
       const label = b.dataset.title || epId;
       const imdbId = b.dataset.imdb || '';
@@ -3222,14 +3318,17 @@ window.onAppResume = () => {
 };
 
 // Boot
+restoreCs3State();
 applyMotionPref();
 refreshProgress();
 refreshLastLinks();
 renderDock();
 try {
   const cachedRows = JSON.parse(localStorage.getItem('strembox_home_cache') || '[]');
-  if (Array.isArray(cachedRows) && cachedRows.length) {
-    homeRows = cachedRows;
+  const cachedCs3Boot = (typeof Cs3 !== 'undefined' && Cs3.cachedHomeRows)
+    ? Cs3.cachedHomeRows() : [];
+  if ((Array.isArray(cachedRows) && cachedRows.length) || cachedCs3Boot.length) {
+    homeRows = [...(Array.isArray(cachedRows) ? cachedRows : []), ...cachedCs3Boot];
     setHeroFromRows(homeRows);
     renderHomeShell(false);
   }
