@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Asal app version native se; hardcode sirf fallback hai.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '1.6.8'; } catch (_) { return '1.6.8'; }
+  try { return native?.getAppVersion?.() || '1.6.9'; } catch (_) { return '1.6.9'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -702,6 +702,12 @@ function renderContinueRow() {
     .sort((a, b) => (b[1].at || 0) - (a[1].at || 0))
     .slice(0, 30);
   if (!entries.length) return '';
+  entries.forEach(([pk], i) => {
+    const e = cwEntry(pk);
+    if (e.imdb) setTimeout(() => {
+      Stremio.fetchMeta(S.addons.filter((a) => a.enabled !== false), pk.includes('|') ? 'series' : 'movie', e.imdb, e.title).catch(() => {});
+    }, i * 80);
+  });
   const cards = entries.map(([pk]) => {
     const e = cwEntry(pk);
     return `<div class="cwItem">${btn(
@@ -1045,15 +1051,15 @@ async function loadHomeCatalogs(force = false) {
   // titles ka metadata peeche se le aao, details turant khule.
   setTimeout(() => {
     const seenPf = new Set();
-    homeRows.flatMap((r) => r.items).slice(0, 24).forEach((m, i) => {
+    homeRows.flatMap((r) => r.items).slice(0, 96).forEach((m, i) => {
       const k = itemKey(m);
       if (seenPf.has(k)) return;
       seenPf.add(k);
       setTimeout(() => {
         Stremio.fetchMeta(S.addons.filter((a) => a.enabled !== false), m.type || 'movie', m.id, m.name).catch(() => {});
-      }, i * 350);
+      }, i * 80);
     });
-  }, 2500);
+  }, 600);
 
   heroItems = [];
   if (homeRows.length) {

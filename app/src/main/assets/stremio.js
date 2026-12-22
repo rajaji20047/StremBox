@@ -396,7 +396,7 @@ const Stremio = (() => {
         const saved = JSON.parse(localStorage.getItem('strembox_meta_cache') || '{}');
         saved[cacheKey] = out;
         const keys = Object.keys(saved);
-        while (keys.length > 120) delete saved[keys.shift()];
+        while (keys.length > 300) delete saved[keys.shift()];
         localStorage.setItem('strembox_meta_cache', JSON.stringify(saved));
       } catch (_) {}
       return out;
