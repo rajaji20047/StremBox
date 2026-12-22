@@ -270,6 +270,9 @@ const Stremio = (() => {
     const seenMeta = new Set();
     const metas = (Array.isArray(data?.metas) ? data.metas : []).filter((m) => {
       if (!m || !m.id || !m.name) return false;
+      // Dead title: no poster/background fetched = not shown
+      // in the row (KING 2026-12-22).
+      if (!m.poster && !m.background) return false;
       const k = `${m.type || type}:${String(m.id).trim()}`;
       if (seenMeta.has(k)) return false;
       seenMeta.add(k);
@@ -283,11 +286,7 @@ const Stremio = (() => {
   // TMDB metadata (KING 2026-12-22): v3 API key AND v4 read
   // token both work; app detects by shape. Key stays on phone.
   function tmdbKey() {
-    try {
-      const saved = (localStorage.getItem('strembox_tmdb_key') || '').trim();
-      if (saved) return saved;
-    } catch (_) {}
-    // Build-time key from GitHub secret.
+    // Secret-only key, hardened in native (KING 2026-12-22).
     try { return String(window.Native?.getTmdbKey?.() || '').trim(); } catch (_) { return ''; }
   }
   async function tmdbFetch(path) {

@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Asal app version native se; hardcode sirf fallback hai.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '1.5.6'; } catch (_) { return '1.5.6'; }
+  try { return native?.getAppVersion?.() || '1.5.7'; } catch (_) { return '1.5.7'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -441,16 +441,16 @@ document.addEventListener('error', (ev) => {
   }
 
   const tries = Number(img.dataset.fbStep || 0);
-  if (!imdb || tries >= 2) {
-    img.classList.add('imgDead');
-    return;
-  }
+  const dropCard = () => {
+    // Poster dead after all retries: title leaves the row.
+    const card = img.closest('.top10Item,.wideCard,.banner,button.poster');
+    if (card && !img.closest('.dtCover')) card.remove();
+    else img.classList.add('imgDead');
+  };
+  if (!imdb || tries >= 2) { dropCard(); return; }
 
   const cands = metahubCandidates(imdb, kind).filter((u) => u !== curSrc && !deadImgUrls.has(u));
-  if (!cands.length) {
-    img.classList.add('imgDead');
-    return;
-  }
+  if (!cands.length) { dropCard(); return; }
   img.dataset.fbStep = String(tries + 1);
   img.setAttribute('src', cands[0]);
 }, true);
@@ -945,6 +945,20 @@ function renderHomeShell(loading = false) {
     <div style="height:calc(var(--dock) + 28px)"></div>
   </div>`;
   startHeroRotation();
+  // Top logo bar scrolls away on scroll down, returns on
+  // scroll up (KING 2026-12-22).
+  const scroller = $('#main .view.scroll');
+  const bar = $('#main .bar.home');
+  if (scroller && bar) {
+    let lastY = 0;
+    scroller.addEventListener('scroll', () => {
+      const y = scroller.scrollTop;
+      if (y > 90 && y > lastY + 4) bar.classList.add('away');
+      else if (y < lastY - 4 || y <= 90) bar.classList.remove('away');
+      bar.classList.toggle('floating', y > 40);
+      lastY = y;
+    }, { passive: true });
+  }
 }
 
 let homeLoadGen = 0;
@@ -2185,19 +2199,6 @@ function openSettings() {
       </button>
     </div>
 
-    <h2 class="sub">Metadata</h2>
-    <div class="group">
-      <div class="setting" style="flex-direction:column;align-items:stretch;gap:8px;">
-        <span class="flex">TMDB key<small>v3 API key ya v4 Read Access Token — dono chalegi. Logo/poster/metadata sab jagah.</small></span>
-        <input id="tmdbKeyInput" type="text" autocomplete="off" autocapitalize="off" spellcheck="false"
-          placeholder="TMDB key yahan paste karo"
-          value="${html((() => { try { return localStorage.getItem('strembox_tmdb_key') || ''; } catch (_) { return ''; } })())}"
-          style="width:100%;box-sizing:border-box;padding:12px;border-radius:10px;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.06);color:#fff;font-size:13px;">
-        <button type="button" class="cta primary" id="tmdbKeySave" style="width:100%;">Save + test connection</button>
-        <small id="tmdbKeyStatus" style="color:var(--dim);"></small>
-      </div>
-    </div>
-
     <h2 class="sub">Diagnostic</h2>
     <div class="group">
       ${btn('playerLogs', 'Player Logs', icon('rows', 22) + '<span class="flex">Player Logs<small>Engine, buffering, error and reconnect logs. Share as .txt or copy.</small></span>' + icon('right', 16), 'setting')}
@@ -2277,16 +2278,6 @@ function openSettings() {
     notify(on ? 'Player fallback on' : 'Only source will change on error');
   });
   wireSwitch('#tgMotion', 'reduceMotion', (on) => notify(on ? 'Reduced motion enabled' : 'Animations enabled'));
-  $('#tmdbKeySave', layer)?.addEventListener('click', async () => {
-    const input = $('#tmdbKeyInput', layer);
-    const status = $('#tmdbKeyStatus', layer);
-    const key = (input?.value || '').trim();
-    try { localStorage.setItem('strembox_tmdb_key', key); } catch (_) {}
-    if (status) status.textContent = 'Test ho raha hai…';
-    const r = await Stremio.tmdbTest(key);
-    if (status) status.textContent = r.msg;
-    notify(r.msg);
-  });
   wireSwitch('#tgHistory', 'pauseHistory', (on) => notify(on ? 'History paused' : 'History resumed'));
 }
 
