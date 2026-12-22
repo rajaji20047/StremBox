@@ -4210,6 +4210,11 @@ class PlayerActivity : AppCompatActivity() {
     private fun saveProgressAndFinish() {
         plog("finish: save progress and close player")
         saveCurrentProgress()
+        // Band karte hi awaz bhi band: sab engine turant pause+stop.
+        try { exoPlayer?.pause(); exoPlayer?.stop() } catch (_: Throwable) {}
+        if (mpvActive) mpvExec { it.setPropertyBoolean("pause", true); it.command("stop") }
+        if (mpv2Active) mpv2Exec { it.setPropertyBoolean("pause", true); it.command("stop") }
+        abandonAudioFocus()
         finish()
     }
 
