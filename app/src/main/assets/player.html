@@ -307,7 +307,11 @@
         max-height: 87vh;
         display: flex;
         flex-direction: column;
-        background: rgba(22, 22, 24, 0.980);
+        background: rgba(28, 28, 34, 0.55);
+        backdrop-filter: blur(18px) saturate(1.4);
+        -webkit-backdrop-filter: blur(18px) saturate(1.4);
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        border-bottom: 0;
         border-radius: 20px 20px 0 0;
         padding: 2px 22px var(--safe);
         box-shadow: 0 -12px 50px rgba(0, 0, 0, 0.400);
@@ -336,17 +340,25 @@
       }
       #options button {
         width: 100%;
-        min-height: 45px;
+        min-height: 48px;
         justify-content: space-between;
         text-align: left;
         white-space: normal;
-        padding: 8px 0;
-        color: #dfdfe5;
-        border-bottom: 1px solid rgba(255, 255, 255, 0.047);
+        padding: 11px 14px;
+        margin: 0 0 8px;
+        color: #f2f2f6;
+        background: rgba(255, 255, 255, 0.08);
+        border: 1px solid rgba(255, 255, 255, 0.13);
+        border-radius: 16px;
+      }
+      #options button:active {
+        background: rgba(255, 255, 255, 0.16);
       }
       #options button.on {
         color: white;
         font-weight: 750;
+        background: rgba(255, 255, 255, 0.15);
+        border-color: rgba(255, 255, 255, 0.28);
       }
       #options button.on svg {
         color: #ff253c;

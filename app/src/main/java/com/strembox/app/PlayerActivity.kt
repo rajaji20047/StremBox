@@ -1419,6 +1419,7 @@ class PlayerActivity : AppCompatActivity() {
                 m.setPropertyDouble("speed", speed)
                 m.setPropertyDouble("volume", if (boost) 170.0 else 130.0)
                 m.setPropertyBoolean("mute", isMuted)
+                m.setPropertyBoolean("pause", userPaused)
             }
             applyMpv2Aspect()
             return
@@ -1432,6 +1433,7 @@ class PlayerActivity : AppCompatActivity() {
                 // (session 0), and then the surround boost was
                 // silently never applied for the whole file.
                 applyExoCodecGain(player, exoSurroundBoost)
+                player.playWhenReady = !userPaused
             }
             applyExoAspect()
             return
@@ -1444,6 +1446,9 @@ class PlayerActivity : AppCompatActivity() {
             m.setPropertyDouble("speed", speed)
             m.setPropertyDouble("volume", if (boost) 170.0 else 130.0)
             m.setPropertyBoolean("mute", isMuted)
+            // File load hote hi pause state pakki (KING 2026-12-22
+            // manual source change par play nahi hota tha).
+            m.setPropertyBoolean("pause", userPaused)
         }
         applyMpvAspect()
     }
@@ -1699,6 +1704,8 @@ class PlayerActivity : AppCompatActivity() {
                         if (currentSpeed != 1.0f) m.setPropertyDouble("speed", currentSpeed.toDouble())
                         m.setPropertyBoolean("mute", muted)
                         val stillCaching = m.getPropertyBoolean("paused-for-cache") == true
+                        val durSec = m.getPropertyDouble("duration") ?: 0.0
+                        if (durSec > 0.0) lastDurationMs = (durSec * 1000.0).toLong()
                         chapters = try {
                             val n = m.getPropertyInt("chapter-list/count") ?: 0
                             (0 until n).mapNotNull { i ->
@@ -1763,6 +1770,8 @@ class PlayerActivity : AppCompatActivity() {
                             }
                         }
                         val stillCaching = m.getPropertyBoolean("paused-for-cache") == true
+                        val durSec2 = m.getPropertyDouble("duration") ?: 0.0
+                        if (durSec2 > 0.0) lastDurationMs = (durSec2 * 1000.0).toLong()
                         val tracks = readMpvTracksLocked(m)
                         mpvSurroundBoost = mpvSurroundBoostLocked(m)
                         handler.post {
@@ -2728,6 +2737,8 @@ class PlayerActivity : AppCompatActivity() {
                             }
                         }
                         val stillCaching = m.getPropertyBoolean("paused-for-cache") == true
+                        val durSec2 = m.getPropertyDouble("duration") ?: 0.0
+                        if (durSec2 > 0.0) lastDurationMs = (durSec2 * 1000.0).toLong()
                         val tracks = readMpv2TracksLocked(m)
                         mpv2SurroundBoost = mpv2SurroundBoostLocked(m)
                         handler.post {
@@ -4827,6 +4838,7 @@ class PlayerActivity : AppCompatActivity() {
             val resume = captureCurrentPosition()
             plog("source switch label=${row.optString(0).take(60)} source=${PlayerLogs.safeUrl(nextUrl)} resumeMs=$resume")
             streamUrl = nextUrl
+            lastDurationMs = 0L
             streamHeadersJson = row.optJSONObject(4)?.toString().orEmpty()
             markActiveSourceInJson(nextUrl)
             // Last link is saved when the source actually

@@ -451,11 +451,35 @@ const Stremio = (() => {
     // Teeno ek saath (KING 2026-12-22): TMDB, IMDb, addons
     // parallel; priority TMDB > IMDb > addon. Mil jaye to
     // cache, baar-baar try nahi.
-    const [tmdb, imdbMeta, meta] = await Promise.all([
-      tmdbMeta(type, id, nameHint).catch(() => null),
-      imdbFetch().catch(() => null),
-      addonFetch().catch(() => null),
-    ]);
+    // Details loading slow ki asal wajah (KING 2026-12-22):
+    // Promise.all sabse slow addon ka wait karta tha. Ab jo
+    // pehle mile wahi, TMDB ko 800ms ki pehle-waali chhoot.
+    const tagged = (p, k) => p.then((v) => ({ k, v })).catch(() => ({ k, v: null }));
+    const pTmdb = tagged(tmdbMeta(type, id, nameHint), 'tmdb');
+    const pImdb = tagged(imdbFetch(), 'imdb');
+    const pAddon = tagged(addonFetch(), 'addon');
+    let tmdb = null; let imdbMeta = null; let meta = null;
+    // Recheck 2026-12-22: pehla jawab null (addon 404) aaye to
+    // bhi slow ka wait nahi -- jo pehle SACH me mile wahi.
+    const pending = new Map([['tmdb', pTmdb], ['imdb', pImdb], ['addon', pAddon]]);
+    while (pending.size && !tmdb && !imdbMeta && !meta) {
+      const r = await Promise.race(pending.values());
+      pending.delete(r.k);
+      if (r.k === 'tmdb') tmdb = r.v;
+      if (r.k === 'imdb') imdbMeta = r.v;
+      if (r.k === 'addon') meta = r.v;
+    }
+    if (!tmdb && (imdbMeta || meta) && pending.has('tmdb')) {
+      const grace = await Promise.race([
+        pTmdb,
+        new Promise((r) => setTimeout(() => r(null), 800)),
+      ]);
+      if (grace && grace.v) tmdb = grace.v;
+    }
+    if (tmdb && type === 'series' && !tmdb.videos?.length && !imdbMeta && !meta) {
+      const rest = await Promise.all([pImdb, pAddon]);
+      imdbMeta = rest[0].v; meta = rest[1].v;
+    }
     if (tmdb) {
       if (type === 'series' && !tmdb.videos?.length) {
         const eps = imdbMeta?.videos?.length ? imdbMeta : meta;

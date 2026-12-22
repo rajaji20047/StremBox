@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Asal app version native se; hardcode sirf fallback hai.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '1.6.1'; } catch (_) { return '1.6.1'; }
+  try { return native?.getAppVersion?.() || '1.6.2'; } catch (_) { return '1.6.2'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -1040,6 +1040,20 @@ async function loadHomeCatalogs(force = false) {
   homeRows = results
     .filter((r) => r.status === 'fulfilled' && r.value.items.length)
     .map((r) => r.value);
+
+  // Metadata prefetch (KING 2026-12-22 slow): home ke pehle
+  // titles ka metadata peeche se le aao, details turant khule.
+  setTimeout(() => {
+    const seenPf = new Set();
+    homeRows.flatMap((r) => r.items).slice(0, 24).forEach((m, i) => {
+      const k = itemKey(m);
+      if (seenPf.has(k)) return;
+      seenPf.add(k);
+      setTimeout(() => {
+        Stremio.fetchMeta(S.addons.filter((a) => a.enabled !== false), m.type || 'movie', m.id, m.name).catch(() => {});
+      }, i * 350);
+    });
+  }, 2500);
 
   heroItems = [];
   if (homeRows.length) {
