@@ -153,6 +153,7 @@ class PlayerActivity : AppCompatActivity() {
     private var lastVolumePct = 50
     private var currentSpeed = 1.0f
     @Volatile private var lastPositionMs = 0L
+    @Volatile private var playbackStartedAtMs = 0L
     private var lastDurationMs = 0L
     private var isBuffering = true
     private var hasReportedStart = false
@@ -168,7 +169,7 @@ class PlayerActivity : AppCompatActivity() {
     @Volatile private var subChoiceLabel: String? = null
 
     // The one player: MPV (Stremio's libmpv-android fork, as
-    // ported; native libs renamed, see ensureMpvLocked). Every
+    // ported, original native lib names). Every
     // call into it is serialized on this single-thread executor
     // so surface attach/detach, loadfile and property writes can
     // never race each other.
