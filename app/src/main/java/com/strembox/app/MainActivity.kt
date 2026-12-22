@@ -588,7 +588,6 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        @JavascriptInterface
         fun getTmdbKey(): String = try {
             val obf = BuildConfig.TMDB_API_KEY_OBF
             if (obf.isEmpty()) "" else {
