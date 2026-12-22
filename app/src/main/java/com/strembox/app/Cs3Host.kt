@@ -25,15 +25,17 @@ import com.lagradost.cloudstream3.plugins.Plugin
 import com.lagradost.cloudstream3.plugins.PluginData
 import com.lagradost.cloudstream3.plugins.PluginManager
 import com.lagradost.cloudstream3.utils.extractorApis
-import dalvik.system.PathClassLoader
+import dalvik.system.DexClassLoader
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.zip.ZipFile
 
@@ -43,6 +45,7 @@ import java.util.zip.ZipFile
 object Cs3Host {
     private val io = Executors.newCachedThreadPool { r -> Thread(r, "cs3").apply { isDaemon = true } }
     private val loaded = linkedMapOf<String, Loaded>()
+    private val loadLocks = ConcurrentHashMap<String, Any>()
     private var hostReady = false
     private var activityRef: WeakReference<Activity>? = null
 
@@ -63,8 +66,9 @@ object Cs3Host {
         File(dir(ctx), id.replace(Regex("[^A-Za-z0-9._-]"), "_") + ".cs3")
 
     private fun prepare(ctx: Context) {
-        CloudStreamApp.context = ctx.applicationContext
-        setContext(WeakReference(ctx.applicationContext))
+        val identity = IdentityContext(ctx.applicationContext)
+        CloudStreamApp.context = identity
+        setContext(WeakReference(identity))
         if (!hostReady) {
             runCatching { app.initClient(ctx.applicationContext) }
             runCatching { app.defaultTimeOut = 60L }
@@ -78,7 +82,10 @@ object Cs3Host {
             val out = try {
                 handle(activity, JSONObject(json))
             } catch (t: Throwable) {
-                JSONObject().put("ok", false).put("error", t.message ?: t.javaClass.simpleName)
+                val chain = generateSequence(t) { it.cause }.take(4)
+                    .map { it.message ?: it.javaClass.simpleName }.distinct()
+                    .joinToString(" <- ")
+                JSONObject().put("ok", false).put("error", chain)
             }
             reply(requestId, out.toString())
         }
@@ -103,24 +110,66 @@ object Cs3Host {
     private fun install(ctx: Context, req: JSONObject): JSONObject {
         val id = req.getString("id")
         val url = req.getString("url")
+        require(url.startsWith("http://") || url.startsWith("https://")) { "Invalid plugin URL" }
         val dest = fileFor(ctx, id)
         val tmp = File(dest.parentFile, dest.name + ".tmp")
+        val bak = File(dest.parentFile, dest.name + ".bak")
+        tmp.delete()
         val conn = URL(url).openConnection() as HttpURLConnection
         conn.connectTimeout = 20000
         conn.readTimeout = 60000
-        conn.setRequestProperty("User-Agent", "StremBox")
-        conn.inputStream.use { input -> tmp.outputStream().use { input.copyTo(it) } }
-        // .cs3 = zip, manifest.json zaroor ho.
+        conn.instanceFollowRedirects = true
+        conn.setRequestProperty(
+            "User-Agent",
+            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36",
+        )
+        conn.setRequestProperty("Accept", "*/*")
+        try {
+            val code = conn.responseCode
+            require(code in 200..299) { "Download failed HTTP $code" }
+            conn.inputStream.use { input -> tmp.outputStream().use { input.copyTo(it) } }
+        } finally {
+            conn.disconnect()
+        }
+        // .cs3 = zip: manifest.json + classes.dex dono zaroor,
+        // aur pluginClassName khali na ho. Galat file purane
+        // chalte plugin ko na mare, isliye swap se pehle check.
         ZipFile(tmp).use { zip ->
-            require(zip.getEntry("manifest.json") != null) { "Invalid plugin file" }
+            val manifestEntry = zip.getEntry("manifest.json")
+                ?: error("Invalid plugin file: no manifest.json")
+            require(zip.getEntry("classes.dex") != null) { "Invalid plugin file: no classes.dex" }
+            val manifest = JSONObject(zip.getInputStream(manifestEntry).bufferedReader().readText())
+            require(manifest.optString("pluginClassName").isNotBlank()) {
+                "Invalid plugin file: no pluginClassName"
+            }
         }
         unload(id)
-        if (dest.exists()) dest.delete()
-        require(tmp.renameTo(dest)) { "Save failed" }
-        dest.setReadOnly()
-        val loadedPlugin = loadPlugin(ctx, id, req.optString("name", id), url)
-        return JSONObject().put("ok", true)
-            .put("providers", providerNames(loadedPlugin))
+        bak.delete()
+        val hadOld = dest.exists()
+        if (hadOld) {
+            dest.setWritable(true)
+            dest.renameTo(bak)
+        }
+        try {
+            require(tmp.renameTo(dest)) { "Save failed" }
+            // Android 14+: dynamically loaded dex read-only
+            // hona chahiye warna load fail hota hai.
+            dest.setReadOnly()
+            val loadedPlugin = loadPlugin(ctx, id, req.optString("name", id), url)
+            bak.delete()
+            return JSONObject().put("ok", true)
+                .put("providers", providerNames(loadedPlugin))
+        } catch (t: Throwable) {
+            // Naya plugin load nahi hua to purana wapas.
+            unload(id)
+            dest.setWritable(true)
+            dest.delete()
+            if (hadOld && bak.exists()) {
+                bak.renameTo(dest)
+                dest.setReadOnly()
+            }
+            throw t
+        }
     }
 
     private fun remove(ctx: Context, req: JSONObject): JSONObject {
@@ -129,6 +178,10 @@ object Cs3Host {
         val f = fileFor(ctx, id)
         f.setWritable(true)
         f.delete()
+        File(f.parentFile, f.name + ".tmp").delete()
+        File(f.parentFile, f.name + ".bak").delete()
+        File(dir(ctx), "native/" + id.replace(Regex("[^A-Za-z0-9._-]"), "_"))
+            .deleteRecursively()
         return JSONObject().put("ok", true)
     }
 
@@ -144,15 +197,35 @@ object Cs3Host {
     }
 
     private fun loadPlugin(ctx: Context, id: String, name: String, url: String?): Loaded {
-        synchronized(loaded) { loaded[id]?.let { return it } }
+        // Ek plugin ek hi baar load ho; parallel calls duplicate
+        // providers na banayein.
+        val lock = loadLocks.computeIfAbsent(id) { Any() }
+        synchronized(lock) {
+            synchronized(loaded) { loaded[id]?.let { return it } }
+            return loadPluginLocked(ctx, id, name, url)
+        }
+    }
+
+    private fun loadPluginLocked(ctx: Context, id: String, name: String, url: String?): Loaded {
         val file = fileFor(ctx, id)
         require(file.isFile) { "Plugin not installed" }
+        var hasResources = false
         val manifest = ZipFile(file).use { zip ->
             val entry = zip.getEntry("manifest.json") ?: error("No manifest.json")
+            hasResources = zip.getEntry("resources.arsc") != null
             JSONObject(zip.getInputStream(entry).bufferedReader().readText())
         }
         val className = manifest.optString("pluginClassName").ifBlank { error("No pluginClassName") }
-        val loader = PathClassLoader(file.absolutePath, ctx.applicationInfo.nativeLibraryDir, ctx.classLoader)
+        // Plugin ke bundled native libs (jni/<abi>/*.so) nikaal
+        // kar library search path me do; warna loadLibrary fail.
+        val nativeDir = extractNativeLibs(ctx, id, file)
+        val optimizedDir = File(ctx.codeCacheDir, "cs3").apply { mkdirs() }
+        val loader = DexClassLoader(
+            file.absolutePath,
+            optimizedDir.absolutePath,
+            nativeDir?.absolutePath ?: ctx.applicationInfo.nativeLibraryDir,
+            ctx.classLoader,
+        )
         val cls = loader.loadClass(className)
         require(BasePlugin::class.java.isAssignableFrom(cls)) { "Not a CS3 plugin" }
         @Suppress("UNCHECKED_CAST")
@@ -161,7 +234,7 @@ object Cs3Host {
         val identity = IdentityContext(ctx)
         CloudStreamApp.context = identity
         setContext(WeakReference(identity))
-        if (manifest.optBoolean("requiresResources") && instance is Plugin) {
+        if ((hasResources || manifest.optBoolean("requiresResources")) && instance is Plugin) {
             runCatching {
                 val assets = AssetManager::class.java.getDeclaredConstructor().newInstance()
                 AssetManager::class.java.getMethod("addAssetPath", String::class.java)
@@ -177,6 +250,16 @@ object Cs3Host {
         )
         try {
             if (instance is Plugin) instance.load(identity) else instance.load()
+        } catch (t: Throwable) {
+            // Aadha load hua plugin registry me na bache; warna
+            // retry par duplicate/tute providers milte hain.
+            PluginManager.unregister(file.absolutePath)
+            APIHolder.allProviders.filter { it !in before }.forEach { api ->
+                runCatching { APIHolder.allProviders.remove(api) }
+                runCatching { APIHolder.removePluginMapping(api) }
+            }
+            runCatching { instance.beforeUnload() }
+            throw t
         } finally {
             PluginManager.currentlyLoading = null
         }
@@ -184,9 +267,42 @@ object Cs3Host {
             .filter { it !in before || it.sourcePlugin == file.absolutePath }
             .distinct()
         providers.forEach { runCatching { it.init() } }
+        // Host extractor/provider map bhi taiyar rahe, warna
+        // kuch plugins ke loadExtractor calls khali laut-te hain.
+        runCatching { extractorApis.size }
+        runCatching { APIHolder.initAll() }
         val lp = Loaded(file, instance, providers)
         synchronized(loaded) { loaded[id] = lp }
         return lp
+    }
+
+    private fun extractNativeLibs(ctx: Context, id: String, file: File): File? {
+        val abi = android.os.Build.SUPPORTED_ABIS.firstOrNull() ?: return null
+        val outDir = File(dir(ctx), "native/" + id.replace(Regex("[^A-Za-z0-9._-]"), "_"))
+        var found = false
+        runCatching {
+            ZipFile(file).use { zip ->
+                val entries = zip.entries()
+                while (entries.hasMoreElements()) {
+                    val e = entries.nextElement()
+                    if (e.isDirectory) continue
+                    val parts = e.name.split('/')
+                    // jni/<abi>/lib*.so ya lib/<abi>/lib*.so
+                    if (parts.size == 3 && (parts[0] == "jni" || parts[0] == "lib") &&
+                        parts[1] == abi && parts[2].endsWith(".so")
+                    ) {
+                        outDir.mkdirs()
+                        val out = File(outDir, parts[2])
+                        zip.getInputStream(e).use { input ->
+                            out.outputStream().use { input.copyTo(it) }
+                        }
+                        out.setExecutable(true, false)
+                        found = true
+                    }
+                }
+            }
+        }
+        return if (found) outDir else null
     }
 
     private fun providerNames(lp: Loaded): JSONArray {
@@ -323,8 +439,10 @@ object Cs3Host {
         val api = api(ctx, req)
         val found = mutableListOf<JSONObject>()
         val subs = mutableListOf<JSONObject>()
+        // Timeout par jo links aa chuke hain wahi chalenge;
+        // ek slow extractor poori list nahi marega.
         runBlocking {
-            withTimeout(90000) {
+            withTimeoutOrNull(90000) {
                 api.loadLinks(req.getString("data"), false,
                     { sub ->
                         synchronized(subs) {
@@ -333,16 +451,28 @@ object Cs3Host {
                     },
                     { link ->
                         // Sirf asal media links; mismatch/page links nahi.
-                        val u = link.url
+                        val u = link.url.trim()
                         if (u.startsWith("http://") || u.startsWith("https://")) {
                             synchronized(found) {
-                                found.add(JSONObject()
-                                    .put("name", link.name)
-                                    .put("source", link.source)
-                                    .put("url", u)
-                                    .put("quality", link.quality)
-                                    .put("referer", link.referer)
-                                    .put("headers", JSONObject(link.headers ?: emptyMap<String, String>())))
+                                if (found.none { it.optString("url") == u }) {
+                                    found.add(JSONObject()
+                                        .put("name", link.name)
+                                        .put("source", link.source)
+                                        .put("url", u)
+                                        .put("quality", link.quality)
+                                        .put("referer", link.referer)
+                                        .put("type", when {
+                                            link.isM3u8() -> "m3u8"
+                                            link.isDash() -> "dash"
+                                            else -> "video"
+                                        })
+                                        // getAllHeaders: referer/UA/cookies
+                                        // samet poore headers, kuch chute nahi.
+                                        .put("headers", JSONObject(
+                                            runCatching { link.getAllHeaders() }
+                                                .getOrDefault(link.headers ?: emptyMap())
+                                        )))
+                                }
                             }
                         }
                     })

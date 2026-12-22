@@ -20,3 +20,56 @@
 -dontwarn org.mozilla.**
 -dontwarn com.github.Blatzar.**
 -dontwarn com.google.re2j.**
+
+# CS3 plugin dex runtime par host ki kotlin stdlib use karta hai;
+# R8 obfuscate/strip kare to Function0 resolution fail hota hai.
+-keep class kotlin.** { *; }
+-keep interface kotlin.** { *; }
+-dontwarn kotlin.**
+-keep class kotlinx.coroutines.** { *; }
+-dontwarn kotlinx.coroutines.**
+
+# CS3 plugin dex host ki saari shared libs ko asal naam se
+# dhoondhta hai (okhttp, jsoup, gson, ktor...). R8 inhe
+# obfuscate/strip kare to install par hi
+# NoClassDefFoundError / Failed resolution aata hai.
+# Isliye plugin-visible har library keep hai.
+-keep class okhttp3.** { *; }
+-keep interface okhttp3.** { *; }
+-keep class okio.** { *; }
+-keep interface okio.** { *; }
+-keep class org.jsoup.** { *; }
+-keep class com.google.gson.** { *; }
+-keep class com.fasterxml.jackson.** { *; }
+-keep class io.ktor.** { *; }
+-keep interface io.ktor.** { *; }
+-keep class dev.whyoleg.** { *; }
+-keep interface dev.whyoleg.** { *; }
+-keep class com.fleeksoft.** { *; }
+-keep class org.schabi.newpipe.** { *; }
+-keep class retrofit2.** { *; }
+-keep interface retrofit2.** { *; }
+-keep class org.mozilla.javascript.** { *; }
+-keep class me.xdrop.** { *; }
+-keep class com.uwetrottmann.** { *; }
+-keep class org.conscrypt.** { *; }
+-keep class kotlinx.** { *; }
+-keep interface kotlinx.** { *; }
+-keep class androidx.** { *; }
+-keep interface androidx.** { *; }
+-keep class org.jetbrains.annotations.** { *; }
+-dontwarn okhttp3.**
+-dontwarn okio.**
+-dontwarn org.jsoup.**
+-dontwarn com.google.gson.**
+-dontwarn com.fasterxml.jackson.**
+-dontwarn io.ktor.**
+-dontwarn dev.whyoleg.**
+-dontwarn com.fleeksoft.**
+-dontwarn org.schabi.newpipe.**
+-dontwarn retrofit2.**
+-dontwarn me.xdrop.**
+-dontwarn com.uwetrottmann.**
+-dontwarn org.conscrypt.**
+-dontwarn kotlinx.**
+-dontwarn androidx.**

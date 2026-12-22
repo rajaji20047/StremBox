@@ -402,14 +402,15 @@
         height: 72px;
         margin: -36px;
         background: url('logo.webp') center/contain no-repeat;
-        animation: beat 0.9s ease-in-out infinite;
+        animation: breathe 2.4s ease-in-out infinite;
         transition: opacity 250ms ease;
         pointer-events: none;
         z-index: 6;
       }
-      @keyframes beat {
-        0%, 100% { transform: scale(1); opacity: 0.75; }
-        50% { transform: scale(1.18); opacity: 1; }
+      /* Saans leta hua logo: dheere bada, dheere chhota. */
+      @keyframes breathe {
+        0%, 100% { transform: scale(0.94); opacity: 0.65; }
+        50% { transform: scale(1.06); opacity: 1; }
       }
       body.show #buffer {
         top: 49.4%;
@@ -777,7 +778,7 @@
         width: 72px;
         height: 72px;
         background: url('logo.webp') center/contain no-repeat;
-        animation: beat 0.9s ease-in-out infinite;
+        animation: breathe 2.4s ease-in-out infinite;
       }
       body.starting #controls button:disabled:not(#play),
       body.starting #timeline { opacity: .46; }
@@ -788,7 +789,7 @@
       body.starting #seek::-webkit-slider-thumb { opacity: 0; }
       #controls #muteAudio, #controls #lock { flex: none; }
       @media (prefers-reduced-motion: reduce) {
-        body.starting #loadingRing { animation: none; }
+        body.starting #loadingRing, #buffer { animation: none; }
       }
       #words {
         --size: 1;
@@ -1101,34 +1102,7 @@
       }
       #actions { display: flex; flex-wrap: nowrap; overflow-x: auto; gap: 6px; justify-content: safe center; padding-inline: 8px; }
       #actions button { white-space: nowrap; flex-shrink: 0; padding: 6px 10px; font-size: 12.5px; }
-      #bar #playerName {
-        display: flex !important;
-        align-items: center !important;
-        justify-content: center !important;
-        box-sizing: border-box !important;
-        width: auto !important;
-        min-width: max-content !important;
-        flex: 0 0 auto !important;
-        min-height: 34px !important;
-        height: 34px !important;
-        padding: 0 4px !important;
-        margin-right: 4px !important;
-        border-radius: 0 !important;
-        background: transparent !important;
-        border: 0 !important;
-        box-shadow: none !important;
-        font-size: 13.5px !important;
-        line-height: 1 !important;
-        letter-spacing: 0.01em !important;
-        font-weight: 700 !important;
-        color: #fff !important;
-        text-shadow: 0 1px 4px rgba(0, 0, 0, 0.85) !important;
-        white-space: nowrap !important;
-      }
-      #bar #playerName svg {
-        display: none !important;
-      }
-      /* MPV naam aur HW/SW label only, button nahi. */
+      /* Top par sirf decoder switch, player naam nahi. */
       #bar #decoder {
         display: flex;
         align-items: center;
@@ -1141,7 +1115,10 @@
         color: #fff;
         text-shadow: 0 1px 4px rgba(0, 0, 0, 0.85);
         white-space: nowrap;
-        pointer-events: none;
+        background: transparent;
+        border: 0;
+        padding: 6px 8px;
+        cursor: pointer;
       }
 
       /* ===== Simple bottom sheet panels ===== */
@@ -1377,8 +1354,7 @@
       <div id="bar">
         <div class="tools"><button id="back" aria-label="Back"></button><span id="caption"></span></div>
         <div class="tools">
-          <span id="playerName" aria-label="Player">MPV</span>
-          <span id="decoder" aria-label="Decoder">HW</span>
+          <button id="decoder" aria-label="Decoder">Auto</button>
           <button id="muteAudio" aria-label="Mute"></button>
           <button id="lock" aria-label="Lock screen"></button>
         </div>
@@ -1755,6 +1731,7 @@
         if (!data || !Number.isFinite(data.d) || data.d <= 0) {
           if (data) {
             if (data.decoderMode) state.decoderMode = data.decoderMode;
+            if (data.decoderPick) state.decoderPick = data.decoderPick;
             buffering(!!data.lost || data.wait !== false);
             syncActions();
           }
@@ -2114,15 +2091,13 @@
           epBtn.disabled = false;
           if (!epBtn.hidden && epBtn.textContent !== 'Episodes') label('episodes', 'Episodes', 'episodes');
         }
-        const engBtn = $('playerName');
-        if (engBtn) {
-          engBtn.hidden = false;
-          if (engBtn.textContent !== 'MPV') engBtn.textContent = 'MPV';
-        }
         const decBtn = $('decoder');
         if (decBtn) {
           decBtn.hidden = false;
-          const decLabel = state.decoderMode || 'HW';
+          const actual = state.decoderMode || 'HW';
+          const decLabel = state.decoderPick === 'sw' ? 'SW'
+            : state.decoderPick === 'hw' ? actual
+            : 'Auto · ' + actual;
           if (decBtn.textContent !== decLabel) decBtn.textContent = decLabel;
         }
         const audioTracks = available('audio');
@@ -2232,6 +2207,7 @@
           audio:'Audio & language',
           tracks: trackLabel(),
           speed: 'Playback speed',
+          decoder: 'Decoder',
           resolution: 'Video quality',
           timing: 'Subtitle timing',
           appearance:'Subtitle appearance',
@@ -2243,7 +2219,13 @@
         menuVersion = signature();
         $('return').hidden = !from;
         const sub = activeSubtitle();
-        if(id==='speed')speedRail();
+        if(id==='decoder'){
+          const pick = state.decoderPick || 'auto';
+          row('Auto — source ke hisaab se', pick==='auto', ()=>{state.decoderPick='auto';send('decoder',0);syncActions();});
+          row('HW — hardware', pick==='hw', ()=>{state.decoderPick='hw';send('decoder',1);syncActions();});
+          row('SW — software', pick==='sw', ()=>{state.decoderPick='sw';send('decoder',2);syncActions();});
+        }
+        else if(id==='speed')speedRail();
         else if(id==='resolution'){
           const q=available('quality');
           const current=state.height?Math.round(state.height)+'p':'';
@@ -2825,6 +2807,8 @@
             break;
           case 'tempo':
             openPanel('speed');break;
+          case 'decoder':
+            openPanel('decoder');break;
           case 'quality': {
             const nextFmt = ((state.formatMode || 0) + 1) % 5;
             state.formatMode = nextFmt;

@@ -823,8 +823,12 @@ class PlayerActivity : AppCompatActivity() {
                 path.endsWith(".m4v")
             ) {
                 false
-            } else if (host == "hubcloud.mov" || host.endsWith(".hubcloud.mov") ||
-                host.startsWith("hubcloud.")
+            } else if (host.startsWith("hubcloud.") || host.startsWith("hubdrive.") ||
+                host.contains(".hubdrive.") || host.startsWith("gdflix.") ||
+                host.contains(".gdflix.") || host.startsWith("gdtot.") ||
+                host.contains(".gdtot.") || host.startsWith("filepress.") ||
+                host.contains(".filepress.") || host.startsWith("driveleech.") ||
+                host.contains(".driveleech.")
             ) {
                 // Any non-media hubcloud URL is a landing page
                 // (log 2026-12-21: non-/drive/ hubcloud source
@@ -987,9 +991,9 @@ class PlayerActivity : AppCompatActivity() {
         m.setOptionString("profile", "fast")
         m.setOptionString("force-window", "no")
         m.setOptionString("idle", "yes")
-        // HW on: mediacodec chain with auto SW fallback.
-        // HW off (Settings switch): SW only.
-        m.setOptionString("hwdec", if (PlayerPrefs.getHwDecodeMpv(this)) "mediacodec,mediacodec-copy,no" else "no")
+        // Decoder switch: Auto = auto-safe (source ke hisaab
+        // se), HW = mediacodec chain, SW = no.
+        m.setOptionString("hwdec", PlayerPrefs.hwdecValue(this))
         m.setOptionString("hr-seek", "yes")
         m.setOptionString("hr-seek-framedrop", "yes")
         m.setOptionString("framedrop", "decoder+vo")
@@ -1354,7 +1358,7 @@ class PlayerActivity : AppCompatActivity() {
                             val u = mpvPendingUrl
                             mpvPendingUrl = ""
                             applyMpvHeadersLocked(m)
-                            m.setPropertyString("hwdec", if (PlayerPrefs.getHwDecodeMpv(this)) "mediacodec,mediacodec-copy,no" else "no")
+                            m.setPropertyString("hwdec", PlayerPrefs.hwdecValue(this))
                             m.setPropertyBoolean("pause", userPaused)
                             m.setPropertyBoolean("mute", muted)
                             m.setPropertyString("aid", "auto")
@@ -1946,10 +1950,11 @@ class PlayerActivity : AppCompatActivity() {
                     "mediacodec-copy" -> "HW"
                     "no" -> "SW"
                     // Not reported yet: label follows the
-                    // Settings HW/SW switch, never a guess.
+                    // decoder pick, never a guess.
                     else -> if (PlayerPrefs.getHwDecodeMpv(this)) "HW" else "SW"
                 },
             )
+            .put("decoderPick", PlayerPrefs.getDecoderMode(this))
             .put("audio", buildAudioJson())
             .put("subs", buildSubJson())
             .put("skip", run {
@@ -2356,6 +2361,20 @@ class PlayerActivity : AppCompatActivity() {
                 startPlayback(resume)
             }
 
+            "decoder" -> {
+                val mode = when (value.roundToInt()) {
+                    1 -> PlayerPrefs.DECODER_HW
+                    2 -> PlayerPrefs.DECODER_SW
+                    else -> PlayerPrefs.DECODER_AUTO
+                }
+                PlayerPrefs.setDecoderMode(this, mode)
+                plog("user decoder pick=$mode hwdec=${PlayerPrefs.hwdecValue(this)}")
+                // Live apply: mpv decoder reinit karta hai,
+                // manual pick aage ke source/episode par bhi sticks.
+                if (mpvActive) mpvExec { it.setPropertyString("hwdec", PlayerPrefs.hwdecValue(this)) }
+                sendState()
+            }
+
             "episode" -> switchEpisode(value.roundToInt())
         }
     }
@@ -2420,6 +2439,14 @@ class PlayerActivity : AppCompatActivity() {
                                     !directUrl.startsWith("https://")) ||
                                 isLandingPageUrl(directUrl) || !seen.add(directUrl)
                             ) continue
+                            // Mismatch episode link bahar (addon/CS3
+                            // link-box wala hi rule).
+                            val epText = l.optString("name", "") + " " + l.optString("source", "")
+                            val epM = Regex("(?i)\\bs(\\d{1,2})[ ._-]?e(\\d{1,3})\\b").find(epText)
+                            if (epM != null &&
+                                (epM.groupValues[1].toInt() != nextSeason ||
+                                    epM.groupValues[2].toInt() != nextEp)
+                            ) continue
                             val lbl = l.optString("name", cs3.optString("provider"))
                                 .replace(Regex("\\s+"), " ").trim().take(300)
                             val sub = (if (l.optInt("quality") > 0) "${l.optInt("quality")}p · " else "") +
@@ -2437,6 +2464,18 @@ class PlayerActivity : AppCompatActivity() {
                         }
                     }
                 }
+                // CAM last, quality pehle: pehla link hi
+                // chalega to wahi sabse sahi ho.
+                rows.sortWith(compareBy(
+                    { r: JSONArray ->
+                        if (Regex("(?i)\\b(cam|hdcam|hdts|telesync|predvd)\\b")
+                                .containsMatchIn(r.optString(0) + " " + r.optString(1))) 1 else 0
+                    },
+                    { r: JSONArray ->
+                        -(Regex("(\\d{3,4})p").find(r.optString(1))
+                            ?.groupValues?.get(1)?.toIntOrNull() ?: 0)
+                    },
+                ))
                 if (destroyed || reqGen != episodeFetchGen) return@Thread
                 val foundSources = JSONArray()
                 rows.forEach { foundSources.put(it) }
@@ -2515,10 +2554,10 @@ class PlayerActivity : AppCompatActivity() {
                                     isLandingPageUrl(directUrl)
                                 ) continue
                                 val lbl = st.optString("name", adName)
-                                    .replace(Regex("\\s+"), " ").trim().take(80)
+                                    .replace(Regex("\\s+"), " ").trim().take(300)
                                 val sub = st.optString(
                                     "title", st.optString("description", adName),
-                                ).replace(Regex("\\s+"), " ").trim().take(120)
+                                 ).replace(Regex("\\s+"), " ").trim().take(500)
                                 val srcRow = JSONArray().put(lbl).put(sub).put(directUrl).put(0)
                                 st.optJSONObject("behaviorHints")
                                     ?.optJSONObject("proxyHeaders")
@@ -2603,6 +2642,11 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun httpGetString(urlStr: String): String? {
+        // Ek retry: ek jhatka episode links na mare.
+        return httpGetStringOnce(urlStr) ?: httpGetStringOnce(urlStr)
+    }
+
+    private fun httpGetStringOnce(urlStr: String): String? {
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {

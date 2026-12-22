@@ -9,17 +9,44 @@ object PlayerPrefs {
     private const val LAST_LINK_NAME = "strembox_last_link"
 
     private const val KEY_HW_DECODE_MPV = "hwDecodeMpv"
+    private const val KEY_DECODER_MODE = "decoderModeMpv"
 
-    // KING 2026-12-21: Settings hardware decoding on/off for
-    // MPV, the one player. On (default): HW first, auto SW
-    // fallback. Off: SW only.
-    fun getHwDecodeMpv(ctx: Context): Boolean =
+    const val DECODER_AUTO = "auto"
+    const val DECODER_HW = "hw"
+    const val DECODER_SW = "sw"
+
+    // KING 2026-12-23: decoder switch Auto / HW / SW.
+    // Auto (default): source ke hisaab se khud select.
+    // Manual HW/SW pick sticks. Purani Settings HW switch
+    // value se migration: off tha to SW, on tha to Auto.
+    fun getDecoderMode(ctx: Context): String {
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val mode = prefs.getString(KEY_DECODER_MODE, null)
+        if (mode == DECODER_AUTO || mode == DECODER_HW || mode == DECODER_SW) return mode
+        return if (prefs.getBoolean(KEY_HW_DECODE_MPV, true)) DECODER_AUTO else DECODER_SW
+    }
+
+    fun setDecoderMode(ctx: Context, mode: String) {
+        val m = if (mode == DECODER_HW || mode == DECODER_SW) mode else DECODER_AUTO
         ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_HW_DECODE_MPV, true)
+            .edit()
+            .putString(KEY_DECODER_MODE, m)
+            // Settings HW switch sync: SW par off, Auto/HW par on.
+            .putBoolean(KEY_HW_DECODE_MPV, m != DECODER_SW)
+            .apply()
+    }
+
+    fun getHwDecodeMpv(ctx: Context): Boolean = getDecoderMode(ctx) != DECODER_SW
 
     fun setHwDecodeMpv(ctx: Context, on: Boolean) {
-        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit().putBoolean(KEY_HW_DECODE_MPV, on).apply()
+        setDecoderMode(ctx, if (on) DECODER_AUTO else DECODER_SW)
+    }
+
+    // mpv hwdec value for the picked mode.
+    fun hwdecValue(ctx: Context): String = when (getDecoderMode(ctx)) {
+        DECODER_HW -> "mediacodec,mediacodec-copy"
+        DECODER_SW -> "no"
+        else -> "auto-safe"
     }
 
     private const val KEY_LAST_VOLUME = "lastVolumePct"
