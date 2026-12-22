@@ -4403,6 +4403,14 @@ class PlayerActivity : AppCompatActivity() {
                 sendState()
             }
 
+            "zoom" -> {
+                val z = value.coerceIn(1.0, 3.0).toFloat()
+                if (::videoContainer.isInitialized) {
+                    videoContainer.scaleX = z
+                    videoContainer.scaleY = z
+                }
+            }
+
             "back" -> {
                 plog("user back")
                 saveProgressAndFinish()
