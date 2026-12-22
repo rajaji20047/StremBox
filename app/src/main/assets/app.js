@@ -8,9 +8,9 @@
 const STORE_KEY = 'strembox_state_v1';
 const native = window.Native || null;
 
-// Asal app version native se; hardcode sirf fallback hai.
+// Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '1.9.2'; } catch (_) { return '1.9.2'; }
+  try { return native?.getAppVersion?.() || '1.9.3'; } catch (_) { return '1.9.3'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -40,9 +40,9 @@ function cloneCinemeta() {
   return JSON.parse(JSON.stringify(Stremio.DEFAULT_CINEMETA));
 }
 
-// Catalog duplication protection: ek addon ki pehchan URL ke
-// chhote fark (http/https, www, trailing slash, manifest.json)
-// se nahi badalti, isliye wahi addon dobara add nahi hoga.
+// Catalog duplication protection: an addon identity does not
+// change with small URL differences (http/https, www,
+// trailing slash, manifest.json), so it won't re-add.
 function canonicalAddonKey(raw) {
   try {
     const u = new URL(Stremio.normalizeAddonUrl(raw));
@@ -84,7 +84,7 @@ function dedupeAddons(list) {
     dedupeAddonCatalogs(addon);
     const idx = out.findIndex((a) => sameAddon(a, addon));
     if (idx < 0) out.push(addon);
-    // Duplicate me enabled wala rakho taaki catalogs gayab na hon.
+    // Among duplicates keep the enabled one so catalogs stay.
     else if (out[idx].enabled === false && addon.enabled !== false) out[idx] = addon;
   }
   return out;
@@ -116,7 +116,7 @@ function loadState() {
         if (!s.metaMap || typeof s.metaMap !== 'object') s.metaMap = {};
         if (!s.lastSeason || typeof s.lastSeason !== 'object') s.lastSeason = {};
         if (!s.lastEpisode || typeof s.lastEpisode !== 'object') s.lastEpisode = {};
-        // Ek hi player hai: MPV. Purani player choices saaf.
+        // Only one player: MPV. Clear old player choices.
         delete s.autoFallback;
         delete s.engine;
         delete s.hwDecodeExo;
@@ -205,8 +205,8 @@ function save() {
   try {
     localStorage.setItem(STORE_KEY, JSON.stringify(S));
   } catch (_) {
-    // Quota full: purana meta cache kaat kar phir save, warna
-    // CS3 plugin state restart par gayab ho jata tha.
+    // Quota full: trim old meta cache, then save again, else
+    // CS3 plugin state vanished on restart.
     try {
       const keys = Object.keys(S.metaMap || {});
       keys.slice(0, Math.max(0, keys.length - 100)).forEach((k) => delete S.metaMap[k]);
@@ -219,8 +219,8 @@ function save() {
   applyMotionPref();
 }
 
-// Restart par CS3 state native backup se wapas (localStorage
-// me na mile ya purana ho to bhi catalog bache rahen).
+// On restart, restore CS3 state from native backup (so
+// catalogs survive missing/stale localStorage).
 function restoreCs3State() {
   try {
     const raw = native?.getCs3State?.();
@@ -236,7 +236,8 @@ function notify(msg) {
   el.textContent = String(msg || '');
   el.classList.add('on');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove('on'), 2300);
+  toastTimer = setTimeout(() => el.classList.remove('on'),
+    el.textContent.length > 60 ? 5000 : 2300);
 }
 
 function icon(name, size = 24, filled = false) {
@@ -295,6 +296,16 @@ function openSheet(title, bodyHtml, cls = '', headAction = '') {
   });
   $('#layers').appendChild(layer);
   return layer;
+}
+
+// One link box at a time (KING 2026-12-23): a second open used to
+// stack a second box under the first, so closing one left another
+// behind. Every picker open first removes any existing link box.
+function closeStreamSheets() {
+  $$('.layer.streamSheet').forEach((el) => el.remove());
+}
+function streamSheetOpen() {
+  return !!$('.layer.streamSheet');
 }
 
 function itemKey(item) {
@@ -516,9 +527,9 @@ function renderDock() {
 // Home Screen — 100% Live from Stremio Catalog Addons
 // ---------------------------------------------------------------------------
 function catalogKey(addon, cat) {
-  // Ek hi catalog (addon + type + id) ek hi baar. Purane saved
-  // addon me id na ho to URL pehchan banegi, alag addon ke
-  // catalog aapas me nahi takrayenge.
+  // Each catalog (addon + type + id) only once. Old saved
+  // addons without an id use the URL as identity, so other
+  // addons' catalogs never collide with each other.
   return `${addon.id || canonicalAddonKey(addon.url || addon.baseUrl)}|${cat.type}|${cat.id}`;
 }
 
@@ -538,13 +549,14 @@ function getAllCatalogEntries() {
       raw.push({ addon, cat: c, key });
     }
   }
-  // CS3 catalogs bhi Catalog Manager me (KING 2026-12-22):
-  // band/chalu, order, layout — addon wale hi rules.
+  // CS3 catalogs also in Catalog Manager (KING 2026-12-22):
+  // on/off, order, layout — same rules as addons.
   const cs3Plugins = Array.isArray(S.cs3?.plugins) ? S.cs3.plugins : [];
   const cs3Catalogs = Array.isArray(S.cs3?.catalogs) ? S.cs3.catalogs : [];
   for (const c of cs3Catalogs) {
     const plugin = cs3Plugins.find((x) => x.id === c.pluginId);
     if (!plugin?.installed || plugin.enabled === false) continue;
+    if ((plugin.disabledProviders || []).includes(c.provider)) continue;
     if (seen.has(c.key)) continue;
     seen.add(c.key);
     raw.push({
@@ -556,9 +568,9 @@ function getAllCatalogEntries() {
   }
   const order = Array.isArray(S.catalogPrefs?.order) ? S.catalogPrefs.order : [];
   const orderIdx = new Map(order.map((k, i) => [k, i]));
-  // KING 2026-12-23: home par Stremio poster upar, CS3 neeche.
-  // Catalog Manager bhi isi order me dikhega; group ke andar
-  // manager wala order chalega.
+  // KING 2026-12-23: on home, Stremio posters up, CS3 below.
+  // Catalog Manager shows this same order; inside a group
+  // the manager order applies.
   raw.sort((a, b) => {
     const ga = a.cs3 ? 1 : 0;
     const gb = b.cs3 ? 1 : 0;
@@ -585,8 +597,8 @@ function catalogSummaryText() {
 }
 
 
-// Hero wahi posters jo trending sections par hain (KING
-// 2026-12-23): trending/popular/top rows pehle, minimum 10.
+// Hero uses the posters from trending sections (KING
+// 2026-12-23): trending/popular/top rows first, minimum 10.
 const HERO_MIN = 10;
 const HERO_MAX = 12;
 function pickHeroItems(rows) {
@@ -603,8 +615,8 @@ function pickHeroItems(rows) {
     seen.add(k);
     out.push(m);
   };
-  // Trending rows round-robin: har trending section ke top
-  // posters hero me, ek hi row poora hero na bhare.
+  // Trending rows round-robin: top posters from every
+  // trending section, so one row doesn't fill the hero.
   const pools = trendRows.map((r) => [...(r.items || [])]);
   while (out.length < HERO_MAX && pools.some((a) => a.length)) {
     for (const a of pools) {
@@ -612,7 +624,7 @@ function pickHeroItems(rows) {
       if (out.length >= HERO_MAX) break;
     }
   }
-  // Trending se 10 na bane to baki rows se poora karo.
+  // If trending gives under 10, fill from the other rows.
   if (out.length < HERO_MIN) {
     for (const r of otherRows) {
       for (const m of r.items || []) {
@@ -664,8 +676,8 @@ function renderHeroHtml() {
     </article>`;
   }).join('');
 
-  // Seamless loop: pehli slide ki copy aakhir me, last se
-  // first par reverse-scroll glitch nahi (KING 2026-12-23).
+  // Seamless loop: copy of first slide at the end, so no
+  // reverse-scroll glitch last-to-first (KING 2026-12-23).
   const loopHtml = slides.length > 1 ? slidesHtml + slidesHtml.split('</article>')[0] + '</article>' : slidesHtml;
   const cur = heroIdx % slides.length;
   const dots = slides.length > 1
@@ -679,12 +691,12 @@ function wireHeroCarousel() {
   clearInterval(heroTimer);
   const track = $('#heroTrack');
   if (!track) return;
-  // Aakhri child pehli slide ki copy hai (seamless loop).
+  // Last child is a copy of the first slide (seamless loop).
   const slidesCount = Math.max(0, track.children.length - 1);
   if (slidesCount <= 1) return;
 
-  // Saare hero posters peeche se preload+decode: slide aane
-  // par flash/jump nahi (KING 2026-12-23).
+  // Preload+decode all hero posters in the background: no
+  // flash/jump when a slide arrives (KING 2026-12-23).
   track.querySelectorAll('img.cover').forEach((img, i) => {
     if (i < 3 || !img.src) return;
     const pre = new Image();
@@ -711,8 +723,8 @@ function wireHeroCarousel() {
   const goTo = (idx, smooth = true) => {
     const w = track.clientWidth;
     if (w <= 0) return;
-    // Last se aage: copy wali slide tak smooth, phir chup-chaap
-    // asli pehli slide par snap — reverse scroll glitch nahi.
+    // Past the last: smooth to the copy slide, then quietly
+    // snap to the real first slide — no reverse glitch.
     if (smooth && idx >= slidesCount) {
       syncDots(0);
       animating = true;
@@ -742,7 +754,7 @@ function wireHeroCarousel() {
     }, 5500);
   };
 
-  // Restore position on re-render, paint se pehle sync.
+  // Restore position on re-render, sync before paint.
   if (heroIdx > 0 && heroIdx < slidesCount) snapTo(heroIdx);
 
   track.addEventListener('touchstart', () => { touching = true; clearInterval(heroTimer); }, { passive: true });
@@ -758,8 +770,8 @@ function wireHeroCarousel() {
       const w = track.clientWidth;
       if (w > 0) {
         const idx = Math.round(track.scrollLeft / w);
-        // Copy wali slide par swipe karke pahunche to asli
-        // pehli slide par snap, dot pehla.
+        // If a swipe lands on the copy slide, snap to the real
+        // first slide, first dot.
         if (idx >= slidesCount) { snapTo(0); syncDots(0); }
         else if (idx !== heroIdx) syncDots(idx);
       }
@@ -912,13 +924,23 @@ function openContinueMenu(pk) {
 let cwHoldTimer = null;
 let cwHoldStart = null;
 let cwSuppressClickUntil = 0;
+// Long press fired: swallow the release click whenever it comes.
+// The old fixed 700ms window expired while the finger was still
+// down, so lifting it fired a plain tap (auto-play) over the
+// link box and a second box stacked underneath (KING 2026-12-23).
+function holdSuppressClick() { cwSuppressClickUntil = Number.MAX_SAFE_INTEGER; }
+function endHoldSuppress() {
+  if (cwSuppressClickUntil > Date.now() + 1000) {
+    setTimeout(() => { cwSuppressClickUntil = 0; }, 150);
+  }
+}
 document.addEventListener('pointerdown', (e) => {
   const card = e.target.closest?.('.cwCard');
   if (!card) return;
   cwHoldStart = { x: e.clientX, y: e.clientY };
   clearTimeout(cwHoldTimer);
   cwHoldTimer = setTimeout(() => {
-    cwSuppressClickUntil = Date.now() + 700;
+    holdSuppressClick();
     openContinueMenu(card.dataset.key || '');
   }, 480);
 });
@@ -933,6 +955,7 @@ document.addEventListener('pointermove', (e) => {
   document.addEventListener(ev, () => {
     clearTimeout(cwHoldTimer);
     cwHoldStart = null;
+    endHoldSuppress();
   }),
 );
 document.addEventListener('contextmenu', (e) => {
@@ -949,7 +972,7 @@ document.addEventListener('pointerdown', (e) => {
   playHoldStart = { x: e.clientX, y: e.clientY };
   clearTimeout(playHoldTimer);
   playHoldTimer = setTimeout(() => {
-    cwSuppressClickUntil = Date.now() + 700;
+    holdSuppressClick();
     if (btnEl.dataset.do === 'playTitle') {
       playTitleAction(btnEl.dataset.key || '', true);
     } else if (getItem((btnEl.dataset.key || '').split('|')[0])?.cs3Plugin) {
@@ -970,6 +993,7 @@ document.addEventListener('pointermove', (e) => {
   document.addEventListener(ev, () => {
     clearTimeout(playHoldTimer);
     playHoldStart = null;
+    endHoldSuppress();
   }),
 );
 
@@ -1091,8 +1115,8 @@ function renderHomeShell(loading = false) {
 
 let homeLoadGen = 0;
 async function loadHomeCatalogs(force = false) {
-  // Sirf sabse naya load hi rows publish karega; purana load
-  // der se aakar duplicate/stale rows nahi chadhayega.
+  // Only the newest load publishes rows; an old load
+  // arriving late won't push duplicate/stale rows.
   const gen = ++homeLoadGen;
   if (force) Stremio.clearCaches();
   const entries = getCatalogEntries().filter((e) => !e.cs3).slice(0, 14);
@@ -1122,8 +1146,8 @@ async function loadHomeCatalogs(force = false) {
     setHeroFromRows(homeRows);
     if (tab === 'home') renderHomeShell(false);
   };
-  // Tez aane wale catalog ek render me merge karo; slow data par
-  // pehli row phir bhi turant ke aas-paas dikhti hai.
+  // Merge fast-arriving catalogs into one render; on slow
+  // data the first row still shows almost instantly.
   const publishPartial = () => {
     clearTimeout(publishTimer);
     publishTimer = setTimeout(publishPartialNow, 220);
@@ -1159,9 +1183,9 @@ async function loadHomeCatalogs(force = false) {
   homeRows = results
     .filter((r) => r.status === 'fulfilled' && r.value.items.length)
     .map((r) => r.value);
-  // CS3 rows addon rows ke saath ek hi list me: Catalog
-  // Manager hidden/order, Movies/TV mode aur genre filter
-  // sab par ek jaise lagu (KING 2026-12-22).
+  // CS3 rows in one list with addon rows: Catalog
+  // Manager hidden/order, Movies/TV mode and genre filter
+  // apply the same to all (KING 2026-12-22).
   try {
     const cs3Rows = await Cs3.homeRows();
     if (gen !== homeLoadGen) return;
@@ -1180,9 +1204,9 @@ async function loadHomeCatalogs(force = false) {
         return { ...r, items };
       })
       .filter((r) => r.items.length);
-    // KING 2026-12-23: Stremio rows upar, CS3 rows neeche;
-    // har group ke andar Catalog Manager order. Dono group
-    // apni jagah rakhen, ek dusre ko kaate nahi.
+    // KING 2026-12-23: Stremio rows up, CS3 rows below;
+    // Catalog Manager order inside each group. Both groups
+    // keep their place, neither cuts the other.
     const byManagerOrder = (a, b) =>
       (orderIdx.has(a.key) ? orderIdx.get(a.key) : 100000) -
       (orderIdx.has(b.key) ? orderIdx.get(b.key) : 100000);
@@ -1192,8 +1216,8 @@ async function loadHomeCatalogs(force = false) {
     ];
   } catch (_) {}
 
-  // Metadata prefetch (KING 2026-12-22 slow): home ke pehle
-  // titles ka metadata peeche se le aao, details turant khule.
+  // Metadata prefetch (KING 2026-12-22 slow): fetch the
+  // first home titles' metadata in background, instant open.
   setTimeout(() => {
     const seenPf = new Set();
     homeRows.flatMap((r) => r.items).slice(0, 96).forEach((m, i) => {
@@ -1201,9 +1225,11 @@ async function loadHomeCatalogs(force = false) {
       if (seenPf.has(k)) return;
       seenPf.add(k);
       setTimeout(() => {
-        Stremio.fetchMeta(S.addons.filter((a) => a.enabled !== false), m.type || 'movie', m.id, m.name).catch(() => {});
-        // CS3 detail bhi peeche se cache (pehle 12), details
-        // turant khule — addon metadata prefetch jaisa hi.
+        const pfYear = Number(String(m.name || '').match(/\b(19|20)\d{2}\b/)?.[0]) || 0;
+        Stremio.fetchMeta(S.addons.filter((a) => a.enabled !== false), m.type || 'movie', m.id, m.name,
+          m.cs3Plugin ? { strict: true, year: pfYear } : undefined).catch(() => {});
+        // Cache CS3 details in background too (first 12), so
+        // details open instantly — like addon metadata prefetch.
         if (m.cs3Plugin && i < 12) Cs3.loadDetail(m).catch(() => {});
       }, i * 80);
     });
@@ -1426,7 +1452,7 @@ function renderDetailTab(layer, meta, activeTab) {
       ['Writer', Array.isArray(meta.writer) && meta.writer.length ? meta.writer.join(', ') : '—'],
       ['Country', meta.country || '—'],
       ...(meta.cs3Provider ? [['Provider', meta.cs3Provider]] : []),
-      ['IMDb ID', /^tt\d+$/.test(String(meta.id || '')) ? meta.id : '—'],
+      ['IMDb ID', /^tt\d+$/.test(String(meta.imdbId || meta.id || '')) ? (meta.imdbId || meta.id) : '—'],
     ];
     pane.innerHTML = `<div class="dtInfoTable">${rows.map(([k, v]) => `<div class="dtInfoRow"><span>${html(k)}</span><span>${html(v)}</span></div>`).join('')}</div>`;
   }
@@ -1659,7 +1685,20 @@ function renderEpisodes(layer, meta, selectedSeason = null) {
 let activeStreamAbort = null;
 
 function streamDedupKey(s) {
-  if (s.url) return 'u:' + s.url;
+  if (s.url) {
+    // Normalized: scheme/host case, default port, fragment and
+    // trailing slash do not make a new link. Query stays —
+    // signed tokens live there.
+    try {
+      const u = new URL(s.url);
+      u.hash = '';
+      if ((u.protocol === 'http:' && u.port === '80') ||
+          (u.protocol === 'https:' && u.port === '443')) u.port = '';
+      let path = u.pathname;
+      if (path.length > 1 && path.endsWith('/')) path = path.slice(0, -1);
+      return 'u:' + u.protocol + '//' + u.host.toLowerCase() + path + u.search;
+    } catch (_) { return 'u:' + s.url; }
+  }
   if (s.infoHash) return 'h:' + s.infoHash.toLowerCase() + ':' + (s.fileIdx ?? '');
   if (s.ytId) return 'y:' + s.ytId;
   if (s.externalUrl) return 'e:' + s.externalUrl;
@@ -1701,6 +1740,86 @@ function isWebStream(e) {
   return isPageStream(e) || (!s.url && !s.infoHash && !!s.externalUrl);
 }
 
+// Chip identity: addon name for Stremio, plugin name for CS3
+// (KING 2026-12-23). Key carries origin so an addon and a
+// plugin with the same name never merge into one chip.
+function entrySource(e) {
+  const name = String(e?.addonName || '').trim();
+  return { name, key: name ? (e.cs3 ? 'cs3:' : 'addon:') + name : '' };
+}
+
+// Same link from two sources: keep the richest copy — the one
+// with request headers wins, else the one with size/filename.
+// First-arrival winning dropped the headers copy and the link
+// then died on Referer checks.
+function dedupeEntries(entries) {
+  const byKey = new Map();
+  const richness = (e) => {
+    const st = e.stream || {};
+    let n = 0;
+    if (Object.keys(st.behaviorHints?.proxyHeaders?.request || {}).length) n += 4;
+    if (Number(st.behaviorHints?.videoSize) > 0) n += 2;
+    if (st.behaviorHints?.filename) n += 1;
+    if (e.cs3) n += 1;
+    return n;
+  };
+  for (const e of entries || []) {
+    const dk = streamDedupKey(e.stream || {});
+    if (!dk) continue;
+    const old = byKey.get(dk);
+    if (!old || richness(e) > richness(old)) byKey.set(dk, e);
+  }
+  return [...byKey.values()];
+}
+
+const CAM_RE = /\b(cam(?:rip)?|hdcam|hqcam|hd[- ]?ts|telesync|telecine|dvdscr|predvd|scr|r5)\b|\btc\b/i;
+function isCamStream(st) {
+  return CAM_RE.test([st.name, st.title, st.description,
+    st.behaviorHints?.filename, st.url].filter(Boolean).join(' '));
+}
+
+// Explicit episode in the link text vs the requested one.
+// Ranges (S01E01-E05) count as containing the episode.
+function episodeMismatch(st, season, episode) {
+  if (!season || !episode) return false;
+  const txt = [st.name, st.title, st.description,
+    st.behaviorHints?.filename].filter(Boolean).join(' ');
+  const range = txt.match(/\bs(\d{1,2})[ ._-]?e(\d{1,3})\s*[-–]\s*(?:e)?(\d{1,3})\b/i);
+  if (range) {
+    return !(Number(range[1]) === season &&
+      episode >= Number(range[2]) && episode <= Number(range[3]));
+  }
+  const m = txt.match(/\bs(\d{1,2})[ ._-]?e(\d{1,3})\b/i) ||
+    txt.match(/\b(\d{1,2})x(\d{1,3})\b/) ||
+    txt.match(/season\s*(\d{1,2})[^0-9]{0,12}episode\s*(\d{1,3})/i);
+  if (m) return Number(m[1]) !== season || Number(m[2]) !== episode;
+  return false;
+}
+function playKeyEpisode(playKey) {
+  const m = String(playKey || '').match(/\|s(\d+)e(\d+)$/i) ||
+    String(playKey || '').match(/:(\d+):(\d+)$/);
+  return m ? { season: Number(m[1]), episode: Number(m[2]) } : null;
+}
+// Manual box order: last link first, CAM last, arrival order
+// otherwise (stable).
+function sortPickerEntries(indexed, lastUrl) {
+  return [...indexed].sort((a, b) => {
+    const la = lastUrl && a.e.stream.url === lastUrl ? 0 : 1;
+    const lb = lastUrl && b.e.stream.url === lastUrl ? 0 : 1;
+    if (la !== lb) return la - lb;
+    const ca = isCamStream(a.e.stream) ? 1 : 0;
+    const cb = isCamStream(b.e.stream) ? 1 : 0;
+    return ca - cb;
+  });
+}
+// Addons keyed on the IMDb id count even when the title id is
+// tmdb:/other — the fallback id is tried in the fetch itself.
+function streamAddons(mediaType, stremioId, imdbId) {
+  return S.addons.filter((a) =>
+    Stremio.addonSupports(a, 'stream', mediaType, stremioId) ||
+    (imdbId && Stremio.addonSupports(a, 'stream', mediaType, imdbId)));
+}
+
 function renderStreamCardHtml(e, i, lastUrl = '') {
   const s = e.stream;
   const kind = isPageStream(e) ? 'PAGE' : (s.url ? 'DIRECT' : (s.ytId ? 'YT' : (s.externalUrl ? 'WEB' : 'MAGNET')));
@@ -1709,7 +1828,7 @@ function renderStreamCardHtml(e, i, lastUrl = '') {
   const isLast = !!(lastUrl && s.url && s.url === lastUrl);
   const lastBadge = isLast ? '<span class="streamKind last">LAST</span>' : '';
   const badges = Stremio.streamFormatBadges(s).map((b) => `<span class="streamKind ${b.cls}">${b.label}</span>`).join('');
-  // Chip ke beech me top par label: link kiski hai (KING 2026-12-23).
+  // Label at top center of the chip: whose link (KING 2026-12-23).
   const origin = e.cs3 ? 'CloudStream' : 'Stremio';
   return `<div class="streamItem${isLast ? ' isLast' : ''}">
     <span class="streamOrigin ${e.cs3 ? 'cs3' : 'addon'}">${origin}</span>
@@ -1758,16 +1877,16 @@ function autoPlayScore(s) {
     if (/\b(2160p|4k)\b/i.test(txt)) score -= 10;
     else if (/\b1080p\b/i.test(txt)) score += 4;
     else if (/\b720p\b/i.test(txt)) score += 10;
-    if (/\bhindi\b/i.test(txt)) score += 15;
-    if (/\b(cam|hdcam|hdts|telesync|predvd)\b/i.test(txt)) score -= 100;
+    if (/\b(hindi|hin|dual[- .]?audio|multi[- .]?audio)\b/i.test(txt)) score += 15;
+    if (CAM_RE.test(txt)) score -= 100;
     return score;
   }
   let score = streamSizeBytes(s) / (1024 * 1024 * 1024); // bigger within the cap = better bitrate
   if (/\b(2160p|4k)\b/i.test(txt)) score += 30;
   else if (/\b1080p\b/i.test(txt)) score += 20;
   else if (/\b720p\b/i.test(txt)) score += 10;
-  if (/\bhindi\b/i.test(txt)) score += 15;
-  if (/\b(cam|hdcam|hdts|telesync|predvd)\b/i.test(txt)) score -= 100;
+  if (/\b(hindi|hin|dual[- .]?audio|multi[- .]?audio)\b/i.test(txt)) score += 15;
+  if (CAM_RE.test(txt)) score -= 100;
   return score;
 }
 
@@ -1809,7 +1928,7 @@ function probeLinkLatencies(candidates) {
   });
 }
 
-// Play loading screen (poster + logo), addon/CS3 dono ke liye.
+// Play loading screen (poster + logo), for addon/CS3 both.
 function makePlayLoading(displayTitle, playKey) {
   const sheetLayer = document.createElement('section');
   sheetLayer.className = 'layer playLoading';
@@ -1827,18 +1946,19 @@ function makePlayLoading(displayTitle, playKey) {
   return sheetLayer;
 }
 
-// Link box (long press / manual): addon picker wale hi rules —
-// provider filter chips, refresh, WEB/PAGE sirf tab jab playable
-// kuch na ho, LAST badge, badges, external button.
+// Link box (long press / manual): same rules as addon picker —
+// provider filter chips, refresh, WEB/PAGE only when nothing
+// playable exists, LAST badge, badges, external button.
 async function openEntriesPicker(displayTitle, playKey, fetchEntries) {
+  closeStreamSheets();
   const lastUrl = getLastLink(playKey)?.url || '';
   let activeFilter = '';
   const sheetLayer = openSheet(
     displayTitle,
-    `<div class="streamAddonBar" id="streamAddonBar" role="group" aria-label="Filter by source">
+    `<div class="streamAddonBar" id="streamAddonBar" role="group" aria-label="Filter by source" hidden>
       <button type="button" class="addonFilterChip on" data-addon-filter="">All</button>
     </div>
-    <div class="streamScroll" id="streamContent"><div class="streamLoading">${spin}<small>Loading streams…</small></div></div>`,
+    <div class="streamScroll" id="streamContent"><div class="streamLoading">${spin}<small>Fetching links…</small></div></div>`,
     'streamSheet',
     `<button type="button" class="streamRefresh spinning" id="streamRefreshBtn" aria-label="Refresh links" title="Refresh links">${icon('refresh', 19)}</button>`,
   );
@@ -1850,32 +1970,34 @@ async function openEntriesPicker(displayTitle, playKey, fetchEntries) {
     if (!sheetLayer.isConnected || !content) return;
     const refBtn = $('#streamRefreshBtn', sheetLayer);
     if (refBtn) refBtn.classList.toggle('spinning', loading);
-    const indexed = streamChoices.map((e, i) => ({ e, i }));
+    const epReq = playKeyEpisode(playKey);
+    const indexed = streamChoices.map((e, i) => ({ e, i }))
+      .filter(({ e }) => !epReq || !episodeMismatch(e.stream, epReq.season, epReq.episode));
     const playable = indexed.filter(({ e }) => !isWebStream(e));
     const visibleAll = playable.length || loading ? playable : indexed;
-    const names = [];
+    const sources = [];
     for (const { e } of visibleAll) {
-      const nm = String(e.addonName || '').trim();
-      if (nm && !names.includes(nm)) names.push(nm);
+      const src = entrySource(e);
+      if (src.key && !sources.some((x) => x.key === src.key)) sources.push(src);
     }
-    if (activeFilter && !names.includes(activeFilter)) activeFilter = '';
+    if (activeFilter && !sources.some((x) => x.key === activeFilter)) activeFilter = '';
     addonBar.innerHTML = [
       `<button type="button" class="addonFilterChip${!activeFilter ? ' on' : ''}" data-addon-filter="">All</button>`,
-      ...names.map((nm) => `<button type="button" class="addonFilterChip${activeFilter === nm ? ' on' : ''}" data-addon-filter="${html(nm)}">${html(nm)}</button>`),
+      ...sources.map((src) => `<button type="button" class="addonFilterChip${activeFilter === src.key ? ' on' : ''}" data-addon-filter="${html(src.key)}">${html(src.name)}</button>`),
     ].join('');
     $$('[data-addon-filter]', addonBar).forEach((b) => b.addEventListener('click', () => {
       activeFilter = b.dataset.addonFilter || '';
       paint();
     }));
-    addonBar.hidden = names.length <= 0;
-    const visible = activeFilter
-      ? visibleAll.filter(({ e }) => String(e.addonName || '').trim() === activeFilter)
-      : visibleAll;
+    addonBar.hidden = sources.length <= 0;
+    const visible = sortPickerEntries(activeFilter
+      ? visibleAll.filter(({ e }) => entrySource(e).key === activeFilter)
+      : visibleAll, lastUrl);
     const keepScroll = content.scrollTop;
     if (loading && !visible.length) {
       content.innerHTML = `<div class="streamLoading">${spin}<small>Fetching links…</small></div>`;
     } else if (!visible.length) {
-      content.innerHTML = `<div class="addonEmpty"><p>No streams found${activeFilter ? ' for ' + html(activeFilter) : ''}.</p>
+      content.innerHTML = `<div class="addonEmpty"><p>No streams found${activeFilter ? ' for ' + html(activeFilter.replace(/^(cs3|addon):/, '')) : ''}.</p>
         ${errorMsg ? `<small class="streamErr">${html(errorMsg)}</small>` : '<small>Try another title or source.</small>'}
         <div class="streamEmptyActs"><button type="button" class="cta primary full" id="streamRetryBtn">Retry</button></div></div>`;
       $('#streamRetryBtn', content)?.addEventListener('click', () => load(true));
@@ -1884,23 +2006,29 @@ async function openEntriesPicker(displayTitle, playKey, fetchEntries) {
     }
     if (keepScroll > 0) content.scrollTop = keepScroll;
   };
+  let loadGen = 0;
   const load = async (force) => {
+    const gen = ++loadGen;
     loading = true;
     errorMsg = '';
     streamChoices = [];
     paint();
     try {
-      const entries = await fetchEntries(force);
-      const seen = new Set();
-      streamChoices = (entries || []).filter((e) => {
-        const dk = streamDedupKey(e.stream);
-        if (!dk || seen.has(dk)) return false;
-        seen.add(dk);
-        return true;
+      // Progressive: whichever side (addon/CS3) lands first
+      // shows at once; the slower side appends when ready
+      // (KING 2026-12-23).
+      const entries = await fetchEntries(force, (fresh) => {
+        if (gen !== loadGen || !sheetLayer.isConnected) return;
+        streamChoices = dedupeEntries([...streamChoices, ...(fresh || [])]);
+        paint();
       });
+      if (gen !== loadGen) return;
+      streamChoices = dedupeEntries(entries || []);
     } catch (e) {
-      errorMsg = e?.message || 'Failed to load streams';
+      if (gen !== loadGen) return;
+      if (!streamChoices.length) errorMsg = e?.message || 'Failed to load streams';
     }
+    if (gen !== loadGen) return;
     loading = false;
     paint();
   };
@@ -1910,8 +2038,8 @@ async function openEntriesPicker(displayTitle, playKey, fetchEntries) {
 
 
 
-// Stremio detail par CS3 links bhi (KING 2026-12-23): title
-// strict match, saal/type check cs3.js me hota hai.
+// CS3 links on Stremio detail too (KING 2026-12-23): title
+// strict match, year/type check happens in cs3.js.
 function cs3CrossOpts(mediaType, stremioId, displayTitle, playKey, imdbId, force = false) {
   const baseItem = getItem(playKey && playKey.includes('|') ? playKey.split('|')[0] : playKey);
   let season = 0; let episode = 0;
@@ -1930,7 +2058,8 @@ function cs3CrossOpts(mediaType, stremioId, displayTitle, playKey, imdbId, force
 }
 
 async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
-  const eligible = S.addons.filter((a) => Stremio.addonSupports(a, 'stream', mediaType, stremioId));
+  if (streamSheetOpen() || $('.layer.playLoading')) return;
+  const eligible = streamAddons(mediaType, stremioId, imdbId);
   if (!eligible.length && !Cs3.installed().length) {
     openStreamPicker(mediaType, stremioId, displayTitle, playKey, imdbId);
     return;
@@ -1969,9 +2098,9 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   });
   obs.observe($('#layers'), { childList: true });
 
-  // CW se play par metadata nahi aata tha, player me episode
-  // nahi dikhte the (KING 2026-12-22): streams ke saath-saath
-  // series metadata bhi le aao.
+  // Playing from CW brought no metadata, episodes didn't
+  // show in the player (KING 2026-12-22): fetch series
+  // metadata along with the streams too.
   const metaPromise = (mediaType === 'series' && playKey && playKey.includes('|'))
     ? (async () => {
         const baseKey = playKey.split('|')[0];
@@ -1998,18 +2127,28 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   let firstPickableAt = 0;
   const startedAt = Date.now();
   const totalJobs = eligible.length + (Cs3.installed().length ? 1 : 0);
+  let cs3Done = !Cs3.installed().length;
   const cs3Job = Cs3.installed().length ? (async () => {
-    try {
-      const cross = await Cs3.crossEntries(cs3CrossOpts(mediaType, stremioId, displayTitle, playKey, imdbId));
-      if (!ctrl.signal.aborted) {
-        for (const e of cross) {
-          const dk = streamDedupKey(e.stream);
-          if (!dk || seen.has(dk)) continue;
-          seen.add(dk);
-          entries.push(e);
-        }
+    const addCross = (list) => {
+      if (ctrl.signal.aborted) return;
+      for (const e of list || []) {
+        const dk = streamDedupKey(e.stream);
+        if (!dk || seen.has(dk)) continue;
+        seen.add(dk);
+        entries.push(e);
       }
+    };
+    try {
+      // CS3 links land per plugin match, in parallel with
+      // addons; neither side waits for the other
+      // (KING 2026-12-23).
+      const cross = await Cs3.crossEntries({
+        ...cs3CrossOpts(mediaType, stremioId, displayTitle, playKey, imdbId),
+        onPartial: addCross,
+      });
+      addCross(cross);
     } catch (_) {}
+    cs3Done = true;
     done++;
   })() : Promise.resolve();
   const allDone = Promise.all([cs3Job, ...eligible.map(async (addon) => {
@@ -2041,11 +2180,15 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   });
   await Promise.race([
     allDone,
+    new Promise((r) => setTimeout(r, 25000)),
     (async () => {
       while (done < totalJobs && !ctrl.signal.aborted) {
         if (hasPickable()) {
           if (!firstPickableAt) firstPickableAt = Date.now();
-          if (Date.now() - firstPickableAt >= 3500) return;
+          // CS3 cross links (search+load+links) take longer than
+          // addons; picking at 3.5s cut them out of auto-play
+          // (details/hero/CW/episode). Wait for CS3, capped 12s.
+          if (cs3Done && Date.now() - firstPickableAt >= 3500) return;
           if (Date.now() - startedAt >= 12000) return;
         }
         await new Promise((r) => setTimeout(r, 200));
@@ -2061,45 +2204,51 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   await pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, () =>
     openStreamPicker(mediaType, stremioId, displayTitle, playKey, imdbId));
 }
-// Shared fastest-pick: addon aur CS3 dono ke liye ek hi rules
-// (3GB cap, CW last-link exempt/first, CAM last, PAGE bahar,
-// duplicates bahar, probe se least-buffering) KING 2026-12-22.
+// Shared fastest-pick: same rules for addon and CS3 both
+// (3GB cap, CW last-link exempt/first, CAM last, PAGE out,
+// duplicates out, probe for least-buffering) KING 2026-12-22.
 async function pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, onNoCandidates) {
   const lastInfo = getLastLink(playKey);
   const lastUrl = lastInfo?.url || '';
-  const isCam = (st) => /\b(cam|hdcam|hdts|telesync|predvd)\b/i.test(
-    [st.name, st.title, st.description, st.behaviorHints?.filename].filter(Boolean).join(' '),
-  );
+  const isResume = !!(progressMap[playKey] && progressMap[playKey].p > 0.01);
+  const epReq = playKeyEpisode(playKey);
+  entries = dedupeEntries(entries);
   let candidates = entries
     .map((e, i) => ({ e, i, score: autoPlayScore(e.stream) }))
     .filter(({ e }) => {
       const st = e.stream;
       if (!st.url || !/^https?:\/\//i.test(st.url) || isLandingPageUrl(st.url)) return false;
+      // Wrong episode never plays, however fast it answers.
+      if (epReq && episodeMismatch(st, epReq.season, epReq.episode)) return false;
       return true;
     });
   // CAM only when nothing else exists, however fast it answers.
-  if (candidates.some(({ e }) => !isCam(e.stream))) {
-    candidates = candidates.filter(({ e }) => !isCam(e.stream));
+  if (candidates.some(({ e }) => !isCamStream(e.stream))) {
+    candidates = candidates.filter(({ e }) => !isCamStream(e.stream));
   }
   // Play button: 3 GB superfast limit (KING 2026-12-22).
   // Known-size files over 3 GB are out; unknown size stays.
   // Nothing under the cap: smallest known file wins.
   const CAP = 3 * 1024 * 1024 * 1024;
-  // CW/resume ka last link cap se bahar hai (KING 2026-12-22):
-  // wahi link pehle chalega, size kitna bhi ho.
+  // CW/resume last link is exempt from cap (KING 2026-12-22):
+  // that link plays first, whatever its size.
   const lastBeforeCap = candidates.find(({ e }) => e.stream.url === lastUrl);
   const underCap = candidates.filter(({ e }) => {
     const sz = streamSizeBytes(e.stream);
     return !sz || sz <= CAP;
   });
+  const overCap = underCap.length
+    ? candidates.filter((c) => !underCap.includes(c)) : [];
   if (underCap.length) candidates = underCap;
   else {
     candidates = [...candidates].sort((a, b) =>
       streamSizeBytes(a.e.stream) - streamSizeBytes(b.e.stream)).slice(0, 5);
   }
-  if (lastBeforeCap && !candidates.includes(lastBeforeCap)) candidates.push(lastBeforeCap);
+  // Exemption is a CW/resume rule only — a fresh Play does not
+  // get the old oversize link back into the race.
+  if (isResume && lastBeforeCap && !candidates.includes(lastBeforeCap)) candidates.push(lastBeforeCap);
   if (!candidates.length) {
-    pop(true);
+    sheetLayer.remove();
     notify('No playable link — pick manually');
     if (onNoCandidates) onNoCandidates();
     return;
@@ -2109,14 +2258,25 @@ async function pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, o
   // always included); latency decides among them. Probing
   // every link would hammer servers and burn mobile data.
   const byScore = [...candidates].sort((a, b) => b.score - a.score);
-  const probeSet = byScore.slice(0, 20);
+  // Diverse probe set: top score alone filled all 20 slots
+  // with 4K/Hindi and the fast small 720p never got probed.
+  const probeSet = [];
+  const addProbe = (c) => { if (c && !probeSet.includes(c) && probeSet.length < 20) probeSet.push(c); };
+  byScore.slice(0, 14).forEach(addProbe);
+  [...candidates].filter((c) => streamSizeBytes(c.e.stream) > 0)
+    .sort((a, b) => streamSizeBytes(a.e.stream) - streamSizeBytes(b.e.stream))
+    .slice(0, 3).forEach(addProbe);
+  for (const q of ['720p', '1080p']) {
+    addProbe(byScore.find((c) => new RegExp('\\b' + q + '\\b', 'i')
+      .test([c.e.stream.name, c.e.stream.title].filter(Boolean).join(' '))));
+  }
+  byScore.forEach(addProbe);
   const lastCandidate = candidates.find(({ e }) => e.stream.url === lastUrl);
   if (lastCandidate && !probeSet.includes(lastCandidate)) {
     probeSet[probeSet.length - 1] = lastCandidate;
   }
   // Continue Watching / resume: the last used link plays
   // first, no fastest-link race (KING 2026-12-22).
-  const isResume = !!(progressMap[playKey] && progressMap[playKey].p > 0.01);
   if (isResume && lastCandidate) {
     streamChoices = [
       lastCandidate.e,
@@ -2133,19 +2293,24 @@ async function pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, o
   if (!sheetLayer.isConnected) return;
   const latencyByIndex = new Map();
   const kbpsByIndex = new Map();
+  const probeSizeByIndex = new Map();
   if (Array.isArray(probeResults)) {
     for (const r of probeResults) {
       if (r && r.ok && Number(r.ms) >= 0) {
         latencyByIndex.set(Number(r.i), Number(r.ms));
         kbpsByIndex.set(Number(r.i), Number(r.kbps) || 0);
+        if (Number(r.size) > 0) probeSizeByIndex.set(Number(r.i), Number(r.size));
       }
     }
   }
+  const realSize = (c) => probeSizeByIndex.get(c.i) || streamSizeBytes(c.e.stream);
   // Least buffering: download speed per GB of file (a fast
   // server feeding a huge file still buffers), latency added.
   const bufferCost = (c) => {
     const kbps = kbpsByIndex.get(c.i) || 0;
-    const sizeGb = Math.max(0.3, streamSizeBytes(c.e.stream) / (1024 * 1024 * 1024));
+    // Unknown size counts as cap-size, not tiny: assuming
+    // 0.3GB let a huge unknown file beat known good links.
+    const sizeGb = Math.max(0.3, (realSize(c) || CAP) / (1024 * 1024 * 1024));
     const speedPerGb = kbps > 0 ? kbps / sizeGb : 0;
     return latencyByIndex.get(c.i) + (speedPerGb > 0 ? 400000 / speedPerGb : 4000);
   };
@@ -2157,6 +2322,9 @@ async function pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, o
     ordered = probeSet
       .filter(({ i }) => latencyByIndex.has(i))
       .sort((a, b) => {
+        const oa = realSize(a) > CAP ? 1 : 0;
+        const ob = realSize(b) > CAP ? 1 : 0;
+        if (oa !== ob) return oa - ob;
         const d = bufferCost(a) - bufferCost(b);
         if (Math.abs(d) > 150) return d;
         if (b.score !== a.score) return b.score - a.score;
@@ -2172,14 +2340,24 @@ async function pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, o
 
   // Player source list follows the same order, so a dead
   // fastest link auto-switches to the next-fastest source.
-  const orderedIndexes = new Set(ordered.map(({ i }) => i));
-  streamChoices = [
+  // Fallback order: probed winners, then unprobed candidates
+  // by score, then probe-failed, then CAM/over-cap last — a
+  // dead fastest link must not retry dead/CAM before good ones.
+  const orderedSet = new Set(ordered);
+  const probeFailed = probeSet.filter((c) => !latencyByIndex.has(c.i) && !orderedSet.has(c));
+  const unprobed = byScore.filter((c) => !probeSet.includes(c) && !orderedSet.has(c));
+  const tail = entries.filter((e) => !candidates.some((c) => c.e === e) &&
+    !overCap.some((c) => c.e === e));
+  streamChoices = dedupeEntries([
     ...ordered.map(({ e }) => e),
-    ...entries.filter((_, i) => !orderedIndexes.has(i)),
-  ];
+    ...unprobed.map(({ e }) => e),
+    ...probeFailed.map(({ e }) => e),
+    ...overCap.map(({ e }) => e),
+    ...tail,
+  ]);
   await Promise.race([
     metaPromise,
-    new Promise((r) => setTimeout(r, 4000)),
+    new Promise((r) => setTimeout(r, 800)),
   ]);
   launchStream(0);
 }
@@ -2227,12 +2405,14 @@ async function playTitleAction(key, manual) {
 }
 
 async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imdbId, force = false) {
-  const eligible = S.addons.filter((a) => Stremio.addonSupports(a, 'stream', mediaType, stremioId));
+  closeStreamSheets();
+  const eligible = streamAddons(mediaType, stremioId, imdbId);
   if (!eligible.length && !Cs3.installed().length) {
     openSheet(
       'No Streaming Addon',
       `<p class="overview">Add a Stremio streaming addon in Settings to load streams for <strong>${html(displayTitle)}</strong>.</p>
        <div style="margin-top:14px;">${btn('addons', 'Add Stremio Addon', 'Add Stremio Addon', 'cta primary full')}</div>`,
+      'streamSheet',
     );
     return;
   }
@@ -2246,10 +2426,10 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
   let activeAddonFilter = '';
   const sheetLayer = openSheet(
     displayTitle,
-    `<div class="streamAddonBar" id="streamAddonBar" role="group" aria-label="Filter by addon">
+    `<div class="streamAddonBar" id="streamAddonBar" role="group" aria-label="Filter by addon" hidden>
       <button type="button" class="addonFilterChip on" data-addon-filter="">All</button>
     </div>
-    <div class="streamScroll" id="streamContent"><div class="streamLoading">${spin}<small>Loading streams from ${eligible.length} addon${eligible.length === 1 ? '' : 's'}…</small></div></div>`,
+    <div class="streamScroll" id="streamContent"><div class="streamProgressRow">${spin}<span>Loaded 0/${eligible.length + (Cs3.installed().length ? 1 : 0)} sources…</span></div><div class="streamLoading">${spin}<small>Fetching links…</small></div></div>`,
     'streamSheet',
     // Refresh sits beside the title, before Close.
     `<button type="button" class="streamRefresh spinning" id="streamRefreshBtn" aria-label="Refresh links" title="Refresh links">${icon('refresh', 19)}</button>`,
@@ -2261,18 +2441,19 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
 
   const renderAddonChips = (visibleEntries) => {
     if (!addonBar) return;
-    const names = [];
+    const sources = [];
     for (const { e } of visibleEntries) {
-      const nm = String(e.addonName || '').trim();
-      if (nm && !names.includes(nm)) names.push(nm);
+      const src = entrySource(e);
+      if (src.key && !sources.some((x) => x.key === src.key)) sources.push(src);
     }
-    if (activeAddonFilter && !names.includes(activeAddonFilter)) activeAddonFilter = '';
+    if (activeAddonFilter && !sources.some((x) => x.key === activeAddonFilter)) activeAddonFilter = '';
     const chipsHtml = [
       `<button type="button" class="addonFilterChip${!activeAddonFilter ? ' on' : ''}" data-addon-filter="">All</button>`,
-      ...names.map((nm) => `<button type="button" class="addonFilterChip${activeAddonFilter === nm ? ' on' : ''}" data-addon-filter="${html(nm)}">${html(nm)}</button>`),
+      ...sources.map((src) => `<button type="button" class="addonFilterChip${activeAddonFilter === src.key ? ' on' : ''}" data-addon-filter="${html(src.key)}">${html(src.name)}</button>`),
     ].join('');
-    if (addonBar.dataset.sig !== `${activeAddonFilter}|${names.join('\u0001')}`) {
-      addonBar.dataset.sig = `${activeAddonFilter}|${names.join('\u0001')}`;
+    const sig = `${activeAddonFilter}|${sources.map((x) => x.key).join('\u0001')}`;
+    if (addonBar.dataset.sig !== sig) {
+      addonBar.dataset.sig = sig;
       addonBar.innerHTML = chipsHtml;
       $$('[data-addon-filter]', addonBar).forEach((b) => {
         b.addEventListener('click', () => {
@@ -2281,7 +2462,7 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
         });
       });
     }
-    addonBar.hidden = names.length <= 0;
+    addonBar.hidden = sources.length <= 0;
   };
 
   streamChoices = [];
@@ -2310,13 +2491,15 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
     // Hide WEB links whenever a playable link exists; if WEB is all there is,
     // show them (at the bottom) instead of an empty box. Original indexes are
     // kept so pick/external still point at the right stream.
-    const indexed = streamChoices.map((e, i) => ({ e, i }));
+    const epReq = playKeyEpisode(playKey);
+    const indexed = streamChoices.map((e, i) => ({ e, i }))
+      .filter(({ e }) => !epReq || !episodeMismatch(e.stream, epReq.season, epReq.episode));
     const playable = indexed.filter(({ e }) => !isWebStream(e));
     const visibleAll = playable.length || stillLoading ? playable : indexed;
     renderAddonChips(visibleAll);
-    const visible = activeAddonFilter
-      ? visibleAll.filter(({ e }) => String(e.addonName || '').trim() === activeAddonFilter)
-      : visibleAll;
+    const visible = sortPickerEntries(activeAddonFilter
+      ? visibleAll.filter(({ e }) => entrySource(e).key === activeAddonFilter)
+      : visibleAll, lastUrl);
 
     const keepScroll = content.scrollTop;
     if (!visible.length) {
@@ -2324,7 +2507,7 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
         content.innerHTML = `${progressHtml}<div class="streamLoading">${spin}<small>Fetching links…</small></div>`;
       } else {
         content.innerHTML = `<div class="addonEmpty">
-          <p>No streams found${activeAddonFilter ? ' for ' + html(activeAddonFilter) : ''}.</p>
+          <p>No streams found${activeAddonFilter ? ' for ' + html(activeAddonFilter.replace(/^(cs3|addon):/, '')) : ''}.</p>
           ${errors.length ? `<small class="streamErr">${html(errors.join(' · '))}</small>` : '<small>Try another title or add more streaming addons.</small>'}
           <div class="streamEmptyActs">
             <button type="button" class="cta primary full" id="streamRetryBtn">Retry</button>
@@ -2371,17 +2554,24 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
     doneCount = 0;
     paintSheet();
     const cs3Job = Cs3.installed().length ? (async () => {
-      try {
-        const cross = await Cs3.crossEntries(
-          cs3CrossOpts(mediaType, stremioId, displayTitle, playKey, imdbId, forceFetch));
-        if (!ctrl.signal.aborted && activeStreamAbort === ctrl) {
-          for (const e of cross) {
-            const dk = streamDedupKey(e.stream);
-            if (!dk || seenKeys.has(dk)) continue;
-            seenKeys.add(dk);
-            streamChoices.push(e);
-          }
+      const addCross = (list) => {
+        if (ctrl.signal.aborted || activeStreamAbort !== ctrl) return;
+        let added = false;
+        for (const e of list || []) {
+          const dk = streamDedupKey(e.stream);
+          if (!dk || seenKeys.has(dk)) continue;
+          seenKeys.add(dk);
+          streamChoices.push(e);
+          added = true;
         }
+        if (added) paintSheet();
+      };
+      try {
+        const cross = await Cs3.crossEntries({
+          ...cs3CrossOpts(mediaType, stremioId, displayTitle, playKey, imdbId, forceFetch),
+          onPartial: addCross,
+        });
+        addCross(cross);
       } catch (_) {}
       if (activeStreamAbort === ctrl) { doneCount++; paintSheet(); }
     })() : Promise.resolve();
@@ -2447,8 +2637,13 @@ function launchStream(idx) {
       const lbl = String(e.stream.name || e.addonName || 'Source').replace(/\s+/g, ' ').trim().slice(0, 300);
       const sub = String(e.stream.title || e.stream.description || e.addonName || '').replace(/\s+/g, ' ').trim().slice(0, 500);
       const hdrs = e.stream.behaviorHints?.proxyHeaders?.request;
-      const row = [lbl, sub, e.stream.url, e === entry ? 1 : 0];
-      if (hdrs && typeof hdrs === 'object' && Object.keys(hdrs).length) row.push(hdrs);
+      // Origin rides along so the player source list shows the
+      // same Stremio/CloudStream label as the link box
+      // (KING 2026-12-23). Headers stay at index 4 (null when
+      // none), origin at index 5.
+      const row = [lbl, sub, e.stream.url, e === entry ? 1 : 0,
+        (hdrs && typeof hdrs === 'object' && Object.keys(hdrs).length) ? hdrs : null,
+        e.cs3 ? 'CloudStream' : 'Stremio'];
       directRows.push(row);
       if (directRows.length >= 60) break;
     }
@@ -2547,7 +2742,10 @@ function buildSeriesLaunchPayload(entry) {
       epId,
       episodes,
       streamAddons,
-      cs3: cached.cs3 || Cs3.getCrossLaunch(baseKey) || null,
+      cs3: (() => {
+        const c = cached.cs3 || Cs3.getCrossLaunch(baseKey) || null;
+        return c && Cs3.providerEnabled(c.pluginId, c.provider) ? c : null;
+      })(),
     });
   } catch (_) {
     return '';
@@ -2567,7 +2765,7 @@ function decoderSubText() {
 }
 
 function openSettings() {
-  // Player par decoder pick badla ho to Settings switch sync.
+  // If decoder pick changed in player, sync Settings switch.
   try {
     const mode = native?.getDecoderMode?.();
     if (mode) { S.hwDecodeMpv = mode !== 'sw'; save(); }
@@ -2882,8 +3080,8 @@ function openAddonsPage() {
       const addon = await Stremio.fetchManifest(raw);
       const existing = S.addons.findIndex((a) => sameAddon(a, addon));
       if (existing >= 0) {
-        // Wahi addon dobara add nahi hoga; purani duplicate
-        // entry bhi saath saaf ho jayegi, jagah wahi rahegi.
+        // Same addon won't be added again; old duplicate
+        // entries clear along too, place stays the same.
         S.addons = S.addons.filter((a, i) => i === existing || !sameAddon(a, addon));
         S.addons[existing] = addon;
         notify('Updated ' + addon.name);
@@ -2931,8 +3129,8 @@ async function openCatalogPage(rowKey) {
       moreBtn.textContent = 'Loading…';
       try {
         if (row.cs3) {
-          // CS3 catalog page: agli page, duplicate/dead-poster
-          // bahar — addon Load more wale hi rules.
+          // CS3 catalog page: next page, duplicate/dead-poster
+          // out — same rules as addon Load more.
           let fresh = [];
           for (let attempt = 0; attempt < 6 && !fresh.length; attempt++) {
             row.cs3Page = (row.cs3Page || 1) + 1;
@@ -2972,8 +3170,8 @@ async function openCatalogPage(rowKey) {
           moreBtn.textContent = 'No more titles';
           return;
         }
-        // Agla page purana title dobara bheje to grid me
-        // duplicate card nahi banega; skip phir bhi aage badhega.
+        // If next page resends an old title, no duplicate
+        // card in the grid; skip still advances.
         const fresh = next.filter((m) => {
           const k = itemKey(m);
           if (seenItems.has(k)) return false;
@@ -2996,7 +3194,7 @@ async function openCatalogPage(rowKey) {
 // ---------------------------------------------------------------------------
 // Global Event Delegation
 // ---------------------------------------------------------------------------
-// Home button long press = CS3 plugin list (koi button nahi).
+// Home button long press = CS3 plugin list (no button).
 let homePressTimer = 0;
 let homeLongPressed = false;
 document.addEventListener('pointerdown', (e) => {
@@ -3169,7 +3367,7 @@ document.addEventListener('click', async (e) => {
     case 'shareTitle': {
       const item = getItem(k);
       const title = item?.name || k;
-      // HD poster share (KING 2026-12-22): TMDB size bada karo.
+      // HD poster share (KING 2026-12-22): use big TMDB size.
       let poster = item?.background || item?.poster || '';
       poster = poster.replace(/image\.tmdb\.org\/t\/p\/(w\d+|original)\//, 'image.tmdb.org/t/p/original/');
       if (native?.shareTitle) native.shareTitle(title, poster);
@@ -3310,9 +3508,9 @@ window.handleAndroidBack = () => {
 };
 
 window.onAppResume = () => {
-  // Minimize karke wapas aane par sab shuru se loading na ho
-  // (KING 2026-12-22): jo screen hai wahi rahe, sirf progress
-  // chup-chaap refresh.
+  // Returning from minimize shouldn't reload everything
+  // (KING 2026-12-22): current screen stays, only progress
+  // refreshes quietly.
   refreshProgress();
   refreshLastLinks();
 };

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Addon URL / last-link me token ho sakta hai: cloud backup me nahi,
-     naya phone transfer par setup bacha rahega. -->
+<!-- An addon URL / last link may contain a token: keep it out of
+     cloud backup; the setup survives a transfer to a new phone. -->
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="sharedpref" path="." />

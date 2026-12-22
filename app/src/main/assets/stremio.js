@@ -38,7 +38,7 @@ const Stremio = (() => {
   const streamCache = new Map();
   const inflight = new Map();
   const CACHE_TTL_MS = 10 * 60 * 1000;
-  // Lambe session me memory na badhe: har cache ki had, purana pehle bahar.
+  // Long sessions: cap every cache, oldest out first, no memory growth.
   function cacheSet(map, key, value, cap) {
     if (map.has(key)) map.delete(key);
     map.set(key, value);
@@ -137,7 +137,10 @@ const Stremio = (() => {
         err.status = res.status;
         throw err;
       }
+      const declared = Number(res.headers.get('content-length') || 0);
+      if (declared > 4 * 1024 * 1024) throw new Error('Response too large');
       const text = await res.text();
+      if (text.length > 4 * 1024 * 1024) throw new Error('Response too large');
       if (!text || !text.trim()) throw new Error('Empty response');
       try {
         return JSON.parse(text);
@@ -171,8 +174,11 @@ const Stremio = (() => {
           // Don't retry definitive client errors (400, 401, 403, 404, Invalid JSON)
           const nonRetry = e && typeof e.status === 'number' && !isRetryableStatus(e.status);
           const badJson = e && e.message === 'Invalid JSON response';
-          if (nonRetry || badJson || attempt >= retries) break;
-          await sleep(450 * (attempt + 1));
+          // A timeout already burned the full budget and a 429
+          // means back off: retrying either only makes Play slower.
+          const noRetry = e?.name === 'AbortError' || e?.status === 429;
+          if (nonRetry || badJson || noRetry || attempt >= retries) break;
+          await sleep(350 * (attempt + 1));
         }
       }
       throw lastErr || new Error('Network error');
@@ -202,8 +208,8 @@ const Stremio = (() => {
       resources: Array.isArray(m.resources) ? m.resources : [],
       types: Array.isArray(m.types) ? m.types : [],
       idPrefixes: Array.isArray(m.idPrefixes) ? m.idPrefixes : null,
-      // Ek manifest me ek hi catalog (type + id) do baar aaye to
-      // pehla hi rakho, duplicate row nahi banegi.
+      // If one manifest repeats a catalog (type + id), keep
+      // only the first, so no duplicate row forms.
       catalogs: (() => {
         const seen = new Set();
         const out = [];
@@ -265,8 +271,8 @@ const Stremio = (() => {
       if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.data;
     }
     const data = await fetchJson(url, 15000);
-    // Row ke andar ek hi title (type + id) ek hi baar; addon
-    // duplicate bheje to pehla rakho, order waise hi rahega.
+    // Each title (type + id) once per row; if the addon
+    // sends duplicates keep the first, order stays as-is.
     const seenMeta = new Set();
     const metas = (Array.isArray(data?.metas) ? data.metas : []).filter((m) => {
       if (!m || !m.id || !m.name) return false;
@@ -309,36 +315,52 @@ const Stremio = (() => {
   }
   async function tmdbTest(key) {
     const k = String(key || '').trim();
-    if (!k) return { ok: false, msg: 'Key khaali hai' };
+    if (!k) return { ok: false, msg: 'Key is empty' };
     const isV4 = k.length > 60 || k.startsWith('eyJ');
     try {
       const res = await fetch(
         `https://api.themoviedb.org/3/configuration${isV4 ? '' : `?api_key=${encodeURIComponent(k)}`}`,
         { headers: isV4 ? { Authorization: `Bearer ${k}` } : {} });
-      if (res.ok) return { ok: true, msg: isV4 ? 'v4 token connect ho gaya' : 'v3 key connect ho gayi' };
-      return { ok: false, msg: `TMDB ne mana kiya (${res.status}) — key galat ya adhoori hai` };
-    } catch (_) { return { ok: false, msg: 'Net se TMDB tak nahi pahuncha' }; }
+      if (res.ok) return { ok: true, msg: isV4 ? 'v4 token connected' : 'v3 key connected' };
+      return { ok: false, msg: `TMDB refused (${res.status}) — key is wrong or incomplete` };
+    } catch (_) { return { ok: false, msg: 'Network could not reach TMDB' }; }
   }
-  // CS3 title saaf: saal/bracket/language-quality tag hatao,
-  // asal title hi bache taaki galat match na ho.
+  // Clean CS3 title: strip year/bracket/language-quality
+  // tags, only the real title stays, no wrong match.
   function cleanTitleHint(nameHint) {
     return String(nameHint || '')
       .replace(/\([^)]*\)/g, ' ').replace(/\[[^\]]*\]/g, ' ')
       .replace(/\b(19|20)\d{2}\b/g, ' ')
-      .replace(/\b(hindi|dubbed|dual audio|multi audio|english|web[- ]?dl|webrip|hdrip|bluray|brrip|dvdrip|hdtv|season \d+|s\d{1,2}e\d{1,3}|complete|full movie)\b/gi, ' ')
+      .replace(/\b(hindi|dubbed|dual audio|multi audio|english|web[- ]?dl|webrip|hdrip|bluray|brrip|dvdrip|hdtv|camrip|predvd|4k|2160p|1080p|720p|480p|hdr|dolby|atmos|remastered|extended|unrated|director'?s cut|season \d+|season|s\d{1,2}e\d{1,3}|s\d{1,2}|complete|full movie)\b/gi, ' ')
       .replace(/\s+/g, ' ').trim();
   }
-  const normTitle = (x) => String(x || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  const normTitle = (x) => String(x || '').toLowerCase()
+    .replace(/&/g, ' and ').replace(/[^a-z0-9]+/g, ' ').trim();
   function yearOk(candidateYear, wantYear) {
     if (!wantYear) return true;
     const y = Number(String(candidateYear || '').slice(0, 4));
     return y > 0 && Math.abs(y - Number(wantYear)) <= 1;
+  }
+  // Strict title match (CS3): exact, or one title is the other
+  // plus a subtitle ("Pushpa 2" -> "Pushpa 2: The Rule") — the
+  // prefix form only counts with a matching year, so a same-name
+  // different-year title never attaches.
+  function titleMatch(candidate, cleanHint, candidateYear, wantYear) {
+    const a = normTitle(candidate);
+    const b = normTitle(cleanHint);
+    if (!a || !b) return false;
+    if (a === b) return true;
+    if (!wantYear || !yearOk(candidateYear, wantYear)) return false;
+    const short = a.length < b.length ? a : b;
+    const long = a.length < b.length ? b : a;
+    return short.length >= 6 && long.startsWith(short + ' ');
   }
 
   async function tmdbMeta(type, id, nameHint, opts = {}) {
     if (!tmdbKey()) return null;
     const kind = type === 'series' ? 'tv' : 'movie';
     let tmdbId = null;
+    let yearRelaxed = false;
     const m = String(id).match(/^tmdb:(\d+)$/i) || String(id).match(/^(\d+)$/);
     if (m) tmdbId = m[1];
     if (!tmdbId && /^tt\d+$/.test(String(id))) {
@@ -350,32 +372,44 @@ const Stremio = (() => {
     if (!tmdbId && nameHint) {
       const clean = cleanTitleHint(nameHint);
       const norm = normTitle;
-      // Strict (CS3): sirf wahi type, exact title, saal check.
-      // Loose (addon): purana tareeka, dusra type bhi try.
+      // Strict (CS3): only that type, exact title, year check.
+      // Loose (addon): old way, try the other type too.
       const kinds = opts.strict ? [kind] : [kind, kind === 'tv' ? 'movie' : 'tv'];
       const yearQ = opts.year
         ? (kind === 'tv' ? `&first_air_date_year=${opts.year}` : `&year=${opts.year}`) : '';
       const searches = await Promise.all(kinds.map((k) =>
         tmdbFetch(`/search/${k}?query=${encodeURIComponent(clean)}${opts.strict ? yearQ : ''}`).catch(() => null)));
+      const pickStrict = (results) => {
+        const yr = (r) => r.release_date || r.first_air_date;
+        const exact = results.filter((r) =>
+          norm(r.title || r.name) === norm(clean) ||
+          norm(r.original_title || r.original_name) === norm(clean));
+        const byYear = exact.find((r) => yearOk(yr(r), opts.year));
+        if (byYear) return byYear;
+        // One exact title only: the hint year is a season or
+        // re-release year (series especially), not a different
+        // title. Several exact titles still need the year.
+        if (exact.length === 1) { yearRelaxed = true; return exact[0]; }
+        if (exact.length > 1) return null;
+        return results.find((r) =>
+          titleMatch(r.title || r.name, clean, yr(r), opts.year) ||
+          titleMatch(r.original_title || r.original_name, clean, yr(r), opts.year)) || null;
+      };
       for (const found of searches) {
         const results = found?.results || [];
         const exact = results.filter((r) =>
           norm(r.title || r.name) === norm(clean) ||
           norm(r.original_title || r.original_name) === norm(clean));
         const hit = opts.strict
-          ? (exact.find((r) => yearOk(r.release_date || r.first_air_date, opts.year)) ||
-             (opts.year ? null : exact[0]))
+          ? pickStrict(results)
           : (exact[0] || results.find((r) => norm(r.title || r.name).startsWith(norm(clean))));
         if (hit) { tmdbId = hit.id; break; }
       }
-      // Saal filter se kuch na mile to bina saal filter exact+saal
-      // check dobara (TMDB saal kabhi ek aage-peeche hota hai).
+      // If year filter finds nothing, retry without it (TMDB
+      // year is sometimes off, series hint year is season year).
       if (!tmdbId && opts.strict && opts.year) {
         const found = await tmdbFetch(`/search/${kind}?query=${encodeURIComponent(clean)}`).catch(() => null);
-        const hit = (found?.results || []).find((r) =>
-          (norm(r.title || r.name) === norm(clean) ||
-           norm(r.original_title || r.original_name) === norm(clean)) &&
-          yearOk(r.release_date || r.first_air_date, opts.year));
+        const hit = pickStrict(found?.results || []);
         if (hit) tmdbId = hit.id;
       }
     }
@@ -390,9 +424,10 @@ const Stremio = (() => {
       id: String(id),
       type,
       name: d.title || d.name || nameHint || '',
+      altName: d.original_title || d.original_name || '',
       poster: img(d.poster_path, 'w500'),
       background: img(d.backdrop_path, 'w1280'),
-      logo: logo ? img(logo.file_path, 'w300') : '',
+      logo: logo ? img(logo.file_path, 'w500') : '',
       description: d.overview || '',
       imdbRating: d.vote_average ? d.vote_average.toFixed(1) : '',
       releaseInfo: year,
@@ -405,6 +440,7 @@ const Stremio = (() => {
       imdbId: d.external_ids?.imdb_id || (/^tt\d+$/.test(String(id)) ? String(id) : ''),
       trailers: (d.videos?.results || []).filter((v) => v.site === 'YouTube')
         .map((v) => ({ id: v.key, title: v.name, ytId: v.key })),
+      _yearRelaxed: yearRelaxed,
     };
   }
 
@@ -422,9 +458,9 @@ const Stremio = (() => {
       }
     } catch (_) {}
 
-    // Sequential rule (KING 2026-12-22): TMDB mila to baki
-    // sab skip; na mile to IMDb, phir addons. Series episodes
-    // TMDB par nahi hote, wo IMDb/addon se aayenge.
+    // Sequential rule (KING 2026-12-22): if TMDB hits, skip
+    // the rest; else IMDb, then addons. Series episodes
+    // aren't on TMDB, they come from IMDb/addon.
     const saveMeta = (out) => {
       cacheSet(metaCache, cacheKey, { at: Date.now(), data: out }, 60);
       try {
@@ -455,22 +491,33 @@ const Stremio = (() => {
           const found = await fetchJson(
             `https://v3-cinemeta.strem.io/catalog/${t}/top/search=${encodeURIComponent(clean)}.json`, 10000);
           const metas = Array.isArray(found?.metas) ? found.metas : [];
-          const hitM = opts.strict
-            ? metas.find((m) => norm(m.name) === norm(clean) &&
-                yearOk(m.releaseInfo, opts.year))
-            : (metas.find((m) => norm(m.name) === norm(clean)) ||
-               metas.find((m) => norm(m.name).startsWith(norm(clean))));
+          let relaxed = false;
+          let hitM;
+          if (opts.strict) {
+            const exact = metas.filter((m) => norm(m.name) === norm(clean));
+            hitM = exact.find((m) => yearOk(m.releaseInfo, opts.year));
+            if (!hitM && exact.length === 1) { hitM = exact[0]; relaxed = true; }
+            if (!hitM && !exact.length) {
+              hitM = metas.find((m) => titleMatch(m.name, clean, m.releaseInfo, opts.year));
+            }
+          } else {
+            hitM = metas.find((m) => norm(m.name) === norm(clean)) ||
+              metas.find((m) => norm(m.name).startsWith(norm(clean)));
+          }
           if (!hitM || !/^tt\d+$/.test(String(hitM.id))) continue;
           const d = await fetchJson(
             `https://v3-cinemeta.strem.io/meta/${t}/${hitM.id}.json`, 10000);
-          if (d?.meta && d.meta.id) return d.meta;
+          if (d?.meta && d.meta.id) {
+            if (relaxed) d.meta._yearRelaxed = true;
+            return d.meta;
+          }
         } catch (_) {}
       }
       return null;
     };
     const addonFetch = async () => {
-      // Strict (CS3 id): addon meta is id par milega hi nahi,
-      // bekaar wait nahi.
+      // Strict (CS3 id): addon meta won't exist for this id,
+      // so no pointless wait.
       if (opts.strict) return null;
       const eligible = addons.filter((a) => addonSupports(a, 'meta', type, id));
       const attempts = eligible.map(async (addon) => {
@@ -489,19 +536,56 @@ const Stremio = (() => {
       try { return await Promise.any(attempts); } catch (_) { return null; }
     };
 
-    // Teeno ek saath (KING 2026-12-22): TMDB, IMDb, addons
-    // parallel; priority TMDB > IMDb > addon. Mil jaye to
-    // cache, baar-baar try nahi.
-    // Details loading slow ki asal wajah (KING 2026-12-22):
-    // Promise.all sabse slow addon ka wait karta tha. Ab jo
-    // pehle mile wahi, TMDB ko 800ms ki pehle-waali chhoot.
+    // All three together (KING 2026-12-22): TMDB, IMDb, addons
+    // in parallel; priority TMDB > IMDb > addon. On a hit,
+    // cache it, no repeated tries.
+    // Real reason details loaded slow (KING 2026-12-22):
+    // Promise.all waited for the slowest addon. Now first
+    // hit wins, TMDB gets an 800ms head-start grace.
     const tagged = (p, k) => p.then((v) => ({ k, v })).catch(() => ({ k, v: null }));
     const pTmdb = tagged(tmdbMeta(type, id, nameHint, opts), 'tmdb');
     const pImdb = tagged(imdbFetch(), 'imdb');
     const pAddon = tagged(addonFetch(), 'addon');
+    if (opts.strict) {
+      // CS3 strict match: TMDB and Cinemeta/IMDb both finish
+      // (they run in parallel and the page already rendered
+      // from plugin data). The old first-hit race threw the
+      // other source away, so a rejected/slow first reply
+      // left the details page with no metadata at all even
+      // when the second source had the title. Merge instead:
+      // TMDB art/cast first, Cinemeta fills logo, IMDb id,
+      // real IMDb rating and series episodes.
+      const [rt, ri] = await Promise.all([pTmdb, pImdb]);
+      const clean = cleanTitleHint(nameHint);
+      const okMeta = (m) => !!m &&
+        (titleMatch(m.name, clean, m.releaseInfo, opts.year) ||
+         titleMatch(m.altName, clean, m.releaseInfo, opts.year)) &&
+        (yearOk(m.releaseInfo, opts.year) || m._yearRelaxed);
+      const tmdb = okMeta(rt.v) ? rt.v : null;
+      const imdbMeta = okMeta(ri.v) ? ri.v : null;
+      if (!tmdb && !imdbMeta) return null;
+      if (!tmdb) return saveMeta(imdbMeta);
+      if (imdbMeta) {
+        tmdb.logo = tmdb.logo || imdbMeta.logo || '';
+        tmdb.background = tmdb.background || imdbMeta.background || '';
+        tmdb.poster = tmdb.poster || imdbMeta.poster || '';
+        tmdb.description = tmdb.description || imdbMeta.description || '';
+        tmdb.imdbId = tmdb.imdbId ||
+          (/^tt\d+$/.test(String(imdbMeta.id)) ? String(imdbMeta.id) : '');
+        if (imdbMeta.imdbRating) tmdb.imdbRating = imdbMeta.imdbRating;
+        tmdb.runtime = tmdb.runtime || imdbMeta.runtime || '';
+        if (!tmdb.genres?.length) tmdb.genres = imdbMeta.genres || imdbMeta.genre || [];
+        if (!tmdb.cast?.length) tmdb.cast = imdbMeta.cast || [];
+        if (!tmdb.director?.length) tmdb.director = imdbMeta.director || [];
+        tmdb.writer = imdbMeta.writer || [];
+        tmdb.country = imdbMeta.country || '';
+        if (type === 'series' && imdbMeta.videos?.length) tmdb.videos = imdbMeta.videos;
+      }
+      return saveMeta(tmdb);
+    }
     let tmdb = null; let imdbMeta = null; let meta = null;
-    // Recheck 2026-12-22: pehla jawab null (addon 404) aaye to
-    // bhi slow ka wait nahi -- jo pehle SACH me mile wahi.
+    // Recheck 2026-12-22: even if first reply is null (addon
+    // 404), no waiting on slow ones -- first real hit wins.
     const pending = new Map([['tmdb', pTmdb], ['imdb', pImdb], ['addon', pAddon]]);
     while (pending.size && !tmdb && !imdbMeta && !meta) {
       const r = await Promise.race(pending.values());
@@ -520,16 +604,6 @@ const Stremio = (() => {
     if (tmdb && type === 'series' && !tmdb.videos?.length && !imdbMeta && !meta) {
       const rest = await Promise.all([pImdb, pAddon]);
       imdbMeta = rest[0].v; meta = rest[1].v;
-    }
-    if (opts.strict) {
-      // Aakhiri jaanch: exact title + saal + type, warna match
-      // radd — galat poster/cast kabhi nahi lagega.
-      const okMeta = (m) => !!m &&
-        normTitle(m.name) === normTitle(cleanTitleHint(nameHint)) &&
-        yearOk(m.releaseInfo, opts.year);
-      if (!okMeta(tmdb)) tmdb = null;
-      if (!okMeta(imdbMeta)) imdbMeta = null;
-      meta = null;
     }
     if (tmdb) {
       if (type === 'series' && !tmdb.videos?.length) {
@@ -554,12 +628,30 @@ const Stremio = (() => {
     const hasValidUrl = !!(out.url && /^(https?|rtsp|ftp):\/\//i.test(out.url));
     const hasValidExt = !!(out.externalUrl && /^https?:\/\//i.test(out.externalUrl));
     const hasValidYt = !!(out.ytId && /^[A-Za-z0-9_-]{6,}$/.test(out.ytId));
-    const hasValidHash = !!(out.infoHash && /^[0-9a-f]{32,40}$/i.test(out.infoHash));
+    const hasValidHash = !!(out.infoHash && (/^[0-9a-f]{32,40}$/i.test(out.infoHash) || /^[a-z2-7]{32}$/i.test(out.infoHash)));
     if (!hasValidUrl) out.url = '';
     if (!hasValidExt) out.externalUrl = '';
     if (!hasValidYt) out.ytId = '';
     if (!hasValidHash) out.infoHash = '';
     if (!out.url && !out.externalUrl && !out.ytId && !out.infoHash) return null;
+    // Canonical request headers: case-duplicates (Referer +
+    // referer) and hop-by-hop headers break strict hosts.
+    const req = out.behaviorHints?.proxyHeaders?.request;
+    if (req && typeof req === 'object') {
+      const clean = {};
+      const seenH = new Set();
+      for (const [k, v] of Object.entries(req)) {
+        const key = String(k).trim();
+        const low = key.toLowerCase();
+        if (!key || seenH.has(low) || v == null || String(v).trim() === '') continue;
+        if (['host', 'range', 'content-length', 'connection', 'transfer-encoding'].includes(low)) continue;
+        seenH.add(low);
+        clean[key] = String(v).trim();
+      }
+      out.behaviorHints = Object.assign({}, out.behaviorHints, {
+        proxyHeaders: Object.assign({}, out.behaviorHints.proxyHeaders, { request: clean }),
+      });
+    }
     return out;
   }
 
@@ -567,6 +659,11 @@ const Stremio = (() => {
     const ids = [];
     const primary = String(stremioId || '').trim();
     if (primary) ids.push(primary);
+    // Movie with a non-IMDb id (tmdb:123): addons keyed on tt
+    // ids still get their chance via the known IMDb id.
+    if (type !== 'series' && fallbackImdbId && primary !== fallbackImdbId) {
+      ids.push(String(fallbackImdbId).trim());
+    }
     // For series episodes: if primary lacks ':' and fallbackImdbId has it (or vice versa), add safe fallback
     if (type === 'series' && fallbackImdbId && primary && primary !== fallbackImdbId) {
       const m = primary.match(/(\d+)[:_xXeE](\d+)$/);
@@ -592,40 +689,80 @@ const Stremio = (() => {
     return [...new Set(urls)];
   }
 
+  const streamInflight = new Map();
   async function fetchStreamsFromAddon(addon, type, stremioId, opts = {}) {
     const force = !!opts.force;
     const signal = opts.signal || null;
     const fallbackImdb = opts.imdbId || '';
-    const cacheKey = `${addon.baseUrl}|${type}|${stremioId}`;
-
+    const cacheKey = `${addon.baseUrl}|${type}|${stremioId}|${fallbackImdb}`;
     if (!force) {
       const hit = streamCache.get(cacheKey);
-      if (hit && Date.now() - hit.at < STREAM_CACHE_TTL_MS) {
-        return { addonName: addon.name, streams: hit.streams, cached: true };
-      }
-    }
-
-    const urls = buildStreamUrlCandidates(addon, type, stremioId, fallbackImdb);
-    let lastErr = null;
-    for (let i = 0; i < urls.length; i++) {
-      const url = urls[i];
-      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-      try {
-        const data = await fetchJson(url, 18000, { retries: i === 0 ? 1 : 0, signal });
-        const rawList = Array.isArray(data?.streams) ? data.streams : [];
-        const clean = rawList.map(sanitizeStream).filter(Boolean);
-        if (clean.length || i === urls.length - 1) {
-          // Khali result cache nahi: agli play par phir try.
-          if (clean.length) cacheSet(streamCache, cacheKey, { at: Date.now(), streams: clean }, 60);
-          return { addonName: addon.name, streams: clean, cached: false };
+      if (hit) {
+        const age = Date.now() - hit.at;
+        if (hit.streams.length && age < STREAM_CACHE_TTL_MS) {
+          return { addonName: addon.name, streams: hit.streams, cached: true };
         }
-      } catch (e) {
-        if (signal?.aborted || e?.name === 'AbortError' && signal?.aborted) throw e;
-        const msg = e?.name === 'AbortError' ? 'Timed out' : (e?.message || 'Network error');
-        lastErr = new Error(`${addon.name}: ${msg}`);
+        // Short negative cache: a dead/slow addon must not burn
+        // its full timeout on every Play tap.
+        if (!hit.streams.length && age < 20000) {
+          if (hit.error) throw new Error(hit.error);
+          return { addonName: addon.name, streams: [], cached: true };
+        }
+      }
+      // Picker + auto-play / double tap share one fetch; one
+      // caller aborting does not kill the shared request.
+      if (streamInflight.has(cacheKey)) {
+        const shared = streamInflight.get(cacheKey);
+        if (!signal) return shared;
+        return Promise.race([shared, new Promise((_, rej) => {
+          if (signal.aborted) rej(new DOMException('Aborted', 'AbortError'));
+          else signal.addEventListener('abort', () =>
+            rej(new DOMException('Aborted', 'AbortError')), { once: true });
+        })]);
       }
     }
-    throw lastErr || new Error(`${addon.name}: No streams`);
+    const task = (async () => {
+      const urls = buildStreamUrlCandidates(addon, type, stremioId, fallbackImdb);
+      let lastErr = null;
+      const startedAt = Date.now();
+      for (let i = 0; i < urls.length; i++) {
+        // Per-addon deadline: one slow addon cannot hold Play
+        // hostage through every id variant.
+        const remaining = 14000 - (Date.now() - startedAt);
+        if (remaining < 1500) break;
+        try {
+          const data = await fetchJson(urls[i], Math.min(9000, remaining),
+            { retries: i === 0 ? 1 : 0 });
+          const rawList = Array.isArray(data?.streams) ? data.streams : [];
+          const clean = rawList.map(sanitizeStream).filter(Boolean);
+          if (clean.length || i === urls.length - 1) {
+            cacheSet(streamCache, cacheKey,
+              { at: Date.now(), streams: clean, error: '' }, 60);
+            return { addonName: addon.name, streams: clean, cached: false };
+          }
+          // Empty: try the encoded/fallback id variant.
+        } catch (e) {
+          lastErr = new Error(`${addon.name}: ${e?.name === 'AbortError' ? 'Timed out' : (e?.message || 'Network error')}`);
+          // Only a 404 can be fixed by another id spelling;
+          // timeout/5xx on the next variant just doubles the wait.
+          if (e?.status !== 404) break;
+        }
+      }
+      const err = lastErr || new Error(`${addon.name}: No streams`);
+      cacheSet(streamCache, cacheKey,
+        { at: Date.now(), streams: [], error: err.message }, 60);
+      throw err;
+    })();
+    if (!force) {
+      streamInflight.set(cacheKey, task);
+      task.finally(() => streamInflight.delete(cacheKey)).catch(() => {});
+    }
+    if (!signal) return task;
+    return Promise.race([task, new Promise((_, rej) => {
+      if (signal.aborted) rej(new DOMException('Aborted', 'AbortError'));
+      else signal.addEventListener('abort', () =>
+        rej(new DOMException('Aborted', 'AbortError')), { once: true });
+    })]);
   }
 
   function buildMagnet(s, dn) {
@@ -695,6 +832,7 @@ const Stremio = (() => {
     catalogCache.clear();
     metaCache.clear();
     streamCache.clear();
+    streamInflight.clear();
   }
 
   return {

@@ -407,7 +407,7 @@
         pointer-events: none;
         z-index: 6;
       }
-      /* Saans leta hua logo: dheere bada, dheere chhota. */
+      /* Breathing logo: slowly bigger, slowly smaller. */
       @keyframes breathe {
         0%, 100% { transform: scale(0.94); opacity: 0.65; }
         50% { transform: scale(1.06); opacity: 1; }
@@ -1079,7 +1079,9 @@
       #zoomToast {
         position: fixed; top: calc(50% - 96px); left: 50%; transform: translate(-50%, -50%);
         background: rgba(0, 0, 0, 0.78); color: #fff; font-weight: 700; font-size: 16px;
-        padding: 9px 18px; border-radius: 999px; border: 1px solid rgba(255,255,255,.22);
+        padding: 13px 18px; border-radius: 16px; border: 1px solid rgba(255,255,255,.22);
+        box-sizing: border-box; width: max-content; max-width: calc(100vw - 32px);
+        text-align: center; line-height: 1.45; overflow-wrap: anywhere;
         pointer-events: none; z-index: 9999; opacity: 0; transition: opacity .18s ease;
       }
       #moments { display: none !important; }
@@ -1092,7 +1094,7 @@
       }
       #actions { display: flex; flex-wrap: nowrap; overflow-x: auto; gap: 6px; justify-content: safe center; padding-inline: 8px; }
       #actions button { white-space: nowrap; flex-shrink: 0; padding: 6px 10px; font-size: 12.5px; }
-      /* Top par sirf decoder switch, player naam nahi. */
+      /* Only the decoder switch on top, no player name. */
       #bar #decoder {
         display: flex;
         align-items: center;
@@ -1200,6 +1202,7 @@
         font-weight: 700 !important;
       }
       #modal #options .srcCard {
+        position: relative !important;
         flex-direction: column !important;
         align-items: stretch !important;
         justify-content: flex-start !important;
@@ -1207,8 +1210,20 @@
         padding: 11px 13px !important;
         text-align: left !important;
         white-space: normal !important;
-        margin-bottom: 8px !important;
+        margin-bottom: 14px !important;
       }
+      /* Whose link, same small horizontal label as the link
+         box: Stremio blue, CloudStream orange (KING 2026-12-23). */
+      #modal #options .srcOrigin {
+        position: absolute; top: 0; left: 50%;
+        transform: translate(-50%, -50%);
+        z-index: 2; pointer-events: none; white-space: nowrap;
+        font-size: 8px; font-weight: 800; letter-spacing: .4px;
+        line-height: 1; padding: 2px 7px; border-radius: 999px;
+        color: #fff; border: 1px solid rgba(255, 255, 255, .18);
+      }
+      #modal #options .srcOrigin.addon { background: #2b5fad; }
+      #modal #options .srcOrigin.cs3 { background: #b26a00; }
       #modal #options .srcCard.on {
         background: rgba(250, 21, 43, 0.16) !important;
         border-color: rgba(250, 21, 43, 0.62) !important;
@@ -1464,9 +1479,45 @@
         hold = 0,
         unlockTimer;
       const clamp = (num, min, max) => Math.max(min, Math.min(max, num));
+      // No button may crash/close the player (KING 2026-12-23):
+      // any handler failure shows an error message and playback
+      // keeps running.
+      let playerErrorAt = 0;
+      function playerError(err) {
+        const now = Date.now();
+        if (now - playerErrorAt < 1200) return;
+        playerErrorAt = now;
+        const msg = String((err && err.message) || err || 'Something went wrong').slice(0, 140);
+        try {
+          if (window._showToast) window._showToast('Error: ' + msg, 2600);
+          else feedback('Error: ' + msg);
+        } catch (_) {}
+      }
+      function guard(fn, silent) {
+        return function (...args) {
+          try {
+            const r = fn.apply(this, args);
+            if (r && typeof r.catch === 'function') {
+              r.catch((e) => { if (!silent) playerError(e); });
+            }
+            return r;
+          } catch (e) {
+            if (!silent) playerError(e);
+          }
+        };
+      }
+      window.addEventListener('error', (e) => playerError(e.error || e.message));
+      window.addEventListener('unhandledrejection', (e) => {
+        e.preventDefault();
+        playerError(e.reason);
+      });
       function send(name, x = 0) {
-        if (window.Deck) window.Deck.act(name, Number(x));
-        else if (window.webkit) window.webkit.messageHandlers.deck.postMessage([name, Number(x)]);
+        try {
+          if (window.Deck) window.Deck.act(name, Number(x));
+          else if (window.webkit) window.webkit.messageHandlers.deck.postMessage([name, Number(x)]);
+        } catch (e) {
+          playerError(e);
+        }
       }
       function time(sec) {
         sec = Math.max(0, Math.floor(sec));
@@ -1717,7 +1768,7 @@
           if (sk && sk.label && sk.target > 0) {
             sb.textContent = sk.label;
             sb.hidden = false;
-            sb.onclick = () => { sb.hidden = true; seekTo(sk.target); };
+            sb.onclick = guard(() => { sb.hidden = true; seekTo(sk.target); });
           } else sb.hidden = true;
         }
         if (!data || !Number.isFinite(data.d) || data.d <= 0) {
@@ -1835,8 +1886,8 @@
         clearTimeout(hideTimer);
         clearTimeout(unlockTimer);
         clearTimeout(tipTimer);
-        // First load / episode switch bhi loading hai:
-        // saans leta logo dikhe, band na ho.
+        // First load / episode switch is loading too:
+        // the breathing logo should show, not turn off.
         buffering(true);
         $('feedback').classList.remove('current');
         $('tip').hidden = $('unlock').hidden = true;
@@ -1952,10 +2003,10 @@
           b.className = 'on';
           b.insertAdjacentHTML('beforeend', icon('tick'));
         }
-        b.onclick = () => {
+        b.onclick = guard(() => {
           closeMenu();
           fn();
-        };
+        });
         parent.appendChild(b);
         return b;
       }
@@ -2020,7 +2071,7 @@
         if (go) {
           b.insertAdjacentHTML('beforeend', icon('chev'));
           b.lastChild.classList.add('chev');
-          b.onclick = go;
+          b.onclick = guard(go);
         } else b.disabled = true;
         $('options').appendChild(b);
         return b;
@@ -2215,7 +2266,7 @@
         const sub = activeSubtitle();
         if(id==='decoder'){
           const pick = state.decoderPick || 'auto';
-          row('Auto — source ke hisaab se', pick==='auto', ()=>{state.decoderPick='auto';send('decoder',0);syncActions();});
+          row('Auto — based on source', pick==='auto', ()=>{state.decoderPick='auto';send('decoder',0);syncActions();});
           row('HW — hardware', pick==='hw', ()=>{state.decoderPick='hw';send('decoder',1);syncActions();});
           row('SW — software', pick==='sw', ()=>{state.decoderPick='sw';send('decoder',2);syncActions();});
         }
@@ -2240,7 +2291,7 @@
             make('span','',looking?'Checking quality…':current?'Playing at '+current:'Automatic quality',info);
             if(!looking&&(state.hasMenu||hadLevels)){
               const again=make('button','levelRefresh','Check again',info);
-              again.onclick=()=>send('discover');
+              again.onclick=guard(()=>send('discover'));
             }
           }
           if(state.canFit||state.nativeVideo){
@@ -2261,6 +2312,13 @@
             btn.type = 'button';
             btn.className = 'srcCard' + (active ? ' on' : '');
             btn.setAttribute('aria-pressed', String(active));
+            const origin = String(srcRow[5] || '');
+            if (origin === 'Stremio' || origin === 'CloudStream') {
+              const org = document.createElement('span');
+              org.className = 'srcOrigin ' + (origin === 'CloudStream' ? 'cs3' : 'addon');
+              org.textContent = origin;
+              btn.appendChild(org);
+            }
             const head = document.createElement('div');
             head.className = 'srcHead';
             const ttl = document.createElement('span');
@@ -2323,13 +2381,13 @@
               sm.textContent = detail;
               btn.appendChild(sm);
             }
-            btn.onclick = () => {
+            btn.onclick = guard(() => {
               if (i === window._streamSrcIdx) { closeMenu(); return; }
               window._streamSrcIdx = i;
               if (window._showToast) window._showToast('Switching source…', 2000);
               send('source', i);
               closeMenu();
-            };
+            });
             $('options').appendChild(btn);
           });
         } else if (id==='audio'){
@@ -2368,7 +2426,7 @@
                 'aria-label',
                 Math.abs(+x.toFixed(2)) + ' seconds ' + (x < 0 ? 'earlier' : 'later'),
               );
-            b.onclick = () => {
+            b.onclick = guard(() => {
               if (!state.timing) return;
               const t = state.timing;
               const base = delayDraft !== null && performance.now() < draftUntil ? delayDraft : t.value;
@@ -2381,7 +2439,7 @@
               pending.delay = { value: by, since: performance.now(), reports: 0 };
               send('delay', by);
               paintDelay();
-            };
+            });
             cells.appendChild(b);
           });
           const sense = document.createElement('div');
@@ -2435,7 +2493,7 @@
       function action(id, text, container, fn, cls) {
         const b=make('button',cls,text,container);
         if(id)b.id=id;
-        b.onclick=fn;
+        b.onclick=guard(fn);
         return b;
       }
       function speedRail() {
@@ -2469,8 +2527,8 @@
           input.value=i;input.setAttribute('aria-valuetext',values[i]+'×');
           keys.forEach((b,j)=>{b.classList.toggle('on',i===j);b.setAttribute('aria-pressed',i===j);});
         }
-        input.oninput=()=>paintRail(+input.value);
-        input.onchange=()=>select(+input.value);
+        input.oninput=guard(()=>paintRail(+input.value));
+        input.onchange=guard(()=>select(+input.value));
         paintRail(clamp(Math.round(((speedPending||state.rate||1)-.5)*4),0,values.length-1));
       }
       // Online choices only include display metadata. The Android side retains download URLs.
@@ -2760,7 +2818,7 @@
           if(side)tapTimer=setTimeout(hide,295);else hide();
         }else show();
       }
-      document.addEventListener('click', (event) => {
+      document.addEventListener('click', guard((event) => {
         let b = event.target.closest('button');
         if (!b) {
           if (event.target === $('modal')) closeMenu();
@@ -2837,12 +2895,12 @@
             closeMenu();
             break;
         }
-      });
-      $('brightness').oninput = () => {
+      }));
+      $('brightness').oninput = guard(() => {
         paint($('brightness'));
         send('light', +$('brightness').value);
         show();
-      };
+      });
       (function () {
         const vol = $('volume');
         const vi = $('volIcon');
@@ -2881,7 +2939,7 @@
           paintVol();
         };
         paintVol();
-        vol.oninput = () => {
+        vol.oninput = guard(() => {
           const box = $('volBox');
           if (box) {
             box.classList.add('live');
@@ -2893,46 +2951,46 @@
           state.muted = shown <= 0;
           send('volume', shown);
           show();
-        };
+        });
       })();
-      $('seek').oninput = () => {
+      $('seek').oninput = guard(() => {
         drag = true;
         paint($('seek'));
         clearTimeout(hideTimer);
         $('tip').hidden = false;
         $('tip').textContent = time((state.d * Number($('seek').value)) / 10000);
-      };
-      $('seek').onchange = () => {
+      });
+      $('seek').onchange = guard(() => {
         drag = false;
         $('tip').hidden = true;
         seekTo((state.d * Number($('seek').value)) / 10000);
-      };
+      });
       document.addEventListener(
         'touchstart',
-        () => {
+        guard(() => {
           touched = true;
-        },
+        }, true),
         { passive: true },
       );
       document.addEventListener(
         'touchend',
-        () => {
+        guard(() => {
           touched = false;
           if (!drag && $('modal').hidden && document.body.classList.contains('show')) show();
-        },
+        }, true),
         { passive: true },
       );
       document.addEventListener(
         'touchcancel',
-        () => {
+        guard(() => {
           drag = false;
           touched = false;
           $('tip').hidden = true;
           if (!locked) show();
-        },
+        }, true),
         { passive: true },
       );
-      document.addEventListener('keydown', (e) => {
+      document.addEventListener('keydown', guard((e) => {
         if (e.key === 'Escape') {
           if (locked) toggleLock(false);
           else if (!$('modal').hidden) {
@@ -2944,39 +3002,39 @@
           if (e.key === 'ArrowRight') jump(1);
           if (e.key === 'ArrowLeft') jump(-1);
         }
-      });
-      setInterval(tick, 100);
+      }));
+      setInterval(guard(tick, true), 100);
       let startOffer=0,waitTimer=0,offerTimer=0,waiting=false;
       let lastReload=-Infinity,waitStart=0,lastGrowth=0,highWater=0;
       let bufferOffTimer=0,bufferOnTimer=0,bufferWant=false;
       function buffering(on) {
-        // Wahi haal baar-baar aaye to timer reset mat karo,
-        // warna 250ms kabhi poora nahi hota aur logo
-        // dikhta hi nahi.
+        // If the same state keeps repeating, do not reset the timer,
+        // otherwise 250ms never completes and the logo
+        // never shows at all.
         if(on===bufferWant) return;
         bufferWant=on;
         clearTimeout(bufferOffTimer);
         clearTimeout(bufferOnTimer);
         if(on){
-          bufferOnTimer=setTimeout(()=>{
+          bufferOnTimer=setTimeout(guard(()=>{
             bufferOnTimer=0;
             document.body.classList.add('buffering');
             waiting=true;
             $('buffer').hidden=false;
             $('retryStream').hidden=true;
-          },250);
+          }, true),250);
         }else{
-          bufferOffTimer=setTimeout(()=>{
+          bufferOffTimer=setTimeout(guard(()=>{
             bufferOffTimer=0;
             document.body.classList.remove('buffering');
             waiting=false;
             $('buffer').hidden=true;
-          },250);
+          }, true),250);
         }
       }
-      // Live pinch zoom har haal me: play, pause, loading.
+      // Live pinch zoom in every state: play, pause, loading.
       let pinchD=0,zoomScale=1;
-      document.addEventListener('touchmove',e=>{
+      document.addEventListener('touchmove',guard(e=>{
         if(e.touches.length!==2)return;
         const dx=e.touches[0].clientX-e.touches[1].clientX;
         const dy=e.touches[0].clientY-e.touches[1].clientY;
@@ -2987,9 +3045,12 @@
           window._showToast&&window._showToast(Math.round(zoomScale*100)+'%',700);
         }
         pinchD=d;
-      },{passive:true});
-      document.addEventListener('touchend',e=>{if(e.touches.length<2)pinchD=0;},{passive:true});
-      window.UI = { setup, starting, update, feedback, buffering, sidecars, subtitles, art, back, directory, onlineSubtitle };
+      }, true),{passive:true});
+      document.addEventListener('touchend',guard(e=>{if(e.touches.length<2)pinchD=0;}, true),{passive:true});
+      window.UI = Object.fromEntries(
+        Object.entries({ setup, starting, update, feedback, buffering, sidecars, subtitles, art, back, directory, onlineSubtitle })
+          .map(([k, v]) => [k, guard(v, true)]),
+      );
       send('ready');
       send('volume', -999);
     </script>
