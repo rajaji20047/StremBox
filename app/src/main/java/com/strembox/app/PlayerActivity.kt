@@ -1089,14 +1089,17 @@ class PlayerActivity : AppCompatActivity() {
         // START_FILE se pakka pehchana jata hai (END_FILE wahi
         // rukta hai); EXO/N-EXO me aisi pehchan nahi, wahan
         // shuru ke 3s ka end 3s rok kar phir judge karo.
-        if (isExoFamily(engine) && !hasReportedStart &&
-            System.currentTimeMillis() - playbackStartedAtMs < 3_000L
-        ) {
+        if (failed && System.currentTimeMillis() - playbackStartedAtMs < 5_000L) {
+            val posAtFail = lastPositionMs
             handler.postDelayed({
-                if (!destroyed && gen == playbackGeneration && !hasReportedStart) {
+                if (!destroyed && gen == playbackGeneration &&
+                    lastPositionMs <= posAtFail + 1_000L
+                ) {
                     handleStreamEnd(engine, gen, eofReached, failed)
+                } else {
+                    plog(engine, "stale fail ignored, playback moving")
                 }
-            }, 3_000L)
+            }, 5_000L)
             return
         }
         // Do NOT capture position here: at END_FILE mpv reports time-pos as
