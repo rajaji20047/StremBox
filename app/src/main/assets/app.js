@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Asal app version native se; hardcode sirf fallback hai.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '1.5.5'; } catch (_) { return '1.5.5'; }
+  try { return native?.getAppVersion?.() || '1.5.6'; } catch (_) { return '1.5.6'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -1605,9 +1605,6 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   // Play tap: no link box. Links fetch hidden behind a plain
   // loading screen, then the player opens directly
   // (KING 2026-12-22). Same pick rules as before.
-  // Loading screen landscape only, both ways; never portrait
-  // (KING 2026-12-22). Native locks sensor-landscape.
-  try { native?.setLandscape?.(true); } catch (_) {}
   const sheetLayer = document.createElement('section');
   sheetLayer.className = 'layer playLoading';
   // Poster-first like the player itself (KING 2026-12-22):
@@ -1626,7 +1623,6 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   const obs = new MutationObserver(() => {
     if (!sheetLayer.isConnected) {
       obs.disconnect();
-      try { native?.setLandscape?.(false); } catch (_) {}
       if (activeStreamAbort === ctrl) {
         activeStreamAbort = null;
         try { ctrl.abort(); } catch (_) {}
@@ -2189,6 +2185,19 @@ function openSettings() {
       </button>
     </div>
 
+    <h2 class="sub">Metadata</h2>
+    <div class="group">
+      <div class="setting" style="flex-direction:column;align-items:stretch;gap:8px;">
+        <span class="flex">TMDB key<small>v3 API key ya v4 Read Access Token — dono chalegi. Logo/poster/metadata sab jagah.</small></span>
+        <input id="tmdbKeyInput" type="text" autocomplete="off" autocapitalize="off" spellcheck="false"
+          placeholder="TMDB key yahan paste karo"
+          value="${html((() => { try { return localStorage.getItem('strembox_tmdb_key') || ''; } catch (_) { return ''; } })())}"
+          style="width:100%;box-sizing:border-box;padding:12px;border-radius:10px;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.06);color:#fff;font-size:13px;">
+        <button type="button" class="cta primary" id="tmdbKeySave" style="width:100%;">Save + test connection</button>
+        <small id="tmdbKeyStatus" style="color:var(--dim);"></small>
+      </div>
+    </div>
+
     <h2 class="sub">Diagnostic</h2>
     <div class="group">
       ${btn('playerLogs', 'Player Logs', icon('rows', 22) + '<span class="flex">Player Logs<small>Engine, buffering, error and reconnect logs. Share as .txt or copy.</small></span>' + icon('right', 16), 'setting')}
@@ -2268,6 +2277,16 @@ function openSettings() {
     notify(on ? 'Player fallback on' : 'Only source will change on error');
   });
   wireSwitch('#tgMotion', 'reduceMotion', (on) => notify(on ? 'Reduced motion enabled' : 'Animations enabled'));
+  $('#tmdbKeySave', layer)?.addEventListener('click', async () => {
+    const input = $('#tmdbKeyInput', layer);
+    const status = $('#tmdbKeyStatus', layer);
+    const key = (input?.value || '').trim();
+    try { localStorage.setItem('strembox_tmdb_key', key); } catch (_) {}
+    if (status) status.textContent = 'Test ho raha hai…';
+    const r = await Stremio.tmdbTest(key);
+    if (status) status.textContent = r.msg;
+    notify(r.msg);
+  });
   wireSwitch('#tgHistory', 'pauseHistory', (on) => notify(on ? 'History paused' : 'History resumed'));
 }
 
@@ -2752,9 +2771,10 @@ document.addEventListener('click', async (e) => {
     }
     case 'shareTitle': {
       const item = getItem(k);
-      const txt = item ? `${item.name} (${item.id})` : k;
-      if (native?.copyText) { native.copyText(txt); notify('Copied: ' + txt); }
-      else if (navigator.clipboard?.writeText) navigator.clipboard.writeText(txt).then(() => notify('Copied: ' + txt)).catch(() => notify('Could not copy'));
+      const title = item?.name || k;
+      const poster = item?.poster || item?.background || '';
+      if (native?.shareTitle) native.shareTitle(title, poster);
+      else if (native?.copyText) { native.copyText(title); notify('Copied: ' + title); }
       break;
     }
     case 'playTitle':

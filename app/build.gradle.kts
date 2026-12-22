@@ -11,10 +11,19 @@ android {
         applicationId = "com.strembox.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 42
-        versionName = "1.5.5"
-
+        versionCode = 43
+        versionName = "1.5.6"
+        // TMDB key from GitHub secret, XOR-obfuscated at build
+        // time so it is not a plain string in the APK (KING
+        // 2026-12-22); empty in local builds.
+        val tmdbRaw = System.getenv("TMDB_API_KEY") ?: ""
+        val tmdbObf = if (tmdbRaw.isEmpty()) "" else java.util.Base64.getEncoder()
+            .encodeToString(tmdbRaw.toByteArray().mapIndexed { i, b ->
+                (b.toInt() xor (0x5A + i * 7)).toByte()
+            }.toByteArray())
+        buildConfigField("String", "TMDB_API_KEY_OBF", "\"" + tmdbObf + "\"")
     }
+    buildFeatures { buildConfig = true }
 
     signingConfigs {
         create("release") {

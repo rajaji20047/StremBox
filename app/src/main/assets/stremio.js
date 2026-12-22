@@ -279,6 +279,97 @@ const Stremio = (() => {
     return metas;
   }
 
+
+  // TMDB metadata (KING 2026-12-22): v3 API key AND v4 read
+  // token both work; app detects by shape. Key stays on phone.
+  function tmdbKey() {
+    try {
+      const saved = (localStorage.getItem('strembox_tmdb_key') || '').trim();
+      if (saved) return saved;
+    } catch (_) {}
+    // Build-time key from GitHub secret.
+    try { return String(window.Native?.getTmdbKey?.() || '').trim(); } catch (_) { return ''; }
+  }
+  async function tmdbFetch(path) {
+    const key = tmdbKey();
+    if (!key) return null;
+    const isV4 = key.length > 60 || key.startsWith('eyJ');
+    const url = `https://api.themoviedb.org/3${path}${path.includes('?') ? '&' : '?'}language=en-US` +
+      (isV4 ? '' : `&api_key=${encodeURIComponent(key)}`);
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 10000);
+    try {
+      const res = await fetch(url, {
+        signal: ac.signal,
+        headers: isV4 ? { Authorization: `Bearer ${key}`, accept: 'application/json' }
+                      : { accept: 'application/json' },
+      });
+      if (!res.ok) return null;
+      return await res.json();
+    } catch (_) { return null; } finally { clearTimeout(timer); }
+  }
+  async function tmdbTest(key) {
+    const k = String(key || '').trim();
+    if (!k) return { ok: false, msg: 'Key khaali hai' };
+    const isV4 = k.length > 60 || k.startsWith('eyJ');
+    try {
+      const res = await fetch(
+        `https://api.themoviedb.org/3/configuration${isV4 ? '' : `?api_key=${encodeURIComponent(k)}`}`,
+        { headers: isV4 ? { Authorization: `Bearer ${k}` } : {} });
+      if (res.ok) return { ok: true, msg: isV4 ? 'v4 token connect ho gaya' : 'v3 key connect ho gayi' };
+      return { ok: false, msg: `TMDB ne mana kiya (${res.status}) — key galat ya adhoori hai` };
+    } catch (_) { return { ok: false, msg: 'Net se TMDB tak nahi pahuncha' }; }
+  }
+  async function tmdbMeta(type, id, nameHint) {
+    if (!tmdbKey()) return null;
+    const kind = type === 'series' ? 'tv' : 'movie';
+    let tmdbId = null;
+    const m = String(id).match(/^tmdb:(\d+)$/i) || String(id).match(/^(\d+)$/);
+    if (m) tmdbId = m[1];
+    if (!tmdbId && /^tt\d+$/.test(String(id))) {
+      const found = await tmdbFetch(`/find/${id}?external_source=imdb_id`);
+      const hit = (kind === 'tv' ? found?.tv_results : found?.movie_results)?.[0] ||
+        found?.movie_results?.[0] || found?.tv_results?.[0];
+      if (hit) tmdbId = hit.id;
+    }
+    if (!tmdbId && nameHint) {
+      const clean = String(nameHint).replace(/\([^)]*\)/g, ' ').replace(/\[[^\]]*\]/g, ' ')
+        .replace(/\b(19|20)\d{2}\b/g, ' ').replace(/\s+/g, ' ').trim();
+      const norm = (x) => String(x || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+      for (const k of [kind, kind === 'tv' ? 'movie' : 'tv']) {
+        const found = await tmdbFetch(`/search/${k}?query=${encodeURIComponent(clean)}`);
+        const results = found?.results || [];
+        const hit = results.find((r) => norm(r.title || r.name) === norm(clean)) ||
+          results.find((r) => norm(r.title || r.name).startsWith(norm(clean)));
+        if (hit) { tmdbId = hit.id; break; }
+      }
+    }
+    if (!tmdbId) return null;
+    const d = await tmdbFetch(`/${kind}/${tmdbId}?append_to_response=images,credits,videos,external_ids&include_image_language=en,hi,null`);
+    if (!d) return null;
+    const img = (p, size) => (p ? `https://image.tmdb.org/t/p/${size}${p}` : '');
+    const logos = d.images?.logos || [];
+    const logo = logos.find((l) => l.iso_639_1 === 'en') || logos.find((l) => l.iso_639_1 === 'hi') || logos[0];
+    const year = String(d.release_date || d.first_air_date || '').slice(0, 4);
+    return {
+      id: String(id),
+      type,
+      name: d.title || d.name || nameHint || '',
+      poster: img(d.poster_path, 'w500'),
+      background: img(d.backdrop_path, 'w1280'),
+      logo: logo ? img(logo.file_path, 'w500') : '',
+      description: d.overview || '',
+      imdbRating: d.vote_average ? d.vote_average.toFixed(1) : '',
+      releaseInfo: year,
+      runtime: d.runtime ? `${d.runtime} min` : (d.episode_run_time?.[0] ? `${d.episode_run_time[0]} min` : ''),
+      genres: (d.genres || []).map((g) => g.name),
+      cast: (d.credits?.cast || []).slice(0, 12).map((c) => c.name),
+      director: (d.credits?.crew || []).filter((c) => c.job === 'Director').map((c) => c.name),
+      videos: (d.videos?.results || []).filter((v) => v.site === 'YouTube')
+        .map((v) => ({ id: v.key, title: v.name, ytId: v.key })),
+    };
+  }
+
   async function fetchMeta(addons, type, id, nameHint) {
     const cacheKey = `${type}:${id}`;
     const hit = metaCache.get(cacheKey);
@@ -348,19 +439,24 @@ const Stremio = (() => {
     let meta = null;
     try { meta = await Promise.any(attempts); } catch (_) {}
     const imdbMeta = await cinemetaAttempt;
-    if (!meta && !imdbMeta) return null;
-    if (meta && imdbMeta) {
+    const tmdb = await tmdbMeta(type, id, nameHint).catch(() => null);
+    if (!meta && !imdbMeta && !tmdb) return null;
+    const out = meta || imdbMeta || tmdb;
+    // TMDB logo wins when present (KING: sabhi logo aaye);
+    // everything else only fills gaps.
+    if (tmdb?.logo) out.logo = tmdb.logo;
+    for (const src of [imdbMeta, tmdb]) {
+      if (!src || src === out) continue;
       for (const k of ['poster', 'background', 'logo', 'description',
         'imdbRating', 'releaseInfo', 'runtime', 'genres', 'cast',
         'director', 'videos', 'trailers', 'links']) {
-        const cur = meta[k];
-        if (cur === undefined || cur === null || cur === '' ||
-            (Array.isArray(cur) && !cur.length)) {
-          if (imdbMeta[k] !== undefined) meta[k] = imdbMeta[k];
+        const cur = out[k];
+        if ((cur === undefined || cur === null || cur === '' ||
+            (Array.isArray(cur) && !cur.length)) && src[k] !== undefined && src[k] !== '') {
+          out[k] = src[k];
         }
       }
     }
-    const out = meta || imdbMeta;
     cacheSet(metaCache, cacheKey, { at: Date.now(), data: out }, 30);
     return out;
   }
@@ -536,5 +632,7 @@ const Stremio = (() => {
     buildMagnet,
     streamFormatBadges,
     clearCaches,
+    tmdbTest,
+    tmdbMeta,
   };
 })();

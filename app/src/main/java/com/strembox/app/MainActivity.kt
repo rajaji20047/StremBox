@@ -170,23 +170,19 @@ class MainActivity : AppCompatActivity() {
                 setDataAndType(uri, "video/*")
                 putExtra("title", title)
             }
-            if (videoIntent.resolveActivity(packageManager) != null) {
-                try {
-                    startActivity(Intent.createChooser(videoIntent, "Open with player"))
-                    return
-                } catch (_: Throwable) {
-                }
+            try {
+                startActivity(Intent.createChooser(videoIntent, "Open with player"))
+                return
+            } catch (_: Throwable) {
             }
             // 2) Any app that can open the link (browser, downloader...).
             val anyIntent = Intent(Intent.ACTION_VIEW, uri).apply {
                 putExtra("title", title)
             }
-            if (anyIntent.resolveActivity(packageManager) != null) {
-                try {
-                    startActivity(Intent.createChooser(anyIntent, "Open with"))
-                    return
-                } catch (_: Throwable) {
-                }
+            try {
+                startActivity(Intent.createChooser(anyIntent, "Open with"))
+                return
+            } catch (_: Throwable) {
             }
             Toast.makeText(
                 this,
@@ -203,6 +199,49 @@ class MainActivity : AppCompatActivity() {
             } catch (_: Throwable) {
             }
         }
+    }
+
+    // Details share: poster image + title name, no IMDb id
+    // (KING 2026-12-22).
+    private fun shareTitlePoster(title: String, posterUrl: String) {
+        Thread {
+            var file: File? = null
+            try {
+                if (posterUrl.startsWith("http")) {
+                    val conn = URL(posterUrl).openConnection() as HttpURLConnection
+                    conn.connectTimeout = 8000
+                    conn.readTimeout = 8000
+                    conn.instanceFollowRedirects = true
+                    conn.setRequestProperty("User-Agent", "Mozilla/5.0")
+                    val bytes = conn.inputStream.use { it.readBytes() }
+                    if (bytes.isNotEmpty()) {
+                        val dir = File(cacheDir, "shared-posters").apply { mkdirs() }
+                        file = File(dir, "poster.jpg").apply { writeBytes(bytes) }
+                    }
+                }
+            } catch (_: Throwable) {}
+            runOnUiThread {
+                try {
+                    val intent = Intent(Intent.ACTION_SEND).apply {
+                        putExtra(Intent.EXTRA_TEXT, title)
+                        putExtra(Intent.EXTRA_SUBJECT, title)
+                        if (file != null) {
+                            type = "image/*"
+                            val uri = FileProvider.getUriForFile(
+                                this@MainActivity, "$packageName.fileprovider", file)
+                            putExtra(Intent.EXTRA_STREAM, uri)
+                            clipData = ClipData.newUri(contentResolver, file.name, uri)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        } else {
+                            type = "text/plain"
+                        }
+                    }
+                    startActivity(Intent.createChooser(intent, "Share"))
+                } catch (_: Throwable) {
+                    Toast.makeText(this, "Could not share", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }.start()
     }
 
     private fun sharePlayerLogsFile(text: String) {
@@ -509,6 +548,11 @@ class MainActivity : AppCompatActivity() {
         fun getPlayerLogs(): String = PlayerLogs.read()
 
         @JavascriptInterface
+        fun shareTitle(title: String, posterUrl: String) {
+            runOnUiThread { shareTitlePoster(title, posterUrl) }
+        }
+
+        @JavascriptInterface
         fun sharePlayerLogs(): Boolean {
             val text = PlayerLogs.read()
             if (text.isBlank()) return false
@@ -542,6 +586,18 @@ class MainActivity : AppCompatActivity() {
         fun setPlayerFallback(on: Boolean) {
             PlayerPrefs.setPlayerFallback(this@MainActivity, on)
         }
+
+        @JavascriptInterface
+        @JavascriptInterface
+        fun getTmdbKey(): String = try {
+            val obf = BuildConfig.TMDB_API_KEY_OBF
+            if (obf.isEmpty()) "" else {
+                val bytes = android.util.Base64.decode(obf, android.util.Base64.DEFAULT)
+                String(bytes.mapIndexed { i, b ->
+                    (b.toInt() xor (0x5A + i * 7)).toByte()
+                }.toByteArray())
+            }
+        } catch (_: Throwable) { "" }
 
         @JavascriptInterface
         fun getAppAbi(): String = try {
