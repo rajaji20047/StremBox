@@ -1558,7 +1558,7 @@ class PlayerActivity : AppCompatActivity() {
         // Nuvio hwdec rule: hardware decoding on = "auto" (libmpv
         // picks mediacodec/mediacodec-copy itself, SW fallback
         // included). No manual switch; label follows hwdec-current.
-        m.setOptionString("hwdec", "auto-safe")
+        m.setOptionString("hwdec", if (PlayerPrefs.getHwDecodeMpv(this)) "auto" else "no")
         // Seeking like normal players (KING 2026-12-21): land on
         // the exact target, not the keyframe before it. Frame
         // drop stays default so catch-up frames are skipped,
@@ -1590,9 +1590,9 @@ class PlayerActivity : AppCompatActivity() {
         // bitrate file can actually hold 30s. No cache-pause:
         // play does not wait for the full bank.
         m.setOptionString("cache", "yes")
-        m.setOptionString("cache-secs", "60")
-        m.setOptionString("demuxer-readahead-secs", "60")
-        m.setOptionString("demuxer-max-bytes", "256MiB")
+        m.setOptionString("cache-secs", "30")
+        m.setOptionString("demuxer-readahead-secs", "30")
+        m.setOptionString("demuxer-max-bytes", "192MiB")
         m.setOptionString("demuxer-max-back-bytes", "32MiB")
         m.setOptionString("user-agent", NUVIO_UA)
         // Remaining Nuvio initOptions.
@@ -1990,7 +1990,7 @@ class PlayerActivity : AppCompatActivity() {
                             val u = mpvPendingUrl
                             mpvPendingUrl = ""
                             applyMpvHeadersLocked(m)
-                            m.setPropertyString("hwdec", "auto-safe")
+                            m.setPropertyString("hwdec", if (PlayerPrefs.getHwDecodeMpv(this)) "auto" else "no")
                             m.setPropertyBoolean("pause", userPaused)
                             m.setPropertyBoolean("mute", muted)
                             m.setPropertyString("aid", "auto")
@@ -2181,8 +2181,8 @@ class PlayerActivity : AppCompatActivity() {
             // held Kapil Show's first frame behind the ring for
             // 3.6s after it rendered and made seek wait ~6s.
             // Rebuffer bank 6s: real bank, shorter ring than 8s.
-            .setBufferDurationsMs(60_000, 120_000, 2_500, 6_000) // KING: EXO bank 1 minute ahead
-            .setTargetBufferBytes(256 * 1024 * 1024)
+            .setBufferDurationsMs(60_000, 60_000, 2_500, 6_000) // KING: EXO bank 1 minute ahead
+            .setTargetBufferBytes(192 * 1024 * 1024)
             .setBackBuffer(30_000, true)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
@@ -2628,9 +2628,9 @@ class PlayerActivity : AppCompatActivity() {
         // bitrate file can actually hold 30s. No cache-pause:
         // play does not wait for the full bank.
         m.setOptionString("cache", "yes")
-        m.setOptionString("cache-secs", "60")
-        m.setOptionString("demuxer-readahead-secs", "60")
-        m.setOptionString("demuxer-max-bytes", "256MiB")
+        m.setOptionString("cache-secs", "30")
+        m.setOptionString("demuxer-readahead-secs", "30")
+        m.setOptionString("demuxer-max-bytes", "192MiB")
         m.setOptionString("demuxer-max-back-bytes", "32MiB")
         m.setOptionString("user-agent", DEFAULT_UA)
         // Zoom must not move subtitle position (same as MPV).
@@ -4112,7 +4112,7 @@ class PlayerActivity : AppCompatActivity() {
                         "mediacodec" -> "HW+"
                         "mediacodec-copy" -> "HW"
                         "no" -> "SW"
-                        else -> "HW"
+                        else -> if (PlayerPrefs.getHwDecodeMpv(this)) "HW" else "SW"
                     }
                     else -> when (mpvHwdecCurrent?.lowercase()) {
                         "mediacodec" -> "HW+"
@@ -4121,7 +4121,7 @@ class PlayerActivity : AppCompatActivity() {
                         // Not reported yet: claim only the auto
                         // chain, not a specific HW+ that may not
                         // be running.
-                        "", null -> "HW"
+                        "", null -> if (PlayerPrefs.getHwDecodeMpv(this)) "HW" else "SW"
                         else -> "HW"
                     }
                 },
