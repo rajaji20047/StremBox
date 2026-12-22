@@ -8,8 +8,8 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * In-app player process log (KING 2026-12-21: "Guess kuch nhi
- * hoga" -- every playback event must be evidence he can copy from
+ * In-app player process log (KING 2026-12-21: "No guessing
+ * at all" -- every playback event must be evidence he can copy from
  * Settings > Player Logs, not a theory).
  *
  * File-backed in filesDir so the log survives the player closing

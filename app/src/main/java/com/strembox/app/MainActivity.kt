@@ -66,7 +66,7 @@ class MainActivity : AppCompatActivity() {
                 javaScriptEnabled = true
                 domStorageEnabled = true
                 allowFileAccess = true
-                // content:// aur file:// fetch app use hi nahi karta.
+                // The app never fetches content:// or file://.
                 allowContentAccess = false
                 @Suppress("DEPRECATION")
                 allowFileAccessFromFileURLs = false
@@ -97,7 +97,7 @@ class MainActivity : AppCompatActivity() {
 
         setContentView(webView)
         // Background + notification permission (KING 2026-12-22):
-        // nayi release par poster notification.
+        // poster notification on a new release.
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
             android.content.pm.PackageManager.PERMISSION_GRANTED
@@ -161,7 +161,7 @@ class MainActivity : AppCompatActivity() {
     private fun openExternalUrl(rawUrl: String) {
         try {
             val uri = Uri.parse(rawUrl.trim())
-            // Sirf web/magnet bahar khule; intent:// file:// wagera nahi.
+            // Only web/magnet links open externally; intent://, file://, etc. do not.
             if (uri.scheme?.lowercase() !in setOf("http", "https", "magnet")) {
                 Toast.makeText(this, "No app available to open link", Toast.LENGTH_SHORT).show()
                 return
@@ -304,8 +304,8 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // Lowest-latency auto-play probe (KING 2026-12-21: Play
-    // dabane se sabse kam latency wali link play hogi). Each
+    // Lowest-latency auto-play probe (KING 2026-12-21: pressing
+    // Play plays the lowest-latency link). Each
     // candidate gets one small range GET in parallel; latency
     // is time to first byte. HTML answers (landing pages) and
     // HTTP errors are not playable, whatever their latency.
@@ -325,7 +325,7 @@ class MainActivity : AppCompatActivity() {
                     readTimeout = 3_000
                     instanceFollowRedirects = false
                     requestMethod = "GET"
-                    setRequestProperty("Range", "bytes=0-524287")
+                    setRequestProperty("Range", "bytes=0-262143")
                     setRequestProperty("Accept", "*/*")
                     setRequestProperty(
                         "User-Agent",
@@ -340,7 +340,7 @@ class MainActivity : AppCompatActivity() {
                             val v = headers.optString(k, "")
                                 .replace("\r", "").replace("\n", "").trim()
                             if (k.isNotBlank() && v.isNotBlank() &&
-                                !k.equals("range", true) && !k.equals("host", true)
+                                k.lowercase(Locale.ROOT) !in setOf("range", "host", "content-length", "connection", "transfer-encoding")
                             ) {
                                 setRequestProperty(k, v)
                             }
@@ -361,6 +361,11 @@ class MainActivity : AppCompatActivity() {
                         return JSONObject()
                             .put("ok", false).put("ms", -1).put("status", status)
                     }
+                    // Real total size for the 3GB cap / ranking:
+                    // Content-Range total on 206, else length.
+                    val totalSize = conn.getHeaderField("Content-Range")
+                        ?.substringAfter('/', "")?.toLongOrNull()
+                        ?: conn.contentLengthLong.takeIf { it > 0L } ?: 0L
                     if (contentType.contains("text/html", true)) {
                         return JSONObject()
                             .put("ok", false).put("ms", -1)
@@ -371,24 +376,41 @@ class MainActivity : AppCompatActivity() {
                     // ranking can pick least-buffering, not just
                     // fastest-answering (KING 2026-12-21).
                     var firstByteMs = -1L
+                    var firstByteNs = 0L
                     var bytes = 0L
+                    var looksHtml = false
                     conn.inputStream.use { input ->
                         val buf = ByteArray(32768)
-                        while (bytes < 524288L) {
+                        while (bytes < 262144L) {
                             val n = input.read(buf)
                             if (n <= 0) break
                             if (firstByteMs < 0L) {
-                                firstByteMs = (System.nanoTime() - startedNs) / 1_000_000L
+                                firstByteNs = System.nanoTime()
+                                firstByteMs = (firstByteNs - startedNs) / 1_000_000L
+                                // HTML page served as octet-stream
+                                // is a landing page, not media.
+                                val head = String(buf, 0, minOf(n, 512),
+                                    Charsets.UTF_8).trimStart().lowercase(Locale.ROOT)
+                                looksHtml = head.startsWith("<!doctype") ||
+                                    head.startsWith("<html")
                             }
                             bytes += n
                         }
                     }
+                    if (looksHtml) {
+                        return JSONObject().put("ok", false).put("ms", -1)
+                            .put("status", status).put("ct", contentType)
+                    }
+                    // Speed after first byte only; TTFB is already
+                    // counted as latency, not twice.
+                    val readMs = if (firstByteNs > 0L)
+                        ((System.nanoTime() - firstByteNs) / 1_000_000L).coerceAtLeast(1L) else 1L
+                    val kbps = if (bytes > 0L) bytes * 8L / readMs else 0L
                     val totalMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(1L)
-                    val kbps = if (bytes > 0L) bytes * 8L / totalMs else 0L
                     return JSONObject()
                         .put("ok", true)
                         .put("ms", if (firstByteMs >= 0L) firstByteMs else totalMs)
-                        .put("kbps", kbps)
+                        .put("kbps", kbps).put("size", totalSize)
                         .put("status", status).put("ct", contentType)
                 } finally {
                     try { conn.disconnect() } catch (_: Throwable) {}
@@ -450,9 +472,9 @@ class MainActivity : AppCompatActivity() {
 
     inner class Bridge {
 
-        // CS3 repo/plugin state native me bhi save: WebView
-        // localStorage quota/full ho jaye to restart par
-        // catalog gayab na hon (KING 2026-12-23).
+        // CS3 repo/plugin state is also saved natively: if the WebView
+        // localStorage quota fills up, catalogs must not disappear
+        // on restart (KING 2026-12-23).
         @JavascriptInterface
         fun setCs3State(json: String) {
             getSharedPreferences("cs3_state", MODE_PRIVATE).edit()
@@ -532,9 +554,9 @@ class MainActivity : AppCompatActivity() {
         fun openExternalVideo(url: String, title: String) {
             if (url.isBlank()) return
             runOnUiThread {
-                // Phone ke players seedha list karo (KING
-                // 2026-12-22): query karke har player ka
-                // explicit option chooser me.
+                // List the phone's players directly (KING
+                // 2026-12-22): query them and put an explicit option
+                // for each player in the chooser.
                 try {
                     val uri = Uri.parse(url.trim())
                     val view = Intent(Intent.ACTION_VIEW).apply {
@@ -629,8 +651,8 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun clearCache() {
             runOnUiThread {
-                // Sirf WebView HTTP cache (disk + RAM); local storage,
-                // addons, settings aur Continue Watching nahi udte.
+                // Only the WebView HTTP cache (disk + RAM); local storage,
+                // addons, settings and Continue Watching are not wiped.
                 webView.clearCache(true)
                 Toast.makeText(this@MainActivity, "WebView cache cleared", Toast.LENGTH_SHORT).show()
             }

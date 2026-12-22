@@ -3,6 +3,8 @@ package com.lagradost.cloudstream3
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
+import android.net.Uri
 import java.lang.ref.WeakReference
 import com.lagradost.cloudstream3.utils.DataStore
 
@@ -17,6 +19,18 @@ class CloudStreamApp {
                 contextReference = value?.let(::WeakReference)
                 if (value != null) com.lagradost.api.setContext(WeakReference(value as Any))
             }
+
+        fun openBrowser(url: String): Boolean {
+            val currentContext = context ?: return false
+            return runCatching {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                if (currentContext !is Activity) {
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                currentContext.startActivity(intent)
+                true
+            }.getOrDefault(false)
+        }
 
         tailrec fun Context.getActivity(): Activity? = when (this) {
             is Activity -> this

@@ -18,8 +18,8 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 
-// Background release check (KING 2026-12-22): nayi movie/series
-// release ho to poster ke saath notification.
+// Background release check (KING 2026-12-22): notify with a
+// poster when a new movie/series is released.
 class ReleaseWorker(
     context: Context,
     params: WorkerParameters,
@@ -91,7 +91,7 @@ class ReleaseWorker(
         if (Build.VERSION.SDK_INT >= 26) {
             nm.createNotificationChannel(
                 NotificationChannel("releases", "New releases", NotificationManager.IMPORTANCE_DEFAULT)
-                    .apply { description = "Nayi movie/series release" },
+                    .apply { description = "New movie/series releases" },
             )
         }
         val intent = Intent(ctx, MainActivity::class.java).apply {
@@ -104,7 +104,7 @@ class ReleaseWorker(
         val builder = NotificationCompat.Builder(ctx, "releases")
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setContentTitle("New release: $title")
-            .setContentText("StremBox me ab available hai")
+            .setContentText("Now available in StremBox")
             .setContentIntent(pending)
             .setAutoCancel(true)
         if (posterPath.isNotBlank()) {

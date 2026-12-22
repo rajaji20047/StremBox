@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- http stream/addon chalna chahiye, isliye base cleartext on hai.
-     Apne pakke https host kabhi http par nahi girenge. -->
+<!-- http streams/addons must work, so base cleartext is on.
+     Our known https hosts never fall back to http. -->
 <network-security-config>
     <base-config cleartextTrafficPermitted="true" />
     <domain-config cleartextTrafficPermitted="false">

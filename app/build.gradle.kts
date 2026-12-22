@@ -13,8 +13,8 @@ android {
         applicationId = "com.strembox.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 61
-        versionName = "1.9.2"
+        versionCode = 62
+        versionName = "1.9.3"
         // TMDB key from GitHub secret, XOR-obfuscated at build
         // time so it is not a plain string in the APK (KING
         // 2026-12-22); empty in local builds.
@@ -99,8 +99,8 @@ dependencies {
     // mpv 0.42.0, FFmpeg 9.0.2), vendored in
     // app/libs/libmpv.aar with original official native lib
     // names (libmpv.so, libavcodec.so, libplayer.so,
-    // libc++_shared.so, etc.), jaisa official me add hota
-    // hai (KING 2026-12-22). Java/JNI side is dev.jdtech.mpv.
+    // libc++_shared.so, etc.), exactly as shipped in the
+    // official build (KING 2026-12-22). Java/JNI: dev.jdtech.mpv.
     // Its AAR metadata minCompileSdk is lowered 37 -> 36:
     // the AAR has no resources or API 37 references (classes
     // use Context only, native libs target API 24), while
@@ -108,8 +108,8 @@ dependencies {
     // Metadata patch must be redone if this AAR is updated.
     implementation(files("libs/libmpv.aar"))
 
-    // CS3 (CloudStream) runtime: user khud repo/provider add
-    // karta hai, pehle se kuch bundle nahi (KING 2026-12-22).
+    // CS3 (CloudStream) runtime: users add repos/providers
+    // themselves, nothing bundled (KING 2026-12-22).
     implementation(files("libs/cloudstream-runtime-api-4.8.0-3496e5f.aar"))
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
@@ -124,10 +124,9 @@ dependencies {
     implementation("org.mozilla:rhino:1.8.1")
     implementation("com.uwetrottmann.tmdb2:tmdb-java:2.13.0")
     implementation(kotlin("reflect"))
-    // CS3 runtime AAR + plugins in host libs ko naam se
-    // dhoondhte hain; ye sab host me hona zaroori hai warna
-    // install/load par NoClassDefFoundError aata hai.
-    // Versions upstream CloudStream ke barabar.
+    // The CS3 runtime AAR and plugins look these host libs up
+    // by name; all must be in the host or install/load fails
+    // with NoClassDefFoundError. Versions match upstream.
     implementation("io.ktor:ktor-http:3.5.0")
     implementation("io.ktor:ktor-client-android:3.5.0")
     implementation("dev.whyoleg.cryptography:cryptography-core:0.6.0")

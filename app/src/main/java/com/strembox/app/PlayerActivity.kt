@@ -300,11 +300,16 @@ class PlayerActivity : AppCompatActivity() {
         // 2026-12-21). Now every back path logs first.
         backCallback = object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (overlayReady && panelOpen) {
-                    evalJs("UI.back&&UI.back()")
-                } else {
-                    plog("system back")
-                    saveProgressAndFinish()
+                try {
+                    if (overlayReady && panelOpen) {
+                        evalJs("UI.back&&UI.back()")
+                    } else {
+                        plog("system back")
+                        saveProgressAndFinish()
+                    }
+                } catch (t: Throwable) {
+                    plog("system back failed, finishing anyway: ${t.message}")
+                    try { finish() } catch (_: Throwable) {}
                 }
             }
         }
@@ -372,8 +377,8 @@ class PlayerActivity : AppCompatActivity() {
             )
             settings.apply {
                 javaScriptEnabled = true
-                // Overlay sirf apna page + poster img hai; storage,
-                // file/content/universal access ki koi zarurat nahi.
+                // The overlay is only its own page + poster img; no need for storage,
+                // file/content/universal access.
                 domStorageEnabled = false
                 allowFileAccess = true
                 allowContentAccess = false
@@ -387,7 +392,7 @@ class PlayerActivity : AppCompatActivity() {
             addJavascriptInterface(DeckBridge(), "Deck")
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
-                    // Player overlay kabhi bahar navigate nahi hoga.
+                    // The player overlay will never navigate outside.
                     return !(url?.startsWith("file:///android_asset/") ?: false)
                 }
 
@@ -395,9 +400,9 @@ class PlayerActivity : AppCompatActivity() {
                     view: WebView?,
                     detail: android.webkit.RenderProcessGoneDetail?,
                 ): Boolean {
-                    // Overlay renderer marne par poori app band ho
-                    // jati thi (auto-close). Video chalta rahe,
-                    // overlay dobara bane.
+                    // When the overlay renderer died, the whole app used to
+                    // close (auto-close). Keep the video playing,
+                    // recreate the overlay.
                     plog("overlay render gone crashed=${detail?.didCrash()}")
                     overlayReady = false
                     handler.post {
@@ -453,7 +458,7 @@ class PlayerActivity : AppCompatActivity() {
                 domStorageEnabled = false
                 allowFileAccess = true
                 allowContentAccess = false
-                // Loading logo asset se aata hai.
+                // The loading logo comes from an asset.
                 @Suppress("DEPRECATION")
                 allowFileAccessFromFileURLs = true
                 mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
@@ -570,10 +575,10 @@ class PlayerActivity : AppCompatActivity() {
     // Other apps (YouTube etc.) must stop when StremBox plays
     // (KING 2026-12-22): request audio focus on every start.
     private fun requestAudioFocus() {
-        // Ek hi request reuse (KING 2026-12-22): har start par
-        // nayi request purani ko LOSS bhejti thi, listener pause
-        // kar deta tha -- source change par auto play isiliye
-        // nahi hota tha, sab player me.
+        // Reuse the same request (KING 2026-12-22): on every start a
+        // new request sent LOSS to the old one, and the listener
+        // paused playback -- that is why auto play did not happen
+        // on source change, in every player.
         if (audioFocusRequest != null) return
         try {
             val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -611,7 +616,7 @@ class PlayerActivity : AppCompatActivity() {
         // Restart (source switch, reconnect, retry): keep the
         // live MPV instance and its surface and just load the
         // new stream, like normal players. Full teardown here
-        // (surface detach + vo re-init) was the visible jhatka
+        // (surface detach + vo re-init) was the visible jerk
         // and the slow reconnect on every switch.
         val sameLive = mpvActive && mpv != null
         if (!sameLive) stopPlayback() else {
@@ -691,12 +696,12 @@ class PlayerActivity : AppCompatActivity() {
         failed: Boolean = false,
     ) {
         if (destroyed || gen != playbackGeneration) return
-        // Source change ke turant baad purana end/error signal
-        // nayi link ka fail lagta tha, toast aata tha phir wahi
-        // chal padta tha (KING 2026-12-22). START_FILE se purana
-        // end pakka pehchana jata hai (END_FILE wahi rukta hai);
-        // phir bhi shuru ke 5s ka fail 5s rok kar judge karo --
-        // position badhi to signal purana tha, ignore.
+        // Right after a source change, the old end/error signal
+        // looked like the new link had failed; a toast appeared, then it
+        // started playing anyway (KING 2026-12-22). START_FILE identifies
+        // the old end for certain (END_FILE stops there);
+        // even so, hold a fail in the first 5s for 5s before judging --
+        // if the position advanced, the signal was old; ignore it.
         if (failed && System.currentTimeMillis() - playbackStartedAtMs < 5_000L) {
             val posAtFail = lastPositionMs
             handler.postDelayed({
@@ -721,10 +726,10 @@ class PlayerActivity : AppCompatActivity() {
             "stream-end event failed=$failed eof=$eofReached started=$hasReportedStart " +
                 "playMs=${System.currentTimeMillis() - playbackStartedAtMs} retry=$mpvRetryCount",
         )
-        // Auto-exit guard (KING 2026-12-22): band sirf tab jab
-        // position sach me aakhiri 2 second me ho. Galat chhoti
-        // duration / adhoori stream ka EOF band nahi karega,
-        // reconnect/source fallback chalega.
+        // Auto-exit guard (KING 2026-12-22): close only when the
+        // position really is in the last 2 seconds. EOF from a wrong
+        // short duration / incomplete stream will not close it;
+        // reconnect/source fallback will run.
         val realEnd = !failed && eofReached && hasReportedStart && lastDurationMs > 60_000L &&
             System.currentTimeMillis() - playbackStartedAtMs > 60_000L &&
             lastPositionMs >= lastDurationMs - 2_000L &&
@@ -769,10 +774,10 @@ class PlayerActivity : AppCompatActivity() {
                 if (!destroyed && gen == playbackGeneration) startPlayback(resume)
             }, 400L * mpvRetryCount)
         } else if (!tryNextSource(resumeMs, gen)) {
-            // Har source fail: position hi problem ho sakti hai.
-            // Dead-format source (landing page / not media) par
-            // 0 se restart wahi dead source dohrata hai, wahan
-            // nahi; warna ek baar shuru se.
+            // Every source failed: the position itself may be the problem.
+            // For a dead-format source (landing page / not media),
+            // restarting from 0 repeats that same dead source, so not
+            // there; otherwise once from the beginning.
             val deadFormat = (mpvLastErrorLog ?: "").let {
                 it.contains("unrecognized", true) ||
                     it.contains("could read the stream", true) ||
@@ -906,8 +911,8 @@ class PlayerActivity : AppCompatActivity() {
             m.setPropertyDouble("speed", speed)
             m.setPropertyDouble("volume", if (boost) 170.0 else 130.0)
             m.setPropertyBoolean("mute", isMuted)
-            // File load hote hi pause state pakki (KING 2026-12-22
-            // manual source change par play nahi hota tha).
+            // As soon as the file loads, enforce the pause state (KING 2026-12-22:
+            // play did not happen on manual source change).
             m.setPropertyBoolean("pause", userPaused)
         }
         applyMpvAspect()
@@ -955,7 +960,7 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun ensureMpvLocked(): MPVLib {
         mpv?.let { return it }
-        // MPV, official jaisa port kiya tha: Stremio's
+        // MPV, ported like the official one: Stremio's
         // libmpv-android sets no playback options itself
         // (checked in its source), and the Stremio app's own
         // option list is closed, so this runs on plain mpv
@@ -965,8 +970,8 @@ class PlayerActivity : AppCompatActivity() {
         // actual HW+/HW/SW label, and his HW/SW switch.
         // Streaming cache/reconnect and precise seek below are
         // KING's rules, kept as-is.
-        // CA bundle app ke saath aata hai (assets/cacert.pem);
-        // filesDir me copy taaki HTTPS verify chal sake.
+        // The CA bundle ships with the app (assets/cacert.pem);
+        // copy it into filesDir so HTTPS verification can work.
         try {
             val ca = java.io.File(filesDir, "cacert.pem")
             if (!ca.isFile || ca.length() == 0L) {
@@ -979,7 +984,7 @@ class PlayerActivity : AppCompatActivity() {
         val m = MPVLib.create(applicationContext)
             ?: throw IllegalStateException("MPV create failed")
         m.setOptionString("gpu-context", "android")
-        // Smooth fix (KING 2026-12-21: atk-atk chal raha tha):
+        // Smooth fix (KING 2026-12-21: playback was stuttering):
         // plain vo=gpu with mpv's default scalers (spline36 etc.)
         // drops frames on phone GPU at 1080p/4K. gpu-next
         // (libplacebo is in this AAR, verified) + mpv's own fast
@@ -994,8 +999,8 @@ class PlayerActivity : AppCompatActivity() {
         m.setOptionString("profile", "fast")
         m.setOptionString("force-window", "no")
         m.setOptionString("idle", "yes")
-        // Decoder switch: Auto = auto-safe (source ke hisaab
-        // se), HW = mediacodec chain, SW = no.
+        // Decoder switch: Auto = auto-safe (based on the
+        // source), HW = mediacodec chain, SW = no.
         m.setOptionString("hwdec", PlayerPrefs.hwdecValue(this))
         m.setOptionString("hr-seek", "yes")
         m.setOptionString("hr-seek-framedrop", "yes")
@@ -1571,10 +1576,10 @@ class PlayerActivity : AppCompatActivity() {
             applyFreezeAspect()
             freezeView.visibility = View.VISIBLE
         } else if (freezeBitmap == null) {
-            // KING 2026-12-21: black screen kabhi nahi. Poster
-            // abhi download ho raha ho to bhi khaali kaali
-            // surface nahi dikhegi -- app ka dark gradient
-            // background ring ke peeche rahega.
+            // KING 2026-12-21: never a black screen. Even if the poster
+            // is still downloading, no empty black
+            // surface will show -- the app's dark gradient
+            // background will stay behind the ring.
             freezeView.setImageDrawable(null)
             freezeView.setBackgroundColor(0xFF101820.toInt())
             freezeView.visibility = View.VISIBLE
@@ -1985,9 +1990,26 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun evalJs(js: String) {
         if (destroyed || !::overlay.isInitialized) return
-        handler.post {
-            if (!destroyed) overlay.evaluateJavascript(js, null)
+        try {
+            handler.post {
+                try {
+                    if (!destroyed) overlay.evaluateJavascript(js, null)
+                } catch (_: Throwable) {
+                }
+            }
+        } catch (_: Throwable) {
         }
+    }
+
+    // No button may crash/close the player (KING 2026-12-23):
+    // a failing command shows an error message, playback keeps
+    // running. Only the intentional back/close path finishes.
+    private fun playerErrorToast(cmd: String, t: Throwable) {
+        plog("command failed cmd=$cmd error=${t.javaClass.simpleName}: ${t.message}")
+        val safe = (t.message ?: t.javaClass.simpleName)
+            .replace("\\", " ").replace("'", " ").replace("\n", " ").take(120)
+        evalJs("window._showToast&&window._showToast('Error: $safe', 2600)")
+        try { sendState() } catch (_: Throwable) {}
     }
 
     private fun activeSourceLabel(): String {
@@ -2041,10 +2063,12 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun saveProgressAndFinish() {
         plog("finish: save progress and close player")
-        saveCurrentProgress()
-        // Band karte hi awaz bhi band: turant pause+stop.
+        try { saveCurrentProgress() } catch (t: Throwable) {
+            plog("save on close failed: ${t.message}")
+        }
+        // On close, sound stops too: pause+stop immediately.
         if (mpvActive) mpvExec { it.setPropertyBoolean("pause", true); it.command(arrayOf("stop")) }
-        abandonAudioFocus()
+        try { abandonAudioFocus() } catch (_: Throwable) {}
         finish()
     }
 
@@ -2074,8 +2098,8 @@ class PlayerActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         applyImmersive()
-        // Screen-off/minimize ke baad surface mar jata hai:
-        // dobara bandho warna audio chalega, video black
+        // After screen-off/minimize the surface dies:
+        // rebind it, otherwise audio will play and video stays black
         // (KING 2026-12-22).
         handler.postDelayed({
             if (destroyed || isFinishing) return@postDelayed
@@ -2144,7 +2168,11 @@ class PlayerActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun act(cmd: String, value: Double) {
-            handler.post { handleCommand(cmd, value) }
+            try {
+                handler.post { handleCommand(cmd, value) }
+            } catch (t: Throwable) {
+                playerErrorToast(cmd, t)
+            }
         }
     }
 
@@ -2178,6 +2206,21 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun handleCommand(cmd: String, value: Double) {
+        try {
+            handleCommandInner(cmd, value)
+        } catch (t: Throwable) {
+            if (cmd == "back") {
+                // Intentional close: a save failure must not trap
+                // the user in the player either.
+                plog("back failed, finishing anyway: ${t.message}")
+                try { finish() } catch (_: Throwable) {}
+            } else {
+                playerErrorToast(cmd, t)
+            }
+        }
+    }
+
+    private fun handleCommandInner(cmd: String, value: Double) {
         when (cmd) {
             "ready" -> {
                 overlayReady = true
@@ -2372,8 +2415,8 @@ class PlayerActivity : AppCompatActivity() {
                 }
                 PlayerPrefs.setDecoderMode(this, mode)
                 plog("user decoder pick=$mode hwdec=${PlayerPrefs.hwdecValue(this)}")
-                // Live apply: mpv decoder reinit karta hai,
-                // manual pick aage ke source/episode par bhi sticks.
+                // Live apply: mpv reinitializes the decoder;
+                // the manual pick also sticks on later sources/episodes.
                 if (mpvActive) mpvExec { it.setPropertyString("hwdec", PlayerPrefs.hwdecValue(this)) }
                 sendState()
             }
@@ -2423,10 +2466,13 @@ class PlayerActivity : AppCompatActivity() {
 
         Thread {
             val cs3Rows = mutableListOf<JSONArray>()
+            // CS3 and addon fetch start together: serial meant a
+            // slow CS3 load delayed even starting addon fetch.
+            val cs3Thread = Thread {
             if (cs3 != null) {
-                // CS3 episode switch: addon wale hi rules —
-                // dedupe, PAGE bahar, remembered last link pehle,
-                // cap 60, headers saath.
+                // CS3 episode switch: the same rules as addons —
+                // dedupe, PAGE out, remembered last link first,
+                // cap 60, headers included.
                 val epData = cs3.optJSONObject("episodes")?.let { it.optString(nextEpId, "").ifBlank { it.optString("s${nextSeason}e$nextEp", "") } }.orEmpty()
                 val rows = cs3Rows
                 if (epData.isNotBlank()) {
@@ -2443,13 +2489,13 @@ class PlayerActivity : AppCompatActivity() {
                                     !directUrl.startsWith("https://")) ||
                                 isLandingPageUrl(directUrl) || !seen.add(directUrl)
                             ) continue
-                            // Mismatch episode link bahar (addon/CS3
-                            // link-box wala hi rule).
+                            // Mismatch episode links out (the same rule as the
+                            // addon/CS3 link box).
                             val epText = l.optString("name", "") + " " + l.optString("source", "")
-                            val epM = Regex("(?i)\\bs(\\d{1,2})[ ._-]?e(\\d{1,3})\\b").find(epText)
+                            val epM = Regex("(?i)\\bs(\\d{1,2})[ ._-]?e(\\d{1,3})\\b|\\b(\\d{1,2})x(\\d{1,3})\\b").find(epText)
                             if (epM != null &&
-                                (epM.groupValues[1].toInt() != nextSeason ||
-                                    epM.groupValues[2].toInt() != nextEp)
+                                ((epM.groupValues[1].ifBlank { epM.groupValues[3] }).toInt() != nextSeason ||
+                                    (epM.groupValues[2].ifBlank { epM.groupValues[4] }).toInt() != nextEp)
                             ) continue
                             val lbl = l.optString("name", cs3.optString("provider"))
                                 .replace(Regex("\\s+"), " ").trim().take(300)
@@ -2462,13 +2508,18 @@ class PlayerActivity : AppCompatActivity() {
                             }
                             val referer = l.optString("referer", "")
                             if (referer.isNotBlank() && !hdrs.has("Referer")) hdrs.put("Referer", referer)
-                            if (hdrs.length() > 0) srcRow.put(hdrs)
-                            rows.add(srcRow)
+                            // Headers at index 4 (null when none),
+                            // origin at 5 for the player source
+                            // label (KING 2026-12-23).
+                            srcRow.put(if (hdrs.length() > 0) hdrs else JSONObject.NULL)
+                            srcRow.put("CloudStream")
+                            synchronized(rows) { rows.add(srcRow) }
                             if (rows.size >= 60) break
                         }
                     }
                 }
             }
+            }.apply { isDaemon = true; start() }
             // Fetch every addon in parallel: sequential fetching
             // meant one slow addon (8s connect + 12s read timeout)
             // stalled the whole episode switch. Results merge back
@@ -2509,10 +2560,10 @@ class PlayerActivity : AppCompatActivity() {
                                     isLandingPageUrl(directUrl)
                                 ) continue
                                 val epText = st.optString("name", "") + " " + st.optString("title", "")
-                                val epM = Regex("(?i)\\bs(\\d{1,2})[ ._-]?e(\\d{1,3})\\b").find(epText)
+                                val epM = Regex("(?i)\\bs(\\d{1,2})[ ._-]?e(\\d{1,3})\\b|\\b(\\d{1,2})x(\\d{1,3})\\b").find(epText)
                                 if (epM != null &&
-                                    (epM.groupValues[1].toInt() != nextSeason ||
-                                        epM.groupValues[2].toInt() != nextEp)
+                                    ((epM.groupValues[1].ifBlank { epM.groupValues[3] }).toInt() != nextSeason ||
+                                        (epM.groupValues[2].ifBlank { epM.groupValues[4] }).toInt() != nextEp)
                                 ) continue
                                 val lbl = st.optString("name", adName)
                                     .replace(Regex("\\s+"), " ").trim().take(300)
@@ -2520,11 +2571,17 @@ class PlayerActivity : AppCompatActivity() {
                                     "title", st.optString("description", adName),
                                  ).replace(Regex("\\s+"), " ").trim().take(500)
                                 val srcRow = JSONArray().put(lbl).put(sub).put(directUrl).put(0)
-                                st.optJSONObject("behaviorHints")
+                                val reqHdrs = st.optJSONObject("behaviorHints")
                                     ?.optJSONObject("proxyHeaders")
-                                    ?.optJSONObject("request")?.let {
-                                        if (it.length() > 0) srcRow.put(it)
-                                    }
+                                    ?.optJSONObject("request")
+                                // Headers at index 4 (null when
+                                // none), origin at 5 for the player
+                                // source label (KING 2026-12-23).
+                                srcRow.put(
+                                    if (reqHdrs != null && reqHdrs.length() > 0) reqHdrs
+                                    else JSONObject.NULL,
+                                )
+                                srcRow.put("Stremio")
                                 rows.add(srcRow)
                             }
                             if (rows.isNotEmpty()) break
@@ -2533,25 +2590,34 @@ class PlayerActivity : AppCompatActivity() {
                     }
                 }.apply { isDaemon = true; start() }
             }
-            workers.forEach { try { it.join() } catch (_: Throwable) {} }
+            // Overall deadline: one hung addon/CS3 cannot stall
+            // the episode switch forever.
+            val joinDeadline = System.currentTimeMillis() + 25000L
+            workers.forEach {
+                try { it.join(maxOf(1L, joinDeadline - System.currentTimeMillis())) }
+                catch (_: Throwable) {}
+            }
+            try { cs3Thread.join(maxOf(1L, joinDeadline - System.currentTimeMillis())) }
+            catch (_: Throwable) {}
             if (destroyed || reqGen != episodeFetchGen) return@Thread
             val foundSources = JSONArray()
             val seenUrls = HashSet<String>()
             var firstUrl = ""
-            // Cross links: CS3 + addon ek hi list, CAM last,
-            // quality pehle, dedupe, remembered pehle (neeche).
+            // Cross links: CS3 + addons in one list, CAM last,
+            // quality first, dedupe, remembered first (below).
             val mergedRows = mutableListOf<JSONArray>()
-            mergedRows.addAll(cs3Rows)
+            synchronized(cs3Rows) { mergedRows.addAll(cs3Rows) }
             for (rows in perAddon) if (rows != null) mergedRows.addAll(rows)
+            // Same rules as JS auto-pick: CAM last, 3GB cap
+            // (remembered link exempt), quality/Hindi/size score.
+            val capBytes = 3L * 1024 * 1024 * 1024
             mergedRows.sortWith(compareBy(
+                { r: JSONArray -> if (isCamRow(r)) 1 else 0 },
                 { r: JSONArray ->
-                    if (Regex("(?i)\\b(cam|hdcam|hdts|telesync|predvd)\\b")
-                            .containsMatchIn(r.optString(0) + " " + r.optString(1))) 1 else 0
+                    val sz = sourceSizeBytes(r)
+                    if (sz > capBytes && r.optString(2) != rememberedUrl) 1 else 0
                 },
-                { r: JSONArray ->
-                    -(Regex("(\\d{3,4})p").find(r.optString(1))
-                        ?.groupValues?.get(1)?.toIntOrNull() ?: 0)
-                },
+                { r: JSONArray -> -sourceScore(r) },
             ))
             for (srcRow in mergedRows) {
                 val directUrl = srcRow.optString(2)
@@ -2624,12 +2690,41 @@ class PlayerActivity : AppCompatActivity() {
         }.start()
     }
 
-    private fun httpGetString(urlStr: String): String? {
-        // Ek retry: ek jhatka episode links na mare.
-        return httpGetStringOnce(urlStr) ?: httpGetStringOnce(urlStr)
+    private fun isCamRow(r: JSONArray): Boolean =
+        Regex("(?i)\\b(cam(rip)?|hdcam|hqcam|hd[- ]?ts|telesync|telecine|dvdscr|predvd|scr|r5)\\b|\\btc\\b")
+            .containsMatchIn(r.optString(0) + " " + r.optString(1) + " " + r.optString(2))
+
+    private fun sourceSizeBytes(r: JSONArray): Long {
+        val m = Regex("(\\d+(?:\\.\\d+)?)\\s*(GiB|GB|MiB|MB)\\b", RegexOption.IGNORE_CASE)
+            .find(r.optString(0) + " " + r.optString(1)) ?: return 0L
+        val n = m.groupValues[1].toDoubleOrNull() ?: return 0L
+        return (n * if (m.groupValues[2].startsWith("g", true)) 1073741824.0 else 1048576.0).toLong()
     }
 
-    private fun httpGetStringOnce(urlStr: String): String? {
+    private fun sourceScore(r: JSONArray): Double {
+        val txt = r.optString(0) + " " + r.optString(1)
+        var score = sourceSizeBytes(r).toDouble() / 1073741824.0
+        score += when {
+            Regex("(?i)\\b(2160p|4k)\\b").containsMatchIn(txt) -> 30.0
+            Regex("(?i)\\b1080p\\b").containsMatchIn(txt) -> 20.0
+            Regex("(?i)\\b720p\\b").containsMatchIn(txt) -> 10.0
+            else -> 0.0
+        }
+        if (Regex("(?i)\\b(hindi|hin|dual[- .]?audio|multi[- .]?audio)\\b")
+                .containsMatchIn(txt)) score += 15.0
+        if (isCamRow(r)) score -= 100.0
+        return score
+    }
+
+    private fun httpGetString(urlStr: String): String? {
+        // Retry only transient failures (IO / 5xx). A 404 will
+        // not heal, and retrying it doubled candidate wait.
+        val (first, retryable) = httpGetStringOnce(urlStr)
+        if (first != null || !retryable) return first
+        return httpGetStringOnce(urlStr).first
+    }
+
+    private fun httpGetStringOnce(urlStr: String): Pair<String?, Boolean> {
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
@@ -2640,10 +2735,11 @@ class PlayerActivity : AppCompatActivity() {
                 setRequestProperty("User-Agent", "StremBox/1.0")
                 instanceFollowRedirects = true
             }
-            if (conn.responseCode !in 200..299) return null
-            BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }
+            val code = conn.responseCode
+            if (code !in 200..299) return null to (code in 500..504 || code == 408)
+            BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() } to false
         } catch (_: Throwable) {
-            null
+            null to true
         } finally {
             try { conn?.disconnect() } catch (_: Throwable) {}
         }
@@ -2669,21 +2765,26 @@ class PlayerActivity : AppCompatActivity() {
             triedSourceUrls.add(nextUrl)
             mpvRetryCount = 0
             mpvRetryAtPosMs = -1L
-            // Manual source change = play karo (KING 2026-12-22):
-            // pause state purane source ki thi, nayi link khud chalegi.
+            // Manual source change = play (KING 2026-12-22):
+            // the pause state belonged to the old source; the new link plays on its own.
             userPaused = false
             startPlayback(if (lastDurationMs > 0L) min(resume, lastDurationMs) else resume)
-            // Pakka play: nayi link load hote hi pause hatao
-            // (KING 2026-12-22 manual change par play nahi hota tha).
+            // Guaranteed play: remove pause as soon as the new link loads
+            // (KING 2026-12-22: play did not happen on manual change).
             for (delayMs in longArrayOf(600L, 2_000L, 4_000L)) {
                 handler.postDelayed({
-                    if (destroyed || userPaused) return@postDelayed
-                    plog("source switch force play delay=$delayMs")
-                    if (mpvActive) mpvExec { it.setPropertyBoolean("pause", false) }
-                    sendState()
+                    try {
+                        if (destroyed || userPaused) return@postDelayed
+                        plog("source switch force play delay=$delayMs")
+                        if (mpvActive) mpvExec { it.setPropertyBoolean("pause", false) }
+                        sendState()
+                    } catch (t: Throwable) {
+                        playerErrorToast("source", t)
+                    }
                 }, delayMs)
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            playerErrorToast("source", t)
         }
     }
 }

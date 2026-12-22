@@ -779,8 +779,11 @@ img.loading {
   bottom: calc(22px + var(--dock));
   transform: translate(-50%, 10px);
   z-index: 80;
-  padding: 11px 17px;
-  border-radius: 8px;
+  padding: 13px 18px;
+  border-radius: 16px;
+  box-sizing: border-box;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
   background: #f4f4f5;
   color: #171718;
   font-weight: 680;

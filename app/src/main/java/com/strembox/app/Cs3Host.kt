@@ -27,6 +27,8 @@ import com.lagradost.cloudstream3.plugins.PluginManager
 import com.lagradost.cloudstream3.utils.extractorApis
 import dalvik.system.DexClassLoader
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
@@ -42,15 +44,28 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.zip.ZipFile
 
-// CS3 (CloudStream) host: user khud repo/provider add karta hai,
-// pehle se kuch bundle nahi. Plugin .cs3 file app ke private
-// folder me rehti hai, DexClassLoader se load hoti hai.
+// CS3 (CloudStream) host: the user adds repos/providers
+// themselves; nothing is bundled. The plugin .cs3 file lives in the
+// app's private folder and is loaded with DexClassLoader.
 object Cs3Host {
     private val io = Executors.newCachedThreadPool { r -> Thread(r, "cs3").apply { isDaemon = true } }
     private val loaded = linkedMapOf<String, Loaded>()
     private val loadLocks = ConcurrentHashMap<String, Any>()
     private var hostReady = false
     private var activityRef: WeakReference<Activity>? = null
+    // Strong reference to the identity context is essential:
+    // CloudStreamApp and setContext both keep a WeakReference, so
+    // once the local context variable was GC'd, the plugin's
+    // catalog/links calls got a null context and fetches came back
+    // empty/failed (KING 2026-12-23: catalog+links not fetching).
+    @Volatile private var identityContext: Context? = null
+
+    private fun identity(ctx: Context): Context {
+        identityContext?.let { return it }
+        val made = IdentityContext(ctx.applicationContext)
+        identityContext = made
+        return made
+    }
 
     private class Loaded(val file: File, val instance: BasePlugin, val providers: List<MainAPI>)
 
@@ -69,22 +84,31 @@ object Cs3Host {
         File(dir(ctx), id.replace(Regex("[^A-Za-z0-9._-]"), "_") + ".cs3")
 
     private fun prepare(ctx: Context) {
-        val identity = IdentityContext(ctx.applicationContext)
+        val identity = identity(ctx)
         CloudStreamApp.context = identity
         setContext(WeakReference(identity))
         if (!hostReady) {
-            runCatching { app.initClient(ctx.applicationContext) }
+            // If init fails, do not set hostReady true; otherwise
+            // the NiceHttp client is never created and every
+            // catalog/link fetch keeps failing.
+            val ok = runCatching { app.initClient(ctx.applicationContext) }
+                .onFailure { PlayerLogs.log("CS3", "initClient fail: " + it.message) }
+                .isSuccess
             runCatching { app.defaultTimeOut = 60L }
-            hostReady = true
+            hostReady = ok
         }
     }
 
-    // JS bridge: har call background me, jawab callback se.
+    // JS bridge: every call in the background, reply via callback.
     fun call(activity: Activity, requestId: String, json: String, reply: (String, String) -> Unit) {
         io.execute {
             val out = try {
                 handle(activity, JSONObject(json))
             } catch (t: Throwable) {
+                PlayerLogs.log(
+                    "CS3",
+                    "op fail: " + (t.message ?: t.javaClass.simpleName),
+                )
                 val chain = generateSequence(t) { it.cause }.take(4)
                     .map { it.message ?: it.javaClass.simpleName }.distinct()
                     .joinToString(" <- ")
@@ -134,9 +158,9 @@ object Cs3Host {
         } finally {
             conn.disconnect()
         }
-        // .cs3 = zip: manifest.json + classes.dex dono zaroor,
-        // aur pluginClassName khali na ho. Galat file purane
-        // chalte plugin ko na mare, isliye swap se pehle check.
+        // .cs3 = zip: manifest.json + classes.dex are both required,
+        // and pluginClassName must not be empty. A bad file must not kill
+        // the running plugin, so check before swapping.
         ZipFile(tmp).use { zip ->
             val manifestEntry = zip.getEntry("manifest.json")
                 ?: error("Invalid plugin file: no manifest.json")
@@ -155,15 +179,15 @@ object Cs3Host {
         }
         try {
             require(tmp.renameTo(dest)) { "Save failed" }
-            // Android 14+: dynamically loaded dex read-only
-            // hona chahiye warna load fail hota hai.
+            // Android 14+: a dynamically loaded dex must be
+            // read-only, otherwise loading fails.
             dest.setReadOnly()
             val loadedPlugin = loadPlugin(ctx, id, req.optString("name", id), url)
             bak.delete()
             return JSONObject().put("ok", true)
                 .put("providers", providerNames(loadedPlugin))
         } catch (t: Throwable) {
-            // Naya plugin load nahi hua to purana wapas.
+            // If the new plugin did not load, restore the old one.
             unload(id)
             dest.setWritable(true)
             dest.delete()
@@ -200,8 +224,8 @@ object Cs3Host {
     }
 
     private fun loadPlugin(ctx: Context, id: String, name: String, url: String?): Loaded {
-        // Ek plugin ek hi baar load ho; parallel calls duplicate
-        // providers na banayein.
+        // Load a plugin only once; parallel calls must not create
+        // duplicate providers.
         val lock = loadLocks.computeIfAbsent(id) { Any() }
         synchronized(lock) {
             synchronized(loaded) { loaded[id]?.let { return it } }
@@ -219,8 +243,8 @@ object Cs3Host {
             JSONObject(zip.getInputStream(entry).bufferedReader().readText())
         }
         val className = manifest.optString("pluginClassName").ifBlank { error("No pluginClassName") }
-        // Plugin ke bundled native libs (jni/<abi>/*.so) nikaal
-        // kar library search path me do; warna loadLibrary fail.
+        // Extract the plugin's bundled native libs (jni/<abi>/*.so)
+        // into the library search path; otherwise loadLibrary fails.
         val nativeDir = extractNativeLibs(ctx, id, file)
         val optimizedDir = File(ctx.codeCacheDir, "cs3").apply { mkdirs() }
         val loader = DexClassLoader(
@@ -234,7 +258,7 @@ object Cs3Host {
         @Suppress("UNCHECKED_CAST")
         val instance = (cls as Class<out BasePlugin>).getDeclaredConstructor().newInstance()
         instance.filename = file.absolutePath
-        val identity = IdentityContext(ctx)
+        val identity = identity(ctx)
         CloudStreamApp.context = identity
         setContext(WeakReference(identity))
         if ((hasResources || manifest.optBoolean("requiresResources")) && instance is Plugin) {
@@ -254,8 +278,8 @@ object Cs3Host {
         try {
             if (instance is Plugin) instance.load(identity) else instance.load()
         } catch (t: Throwable) {
-            // Aadha load hua plugin registry me na bache; warna
-            // retry par duplicate/tute providers milte hain.
+            // A half-loaded plugin must not stay in the registry; otherwise
+            // retries get duplicate/broken providers.
             PluginManager.unregister(file.absolutePath)
             APIHolder.allProviders.filter { it !in before }.forEach { api ->
                 runCatching { APIHolder.allProviders.remove(api) }
@@ -269,9 +293,14 @@ object Cs3Host {
         val providers = APIHolder.allProviders
             .filter { it !in before || it.sourcePlugin == file.absolutePath }
             .distinct()
+        if (providers.isEmpty()) {
+            PluginManager.unregister(file.absolutePath)
+            runCatching { instance.beforeUnload() }
+            error("Plugin loaded but no provider found")
+        }
         providers.forEach { runCatching { it.init() } }
-        // Host extractor/provider map bhi taiyar rahe, warna
-        // kuch plugins ke loadExtractor calls khali laut-te hain.
+        // Keep the host extractor/provider map ready too, otherwise
+        // some plugins' loadExtractor calls return empty.
         runCatching { extractorApis.size }
         runCatching { APIHolder.initAll() }
         val lp = Loaded(file, instance, providers)
@@ -290,7 +319,7 @@ object Cs3Host {
                     val e = entries.nextElement()
                     if (e.isDirectory) continue
                     val parts = e.name.split('/')
-                    // jni/<abi>/lib*.so ya lib/<abi>/lib*.so
+                    // jni/<abi>/lib*.so or lib/<abi>/lib*.so
                     if (parts.size == 3 && (parts[0] == "jni" || parts[0] == "lib") &&
                         parts[1] == abi && parts[2].endsWith(".so")
                     ) {
@@ -328,9 +357,11 @@ object Cs3Host {
     private fun api(ctx: Context, req: JSONObject): MainAPI {
         val lp = loadPlugin(ctx, req.getString("id"), req.optString("name"), null)
         val wanted = req.optString("provider")
-        return lp.providers.firstOrNull { it.name == wanted }
-            ?: lp.providers.firstOrNull()
-            ?: error("No provider in plugin")
+        lp.providers.firstOrNull { it.name == wanted }?.let { return it }
+        // Named provider must match exactly: single-provider
+        // fallback bypassed the provider on/off switch.
+        if (wanted.isBlank()) return lp.providers.first()
+        error("Provider not found: $wanted")
     }
 
     private fun typeName(t: TvType?): String = when (t) {
@@ -354,34 +385,76 @@ object Cs3Host {
         if (api.hasMainPage) {
             val pages = api.mainPage
             val targets = if (pages.isEmpty()) listOf(null) else pages
-            // Sections parallel (KING 2026-12-23): restart par
-            // ek-ek karke lane se JS timeout mar jata tha aur
-            // catalog gayab ho jate the. Order wahi rakha hai.
+            val sectionTimeout = (api.getMainPageTimeoutMs ?: 45000L)
+                .coerceIn(10000L, 90000L)
+            // On a sequential provider, parallel sections come back
+            // blocked/empty from the site (upstream sequentialMainPage
+            // rule); capped parallel on the rest. After the overall deadline,
+            // whatever rows have arrived are the ones that will be used.
+            val deadline = System.currentTimeMillis() + 100000L
             val responses = runBlocking {
-                coroutineScope {
-                    targets.map { data ->
-                        async {
-                            val request = if (data == null) MainPageRequest("", "", false)
-                                else MainPageRequest(data.name, data.data, data.horizontalImages)
-                            data to runCatching {
-                                withTimeout(45000) { api.getMainPage(page, request) }
-                            }.getOrNull()
-                        }
-                    }.awaitAll()
+                if (api.sequentialMainPage) {
+                    val out = mutableListOf<Pair<*, com.lagradost.cloudstream3.HomePageResponse?>>()
+                    for (data in targets) {
+                        if (System.currentTimeMillis() > deadline) break
+                        val request = if (data == null) MainPageRequest("", "", false)
+                            else MainPageRequest(data.name, data.data, data.horizontalImages)
+                        val resp = runCatching {
+                            withTimeout(sectionTimeout) { api.getMainPage(page, request) }
+                        }.onFailure {
+                            PlayerLogs.log("CS3", "mainPage section fail " +
+                                api.name + ": " + (it.message ?: it.javaClass.simpleName))
+                        }.getOrNull()
+                        out.add(data to resp)
+                        val delayMs = if (page > 1) api.sequentialMainPageScrollDelay
+                            else api.sequentialMainPageDelay
+                        if (delayMs > 0) kotlinx.coroutines.delay(delayMs)
+                    }
+                    out
+                } else {
+                    coroutineScope {
+                        val gate = kotlinx.coroutines.sync.Semaphore(4)
+                        targets.map { data ->
+                            async {
+                                gate.acquire()
+                                try {
+                                    val request = if (data == null) MainPageRequest("", "", false)
+                                        else MainPageRequest(data.name, data.data, data.horizontalImages)
+                                    data to runCatching {
+                                        withTimeout(sectionTimeout) { api.getMainPage(page, request) }
+                                    }.onFailure {
+                                        PlayerLogs.log("CS3", "mainPage section fail " +
+                                            api.name + ": " + (it.message ?: it.javaClass.simpleName))
+                                    }.getOrNull()
+                                } finally {
+                                    gate.release()
+                                }
+                            }
+                        }.awaitAll()
+                    }
                 }
             }
+            var itemCount = 0
             for ((data, resp) in responses) {
                 resp ?: continue
                 resp.items.forEach { list ->
                     val items = JSONArray()
                     list.list.forEach { items.put(itemJson(it, req.getString("id"), api.name)) }
                     if (items.length() > 0) {
+                        itemCount += items.length()
                         rows.put(JSONObject()
-                            .put("title", list.name.ifBlank { data?.name ?: api.name })
+                            .put("title", list.name.ifBlank {
+                                (data as? com.lagradost.cloudstream3.MainPageData)?.name ?: api.name
+                            })
                             .put("items", items))
                     }
                 }
             }
+            PlayerLogs.log("CS3", "mainPage " + api.name + " rows=" + rows.length() +
+                " items=" + itemCount)
+            // If every section fails/is empty, return an error so JS
+            // takes the retry + cache path and no empty catalog shows.
+            if (rows.length() == 0) error("Catalog empty from " + api.name)
         }
         return JSONObject().put("ok", true).put("rows", rows)
     }
@@ -389,7 +462,9 @@ object Cs3Host {
     private fun search(ctx: Context, req: JSONObject): JSONObject {
         val api = api(ctx, req)
         val query = req.getString("query")
-        val results = runBlocking { withTimeout(45000) { api.search(query) } } ?: emptyList()
+        val results = runBlocking {
+            withTimeout((api.searchTimeoutMs ?: 45000L).coerceIn(10000L, 90000L)) { api.search(query) }
+        } ?: emptyList()
         val items = JSONArray()
         results.forEach { items.put(itemJson(it, req.getString("id"), api.name)) }
         return JSONObject().put("ok", true).put("items", items)
@@ -397,12 +472,25 @@ object Cs3Host {
 
     private fun load(ctx: Context, req: JSONObject): JSONObject {
         val api = api(ctx, req)
-        val resp: LoadResponse = runBlocking { withTimeout(60000) { api.load(req.getString("url")) } }
+        val resp: LoadResponse = runBlocking {
+            withTimeout((api.loadTimeoutMs ?: 60000L).coerceIn(10000L, 110000L)) { api.load(req.getString("url")) }
+        }
             ?: error("Nothing found")
         val out = JSONObject()
             .put("ok", true)
             .put("name", resp.name)
             .put("poster", resp.posterUrl ?: "")
+            // Plugin art must reach the details page: many
+            // providers set logo/background themselves, and
+            // dropping them left movies with a plain title
+            // whenever the TMDB match was slow or missing.
+            .put("logo", runCatching { resp.logoUrl ?: "" }.getOrDefault(""))
+            .put("background", runCatching { resp.backgroundPosterUrl ?: "" }.getOrDefault(""))
+            .put("rating", runCatching { resp.score?.toString() ?: "" }.getOrDefault(""))
+            .put("duration", runCatching { resp.duration ?: 0 }.getOrDefault(0))
+            .put("cast", JSONArray(runCatching {
+                (resp.actors ?: emptyList()).mapNotNull { it.actor.name }
+            }.getOrDefault(emptyList<String>())))
             .put("year", resp.year ?: 0)
             .put("plot", resp.plot ?: "")
             .put("type", typeName(resp.type))
@@ -440,8 +528,8 @@ object Cs3Host {
         return arr
     }
 
-    // Player episode switch ke liye synchronous links
-    // (addon episode-fetch jaisa hi rasta).
+    // Synchronous links for the player episode switch
+    // (the same path as the addon episode fetch).
     fun fetchLinks(ctx: Context, pluginId: String, pluginName: String, provider: String, data: String): JSONArray {
         prepare(ctx)
         val req = JSONObject()
@@ -454,50 +542,72 @@ object Cs3Host {
         val api = api(ctx, req)
         val found = mutableListOf<JSONObject>()
         val subs = mutableListOf<JSONObject>()
-        // Timeout par jo links aa chuke hain wahi chalenge;
-        // ek slow extractor poori list nahi marega.
+        var partial = false
+        // Early finish + partial on timeout/exception: links
+        // already arrived are used; one slow extractor no
+        // longer holds the whole play hostage for 90s, and an
+        // exception mid-load no longer throws away found links.
         runBlocking {
-            withTimeoutOrNull(90000) {
-                api.loadLinks(req.getString("data"), false,
-                    { sub ->
-                        synchronized(subs) {
-                            subs.add(JSONObject().put("lang", sub.lang).put("url", sub.url))
-                        }
-                    },
-                    { link ->
-                        // Sirf asal media links; mismatch/page links nahi.
-                        val u = link.url.trim()
-                        if (u.startsWith("http://") || u.startsWith("https://")) {
-                            synchronized(found) {
-                                if (found.none { it.optString("url") == u }) {
-                                    found.add(JSONObject()
-                                        .put("name", link.name)
-                                        .put("source", link.source)
-                                        .put("url", u)
-                                        .put("quality", link.quality)
-                                        .put("referer", link.referer)
-                                        .put("type", when {
-                                            link.isM3u8 -> "m3u8"
-                                            link.isDash -> "dash"
-                                            else -> "video"
-                                        })
-                                        // getAllHeaders: referer/UA/cookies
-                                        // samet poore headers, kuch chute nahi.
-                                        .put("headers", JSONObject(
-                                            runCatching { link.getAllHeaders() }
-                                                .getOrDefault(link.headers ?: emptyMap())
-                                        )))
+            val deadlineMs = (api.loadLinksTimeoutMs ?: 60000L).coerceIn(20000L, 90000L)
+            val startedAt = System.currentTimeMillis()
+            var firstAt = 0L
+            val job = launch {
+                runCatching {
+                    api.loadLinks(req.getString("data"), false,
+                        { sub ->
+                            synchronized(subs) {
+                                subs.add(JSONObject().put("lang", sub.lang).put("url", sub.url))
+                            }
+                        },
+                        { link ->
+                            val u = link.url.trim()
+                            if (u.startsWith("http://") || u.startsWith("https://")) {
+                                synchronized(found) {
+                                    if (found.none { it.optString("url") == u }) {
+                                        if (firstAt == 0L) firstAt = System.currentTimeMillis()
+                                        found.add(JSONObject()
+                                            .put("name", link.name)
+                                            .put("source", link.source)
+                                            .put("url", u)
+                                            .put("quality", link.quality)
+                                            .put("referer", link.referer)
+                                            .put("type", when {
+                                                link.isM3u8 -> "m3u8"
+                                                link.isDash -> "dash"
+                                                else -> "video"
+                                            })
+                                            .put("headers", JSONObject(
+                                                runCatching { link.getAllHeaders() }
+                                                    .getOrDefault(link.headers ?: emptyMap())
+                                            )))
+                                    }
                                 }
                             }
-                        }
-                    })
+                        })
+                }
             }
+            while (job.isActive) {
+                val now = System.currentTimeMillis()
+                val count = synchronized(found) { found.size }
+                val enough = count >= 12 && firstAt > 0L && now - firstAt >= 4000L
+                val someGrace = count >= 4 && firstAt > 0L && now - firstAt >= 10000L
+                if (enough || someGrace || now - startedAt >= deadlineMs) {
+                    partial = true
+                    job.cancel()
+                    break
+                }
+                delay(250L)
+            }
+            job.join()
         }
         val arr = JSONArray()
         synchronized(found) { found.forEach { arr.put(it) } }
+        PlayerLogs.log("CS3", "links " + api.name + " count=" + arr.length() +
+            if (partial) " partial" else "")
         val sarr = JSONArray()
         synchronized(subs) { subs.forEach { sarr.put(it) } }
-        return JSONObject().put("ok", true).put("links", arr).put("subs", sarr)
+        return JSONObject().put("ok", true).put("links", arr)
+            .put("subs", sarr).put("partial", partial)
     }
 
     private fun openSettings(activity: Activity, req: JSONObject): JSONObject {

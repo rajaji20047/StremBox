@@ -16,9 +16,9 @@ object PlayerPrefs {
     const val DECODER_SW = "sw"
 
     // KING 2026-12-23: decoder switch Auto / HW / SW.
-    // Auto (default): source ke hisaab se khud select.
-    // Manual HW/SW pick sticks. Purani Settings HW switch
-    // value se migration: off tha to SW, on tha to Auto.
+    // Auto (default): selects automatically based on the source.
+    // Manual HW/SW pick sticks. Migration from the old Settings
+    // HW switch value: off becomes SW, on becomes Auto.
     fun getDecoderMode(ctx: Context): String {
         val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val mode = prefs.getString(KEY_DECODER_MODE, null)
@@ -31,7 +31,7 @@ object PlayerPrefs {
         ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_DECODER_MODE, m)
-            // Settings HW switch sync: SW par off, Auto/HW par on.
+            // Settings HW switch sync: off for SW, on for Auto/HW.
             .putBoolean(KEY_HW_DECODE_MPV, m != DECODER_SW)
             .apply()
     }

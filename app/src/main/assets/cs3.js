@@ -1,20 +1,22 @@
 'use strict';
 /* CS3 (CloudStream) inbuilt: catalog, search, sources, config.
-   Providers pehle se bundle nahi — user khud repo se add karta hai.
-   Homepage par koi button nahi; Home long press = plugin list.
-   Rules addon wale hi (KING 2026-12-22): Play direct no link box,
+   Providers are not bundled upfront — the user adds them from a repo.
+   No button on the homepage; Home long press = plugin list.
+   Same rules as addons (KING 2026-12-22): Play direct, no link box,
    long press = link box, 3GB cap + CW last-link exempt/first,
-   fastest least-buffering probe, PAGE/WEB bahar, duplicates
-   bahar, mismatch bahar, CAM last, dead poster hide, metadata
-   race, catalog manager band/chalu/order/layout, search history
+   fastest least-buffering probe, PAGE/WEB out, duplicates
+   out, mismatch out, CAM last, dead poster hide, metadata
+   race, catalog manager off/on/order/layout, search history
    + pause history, manual source auto-play + false-failed guard
-   (player native, shared source list se). */
+   (player native, from the shared source list). */
 
 const Cs3 = (() => {
   let seq = 0;
   const pending = new Map();
   const detailCache = new Map();
   const linksCache = new Map();
+  const linksInflight = new Map();
+  const searchCache = new Map();
   window.__cs3Result = (id, json) => {
     const p = pending.get(id);
     if (!p) return;
@@ -38,13 +40,19 @@ const Cs3 = (() => {
     if (!Array.isArray(S.cs3.catalogs)) S.cs3.catalogs = [];
     return S.cs3;
   }
-  // Addon enabled/disabled jaisa hi: band plugin home/search/
-  // sources kahin nahi aayega.
+  // Same as addon enabled/disabled: a disabled plugin will not
+  // appear anywhere in home/search/sources.
   const installed = () => state().plugins.filter((p) => p.installed && p.enabled !== false);
+  // Per-provider switch (KING 2026-12-23): one plugin can carry
+  // two providers (Vega = Rog + Vega); off provider appears
+  // nowhere — catalog, search, sources.
+  const providerOn = (p, name) => !(p?.disabledProviders || []).includes(name);
+  const providerEnabled = (pluginId, name) =>
+    providerOn(state().plugins.find((x) => x.id === pluginId), name);
   const activePlugin = () => installed().find((p) => p.id === state().active) || installed()[0] || null;
-  function clearCaches() { detailCache.clear(); linksCache.clear(); }
+  function clearCaches() { detailCache.clear(); linksCache.clear(); detailInflight.clear(); searchCache.clear(); crossLaunch.clear(); }
 
-  // Repo URL: plugins.json ya repo.json dono chalte hain.
+  // Repo URL: both plugins.json and repo.json work.
   async function fetchRepo(rawUrl) {
     let url = String(rawUrl || '').trim();
     if (!url) throw new Error('Empty URL');
@@ -80,6 +88,7 @@ const Cs3 = (() => {
       installed: false,
       enabled: true,
       providers: [],
+      disabledProviders: [],
     };
   }
 
@@ -87,7 +96,7 @@ const Cs3 = (() => {
     const url = String(rawUrl || '').trim().replace(/^cloudstreamrepo:\/\//i, 'https://');
     const repo = await fetchRepo(url);
     const st = state();
-    // Wahi repo dobara add nahi hoga (addon dedupe rule).
+    // The same repo will not be added again (addon dedupe rule).
     if (!st.repos.some((r) => r.url === url)) st.repos.push({ url, name: repo.name });
     const seenIds = new Set();
     for (const raw of repo.plugins) {
@@ -96,8 +105,8 @@ const Cs3 = (() => {
       seenIds.add(p.id);
       const old = st.plugins.find((x) => x.id === p.id);
       if (old) {
-        // Refresh par installed/enabled/active state bacha rahe,
-        // sirf nayi jaankari aaye (addon refresh rule).
+        // On refresh, installed/enabled/active state stays intact,
+        // only new information comes in (addon refresh rule).
         old.version = p.version; old.url = p.url; old.name = p.name;
         old.iconUrl = p.iconUrl; old.description = p.description;
         old.language = p.language; old.repoUrl = url;
@@ -138,7 +147,7 @@ const Cs3 = (() => {
 
   function toItem(m) {
     return {
-      id: 'cs3:' + m.cs3Plugin + ':' + encodeURIComponent(m.url),
+      id: 'cs3:' + m.cs3Plugin + ':' + encodeURIComponent(m.cs3Provider || '') + ':' + encodeURIComponent(m.url),
       type: m.type === 'series' ? 'series' : 'movie',
       name: m.name,
       poster: m.poster || '',
@@ -150,7 +159,7 @@ const Cs3 = (() => {
     };
   }
 
-  // Dead poster hide + duplicate bahar (addon catalog rule).
+  // Dead poster hide + duplicates out (addon catalog rule).
   function cleanItems(list, keepNoPoster = false) {
     const seen = new Set();
     const out = [];
@@ -185,31 +194,33 @@ const Cs3 = (() => {
     else st.catalogs.push(desc);
   }
 
-  // Active plugin ke catalog rows (home). Providers parallel,
-  // ek slow provider baki rows nahi rokega (addon rule).
-  // Restart fix (KING 2026-12-23): pehli baar plugin load +
-  // catalog sections me samay lagta hai, isliye lamba timeout,
-  // ek retry, aur rows ka cache — restart par catalog gayab
-  // na hon, cache se turant dikhen, peeche se fresh aayen.
+  // Catalog rows of the active plugin (home). Providers in parallel,
+  // one slow provider will not block the other rows (addon rule).
+  // Restart fix (KING 2026-12-23): the first plugin load +
+  // catalog sections take time, so a long timeout,
+  // one retry, and a rows cache — on restart the catalog must not
+  // disappear; it shows instantly from cache, fresh data follows behind.
   const HOME_CACHE_KEY = 'strembox_cs3_home_cache';
   function cachedHomeRows() {
     try {
       const rows = JSON.parse(localStorage.getItem(HOME_CACHE_KEY) || '[]');
       const p = activePlugin();
       if (!p || !Array.isArray(rows)) return [];
-      return rows.filter((r) => r && r.cs3Plugin === p.id && r.items?.length);
+      return rows.filter((r) => r && r.cs3Plugin === p.id && r.items?.length &&
+        providerOn(p, r.cs3Provider));
     } catch (_) { return []; }
   }
   async function fetchHomeRowsOnce(p) {
     const providers = await providersOf(p);
     const perProvider = await Promise.all(providers
-      .filter((x) => x.hasMainPage)
+      .filter((x) => x.hasMainPage && providerOn(p, x.name))
       .map(async (prov) => {
         const r = await call({ op: 'mainPage', id: p.id, name: p.name, provider: prov.name, page: 1 }, 120000);
         if (!r.ok) return [];
         const rows = [];
         for (const row of r.rows || []) {
-          const items = cleanItems(row.items);
+          let items = cleanItems(row.items);
+          if (!items.length) items = cleanItems(row.items, true);
           if (!items.length) continue;
           const types = new Set(items.map((m) => m.type));
           const out = {
@@ -237,9 +248,9 @@ const Cs3 = (() => {
     if (!p) return [];
     let rows = await fetchHomeRowsOnce(p).catch(() => []);
     if (!rows.length) {
-      // Restart par pehla load fail/timeout ho to providers
-      // fresh lekar ek baar phir try (plugin ab load ho chuka
-      // hoga, dusri baar tez aayega).
+      // If the first load after restart fails/times out, fetch providers
+      // fresh and try once more (the plugin will have loaded by then,
+      // so the second attempt comes faster).
       p.providers = [];
       rows = await fetchHomeRowsOnce(p).catch(() => []);
     }
@@ -254,10 +265,10 @@ const Cs3 = (() => {
     return rows;
   }
 
-  // Catalog page Load more: agli page ke wahi row ke titles.
+  // Catalog page Load more: the next page of titles for the same row.
   async function homeRowPage(row, page) {
     const p = installed().find((x) => x.id === row.cs3Plugin) || activePlugin();
-    if (!p) return [];
+    if (!p || !providerOn(p, row.cs3Provider)) return [];
     const r = await call(
       { op: 'mainPage', id: p.id, name: p.name, provider: row.cs3Provider, page }, 60000);
     if (!r.ok) return [];
@@ -265,84 +276,126 @@ const Cs3 = (() => {
     return match ? cleanItems(match.items) : [];
   }
 
-  // Search: sab enabled plugins/providers parallel (addon rule),
-  // dead poster + duplicate bahar. Matching/ranking runSearch me
-  // addon results ke saath ek hi rule se hota hai.
+  // Search: all enabled plugins/providers in parallel (addon rule),
+  // dead poster + duplicates out. Matching/ranking happens in runSearch
+  // together with addon results under one rule.
   async function searchAll(query, keepNoPoster = false) {
-    const jobs = [];
-    for (const p of installed()) {
-      const providers = await providersOf(p).catch(() => []);
-      for (const prov of providers) {
-        jobs.push(call({ op: 'search', id: p.id, name: p.name, provider: prov.name, query }, 45000)
-          .then((r) => (r.ok ? cleanItems(r.items, keepNoPoster) : []))
-          .catch(() => []));
-      }
-    }
-    const all = (await Promise.all(jobs)).flat();
-    const seen = new Set();
-    return all.filter((m) => {
-      const k = m.type + ':' + m.id;
-      if (seen.has(k)) return false;
-      seen.add(k);
-      return true;
-    });
+    // 60s cache + inflight share: cross-link search runs on
+    // every Play tap otherwise. Key carries plugin/provider
+    // on-off state so a disabled provider never leaks back in.
+    const sig = installed().map((p) =>
+      p.id + ':' + (p.disabledProviders || []).join(',')).join('|');
+    const cacheKey = sig + '|' + keepNoPoster + '|' + query;
+    const hit = searchCache.get(cacheKey);
+    if (hit && Date.now() - hit.at < 60000) return hit.items;
+    if (hit?.promise) return hit.promise;
+    const task = (async () => {
+      // providersOf in parallel: serial await meant one slow
+      // plugin load delayed every other plugin's search.
+      const perPlugin = await Promise.all(installed().map(async (p) => {
+        const providers = await providersOf(p).catch(() => []);
+        return providers.filter((x) => providerOn(p, x.name)).map((prov) =>
+          call({ op: 'search', id: p.id, name: p.name, provider: prov.name, query }, 45000)
+            .then((r) => (r.ok ? cleanItems(r.items, keepNoPoster) : []))
+            .catch(() => []));
+      }));
+      const all = (await Promise.all(perPlugin.flat())).flat();
+      const seen = new Set();
+      const items = all.filter((m) => {
+        const k = m.type + ':' + m.id;
+        if (seen.has(k)) return false;
+        seen.add(k);
+        return true;
+      });
+      if (searchCache.size > 40) searchCache.delete(searchCache.keys().next().value);
+      searchCache.set(cacheKey, { at: Date.now(), items });
+      return items;
+    })();
+    searchCache.set(cacheKey, { at: 0, promise: task });
+    task.catch(() => searchCache.delete(cacheKey));
+    return task;
   }
 
-  // Detail: ek baar fetch, cache. Title/saal/type se TMDB/IMDb
-  // strict match (Stremio details jaisa), episodes/sources CS3
-  // ke hi asal rahenge. Match na mile to plugin data hi UI me.
+  // Detail: fetch once, cache. Strict TMDB/IMDb match by
+  // title/year/type (like Stremio details); episodes/sources stay
+  // CS3's own. If no match, plugin data goes into the UI as-is.
   function yearFrom(item, detail) {
     const y = Number(detail?.year) ||
       Number(String(item?.name || '').match(/\b(19|20)\d{2}\b/)?.[0]) ||
       Number(String(detail?.name || '').match(/\b(19|20)\d{2}\b/)?.[0]) || 0;
     return y > 1900 ? y : 0;
   }
-  async function loadDetail(item, force = false) {
+  const detailInflight = new Map();
+  function loadDetail(item, force = false) {
     const cacheKey = item.type + ':' + item.id;
-    if (!force && detailCache.has(cacheKey)) return detailCache.get(cacheKey);
-    const p = installed().find((x) => x.id === item.cs3Plugin) || activePlugin();
+    const cachedDetail = detailCache.get(cacheKey);
+    if (!force && cachedDetail && Date.now() - (cachedDetail._cachedAt || 0) < 15 * 60 * 1000) {
+      return Promise.resolve(cachedDetail);
+    }
+    // Prefetch + tap share one native load; two parallel plugin
+    // loads on the same site made details crawl.
+    if (!force && detailInflight.has(cacheKey)) return detailInflight.get(cacheKey);
+    const p = loadDetailOnce(item, cacheKey).finally(() => detailInflight.delete(cacheKey));
+    detailInflight.set(cacheKey, p);
+    return p;
+  }
+  async function loadDetailOnce(item, cacheKey) {
+    // Exact plugin + provider gate: falling back to the active
+    // plugin fetched another provider's detail under this name,
+    // and an off provider must stay off everywhere.
+    const p = installed().find((x) => x.id === item.cs3Plugin);
     if (!p) throw new Error('Plugin not installed');
+    if (!providerOn(p, item.cs3Provider)) throw new Error('Provider is off');
+    const addons = S.addons.filter((a) => a.enabled !== false);
     const matchOpts = { strict: true, year: yearFrom(item, null) };
-    const metaPromise = Stremio.fetchMeta(
-      S.addons.filter((a) => a.enabled !== false), item.type, item.id, item.name, matchOpts,
-    ).catch(() => null);
+    // Some providers carry the IMDb id in the title URL; that
+    // id is authoritative, no title match needed at all.
+    const ttInUrl = String(item.cs3Url || '').match(/\btt\d{7,8}\b/)?.[0] || '';
+    const metaPromise = (ttInUrl
+      ? Stremio.fetchMeta(addons, item.type, ttInUrl, item.name)
+      : Stremio.fetchMeta(addons, item.type, item.id, item.name, matchOpts))
+      .catch(() => null);
     const r = await call({ op: 'load', id: p.id, name: p.name, provider: item.cs3Provider, url: item.cs3Url });
     if (!r.ok) throw new Error(r.error || 'Load failed');
     r.plugin = p;
     r.provider = item.cs3Provider;
-    r.recommendations = cleanItems(r.recommendations);
+    r.recommendations = cleanItems(r.recommendations)
+      .filter((m) => providerOn(p, m.cs3Provider));
     r.episodes = (r.episodes || []).filter((e) => e && e.data);
-    let meta = await Promise.race([
-      metaPromise,
-      new Promise((res) => setTimeout(() => res(null), 4000)),
-    ]);
-    // Catalog naam se match na mile aur plugin naam alag ho to
-    // plugin naam + uske saal se ek aur strict try.
-    if (!meta && r.name && r.name !== item.name) {
-      meta = await Promise.race([
-        Stremio.fetchMeta(S.addons.filter((a) => a.enabled !== false),
-          item.type, item.id, r.name,
-          { strict: true, year: yearFrom(item, r) }).catch(() => null),
-        new Promise((res) => setTimeout(() => res(null), 3000)),
-      ]);
-    }
-    if (meta) {
+    r.logo = r.logo || '';
+    r.background = r.background || r.poster || '';
+    r.cast = Array.isArray(r.cast) ? r.cast : [];
+    r.director = [];
+    r.writer = [];
+    r.country = '';
+    // Plugin rating is 0-100; show it on the same 0-10 scale.
+    if (Number(r.rating) > 10) r.rating = (Number(r.rating) / 10).toFixed(1);
+    // The match must not hold the details page hostage: it used
+    // to block rendering for up to 7s, and a match arriving after
+    // that cap was thrown away, so the title logo never showed
+    // (cached detail had none). Now the page renders from plugin
+    // data at once; the match merges in whenever it lands and
+    // the open page re-applies logo/background/meta then.
+    const applyMeta = (meta) => {
+      if (!meta) return;
       r.meta = meta;
       r.imdbId = meta.imdbId || (/^tt\d+$/.test(String(meta.id)) ? String(meta.id) : '');
-      // Stremio jaisa look: background/logo/rating/cast match se,
-      // plugin poster fallback. Naam plugin wala hi (source wahi).
-      r.background = meta.background || r.poster || meta.poster || '';
+      // Stremio-like look: background/logo/rating/cast from the
+      // match, plugin art as fallback. Name stays the plugin's.
+      r.background = meta.background || r.background || meta.poster || '';
       r.poster = meta.poster || r.poster || '';
-      if (meta.logo) r.logo = meta.logo;
+      r.logo = meta.logo || r.logo || '';
       if (!r.plot && meta.description) r.plot = meta.description;
       if (!r.year && meta.releaseInfo) r.year = Number(String(meta.releaseInfo).slice(0, 4)) || 0;
       if (!r.tags?.length && meta.genres?.length) r.tags = meta.genres;
-      r.rating = meta.imdbRating || '';
-      r.runtime = meta.runtime || '';
-      r.cast = Array.isArray(meta.cast) ? meta.cast : [];
-      r.director = Array.isArray(meta.director) ? meta.director : [];
-      // Episode thumb/title/overview match se sirf khali jagah
-      // bharo — CS3 episode data/order bilkul nahi badlega.
+      r.rating = meta.imdbRating || r.rating || '';
+      r.runtime = meta.runtime || r.runtime || '';
+      if (Array.isArray(meta.cast) && meta.cast.length) r.cast = meta.cast;
+      if (Array.isArray(meta.director) && meta.director.length) r.director = meta.director;
+      r.writer = Array.isArray(meta.writer) ? meta.writer : [];
+      r.country = meta.country || '';
+      // From the episode thumb/title/overview match, fill only
+      // the empty spots — CS3 episode data/order stays as-is.
       if (Array.isArray(meta.videos) && r.episodes.length) {
         const bySE = new Map(meta.videos.map((v) => [
           (Number(v.season ?? 1)) + ':' + (Number(v.episode ?? v.number ?? 0)), v]));
@@ -356,25 +409,62 @@ const Cs3 = (() => {
           }
         }
       }
-    } else {
-      r.background = r.poster || '';
-    }
+    };
+    r.metaPromise = (async () => {
+      try {
+      let meta = await metaPromise;
+      // No match from the catalog name: one more strict try
+      // with the plugin detail's own name/year/type. The
+      // catalog year is often a season/re-release year and
+      // the catalog type can be wrong; the detail knows both.
+      const detailType = r.episodes?.length ? 'series' : (r.type || item.type);
+      const detailYear = yearFrom(item, r);
+      if (!meta && r.name && !ttInUrl &&
+          (r.name !== item.name || detailYear !== matchOpts.year ||
+           detailType !== item.type)) {
+        meta = await Stremio.fetchMeta(addons, detailType, item.id, r.name,
+          { strict: true, year: detailYear }).catch(() => null);
+      }
+      applyMeta(meta);
+      } catch (_) {}
+      return r;
+    })();
+    // Fast match joins the first render; a slow one updates the
+    // open page through metaPromise instead of blocking it.
+    await Promise.race([
+      r.metaPromise,
+      new Promise((res) => setTimeout(res, 250)),
+    ]);
     if (detailCache.size > 60) detailCache.delete(detailCache.keys().next().value);
+    r._cachedAt = Date.now();
     detailCache.set(cacheKey, r);
     return r;
   }
 
-  // Links ko addon stream format me: dedupe, mismatch episode
-  // bahar, quality/size naam me taaki score/3GB/probe rules
-  // bilkul addon jaise lagein. Order yahan nahi banta — auto
-  // pick probe se, link box arrival order se (addon rule).
+  // Links into addon stream format: dedupe, mismatch episodes
+  // out, quality/size in the name so score/3GB/probe rules
+  // apply exactly like addons. Order is not built here — auto
+  // pick by probe, link box by arrival order (addon rule).
   async function linkEntries(plugin, provider, data, title, playKey, force = false) {
+    if (!providerOn(plugin, provider)) return [];
     const cacheKey = plugin.id + '|' + provider + '|' + data;
     if (!force && linksCache.has(cacheKey)) {
       const hit = linksCache.get(cacheKey);
-      if (Date.now() - hit.at < 90000) return hit.entries;
+      // Clone: cross-link code stamps title/playKey on entries,
+      // the cached copy must not carry another title's stamps.
+      if (Date.now() - hit.at < 90000) return hit.entries.map((e) => ({ ...e }));
     }
-    const r = await call({ op: 'links', id: plugin.id, name: plugin.name, provider, data }, 120000);
+    // Double tap / picker+play share one native loadLinks.
+    if (!force && linksInflight.has(cacheKey)) return linksInflight.get(cacheKey);
+    const task = linkEntriesOnce(plugin, provider, data, title, playKey, cacheKey);
+    if (!force) {
+      linksInflight.set(cacheKey, task);
+      task.finally(() => linksInflight.delete(cacheKey)).catch(() => {});
+    }
+    return task;
+  }
+  async function linkEntriesOnce(plugin, provider, data, title, playKey, cacheKey) {
+    const r = await call({ op: 'links', id: plugin.id, name: plugin.name, provider, data }, 180000);
     if (!r.ok) throw new Error(r.error || 'No links');
     const epMatch = String(playKey || '').match(/\|s(\d+)e(\d+)$/i);
     const seen = new Set();
@@ -383,12 +473,20 @@ const Cs3 = (() => {
       if (!l.url || seen.has(l.url)) continue;
       const text = [l.name, l.source].filter(Boolean).join(' ');
       if (epMatch) {
-        const m = text.match(/\bs(\d{1,2})[ ._-]?e(\d{1,3})\b/i);
-        if (m && (Number(m[1]) !== Number(epMatch[1]) || Number(m[2]) !== Number(epMatch[2]))) continue;
+        const wantS = Number(epMatch[1]); const wantE = Number(epMatch[2]);
+        const range = text.match(/\bs(\d{1,2})[ ._-]?e(\d{1,3})\s*[-–]\s*(?:e)?(\d{1,3})\b/i);
+        if (range) {
+          if (!(Number(range[1]) === wantS && wantE >= Number(range[2]) && wantE <= Number(range[3]))) continue;
+        } else {
+          const m = text.match(/\bs(\d{1,2})[ ._-]?e(\d{1,3})\b/i) ||
+            text.match(/\b(\d{1,2})x(\d{1,3})\b/) ||
+            text.match(/season\s*(\d{1,2})[^0-9]{0,12}episode\s*(\d{1,3})/i);
+          if (m && (Number(m[1]) !== wantS || Number(m[2]) !== wantE)) continue;
+        }
       }
       seen.add(l.url);
-      // Neeche wali detail me naam dobara nahi (KING 2026-12-23):
-      // sirf wo hissa jo upar wale naam me pehle se nahi hai.
+      // No repeated name in the detail below (KING 2026-12-23):
+      // only the part not already in the name above.
       const linkName = l.name || l.source || provider;
       const nameLow = String(linkName).toLowerCase();
       const detail = [
@@ -396,28 +494,46 @@ const Cs3 = (() => {
         l.type === 'm3u8' && !nameLow.includes('hls') ? 'HLS'
           : (l.type === 'dash' && !nameLow.includes('dash') ? 'DASH' : ''),
         l.source && !nameLow.includes(String(l.source).toLowerCase()) ? l.source : '',
+        provider && provider !== plugin.name &&
+          !nameLow.includes(String(provider).toLowerCase()) ? provider : '',
       ].filter(Boolean).join(' · ');
+      const reqHeaders = {};
+      const seenH = new Set();
+      for (const [k, v] of Object.entries(l.headers || {})) {
+        const low = String(k).toLowerCase();
+        if (seenH.has(low) || v == null || String(v).trim() === '') continue;
+        seenH.add(low);
+        reqHeaders[k] = String(v);
+      }
+      if (l.referer && !seenH.has('referer')) reqHeaders.Referer = l.referer;
+      const sizeM = text.match(/(\d+(?:\.\d+)?)\s*(GiB|GB|MiB|MB)\b/i);
+      const videoSize = sizeM
+        ? Math.round(parseFloat(sizeM[1]) * (/g/i.test(sizeM[2]) ? 1073741824 : 1048576)) : 0;
       entries.push({
         stream: {
           url: l.url,
           name: linkName,
           title: detail,
           behaviorHints: {
-            proxyHeaders: {
-              request: Object.assign({}, l.headers || {}, l.referer ? { Referer: l.referer } : {}),
-            },
+            ...(videoSize ? { videoSize } : {}),
+            proxyHeaders: { request: reqHeaders },
           },
         },
-        addonName: provider,
+        // Chip name = plugin name, same as addon chips
+        // (KING 2026-12-23); provider stays in cs3.provider.
+        addonName: plugin.name,
         displayTitle: title,
         playKey,
         imdbId: '',
         cs3: { pluginId: plugin.id, pluginName: plugin.name, provider },
       });
     }
-    // Khali result cache nahi: agli baar phir try hoga,
-    // dead/empty 90s tak chipka nahi rahega.
-    if (entries.length) {
+    // Empty results are not cached: the next attempt tries again,
+    // dead/empty will not stay stuck for 90s.
+    // Partial (early-return/timeout) results are not cached:
+    // the slow extractor's remaining links must not stay
+    // hidden for 90s.
+    if (entries.length && !r.partial) {
       if (linksCache.size > 60) linksCache.delete(linksCache.keys().next().value);
       linksCache.set(cacheKey, { at: Date.now(), entries });
     }
@@ -425,15 +541,15 @@ const Cs3 = (() => {
   }
 
 
-  // --- Cross links: Stremio <-> CS3 dono taraf (KING 2026-12-23) ---
+  // --- Cross links: Stremio <-> CS3 both ways (KING 2026-12-23) ---
   const crossLaunch = new Map();
   const normT = (x) => String(x || '').toLowerCase()
     .replace(/\b(hindi|dubbed|dual audio|multi audio|web[- ]?dl|bluray|hdrip)\b/g, ' ')
     .replace(/\b(19|20)\d{2}\b/g, ' ').replace(/[^a-z0-9]+/g, ' ').trim();
   const cleanT = (x) => String(x || '').replace(/\s*·\s*S\d+\s*E\d+.*$/i, '').trim();
 
-  // CS3 detail par IMDb match mila to addon streams bhi.
-  async function addonEntries(detail, title, playKey, force = false) {
+  // If an IMDb match is found on a CS3 detail, addon streams too.
+  async function addonEntries(detail, title, playKey, force = false, onPartial) {
     const imdb = detail?.imdbId || '';
     if (!/^tt\d+$/.test(imdb)) return [];
     const eps = detail.episodes || [];
@@ -442,35 +558,65 @@ const Cs3 = (() => {
     const sid = type === 'series' && m ? `${imdb}:${m[1]}:${m[2]}` : imdb;
     const eligible = S.addons.filter((a) => Stremio.addonSupports(a, 'stream', type, sid));
     const out = [];
+    // Each addon lands on its own: a slow addon never holds
+    // back links that are already in (KING 2026-12-23).
     await Promise.all(eligible.map(async (addon) => {
       try {
         const r = await Stremio.fetchStreamsFromAddon(addon, type, sid, { force, imdbId: imdb });
+        const fresh = [];
         for (const st of r.streams || []) {
-          out.push({ stream: st, addonName: r.addonName, playKey, displayTitle: title, imdbId: imdb });
+          fresh.push({ stream: st, addonName: r.addonName, playKey, displayTitle: title, imdbId: imdb });
+        }
+        if (fresh.length) {
+          out.push(...fresh);
+          if (onPartial) { try { onPartial(fresh); } catch (_) {} }
         }
       } catch (_) {}
     }));
     return out;
   }
 
-  // Stremio detail par title strict match se CS3 links bhi.
+  // On a Stremio detail, CS3 links too via strict title match.
   async function crossEntries(opts) {
-    const { type, title, year, season, episode, playKey, displayTitle, imdbId, force } = opts || {};
+    const { type, title, year, season, episode, playKey, displayTitle, imdbId, force, onPartial } = opts || {};
     if (!installed().length || !title) return [];
     const clean = cleanT(title);
     const want = normT(clean);
     if (!want) return [];
-    const found = await searchAll(clean, true).catch(() => []);
-    const matches = found.filter((m) =>
-      m.type === type && normT(m.name) === want).slice(0, 8);
+    let found = await searchAll(clean, true).catch(() => []);
+    let matches = found.filter((m) =>
+      m.type === type && normT(m.name) === want);
+    if (!matches.length && want !== clean.toLowerCase()) {
+      // Punctuation/year in the Stremio title can make plugin
+      // search miss; one retry with the plain normalized title.
+      const more = await searchAll(want, true).catch(() => []);
+      const seenIds = new Set(found.map((m) => m.type + ':' + m.id));
+      found = found.concat(more.filter((m) => !seenIds.has(m.type + ':' + m.id)));
+      matches = found.filter((m) => m.type === type && normT(m.name) === want);
+    }
+    if (!matches.length) {
+      // Provider type can be wrong (series tagged movie); exact
+      // title still counts, verified by episodes below.
+      matches = found.filter((m) => normT(m.name) === want);
+    }
+    matches = matches
+      .sort((a, b) => (b.type === type) - (a.type === type))
+      .slice(0, 8);
     const out = [];
-    await Promise.all(matches.map(async (item) => {
+    // Capped parallel: 12 simultaneous detail+links loads
+    // hammered provider sites and slowed every match down.
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(4, matches.length) }, async () => {
+      while (cursor < matches.length) {
+        const item = matches[cursor++];
+        await (async () => {
       try {
         const detail = await loadDetail(item, !!force);
         if (normT(detail.name) !== want && normT(item.name) !== want) return;
         const dy = Number(detail.year) || 0;
         if (year && dy && Math.abs(dy - Number(year)) > 1) return;
         let data = detail.data;
+        if (type === 'movie' && (detail.episodes || []).length) return;
         if (type === 'series') {
           const ep = (detail.episodes || []).find((e) =>
             (e.season || 1) === Number(season) && (e.episode || 0) === Number(episode));
@@ -486,24 +632,52 @@ const Cs3 = (() => {
         }
         const entries = await linkEntries(detail.plugin, detail.provider, data,
           displayTitle || title, playKey, !!force);
+        const fresh = [];
         for (const e of entries) {
           e.imdbId = imdbId || detail.imdbId || '';
           e.displayTitle = displayTitle || title;
           e.playKey = playKey;
-          out.push(e);
+          fresh.push(e);
+        }
+        if (fresh.length) {
+          out.push(...fresh);
+          // This plugin's links are usable now; slower matches
+          // must not hold them back (KING 2026-12-23).
+          if (onPartial) { try { onPartial(fresh); } catch (_) {} }
         }
       } catch (_) {}
-    }));
+        })();
+      }
+    });
+    await Promise.all(workers);
     return out;
   }
   const getCrossLaunch = (baseKey) => crossLaunch.get(baseKey) || null;
 
-  // CS3 + addon merged, dedupe shared picker/pick karega.
-  async function mergedEntries(detail, data, title, playKey, force = false) {
-    const [cs3, addon] = await Promise.allSettled([
-      linkEntries(detail.plugin, detail.provider, data, title, playKey, force),
-      addonEntries(detail, title, playKey, force),
-    ]);
+  // CS3 + addon merged; the shared picker/pick will dedupe.
+  async function mergedEntries(detail, data, title, playKey, force = false, onPartial) {
+    // Both sides start together and report as they land:
+    // neither fetch waits for the other (KING 2026-12-23).
+    const emit = (fresh) => {
+      if (onPartial && fresh && fresh.length) {
+        try { onPartial(fresh); } catch (_) {}
+      }
+    };
+    const cs3P = linkEntries(detail.plugin, detail.provider, data, title, playKey, force)
+      .then((entries) => { emit(entries); return entries; });
+    // Addon fetch starts the moment the IMDb match lands,
+    // in parallel with CS3 — it used to start only after a
+    // serial 10s meta wait.
+    const addonP = (async () => {
+      if (detail.metaPromise && !detail.imdbId) {
+        await Promise.race([
+          detail.metaPromise.catch(() => null),
+          new Promise((res) => setTimeout(res, 10000)),
+        ]);
+      }
+      return addonEntries(detail, title, playKey, force, emit);
+    })();
+    const [cs3, addon] = await Promise.allSettled([cs3P, addonP]);
     const out = [
       ...(cs3.status === 'fulfilled' ? cs3.value : []),
       ...(addon.status === 'fulfilled' ? addon.value : []),
@@ -515,7 +689,7 @@ const Cs3 = (() => {
   return {
     call, state, installed, activePlugin, addRepo, refreshRepos,
     installPlugin, removePlugin, homeRows, homeRowPage, searchAll,
-    loadDetail, linkEntries, mergedEntries, crossEntries, getCrossLaunch, toItem, cleanItems, clearCaches, providersOf, cachedHomeRows,
+    loadDetail, linkEntries, mergedEntries, crossEntries, getCrossLaunch, toItem, cleanItems, clearCaches, providersOf, cachedHomeRows, providerEnabled,
   };
 })();
 
@@ -571,10 +745,9 @@ function openCs3Page() {
       const p = Cs3.state().plugins.find((x) => x.id === b.dataset.cs3Remove);
       await Cs3.removePlugin(p); notify(p.name + ' removed'); loadHomeCatalogs(false); renderList();
     }));
-    $$('[data-cs3-settings]', box).forEach((b) => b.addEventListener('click', async () => {
+    $$('[data-cs3-settings]', box).forEach((b) => b.addEventListener('click', () => {
       const p = Cs3.state().plugins.find((x) => x.id === b.dataset.cs3Settings);
-      const r = await Cs3.call({ op: 'settings', id: p.id, name: p.name });
-      if (!r.ok) notify(r.error || 'No settings');
+      if (p) openCs3PluginSettings(p);
     }));
   };
   renderList();
@@ -588,7 +761,7 @@ function openCs3Page() {
   $('#cs3Refresh', layer)?.addEventListener('click', async () => {
     notify('Checking updates…');
     await Cs3.refreshRepos();
-    // Sirf naya version ho tabhi update (addon refresh rule).
+    // Update only if there is a new version (addon refresh rule).
     for (const p of Cs3.state().plugins.filter((x) => x.installed)) {
       if (Number(p.version) > Number(p.installedVersion || 0)) {
         try { await Cs3.installPlugin(p); } catch (_) {}
@@ -599,12 +772,60 @@ function openCs3Page() {
   });
 }
 
-// --- Home button long press: plugin switch list (koi button nahi) ---
+// --- Plugin Settings: provider on/off + own settings ---
+// One plugin can carry two providers (Vega = Rog + Vega);
+// each provider gets its own switch here (KING 2026-12-23).
+async function openCs3PluginSettings(p) {
+  const layer = openSheet(p.name + ' Settings', `
+    <h2 class="sub">Providers</h2>
+    <div class="group" id="cs3ProvList">
+      <div class="setting"><span class="flex">Loading providers…</span></div>
+    </div>
+    <p style="font-size:12px;line-height:1.5;opacity:.65;margin:10px 2px 0;">
+      An off provider will not appear in catalog, search or sources.</p>
+    <button type="button" class="cta" id="cs3OwnSettings"
+      style="width:100%;padding:0 20px;margin-top:14px;">Plugin settings</button>`);
+  let providers = p.providers || [];
+  const render = () => {
+    const box = $('#cs3ProvList', layer);
+    if (!box) return;
+    box.innerHTML = providers.length ? providers.map((prov, i) => {
+      const on = !(p.disabledProviders || []).includes(prov.name);
+      return `<div class="setting">
+        <span class="flex">${html(prov.name)}<small>${on ? 'On' : 'Off'}</small></span>
+        <button type="button" class="addonToggle" data-cs3-prov="${i}" role="switch"
+          aria-checked="${on}" aria-label="Toggle ${html(prov.name)}">
+          <i class="switch${on ? ' yes' : ''}"></i></button>
+      </div>`;
+    }).join('')
+      : '<div class="setting"><span class="flex">No providers found</span></div>';
+    $$('[data-cs3-prov]', box).forEach((b) => b.addEventListener('click', () => {
+      const prov = providers[Number(b.dataset.cs3Prov)];
+      if (!prov) return;
+      if (!Array.isArray(p.disabledProviders)) p.disabledProviders = [];
+      p.disabledProviders = p.disabledProviders.includes(prov.name)
+        ? p.disabledProviders.filter((n) => n !== prov.name)
+        : [...p.disabledProviders, prov.name];
+      save(); Cs3.clearCaches();
+      try { localStorage.removeItem('strembox_cs3_home_cache'); } catch (_) {}
+      render(); loadHomeCatalogs(false);
+    }));
+  };
+  render();
+  providers = await Cs3.providersOf(p).catch(() => providers);
+  if (layer.isConnected) render();
+  $('#cs3OwnSettings', layer)?.addEventListener('click', async () => {
+    const r = await Cs3.call({ op: 'settings', id: p.id, name: p.name });
+    if (!r.ok) notify(r.error || 'No plugin settings');
+  });
+}
+
+// --- Home button long press: plugin switch list (no button) ---
 function openCs3Switch() {
   const plugins = Cs3.installed();
-  if (!plugins.length) { notify('No CS3 plugin installed — Settings se add karo'); return; }
+  if (!plugins.length) { notify('No CS3 plugin installed — add one from Settings'); return; }
   const layer = openSheet('CS3 Plugin', `<div class="group">${plugins.map((p) =>
-    `<button type="button" class="setting" data-cs3-pick="${html(p.id)}"><span class="flex">${html(p.name)}<small>${(p.providers || []).map((x) => html(x.name)).join(' · ')}</small></span>${Cs3.state().active === p.id ? '<strong>✓</strong>' : ''}</button>`).join('')}</div>`);
+    `<button type="button" class="setting" data-cs3-pick="${html(p.id)}"><span class="flex">${html(p.name)}<small>${(p.providers || []).filter((x) => !(p.disabledProviders || []).includes(x.name)).map((x) => html(x.name)).join(' · ')}</small></span>${Cs3.state().active === p.id ? '<strong>✓</strong>' : ''}</button>`).join('')}</div>`);
   $$('[data-cs3-pick]', layer).forEach((b) => b.addEventListener('click', () => {
     Cs3.state().active = b.dataset.cs3Pick;
     save(); pop(true);
@@ -613,33 +834,62 @@ function openCs3Switch() {
   }));
 }
 
-// --- CS3 play: addon wale hi rules ---
-// Tap = direct fastest play (link box nahi), long press/manual
-// = link box. CW/resume = last link pehle, cap se bahar.
+// --- CS3 play: same rules as addons ---
+// Tap = direct fastest play (no link box), long press/manual
+// = link box. CW/resume = last link first, outside the cap.
 async function cs3Play(detail, data, title, playKey, manual) {
   if (manual) {
-    await openEntriesPicker(title, playKey, (force) =>
-      Cs3.mergedEntries(detail, data, title, playKey, force));
+    await openEntriesPicker(title, playKey, (force, onPartial) =>
+      Cs3.mergedEntries(detail, data, title, playKey, force, onPartial));
     return;
   }
+  if (streamSheetOpen() || $('.layer.playLoading')) return;
   const sheetLayer = makePlayLoading(title, playKey);
-  let entries;
-  try {
-    entries = await Cs3.mergedEntries(detail, data, title, playKey);
-  } catch (e) {
-    if (sheetLayer.isConnected) pop(true);
-    notify(e.message || 'No sources found');
+  // Addon and CS3 fetch in parallel and land progressively:
+  // pick after a short grace once a playable link is in,
+  // capped, instead of waiting for the slowest side
+  // (KING 2026-12-23).
+  const entries = [];
+  let fetchError = null;
+  let fetchDone = false;
+  const startedAt = Date.now();
+  let firstPickableAt = 0;
+  const merged = Cs3.mergedEntries(detail, data, title, playKey, false,
+    (fresh) => { entries.push(...fresh); })
+    .then((all) => {
+      for (const e of all || []) if (!entries.includes(e)) entries.push(e);
+    })
+    .catch((e) => { fetchError = e; })
+    .finally(() => { fetchDone = true; });
+  const hasPickable = () => entries.some((e) =>
+    e.stream?.url && /^https?:\/\//i.test(e.stream.url) && !isLandingPageUrl(e.stream.url));
+  await Promise.race([
+    merged,
+    (async () => {
+      while (!fetchDone) {
+        if (hasPickable()) {
+          if (!firstPickableAt) firstPickableAt = Date.now();
+          if (Date.now() - firstPickableAt >= 3500) return;
+          if (Date.now() - startedAt >= 12000) return;
+        }
+        await new Promise((r) => setTimeout(r, 200));
+      }
+    })(),
+  ]);
+  if (!entries.length && fetchError) {
+    sheetLayer.remove();
+    notify(fetchError.message || 'No sources found');
     return;
   }
   if (!sheetLayer.isConnected) return;
   if (!entries.length) {
-    pop(true);
+    sheetLayer.remove();
     notify('No sources found');
     return;
   }
   await pickFastestAndLaunch(entries, sheetLayer, playKey, Promise.resolve(), () =>
-    openEntriesPicker(title, playKey, (force) =>
-      Cs3.mergedEntries(detail, data, title, playKey, force)));
+    openEntriesPicker(title, playKey, (force, onPartial) =>
+      Cs3.mergedEntries(detail, data, title, playKey, force, onPartial)));
 }
 
 function cs3EpisodeId(e) { return 's' + (e.season || 1) + 'e' + (e.episode || 0); }
@@ -668,10 +918,19 @@ function rememberCs3Episodes(item, detail) {
       episodes: Object.fromEntries(detail.episodes.map((e) => [cs3EpisodeId(e), e.data])),
     },
   });
+  // Match can land after launch payload is built; keep the
+  // cached imdbId fresh so player episode switch also gets
+  // Stremio addon links (cross both ways, KING 2026-12-23).
+  if (detail.metaPromise && !detail.imdbId) {
+    detail.metaPromise.then(() => {
+      const cached = seriesEpisodesMap.get(item.type + ':' + item.id);
+      if (cached?.cs3 && detail.imdbId) cached.cs3.imdbId = detail.imdbId;
+    }).catch(() => {});
+  }
 }
 
-// Hero/details Play (tap direct, long press manual) — series me
-// last played episode, warna pehla (addon resolve rule).
+// Hero/details Play (tap direct, long press manual) — in a series,
+// the last played episode, otherwise the first (addon resolve rule).
 async function playTitleCs3(key, manual) {
   const item = getItem(key);
   if (!item) return;
@@ -693,7 +952,7 @@ async function playTitleCs3(key, manual) {
   }
 }
 
-// CW tap/manual: wahi episode, last link pehle (shared pick).
+// CW tap/manual: same episode, last link first (shared pick).
 async function playContinueCs3(pk, manual) {
   const baseKey = pk.includes('|') ? pk.split('|')[0] : pk;
   const item = getItem(baseKey);
@@ -713,10 +972,10 @@ async function playContinueCs3(pk, manual) {
   }
 }
 
-// --- CS3 details: bilkul Stremio details page jaisa ---
-// Wahi artTop/logo/meta/Play/action-bar/tabs. Match mila to
-// poster/background/logo/cast/rating wahan se, na mile to
-// plugin data se wahi UI. Sources/episodes CS3 se hi.
+// --- CS3 details: exactly like the Stremio details page ---
+// Same artTop/logo/meta/Play/action-bar/tabs. If a match is found,
+// poster/background/logo/cast/rating come from there; if not,
+// the same UI from plugin data. Sources/episodes from CS3 only.
 function cs3DetailMeta(item, detail) {
   const eps = detail?.episodes || [];
   return {
@@ -725,14 +984,17 @@ function cs3DetailMeta(item, detail) {
     name: detail?.name || item.name,
     poster: detail?.poster || item.poster || '',
     background: detail?.background || detail?.poster || item.background || item.poster || '',
-    logo: detail?.logo || '',
-    description: detail?.plot || '',
+    logo: detail?.logo || item.logo || '',
+    description: detail?.plot || item.description || '',
     releaseInfo: detail?.year ? String(detail.year) : '',
-    runtime: detail?.runtime || '',
+    runtime: detail?.runtime || (detail?.duration ? detail.duration + ' min' : ''),
     imdbRating: detail?.rating || '',
     genres: detail?.tags?.length ? detail.tags : (item.genres || []),
     cast: detail?.cast || [],
     director: detail?.director || [],
+    writer: detail?.writer || [],
+    country: detail?.country || '',
+    imdbId: detail?.imdbId || '',
     cs3Provider: detail?.provider || item.cs3Provider || '',
     recommendations: detail?.recommendations || [],
     videos: eps.map((e) => ({
@@ -797,7 +1059,7 @@ async function openCs3Detail(key) {
         <div class="dtMetaLine" id="dtMetaLine">${formatMetaRow(currentMeta)}</div>
         <p class="dtGenreText" id="dtGenreText">${genreText}</p>
         ${btn('playTitle', 'Play', icon('play', 20, true) + '<span>Play</span>', 'dtPlayBtn', key)}
-        <p class="dtOverview" id="dtDesc">Loading details…</p>
+        <p class="dtOverview" id="dtDesc">${html(currentMeta.description || 'Loading details…')}</p>
         <div id="dtCreditsBox"></div>
         <div class="dtActionBar">
           ${btn('toggleSave', 'My List', icon(saved ? 'tick' : 'plus', 25) + '<span>My List</span>', 'dtActBtn' + (saved ? ' on' : ''), key)}
@@ -837,6 +1099,7 @@ async function openCs3Detail(key) {
     return;
   }
   if (!layer.isConnected) return;
+  const applyDetail = () => {
   currentMeta = cs3DetailMeta(item, detail);
   isSeries = currentMeta.type === 'series';
   if (isSeries && activeTab === 'similar' && !detail.recommendations?.length) {
@@ -865,7 +1128,8 @@ async function openCs3Detail(key) {
       topImg.src = bg;
     }
   }
-  if (currentMeta.logo && !$('.dtLogo', layer)) {
+  const logoEl = $('.dtLogo', layer);
+  if (currentMeta.logo && (!logoEl || logoEl.getAttribute('src') !== currentMeta.logo)) {
     const tw = $('.dtTitleWrap', layer);
     if (tw) {
       const probe = new Image();
@@ -899,4 +1163,9 @@ async function openCs3Detail(key) {
   }
   renderTabs();
   renderDetailTab(layer, currentMeta, activeTab);
+  };
+  applyDetail();
+  // Match landed after first render: logo/background/rating/
+  // cast update in place instead of staying missing.
+  detail.metaPromise?.then(() => { if (layer.isConnected) applyDetail(); }).catch(() => {});
 }
