@@ -4213,7 +4213,7 @@ class PlayerActivity : AppCompatActivity() {
         // Band karte hi awaz bhi band: sab engine turant pause+stop.
         try { exoPlayer?.pause(); exoPlayer?.stop() } catch (_: Throwable) {}
         if (mpvActive) mpvExec { it.setPropertyBoolean("pause", true); it.command("stop") }
-        if (mpv2Active) mpv2Exec { it.setPropertyBoolean("pause", true); it.command("stop") }
+        if (mpv2Active) mpv2Exec { it.setPropertyBoolean("pause", true); it.command(arrayOf("stop")) }
         abandonAudioFocus()
         finish()
     }
