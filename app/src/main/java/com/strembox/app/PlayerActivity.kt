@@ -1924,16 +1924,16 @@ class PlayerActivity : AppCompatActivity() {
             if (line.isEmpty() || line.startsWith("#")) continue
             val attrs = pendingAttrs ?: continue
             pendingAttrs = null
-            val resolution = Regex("RESOLUTION=(\d+)x(\d+)", RegexOption.IGNORE_CASE)
+            val resolution = Regex("RESOLUTION=(\\d+)x(\\d+)", RegexOption.IGNORE_CASE)
                 .find(attrs)
             val nameAttr = Regex("NAME=\"([^\"]+)\"", RegexOption.IGNORE_CASE)
                 .find(attrs)?.groupValues?.get(1).orEmpty()
             val height = resolution?.groupValues?.get(2)?.toIntOrNull()
-                ?: Regex("(\d{3,4})p\b", RegexOption.IGNORE_CASE)
+                ?: Regex("(\\d{3,4})p\\b", RegexOption.IGNORE_CASE)
                     .find(nameAttr + " " + line)?.groupValues?.get(1)?.toIntOrNull()
                 ?: continue
             if (height <= 0) continue
-            val bandwidth = Regex("BANDWIDTH=(\d+)", RegexOption.IGNORE_CASE)
+            val bandwidth = Regex("BANDWIDTH=(\\d+)", RegexOption.IGNORE_CASE)
                 .find(attrs)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
             val variantUrl = try {
                 URL(URL(baseUrl), line).toString()
