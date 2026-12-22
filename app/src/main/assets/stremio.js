@@ -319,7 +319,23 @@ const Stremio = (() => {
       return { ok: false, msg: `TMDB ne mana kiya (${res.status}) — key galat ya adhoori hai` };
     } catch (_) { return { ok: false, msg: 'Net se TMDB tak nahi pahuncha' }; }
   }
-  async function tmdbMeta(type, id, nameHint) {
+  // CS3 title saaf: saal/bracket/language-quality tag hatao,
+  // asal title hi bache taaki galat match na ho.
+  function cleanTitleHint(nameHint) {
+    return String(nameHint || '')
+      .replace(/\([^)]*\)/g, ' ').replace(/\[[^\]]*\]/g, ' ')
+      .replace(/\b(19|20)\d{2}\b/g, ' ')
+      .replace(/\b(hindi|dubbed|dual audio|multi audio|english|web[- ]?dl|webrip|hdrip|bluray|brrip|dvdrip|hdtv|season \d+|s\d{1,2}e\d{1,3}|complete|full movie)\b/gi, ' ')
+      .replace(/\s+/g, ' ').trim();
+  }
+  const normTitle = (x) => String(x || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  function yearOk(candidateYear, wantYear) {
+    if (!wantYear) return true;
+    const y = Number(String(candidateYear || '').slice(0, 4));
+    return y > 0 && Math.abs(y - Number(wantYear)) <= 1;
+  }
+
+  async function tmdbMeta(type, id, nameHint, opts = {}) {
     if (!tmdbKey()) return null;
     const kind = type === 'series' ? 'tv' : 'movie';
     let tmdbId = null;
@@ -332,17 +348,35 @@ const Stremio = (() => {
       if (hit) tmdbId = hit.id;
     }
     if (!tmdbId && nameHint) {
-      const clean = String(nameHint).replace(/\([^)]*\)/g, ' ').replace(/\[[^\]]*\]/g, ' ')
-        .replace(/\b(19|20)\d{2}\b/g, ' ').replace(/\s+/g, ' ').trim();
-      const norm = (x) => String(x || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
-      const kinds = [kind, kind === 'tv' ? 'movie' : 'tv'];
+      const clean = cleanTitleHint(nameHint);
+      const norm = normTitle;
+      // Strict (CS3): sirf wahi type, exact title, saal check.
+      // Loose (addon): purana tareeka, dusra type bhi try.
+      const kinds = opts.strict ? [kind] : [kind, kind === 'tv' ? 'movie' : 'tv'];
+      const yearQ = opts.year
+        ? (kind === 'tv' ? `&first_air_date_year=${opts.year}` : `&year=${opts.year}`) : '';
       const searches = await Promise.all(kinds.map((k) =>
-        tmdbFetch(`/search/${k}?query=${encodeURIComponent(clean)}`).catch(() => null)));
+        tmdbFetch(`/search/${k}?query=${encodeURIComponent(clean)}${opts.strict ? yearQ : ''}`).catch(() => null)));
       for (const found of searches) {
         const results = found?.results || [];
-        const hit = results.find((r) => norm(r.title || r.name) === norm(clean)) ||
-          results.find((r) => norm(r.title || r.name).startsWith(norm(clean)));
+        const exact = results.filter((r) =>
+          norm(r.title || r.name) === norm(clean) ||
+          norm(r.original_title || r.original_name) === norm(clean));
+        const hit = opts.strict
+          ? (exact.find((r) => yearOk(r.release_date || r.first_air_date, opts.year)) ||
+             (opts.year ? null : exact[0]))
+          : (exact[0] || results.find((r) => norm(r.title || r.name).startsWith(norm(clean))));
         if (hit) { tmdbId = hit.id; break; }
+      }
+      // Saal filter se kuch na mile to bina saal filter exact+saal
+      // check dobara (TMDB saal kabhi ek aage-peeche hota hai).
+      if (!tmdbId && opts.strict && opts.year) {
+        const found = await tmdbFetch(`/search/${kind}?query=${encodeURIComponent(clean)}`).catch(() => null);
+        const hit = (found?.results || []).find((r) =>
+          (norm(r.title || r.name) === norm(clean) ||
+           norm(r.original_title || r.original_name) === norm(clean)) &&
+          yearOk(r.release_date || r.first_air_date, opts.year));
+        if (hit) tmdbId = hit.id;
       }
     }
     if (!tmdbId) return null;
@@ -368,13 +402,14 @@ const Stremio = (() => {
       director: (d.credits?.crew || []).filter((c) => c.job === 'Director').map((c) => c.name),
       // Trailers only: episodes come from IMDb/addons, TMDB
       // trailer list must not block the episode list.
+      imdbId: d.external_ids?.imdb_id || (/^tt\d+$/.test(String(id)) ? String(id) : ''),
       trailers: (d.videos?.results || []).filter((v) => v.site === 'YouTube')
         .map((v) => ({ id: v.key, title: v.name, ytId: v.key })),
     };
   }
 
-  async function fetchMeta(addons, type, id, nameHint) {
-    const cacheKey = `${type}:${id}`;
+  async function fetchMeta(addons, type, id, nameHint, opts = {}) {
+    const cacheKey = `${type}:${id}${opts.strict ? ':strict' : ''}`;
     const hit = metaCache.get(cacheKey);
     if (hit) return hit.data;
     // Once fetched, never background-refetch (KING 2026-12-22):
@@ -411,17 +446,20 @@ const Stremio = (() => {
         return null;
       }
       if (!nameHint) return null;
-      const clean = String(nameHint).replace(/\([^)]*\)/g, ' ').replace(/\[[^\]]*\]/g, ' ')
-        .replace(/\b(19|20)\d{2}\b/g, ' ').replace(/\s+/g, ' ').trim();
-      const norm = (x) => String(x || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
-      const types = type === 'series' ? ['series', 'movie'] : ['movie', 'series'];
+      const clean = cleanTitleHint(nameHint);
+      const norm = normTitle;
+      const types = opts.strict ? [type]
+        : (type === 'series' ? ['series', 'movie'] : ['movie', 'series']);
       for (const t of types) {
         try {
           const found = await fetchJson(
             `https://v3-cinemeta.strem.io/catalog/${t}/top/search=${encodeURIComponent(clean)}.json`, 10000);
           const metas = Array.isArray(found?.metas) ? found.metas : [];
-          const hitM = metas.find((m) => norm(m.name) === norm(clean)) ||
-            metas.find((m) => norm(m.name).startsWith(norm(clean)));
+          const hitM = opts.strict
+            ? metas.find((m) => norm(m.name) === norm(clean) &&
+                yearOk(m.releaseInfo, opts.year))
+            : (metas.find((m) => norm(m.name) === norm(clean)) ||
+               metas.find((m) => norm(m.name).startsWith(norm(clean))));
           if (!hitM || !/^tt\d+$/.test(String(hitM.id))) continue;
           const d = await fetchJson(
             `https://v3-cinemeta.strem.io/meta/${t}/${hitM.id}.json`, 10000);
@@ -431,6 +469,9 @@ const Stremio = (() => {
       return null;
     };
     const addonFetch = async () => {
+      // Strict (CS3 id): addon meta is id par milega hi nahi,
+      // bekaar wait nahi.
+      if (opts.strict) return null;
       const eligible = addons.filter((a) => addonSupports(a, 'meta', type, id));
       const attempts = eligible.map(async (addon) => {
         const urls = [
@@ -455,7 +496,7 @@ const Stremio = (() => {
     // Promise.all sabse slow addon ka wait karta tha. Ab jo
     // pehle mile wahi, TMDB ko 800ms ki pehle-waali chhoot.
     const tagged = (p, k) => p.then((v) => ({ k, v })).catch(() => ({ k, v: null }));
-    const pTmdb = tagged(tmdbMeta(type, id, nameHint), 'tmdb');
+    const pTmdb = tagged(tmdbMeta(type, id, nameHint, opts), 'tmdb');
     const pImdb = tagged(imdbFetch(), 'imdb');
     const pAddon = tagged(addonFetch(), 'addon');
     let tmdb = null; let imdbMeta = null; let meta = null;
@@ -479,6 +520,16 @@ const Stremio = (() => {
     if (tmdb && type === 'series' && !tmdb.videos?.length && !imdbMeta && !meta) {
       const rest = await Promise.all([pImdb, pAddon]);
       imdbMeta = rest[0].v; meta = rest[1].v;
+    }
+    if (opts.strict) {
+      // Aakhiri jaanch: exact title + saal + type, warna match
+      // radd — galat poster/cast kabhi nahi lagega.
+      const okMeta = (m) => !!m &&
+        normTitle(m.name) === normTitle(cleanTitleHint(nameHint)) &&
+        yearOk(m.releaseInfo, opts.year);
+      if (!okMeta(tmdb)) tmdb = null;
+      if (!okMeta(imdbMeta)) imdbMeta = null;
+      meta = null;
     }
     if (tmdb) {
       if (type === 'series' && !tmdb.videos?.length) {

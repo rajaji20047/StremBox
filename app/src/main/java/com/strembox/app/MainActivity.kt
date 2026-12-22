@@ -450,6 +450,20 @@ class MainActivity : AppCompatActivity() {
 
     inner class Bridge {
 
+        // CS3 repo/plugin state native me bhi save: WebView
+        // localStorage quota/full ho jaye to restart par
+        // catalog gayab na hon (KING 2026-12-23).
+        @JavascriptInterface
+        fun setCs3State(json: String) {
+            getSharedPreferences("cs3_state", MODE_PRIVATE).edit()
+                .putString("state", json).apply()
+        }
+
+        @JavascriptInterface
+        fun getCs3State(): String =
+            getSharedPreferences("cs3_state", MODE_PRIVATE)
+                .getString("state", "") ?: ""
+
         @JavascriptInterface
         fun cs3Call(requestId: String, json: String) {
             Cs3Host.attach(this@MainActivity)

@@ -449,12 +449,22 @@
   display: flex; flex-direction: column; align-items: center; gap: 12px;
   padding: 26px 12px; color: rgba(255,255,255,.72);
 }
-.streamList { display: flex; flex-direction: column; gap: 9px; padding-bottom: 12px; }
+.streamList { display: flex; flex-direction: column; gap: 14px; padding: 8px 0 12px; }
 .streamItem {
+  position: relative;
   display: flex; align-items: stretch; gap: 0; box-sizing: border-box;
-  background: #1f1f24; border-radius: 12px; overflow: hidden;
+  background: #1f1f24; border-radius: 12px;
   border: 1px solid rgba(255,255,255,.08);
 }
+.streamOrigin {
+  position: absolute; top: 0; left: 50%; transform: translate(-50%, -50%);
+  z-index: 2; pointer-events: none; white-space: nowrap;
+  font-size: 8px; font-weight: 800; letter-spacing: .4px; line-height: 1;
+  padding: 2px 7px; border-radius: 999px; color: #fff;
+  border: 1px solid rgba(255,255,255,.18);
+}
+.streamOrigin.addon { background: #2b5fad; }
+.streamOrigin.cs3 { background: #b26a00; }
 .streamItem.isLast { border-color: rgba(255,170,0,.55); }
 .streamPick {
   flex: 1; min-width: 0; width: 100%; box-sizing: border-box;
@@ -484,6 +494,7 @@
 }
 .streamAddon { font-size: 11.5px; color: rgba(255,255,255,.5); margin-top: 2px; }
 .streamCopy {
+  border-radius: 0 12px 12px 0;
   padding: 0 13px; background: #25252a; color: rgba(255,255,255,.88);
   font-size: 12.5px; font-weight: 600; border-left: 1px solid rgba(255,255,255,.08);
 }

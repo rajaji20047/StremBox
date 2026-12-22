@@ -26,6 +26,9 @@ import com.lagradost.cloudstream3.plugins.PluginData
 import com.lagradost.cloudstream3.plugins.PluginManager
 import com.lagradost.cloudstream3.utils.extractorApis
 import dalvik.system.DexClassLoader
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
@@ -351,12 +354,24 @@ object Cs3Host {
         if (api.hasMainPage) {
             val pages = api.mainPage
             val targets = if (pages.isEmpty()) listOf(null) else pages
-            for (data in targets) {
-                val request = if (data == null) MainPageRequest("", "", false)
-                    else MainPageRequest(data.name, data.data, data.horizontalImages)
-                val resp = runCatching {
-                    runBlocking { withTimeout(45000) { api.getMainPage(page, request) } }
-                }.getOrNull() ?: continue
+            // Sections parallel (KING 2026-12-23): restart par
+            // ek-ek karke lane se JS timeout mar jata tha aur
+            // catalog gayab ho jate the. Order wahi rakha hai.
+            val responses = runBlocking {
+                coroutineScope {
+                    targets.map { data ->
+                        async {
+                            val request = if (data == null) MainPageRequest("", "", false)
+                                else MainPageRequest(data.name, data.data, data.horizontalImages)
+                            data to runCatching {
+                                withTimeout(45000) { api.getMainPage(page, request) }
+                            }.getOrNull()
+                        }
+                    }.awaitAll()
+                }
+            }
+            for ((data, resp) in responses) {
+                resp ?: continue
                 resp.items.forEach { list ->
                     val items = JSONArray()
                     list.list.forEach { items.put(itemJson(it, req.getString("id"), api.name)) }

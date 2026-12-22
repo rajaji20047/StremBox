@@ -8,7 +8,7 @@
     />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; img-src data: https: http:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+      content="default-src 'none'; img-src 'self' data: https: http:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
     />
     <title>Player</title>
     <style>
@@ -769,17 +769,7 @@
       body.starting #controls {
         background: #000;
       }
-      body.starting #play svg,
-      body.starting #buffer { display: none; }
-      body.starting #loadingRing {
-        display: block;
-        flex: none;
-        box-sizing: border-box;
-        width: 72px;
-        height: 72px;
-        background: url('logo.webp') center/contain no-repeat;
-        animation: breathe 2.4s ease-in-out infinite;
-      }
+      body.starting #play svg { display: none; }
       body.starting #controls button:disabled:not(#play),
       body.starting #timeline { opacity: .46; }
       #controls button:disabled { cursor: default; transform: none; }
@@ -789,7 +779,7 @@
       body.starting #seek::-webkit-slider-thumb { opacity: 0; }
       #controls #muteAudio, #controls #lock { flex: none; }
       @media (prefers-reduced-motion: reduce) {
-        body.starting #loadingRing, #buffer { animation: none; }
+        #buffer { animation: none; }
       }
       #words {
         --size: 1;
@@ -1407,6 +1397,8 @@
     <script>
       'use strict';
       const $ = (id) => document.getElementById(id);
+      const logoPreload = new Image();
+      logoPreload.src = 'logo.webp';
       const paths = {
         sound: '<path d="M3 9h4l5-4v14l-5-4H3zM16 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/>',
         silent: '<path d="M3 9h4l5-4v14l-5-4H3zM16 9.5l5 5m0-5-5 5"/>',
@@ -1843,7 +1835,9 @@
         clearTimeout(hideTimer);
         clearTimeout(unlockTimer);
         clearTimeout(tipTimer);
-        buffering(false);
+        // First load / episode switch bhi loading hai:
+        // saans leta logo dikhe, band na ho.
+        buffering(true);
         $('feedback').classList.remove('current');
         $('tip').hidden = $('unlock').hidden = true;
         document.body.classList.remove('locked','prompt');
@@ -1869,7 +1863,7 @@
           $('seek').value = 0;
           paint($('seek'));
         }
-        $('play').innerHTML = '<span id="loadingRing" aria-hidden="true"></span>';
+        $('play').innerHTML = '';
         $('play').setAttribute('aria-label', 'Loading video');
         enableTransport(false);
         clearTimeout(startOffer);
@@ -1885,7 +1879,7 @@
         hold = at + 420;
         clearTimeout(burst);
         const destination=clock;
-        // Ring only when playing; a paused seek must not spin it.
+        // Logo only when playing; a paused seek must not show it.
         if(quick)burst=setTimeout(()=>{ if(!state.paused)buffering(true); send('seek',destination); },50);
         else { if(!state.paused)buffering(true); send('seek', destination); }
         tick();
@@ -2954,21 +2948,26 @@
       setInterval(tick, 100);
       let startOffer=0,waitTimer=0,offerTimer=0,waiting=false;
       let lastReload=-Infinity,waitStart=0,lastGrowth=0,highWater=0;
-      let bufferOffTimer=0,bufferOnTimer=0;
+      let bufferOffTimer=0,bufferOnTimer=0,bufferWant=false;
       function buffering(on) {
+        // Wahi haal baar-baar aaye to timer reset mat karo,
+        // warna 250ms kabhi poora nahi hota aur logo
+        // dikhta hi nahi.
+        if(on===bufferWant) return;
+        bufferWant=on;
+        clearTimeout(bufferOffTimer);
+        clearTimeout(bufferOnTimer);
         if(on){
-          clearTimeout(bufferOffTimer);
-          clearTimeout(bufferOnTimer);
           bufferOnTimer=setTimeout(()=>{
+            bufferOnTimer=0;
             document.body.classList.add('buffering');
             waiting=true;
             $('buffer').hidden=false;
             $('retryStream').hidden=true;
           },250);
         }else{
-          clearTimeout(bufferOnTimer);
-          clearTimeout(bufferOffTimer);
           bufferOffTimer=setTimeout(()=>{
+            bufferOffTimer=0;
             document.body.classList.remove('buffering');
             waiting=false;
             $('buffer').hidden=true;
