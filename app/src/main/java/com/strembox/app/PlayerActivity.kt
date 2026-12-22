@@ -721,8 +721,8 @@ class PlayerActivity : AppCompatActivity() {
                     handler.post {
                         if (destroyed) return@post
                         try {
-                            (overlay.parent as? ViewGroup)?.removeView(overlay)
-                            overlay.destroy()
+                            (this@PlayerActivity.overlay.parent as? ViewGroup)?.removeView(this@PlayerActivity.overlay)
+                            this@PlayerActivity.overlay.destroy()
                         } catch (_: Throwable) {}
                         buildOverlayAgain()
                     }
