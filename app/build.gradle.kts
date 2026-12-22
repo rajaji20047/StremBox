@@ -1,3 +1,5 @@
+import java.util.Base64
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -17,7 +19,7 @@ android {
         // time so it is not a plain string in the APK (KING
         // 2026-12-22); empty in local builds.
         val tmdbRaw = System.getenv("TMDB_API_KEY") ?: ""
-        val tmdbObf = if (tmdbRaw.isEmpty()) "" else java.util.Base64.getEncoder()
+        val tmdbObf = if (tmdbRaw.isEmpty()) "" else Base64.getEncoder()
             .encodeToString(tmdbRaw.toByteArray().mapIndexed { i, b ->
                 (b.toInt() xor (0x5A + i * 7)).toByte()
             }.toByteArray())
