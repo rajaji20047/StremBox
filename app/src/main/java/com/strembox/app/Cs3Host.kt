@@ -462,8 +462,8 @@ object Cs3Host {
                                         .put("quality", link.quality)
                                         .put("referer", link.referer)
                                         .put("type", when {
-                                            link.isM3u8() -> "m3u8"
-                                            link.isDash() -> "dash"
+                                            link.isM3u8 -> "m3u8"
+                                            link.isDash -> "dash"
                                             else -> "video"
                                         })
                                         // getAllHeaders: referer/UA/cookies
