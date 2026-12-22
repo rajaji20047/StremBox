@@ -446,17 +446,22 @@ const Stremio = (() => {
       try { return await Promise.any(attempts); } catch (_) { return null; }
     };
 
-    const tmdb = await tmdbMeta(type, id, nameHint).catch(() => null);
+    // Teeno ek saath (KING 2026-12-22): TMDB, IMDb, addons
+    // parallel; priority TMDB > IMDb > addon. Mil jaye to
+    // cache, baar-baar try nahi.
+    const [tmdb, imdbMeta, meta] = await Promise.all([
+      tmdbMeta(type, id, nameHint).catch(() => null),
+      imdbFetch().catch(() => null),
+      addonFetch().catch(() => null),
+    ]);
     if (tmdb) {
       if (type === 'series' && !tmdb.videos?.length) {
-        const eps = (await imdbFetch()) || (await addonFetch());
+        const eps = imdbMeta?.videos?.length ? imdbMeta : meta;
         if (eps?.videos?.length) tmdb.videos = eps.videos;
       }
       return saveMeta(tmdb);
     }
-    const imdbMeta = await imdbFetch();
     if (imdbMeta) return saveMeta(imdbMeta);
-    const meta = await addonFetch();
     if (!meta) return null;
     const out = meta;
     return saveMeta(out);

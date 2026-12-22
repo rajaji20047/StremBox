@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Asal app version native se; hardcode sirf fallback hai.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '1.5.8'; } catch (_) { return '1.5.8'; }
+  try { return native?.getAppVersion?.() || '1.5.9'; } catch (_) { return '1.5.9'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -907,9 +907,11 @@ function renderHomeShell(loading = false) {
 
   const chipsRow = `<div class="chips">${filters}</div>`;
   const bodyHtml = loading
-    ? `<div style="height:26vh"></div>
-       <section class="row"><h2 class="rowTitle">Loading Stremio catalogs…</h2><div class="skelRow">${'<div class="skelCard"></div>'.repeat(5)}</div></section>
-       <section class="row"><div class="skelRow">${'<div class="skelCard"></div>'.repeat(5)}</div></section>`
+    ? `<div class="skelHero"><div class="skelHeroBtns"><div></div><div></div></div></div>
+       <div class="chips"><div class="skelChip"></div><div class="skelChip"></div><div class="skelChip wide"></div></div>
+       <section class="row"><div class="skelTitle"></div><div class="skelRow wide">${'<div class="skelWide"></div>'.repeat(3)}</div></section>
+       <section class="row"><div class="skelTitle"></div><div class="skelRow">${'<div class="skelCard"></div>'.repeat(5)}</div></section>
+       <section class="row"><div class="skelTitle"></div><div class="skelRow">${'<div class="skelCard"></div>'.repeat(5)}</div></section>`
     : (!homeRows.length
       ? `${chipsRow}
          <div class="mid" style="padding:90px var(--gap) 40px;text-align:center;">
@@ -1058,6 +1060,15 @@ async function loadHomeCatalogs(force = false) {
 // ---------------------------------------------------------------------------
 // Search Screen — Live across ALL enabled Stremio search catalogs
 // ---------------------------------------------------------------------------
+function searchHistory() {
+  try { return JSON.parse(localStorage.getItem('strembox_search_history') || '[]'); } catch (_) { return []; }
+}
+function saveSearchHistory(q) {
+  const clean = String(q || '').trim();
+  if (clean.length < 2) return;
+  const list = [clean, ...searchHistory().filter((x) => x.toLowerCase() !== clean.toLowerCase())].slice(0, 12);
+  try { localStorage.setItem('strembox_search_history', JSON.stringify(list)); } catch (_) {}
+}
 function renderSearch() {
   clearInterval(heroTimer);
   $('#main').innerHTML = `<div class="view scroll">
@@ -1067,18 +1078,20 @@ function renderSearch() {
       <input id="searchInput" type="search" placeholder="Search movies & series…" autocomplete="off" />
       <button type="button" id="searchClear" aria-label="Clear" hidden>${icon('close', 18)}</button>
     </div>
-    <div id="searchResults" class="pad"><div class="mid" style="padding:70px 0;text-align:center;color:var(--dim);">${icon('search', 36)}<p style="margin-top:10px;">Search directly from your installed Stremio addons.</p></div></div>
+    <div id="searchResults" class="pad">${searchHistoryHtml()}</div>
     <div style="height:calc(var(--dock) + 28px)"></div>
   </div>`;
 
   const inp = $('#searchInput');
   const clr = $('#searchClear');
+  wireSearchHistory(inp);
   inp.addEventListener('input', () => {
     const q = inp.value.trim();
     clr.hidden = !q;
     clearTimeout(searchTimer);
     if (!q) {
-      $('#searchResults').innerHTML = `<div class="mid" style="padding:70px 0;text-align:center;color:var(--dim);">${icon('search', 36)}<p style="margin-top:10px;">Search directly from your installed Stremio addons.</p></div>`;
+      $('#searchResults').innerHTML = searchHistoryHtml();
+      wireSearchHistory(inp);
       return;
     }
     searchTimer = setTimeout(() => runSearch(q), 340);
@@ -1087,12 +1100,36 @@ function renderSearch() {
     inp.value = '';
     clr.hidden = true;
     clearTimeout(searchTimer);
-    $('#searchResults').innerHTML = `<div class="mid" style="padding:70px 0;text-align:center;color:var(--dim);">${icon('search', 36)}<p style="margin-top:10px;">Search directly from your installed Stremio addons.</p></div>`;
+    $('#searchResults').innerHTML = searchHistoryHtml();
+    wireSearchHistory(inp);
     inp.focus();
   });
 }
 
+function searchHistoryHtml() {
+  const list = searchHistory();
+  if (!list.length) {
+    return `<div class="mid" style="padding:70px 0;text-align:center;color:var(--dim);">${icon('search', 36)}<p style="margin-top:10px;">Search directly from your installed Stremio addons.</p></div>`;
+  }
+  return `<div style="display:flex;justify-content:space-between;align-items:center;margin:6px 0 10px;">
+      <strong>Recent searches</strong>
+      <button type="button" id="searchHistClear" style="color:var(--red);font-weight:700;">Clear</button>
+    </div>
+    ${list.map((q) => `<button type="button" class="setting searchHistItem" data-q="${html(q)}" style="width:100%;">${icon('search', 20)}<span class="flex">${html(q)}</span></button>`).join('')}`;
+}
+function wireSearchHistory(inp) {
+  $$('.searchHistItem').forEach((b) => b.addEventListener('click', () => {
+    inp.value = b.dataset.q || '';
+    inp.dispatchEvent(new Event('input'));
+  }));
+  $('#searchHistClear')?.addEventListener('click', () => {
+    try { localStorage.removeItem('strembox_search_history'); } catch (_) {}
+    $('#searchResults').innerHTML = searchHistoryHtml();
+  });
+}
+
 async function runSearch(query) {
+  saveSearchHistory(query);
   const box = $('#searchResults');
   if (!box) return;
   const targets = [];
@@ -1275,7 +1312,7 @@ async function openDetail(key) {
         <div class="dtMetaLine" id="dtMetaLine">${formatMetaRow(base)}</div>
         <p class="dtGenreText" id="dtGenreText">${genreText}</p>
         ${btn('playTitle', 'Play', icon('play', 20, true) + '<span>Play</span>', 'dtPlayBtn', key)}
-        <p class="dtOverview" id="dtDesc">${html(base.description || 'Loading details from Stremio addons…')}</p>
+        <p class="dtOverview" id="dtDesc">${html(base.description || 'Loading details…')}</p>
         <div id="dtCreditsBox"></div>
         <div class="dtActionBar">
           ${btn('toggleSave', 'My List', icon(saved ? 'tick' : 'plus', 25) + '<span>My List</span>', 'dtActBtn' + (saved ? ' on' : ''), key)}
@@ -2202,11 +2239,6 @@ function openSettings() {
       </button>
     </div>
 
-    <h2 class="sub">Diagnostic</h2>
-    <div class="group">
-      ${btn('playerLogs', 'Player Logs', icon('rows', 22) + '<span class="flex">Player Logs<small>Engine, buffering, error and reconnect logs. Share as .txt or copy.</small></span>' + icon('right', 16), 'setting')}
-    </div>
-
     <h2 class="sub">Browsing</h2>
     <div class="group">
       <button type="button" class="setting" id="tgMotion" role="switch" aria-checked="${!!S.reduceMotion}">
@@ -2710,7 +2742,7 @@ document.addEventListener('click', async (e) => {
           updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">${isNewer ? 'Update available: v' + html(tag) : 'Version ' + appVersion() + ' · Up to date'}</p>
             <small style="color:var(--dim);${isNewer ? 'margin-bottom:12px;' : ''}">${appAbi()}</small>
             ${changelog}
-            ${isNewer ? `<button type="button" class="cta primary full" data-do="openRelease" data-key="${html(rel.html_url || '')}">Download Update</button>` : ''}`;
+            ${isNewer ? `<button type="button" class="cta primary full" data-do="openRelease" data-key="${html((rel.assets || []).find((a) => a.name.includes(appAbi() === 'ARM64' ? 'arm64' : 'armeabi'))?.browser_download_url || rel.html_url || '')}">Download Update</button>` : ''}`;
         } else {
           throw new Error('HTTP ' + res.status);
         }
@@ -2725,7 +2757,8 @@ document.addEventListener('click', async (e) => {
       // Only this repo's release pages; no Actions/artifact links anywhere.
       const url = String(k || '');
       if (!url.startsWith('https://github.com/rajaji20047/StremBox/releases/')) break;
-      if (native?.openExternal) native.openExternal(url);
+      if (url.endsWith('.apk') && native?.downloadUpdate) { native.downloadUpdate(url); notify('Downloading update…'); }
+      else if (native?.openExternal) native.openExternal(url);
       else window.open(url, '_blank', 'noopener,noreferrer');
       break;
     }
@@ -2766,7 +2799,9 @@ document.addEventListener('click', async (e) => {
     case 'shareTitle': {
       const item = getItem(k);
       const title = item?.name || k;
-      const poster = item?.poster || item?.background || '';
+      // HD poster share (KING 2026-12-22): TMDB size bada karo.
+      let poster = item?.background || item?.poster || '';
+      poster = poster.replace(/image\.tmdb\.org\/t\/p\/(w\d+|original)\//, 'image.tmdb.org/t/p/original/');
       if (native?.shareTitle) native.shareTitle(title, poster);
       else if (native?.copyText) { native.copyText(title); notify('Copied: ' + title); }
       break;

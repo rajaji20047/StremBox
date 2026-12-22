@@ -503,7 +503,63 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun openExternalVideo(url: String, title: String) {
             if (url.isBlank()) return
-            runOnUiThread { openExternalVideo(url, title) }
+            runOnUiThread {
+                // Phone ke players seedha list karo (KING
+                // 2026-12-22): query karke har player ka
+                // explicit option chooser me.
+                try {
+                    val uri = Uri.parse(url.trim())
+                    val view = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(uri, "video/*")
+                        putExtra("title", title)
+                    }
+                    val players = packageManager.queryIntentActivities(view, 0)
+                        .filter { it.activityInfo.packageName != packageName }
+                    val send = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_TEXT, url.trim())
+                        putExtra(Intent.EXTRA_SUBJECT, title)
+                    }
+                    val chooser = Intent.createChooser(send, "Open with player")
+                    if (players.isNotEmpty()) {
+                        val initial = players.map { info ->
+                            val explicit = Intent(view).apply {
+                                setClassName(info.activityInfo.packageName, info.activityInfo.name)
+                            }
+                            android.content.pm.LabeledIntent(
+                                explicit, info.activityInfo.packageName,
+                                info.loadLabel(packageManager), info.iconResource,
+                            )
+                        }.toTypedArray()
+                        chooser.putExtra(Intent.EXTRA_INITIAL_INTENTS, initial)
+                    }
+                    startActivity(chooser)
+                } catch (_: Throwable) {
+                    openExternalVideo(url, title)
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun downloadUpdate(url: String) {
+            runOnUiThread {
+                try {
+                    val req = android.app.DownloadManager.Request(Uri.parse(url)).apply {
+                        setTitle("StremBox update")
+                        setDescription("Downloading update")
+                        setNotificationVisibility(
+                            android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                        setDestinationInExternalPublicDir(
+                            android.os.Environment.DIRECTORY_DOWNLOADS, "StremBox-update.apk")
+                        setMimeType("application/vnd.android.package-archive")
+                    }
+                    val dm = getSystemService(Context.DOWNLOAD_SERVICE) as android.app.DownloadManager
+                    dm.enqueue(req)
+                    Toast.makeText(this@MainActivity, "Downloading update…", Toast.LENGTH_SHORT).show()
+                } catch (_: Throwable) {
+                    openExternalUrl(url)
+                }
+            }
         }
 
         @JavascriptInterface

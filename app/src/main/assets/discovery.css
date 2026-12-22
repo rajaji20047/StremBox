@@ -581,3 +581,29 @@
 }
 .setting .ic { flex: none; }
 .setting .flex { min-width: 0; }
+
+/* Home skeleton like real home (KING 2026-12-22). */
+.skelHero {
+  margin: 2px 8px 10px; border-radius: 14px;
+  aspect-ratio: 4 / 5.3; max-height: 72vh; min-height: 290px;
+  background: linear-gradient(100deg,#17171c 40%,#22222a 50%,#17171c 60%);
+  background-size: 200% 100%; animation: skelShine 1.4s infinite;
+  display: flex; align-items: flex-end; padding: 16px; box-sizing: border-box;
+}
+.skelHeroBtns { display: flex; gap: 10px; width: 100%; }
+.skelHeroBtns div { flex: 1; height: 42px; border-radius: 7px; background: rgba(255,255,255,.14); }
+.skelChip { width: 92px; height: 38px; border-radius: 99px; background: #1c1c22; }
+.skelChip.wide { width: 130px; }
+.skelTitle { width: 170px; height: 24px; border-radius: 6px; background: #1e1e24; margin: 4px 16px 12px; }
+.skelRow { display: flex; gap: 10px; padding: 0 16px; overflow: hidden; }
+.skelCard {
+  flex: 0 0 31%; aspect-ratio: 2/3; border-radius: 10px;
+  background: linear-gradient(100deg,#17171c 40%,#22222a 50%,#17171c 60%);
+  background-size: 200% 100%; animation: skelShine 1.4s infinite;
+}
+.skelWide {
+  flex: 0 0 72%; aspect-ratio: 16/9; border-radius: 12px;
+  background: linear-gradient(100deg,#17171c 40%,#22222a 50%,#17171c 60%);
+  background-size: 200% 100%; animation: skelShine 1.4s infinite;
+}
+@keyframes skelShine { to { background-position: -200% 0; } }
