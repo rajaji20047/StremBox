@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Asal app version native se; hardcode sirf fallback hai.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '1.5.7'; } catch (_) { return '1.5.7'; }
+  try { return native?.getAppVersion?.() || '1.5.8'; } catch (_) { return '1.5.8'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -983,6 +983,9 @@ async function loadHomeCatalogs(force = false) {
   const publishPartialNow = () => {
     if (gen !== homeLoadGen) return;
     homeRows = partialRows.filter((r) => r && r.items.length);
+    try {
+      localStorage.setItem('strembox_home_cache', JSON.stringify(homeRows.slice(0, 14)));
+    } catch (_) {}
     if (!homeRows.length) return;
     const withBg = homeRows.flatMap((r) => r.items).filter((m) => m.background || m.poster);
     const seenBg = new Set();
@@ -1265,7 +1268,7 @@ async function openDetail(key) {
         ${cover ? `<img alt="" fetchpriority="high" decoding="async" data-img-kind="bg" ${coverImdb ? `data-imdb="${html(coverImdb)}"` : ''} src="${html(cover)}">` : ''}
         <div class="vignette"></div>
         <div class="dtTitleWrap">
-          ${base.logo ? `<img class="dtLogo" alt="${html(base.name)}" data-title="${html(base.name)}" decoding="async" data-img-kind="logo" src="${html(base.logo)}">` : `<h1 class="dtTitle">${html(base.name)}</h1>`}
+          ${base.logo ? `<img class="dtLogo" alt="${html(base.name)}" data-title="${html(base.name)}" fetchpriority="high" decoding="async" data-img-kind="logo" src="${html(base.logo)}">` : `<h1 class="dtTitle">${html(base.name)}</h1>`}
         </div>
       </div>
       <div class="dtInfo">
@@ -1340,7 +1343,7 @@ async function openDetail(key) {
       const probe = new Image();
       probe.onload = () => {
         if (layer.isConnected) {
-          tw.innerHTML = `<img class="dtLogo" alt="${html(meta.name)}" data-title="${html(meta.name)}" decoding="async" data-img-kind="logo" src="${html(meta.logo)}">`;
+          tw.innerHTML = `<img class="dtLogo" alt="${html(meta.name)}" data-title="${html(meta.name)}" fetchpriority="high" decoding="async" data-img-kind="logo" src="${html(meta.logo)}">`;
         }
       };
       probe.src = meta.logo;
@@ -2901,10 +2904,11 @@ window.handleAndroidBack = () => {
 };
 
 window.onAppResume = () => {
+  // Minimize karke wapas aane par sab shuru se loading na ho
+  // (KING 2026-12-22): jo screen hai wahi rahe, sirf progress
+  // chup-chaap refresh.
   refreshProgress();
   refreshLastLinks();
-  if (tab === 'home' && homeRows.length) renderHomeShell(false);
-  else if (tab === 'mine') renderLibrary();
 };
 
 // Boot
@@ -2913,4 +2917,13 @@ syncPrefsFromNative();
 refreshProgress();
 refreshLastLinks();
 renderDock();
+try {
+  const cachedRows = JSON.parse(localStorage.getItem('strembox_home_cache') || '[]');
+  if (Array.isArray(cachedRows) && cachedRows.length) {
+    homeRows = cachedRows;
+    const withBg = homeRows.flatMap((r) => r.items || []).filter((m) => m.background || m.poster);
+    heroItems = withBg.slice(0, 6);
+    renderHomeShell(false);
+  }
+} catch (_) {}
 loadHomeCatalogs(false);

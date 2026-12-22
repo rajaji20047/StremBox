@@ -96,6 +96,28 @@ class MainActivity : AppCompatActivity() {
         }
 
         setContentView(webView)
+        // Background + notification permission (KING 2026-12-22):
+        // nayi release par poster notification.
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 41)
+        }
+        try {
+            val req = androidx.work.PeriodicWorkRequestBuilder<ReleaseWorker>(
+                6, java.util.concurrent.TimeUnit.HOURS,
+            ).setConstraints(
+                androidx.work.Constraints.Builder()
+                    .setRequiredNetworkType(androidx.work.NetworkType.CONNECTED)
+                    .build(),
+            ).build()
+            androidx.work.WorkManager.getInstance(this).enqueueUniquePeriodicWork(
+                "strembox-releases",
+                androidx.work.ExistingPeriodicWorkPolicy.KEEP,
+                req,
+            )
+        } catch (_: Throwable) {}
         webView.loadUrl("file:///android_asset/index.html")
 
         onBackPressedDispatcher.addCallback(
@@ -184,11 +206,13 @@ class MainActivity : AppCompatActivity() {
                 return
             } catch (_: Throwable) {
             }
-            Toast.makeText(
-                this,
-                "No app found to play this link",
-                Toast.LENGTH_LONG,
-            ).show()
+            // 3) Share sheet always works: send link to any app.
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, rawUrl.trim())
+                putExtra(Intent.EXTRA_SUBJECT, title)
+            }
+            startActivity(Intent.createChooser(shareIntent, "Open / share link"))
         } catch (_: Throwable) {
             try {
                 Toast.makeText(

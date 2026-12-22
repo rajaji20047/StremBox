@@ -3,4 +3,7 @@
     <cache-path
         name="shared_logs"
         path="shared-logs/" />
+    <cache-path
+        name="shared_posters"
+        path="shared-posters/" />
 </paths>
