@@ -296,7 +296,7 @@ const Stremio = (() => {
     const url = `https://api.themoviedb.org/3${path}${path.includes('?') ? '&' : '?'}language=en-US` +
       (isV4 ? '' : `&api_key=${encodeURIComponent(key)}`);
     const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), 10000);
+    const timer = setTimeout(() => ac.abort(), 6000);
     try {
       const res = await fetch(url, {
         signal: ac.signal,
@@ -335,8 +335,10 @@ const Stremio = (() => {
       const clean = String(nameHint).replace(/\([^)]*\)/g, ' ').replace(/\[[^\]]*\]/g, ' ')
         .replace(/\b(19|20)\d{2}\b/g, ' ').replace(/\s+/g, ' ').trim();
       const norm = (x) => String(x || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
-      for (const k of [kind, kind === 'tv' ? 'movie' : 'tv']) {
-        const found = await tmdbFetch(`/search/${k}?query=${encodeURIComponent(clean)}`);
+      const kinds = [kind, kind === 'tv' ? 'movie' : 'tv'];
+      const searches = await Promise.all(kinds.map((k) =>
+        tmdbFetch(`/search/${k}?query=${encodeURIComponent(clean)}`).catch(() => null)));
+      for (const found of searches) {
         const results = found?.results || [];
         const hit = results.find((r) => norm(r.title || r.name) === norm(clean)) ||
           results.find((r) => norm(r.title || r.name).startsWith(norm(clean)));

@@ -277,6 +277,10 @@ class PlayerActivity : AppCompatActivity() {
     @Volatile private var mpvSurfaceAttached = false
     @Volatile private var mpvPaused = false
     @Volatile private var mpvFileLoaded = false
+    // True once libmpv emits START_FILE for the current load. An
+    // END_FILE before that belongs to the previous file (source
+    // switch), never to the link just picked.
+    @Volatile private var mpvStartFileSeen = false
     @Volatile private var mpvPendingSeekMs = 0L
     @Volatile private var mpvStartTimeApplied = false
     private var playbackStartedAtMs = 0L
@@ -363,6 +367,7 @@ class PlayerActivity : AppCompatActivity() {
     @Volatile private var mpv2SurfaceReady = false
     @Volatile private var mpv2SurfaceAttached = false
     @Volatile private var mpv2FileLoaded = false
+    @Volatile private var mpv2StartFileSeen = false
     @Volatile private var mpv2FirstFrameRendered = false
     @Volatile private var mpv2PendingSeekMs = 0L
     @Volatile private var mpv2StartTimeApplied = false
@@ -956,6 +961,7 @@ class PlayerActivity : AppCompatActivity() {
         // userPaused=false before calling this.
         isBuffering = true
         hasReportedStart = false
+        chapters = emptyList()
         playbackStopped = false
         playbackStartedAtMs = System.currentTimeMillis()
         plog(
@@ -990,6 +996,7 @@ class PlayerActivity : AppCompatActivity() {
         mpvActive = false
         mpvActiveGen = -1
         mpvFileLoaded = false
+        mpvStartFileSeen = false
         mpvPendingUrl = ""
         mpvPendingSeekMs = 0L
         mpvStartTimeApplied = false
@@ -1017,6 +1024,7 @@ class PlayerActivity : AppCompatActivity() {
         mpv2Active = false
         mpv2ActiveGen = -1
         mpv2FileLoaded = false
+        mpv2StartFileSeen = false
         mpv2PendingUrl = ""
         mpv2PendingSeekMs = 0L
         mpv2StartTimeApplied = false
@@ -1070,6 +1078,22 @@ class PlayerActivity : AppCompatActivity() {
         failed: Boolean = false,
     ) {
         if (destroyed || gen != playbackGeneration) return
+        // Source change ke turant baad purana end/error signal
+        // nayi link ka fail lagta tha, toast aata tha phir wahi
+        // chal padta tha (KING 2026-12-22). MPV/N-MPV me ye
+        // START_FILE se pakka pehchana jata hai (END_FILE wahi
+        // rukta hai); EXO/N-EXO me aisi pehchan nahi, wahan
+        // shuru ke 3s ka end 3s rok kar phir judge karo.
+        if (isExoFamily(engine) && !hasReportedStart &&
+            System.currentTimeMillis() - playbackStartedAtMs < 3_000L
+        ) {
+            handler.postDelayed({
+                if (!destroyed && gen == playbackGeneration && !hasReportedStart) {
+                    handleStreamEnd(engine, gen, eofReached, failed)
+                }
+            }, 3_000L)
+            return
+        }
         // Do NOT capture position here: at END_FILE mpv reports time-pos as
         // the full duration even when the stream died mid-playback, which
         // made a mid-stream drop look like a finished title and closed the
@@ -1642,6 +1666,7 @@ class PlayerActivity : AppCompatActivity() {
             if (destroyed || !mpvActive || gen != playbackGeneration) return
             when (eventId) {
                 MPV.mpvEvent.MPV_EVENT_START_FILE -> {
+                    mpvStartFileSeen = true
                     plog(PlayerPrefs.ENGINE_MPV, "START_FILE (connecting)")
                     mpvLastErrorLog = null
                     isBuffering = true
@@ -1770,6 +1795,24 @@ class PlayerActivity : AppCompatActivity() {
                     // not a failure -- never reconnect on it.
                     if (endReason.equals("stop", ignoreCase = true)) return
                     val failed = endReason.equals("error", ignoreCase = true)
+                    if (!mpvStartFileSeen) {
+                        // Nayi file ka START_FILE abhi aaya hi nahi:
+                        // ye end purani file ka hai, nayi link ko
+                        // fail mat bolo (KING 2026-12-22 "source
+                        // failed bta deta fir vhi chalne lgta").
+                        // START_FILE 10s me bhi na aaye to asal
+                        // fail maan kar tab judge karo.
+                        plog(PlayerPrefs.ENGINE_MPV, "END_FILE before START_FILE: stale, holding")
+                        handler.postDelayed({
+                            if (!destroyed && gen == playbackGeneration &&
+                                mpvActive && !mpvStartFileSeen &&
+                                !hasReportedStart && !playbackStopped
+                            ) {
+                                handleStreamEnd(PlayerPrefs.ENGINE_MPV, gen, eofReached = false, failed = true)
+                            }
+                        }, 10_000L)
+                        return
+                    }
                     mpvExec { m ->
                         val eof = m.getPropertyBoolean("eof-reached") == true
                         handler.post {
@@ -1946,6 +1989,7 @@ class PlayerActivity : AppCompatActivity() {
 
         mpvPaused = false
         mpvFileLoaded = false
+        mpvStartFileSeen = false
         mpvPendingSeekMs = seekToMs
         mpvStartTimeApplied = false
         mpvHwdecCurrent = null
@@ -2592,6 +2636,7 @@ class PlayerActivity : AppCompatActivity() {
             if (destroyed || !mpv2Active || gen != playbackGeneration) return
             when (eventId) {
                 MPVLib.MpvEvent.MPV_EVENT_START_FILE -> {
+                    mpv2StartFileSeen = true
                     plog(PlayerPrefs.ENGINE_MPV2, "START_FILE (connecting)")
                     mpv2LastErrorLog = null
                     isBuffering = true
@@ -2708,6 +2753,20 @@ class PlayerActivity : AppCompatActivity() {
             plog(PlayerPrefs.ENGINE_MPV2, "END_FILE reason=$reason error=$error lastLog=${mpv2LastErrorLog ?: "-"}")
             if (reason == MPVLib.MpvEndFileReason.MPV_END_FILE_REASON_STOP) return
             val failed = reason == MPVLib.MpvEndFileReason.MPV_END_FILE_REASON_ERROR
+            if (!mpv2StartFileSeen) {
+                // Same stale-end guard as MPV: no START_FILE for
+                // the new link yet, so this end is the old file's.
+                plog(PlayerPrefs.ENGINE_MPV2, "END_FILE before START_FILE: stale, holding")
+                handler.postDelayed({
+                    if (!destroyed && gen == playbackGeneration &&
+                        mpv2Active && !mpv2StartFileSeen &&
+                        !hasReportedStart && !playbackStopped
+                    ) {
+                        handleStreamEnd(PlayerPrefs.ENGINE_MPV2, gen, eofReached = false, failed = true)
+                    }
+                }, 10_000L)
+                return
+            }
             android.util.Log.w("StremBoxMPV2", "END_FILE reason=$reason error=$error log=$mpv2LastErrorLog")
             mpv2Exec { m ->
                 val eof = m.getPropertyBoolean("eof-reached") == true
@@ -2906,6 +2965,7 @@ class PlayerActivity : AppCompatActivity() {
         mpvSurface.visibility = View.GONE
         mpv2Surface.visibility = View.VISIBLE
         mpv2FileLoaded = false
+        mpv2StartFileSeen = false
         mpv2FirstFrameRendered = false
         mpv2PendingSeekMs = seekToMs
         mpv2StartTimeApplied = false
@@ -4782,6 +4842,16 @@ class PlayerActivity : AppCompatActivity() {
             // pause state purane source ki thi, nayi link khud chalegi.
             userPaused = false
             startPlayback(if (lastDurationMs > 0L) min(resume, lastDurationMs) else resume, activeEngine)
+            // Pakka play: nayi link load hote hi pause hatao
+            // (KING 2026-12-22 manual change par play nahi hota tha).
+            handler.postDelayed({
+                if (destroyed || userPaused) return@postDelayed
+                when {
+                    activeEngine == PlayerPrefs.ENGINE_MPV2 -> if (mpv2Active) mpv2Exec { it.setPropertyBoolean("pause", false) }
+                    isExoFamily(activeEngine) -> exoPlayer?.play()
+                    mpvActive -> mpvExec { it.setPropertyBoolean("pause", false) }
+                }
+            }, 600)
         } catch (_: Throwable) {
         }
     }
