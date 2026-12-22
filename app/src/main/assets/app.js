@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Asal app version native se; hardcode sirf fallback hai.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '1.7.0'; } catch (_) { return '1.7.0'; }
+  try { return native?.getAppVersion?.() || '1.8.0'; } catch (_) { return '1.8.0'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -318,6 +318,9 @@ function rememberItem(m) {
     imdbRating: m.imdbRating || '',
     genres: Array.isArray(m.genres) ? m.genres.slice(0, 4) : [],
     description: m.description ? String(m.description).slice(0, 320) : '',
+    cs3Plugin: m.cs3Plugin || '',
+    cs3Provider: m.cs3Provider || '',
+    cs3Url: m.cs3Url || '',
   };
   // Keep cache bounded; prune check only when a new key grows it,
   // not on every card render.
@@ -537,6 +540,22 @@ function getAllCatalogEntries() {
       raw.push({ addon, cat: c, key });
     }
   }
+  // CS3 catalogs bhi Catalog Manager me (KING 2026-12-22):
+  // band/chalu, order, layout — addon wale hi rules.
+  const cs3Plugins = Array.isArray(S.cs3?.plugins) ? S.cs3.plugins : [];
+  const cs3Catalogs = Array.isArray(S.cs3?.catalogs) ? S.cs3.catalogs : [];
+  for (const c of cs3Catalogs) {
+    const plugin = cs3Plugins.find((x) => x.id === c.pluginId);
+    if (!plugin?.installed || plugin.enabled === false) continue;
+    if (seen.has(c.key)) continue;
+    seen.add(c.key);
+    raw.push({
+      addon: { name: c.provider || plugin.name },
+      cat: { type: c.type || 'movie', id: c.key, name: c.title },
+      key: c.key,
+      cs3: true,
+    });
+  }
   const order = Array.isArray(S.catalogPrefs?.order) ? S.catalogPrefs.order : [];
   const orderIdx = new Map(order.map((k, i) => [k, i]));
   raw.sort((a, b) => {
@@ -549,7 +568,7 @@ function getAllCatalogEntries() {
 
 function getCatalogEntries() {
   const hiddenSet = new Set(Array.isArray(S.catalogPrefs?.hidden) ? S.catalogPrefs.hidden : []);
-  return getAllCatalogEntries().filter((e) => !hiddenSet.has(e.key) && (!mode || e.cat.type === mode));
+  return getAllCatalogEntries().filter((e) => !hiddenSet.has(e.key) && (!mode || e.cat.type === mode || e.cat.type === 'mixed'));
 }
 
 function catalogSummaryText() {
@@ -704,8 +723,9 @@ function renderContinueRow() {
   if (!entries.length) return '';
   entries.forEach(([pk], i) => {
     const e = cwEntry(pk);
-    if (e.imdb) setTimeout(() => {
-      Stremio.fetchMeta(S.addons.filter((a) => a.enabled !== false), pk.includes('|') ? 'series' : 'movie', e.imdb, e.title).catch(() => {});
+    const metaId = e.imdb || (e.item?.cs3Plugin ? e.item.id : '');
+    if (metaId) setTimeout(() => {
+      Stremio.fetchMeta(S.addons.filter((a) => a.enabled !== false), pk.includes('|') ? 'series' : 'movie', metaId, e.title).catch(() => {});
     }, i * 80);
   });
   const cards = entries.map(([pk]) => {
@@ -723,6 +743,8 @@ function renderContinueRow() {
 
 function playContinue(pk, manual = false) {
   refreshProgress();
+  const cwBase = pk.includes('|') ? pk.split('|')[0] : pk;
+  if (getItem(cwBase)?.cs3Plugin) { playContinueCs3(pk, manual); return; }
   const v = progressMap[pk] || {};
   if (pk.includes('|')) {
     const [baseKey, epId] = pk.split('|');
@@ -975,8 +997,9 @@ async function loadHomeCatalogs(force = false) {
   // der se aakar duplicate/stale rows nahi chadhayega.
   const gen = ++homeLoadGen;
   if (force) Stremio.clearCaches();
-  const entries = getCatalogEntries().slice(0, 14);
-  if (!entries.length) {
+  const entries = getCatalogEntries().filter((e) => !e.cs3).slice(0, 14);
+  const hasCs3 = typeof Cs3 !== 'undefined' && Cs3.installed().length > 0;
+  if (!entries.length && !hasCs3) {
     homeRows = [];
     heroItems = [];
     renderHomeShell(false);
@@ -1046,6 +1069,32 @@ async function loadHomeCatalogs(force = false) {
   homeRows = results
     .filter((r) => r.status === 'fulfilled' && r.value.items.length)
     .map((r) => r.value);
+  // CS3 rows addon rows ke saath ek hi list me: Catalog
+  // Manager hidden/order, Movies/TV mode aur genre filter
+  // sab par ek jaise lagu (KING 2026-12-22).
+  try {
+    const cs3Rows = await Cs3.homeRows();
+    if (gen !== homeLoadGen) return;
+    const hiddenSet = new Set(Array.isArray(S.catalogPrefs?.hidden) ? S.catalogPrefs.hidden : []);
+    const order = Array.isArray(S.catalogPrefs?.order) ? S.catalogPrefs.order : [];
+    const orderIdx = new Map(order.map((k, i) => [k, i]));
+    const visibleCs3 = cs3Rows
+      .filter((r) => !hiddenSet.has(r.key))
+      .map((r) => {
+        let items = r.items;
+        if (mode) items = items.filter((m) => m.type === mode);
+        if (selectedGenre) {
+          const gLow = selectedGenre.toLowerCase();
+          items = items.filter((m) => Array.isArray(m.genres) && m.genres.some((g) => String(g).toLowerCase() === gLow));
+        }
+        return { ...r, items };
+      })
+      .filter((r) => r.items.length);
+    homeRows = [...visibleCs3, ...homeRows]
+      .sort((a, b) => (orderIdx.has(a.key) ? orderIdx.get(a.key) : 100000) -
+        (orderIdx.has(b.key) ? orderIdx.get(b.key) : 100000))
+      .slice(0, 14);
+  } catch (_) {}
 
   // Metadata prefetch (KING 2026-12-22 slow): home ke pehle
   // titles ka metadata peeche se le aao, details turant khule.
@@ -1057,6 +1106,9 @@ async function loadHomeCatalogs(force = false) {
       seenPf.add(k);
       setTimeout(() => {
         Stremio.fetchMeta(S.addons.filter((a) => a.enabled !== false), m.type || 'movie', m.id, m.name).catch(() => {});
+        // CS3 detail bhi peeche se cache (pehle 12), details
+        // turant khule — addon metadata prefetch jaisa hi.
+        if (m.cs3Plugin && i < 12) Cs3.loadDetail(m).catch(() => {});
       }, i * 80);
     });
   }, 600);
@@ -1165,8 +1217,8 @@ async function runSearch(query) {
       targets.push({ addon, cat: c });
     }
   }
-  if (!targets.length) {
-    box.innerHTML = `<p style="color:var(--dim);text-align:center;padding:40px 0;">No search-capable Stremio addons enabled.</p>`;
+  if (!targets.length && !Cs3.installed().length) {
+    box.innerHTML = `<p style="color:var(--dim);text-align:center;padding:40px 0;">No search-capable addons or CS3 plugins enabled.</p>`;
     return;
   }
   if (!Array.isArray(S.history)) S.history = [];
@@ -1175,9 +1227,10 @@ async function runSearch(query) {
     save();
   }
   box.innerHTML = `<div class="streamLoading">${spin}<small>Searching "${html(query)}"…</small></div>`;
-  const results = await Promise.allSettled(
-    targets.map(({ addon, cat }) => Stremio.fetchCatalog(addon, cat.type, cat.id, { search: query }, true).then((items) => ({ addon, cat, items }))),
-  );
+  const results = await Promise.allSettled([
+    ...targets.map(({ addon, cat }) => Stremio.fetchCatalog(addon, cat.type, cat.id, { search: query }, true).then((items) => ({ addon, cat, items }))),
+    Cs3.searchAll(query).then((items) => ({ addon: { name: 'CS3' }, cat: {}, items })),
+  ]);
   if ($('#searchInput')?.value.trim() !== query) return;
 
   // Movies + series combined, only titles matching the typed
@@ -1297,6 +1350,7 @@ function renderDetailTab(layer, meta, activeTab) {
 async function openDetail(key) {
   const base = getItem(key);
   if (!base) return;
+  if (base.cs3Plugin) { openCs3Detail(key); return; }
   if (!S.pauseHistory) {
     if (!Array.isArray(S.history)) S.history = [];
     S.history = [base.name, ...S.history.filter((h) => h !== base.name)].slice(0, 30);
@@ -1666,6 +1720,107 @@ function probeLinkLatencies(candidates) {
   });
 }
 
+// Play loading screen (poster + logo), addon/CS3 dono ke liye.
+function makePlayLoading(displayTitle, playKey) {
+  const sheetLayer = document.createElement('section');
+  sheetLayer.className = 'layer playLoading';
+  const baseItem = getItem(playKey && playKey.includes('|') ? playKey.split('|')[0] : playKey);
+  const posterUrl = baseItem?.background || baseItem?.poster || '';
+  const logoUrl = baseItem?.logo || '';
+  sheetLayer.innerHTML = `${!logoUrl && posterUrl ? `<img class="playLoadingPoster" alt="" src="${html(posterUrl)}">` : ''}
+    <div class="playLoadingShade"></div>
+    <div class="playLoadingInner">${spin}
+    ${logoUrl
+      ? `<img class="playLoadingLogo" alt="${html(displayTitle)}" src="${html(logoUrl)}" onerror="this.outerHTML='<p class=playLoadingTitle>${html(displayTitle)}</p>'">`
+      : `<p class="playLoadingTitle">${html(displayTitle)}</p>`}
+    <small id="autoPlayMsg">Finding the fastest link…</small></div>`;
+  $('#layers').appendChild(sheetLayer);
+  return sheetLayer;
+}
+
+// Link box (long press / manual): addon picker wale hi rules —
+// provider filter chips, refresh, WEB/PAGE sirf tab jab playable
+// kuch na ho, LAST badge, badges, external button.
+async function openEntriesPicker(displayTitle, playKey, fetchEntries) {
+  syncPrefsFromNative();
+  const lastUrl = getLastLink(playKey)?.url || '';
+  let activeFilter = '';
+  const sheetLayer = openSheet(
+    displayTitle,
+    `<div class="streamAddonBar" id="streamAddonBar" role="group" aria-label="Filter by source">
+      <button type="button" class="addonFilterChip on" data-addon-filter="">All</button>
+    </div>
+    <div class="streamScroll" id="streamContent"><div class="streamLoading">${spin}<small>Loading streams…</small></div></div>`,
+    'streamSheet',
+    `<button type="button" class="streamRefresh spinning" id="streamRefreshBtn" aria-label="Refresh links" title="Refresh links">${icon('refresh', 19)}</button>`,
+  );
+  const addonBar = $('#streamAddonBar', sheetLayer);
+  const content = $('#streamContent', sheetLayer);
+  let loading = true;
+  let errorMsg = '';
+  const paint = () => {
+    if (!sheetLayer.isConnected || !content) return;
+    const refBtn = $('#streamRefreshBtn', sheetLayer);
+    if (refBtn) refBtn.classList.toggle('spinning', loading);
+    const indexed = streamChoices.map((e, i) => ({ e, i }));
+    const playable = indexed.filter(({ e }) => !isWebStream(e));
+    const visibleAll = playable.length || loading ? playable : indexed;
+    const names = [];
+    for (const { e } of visibleAll) {
+      const nm = String(e.addonName || '').trim();
+      if (nm && !names.includes(nm)) names.push(nm);
+    }
+    if (activeFilter && !names.includes(activeFilter)) activeFilter = '';
+    addonBar.innerHTML = [
+      `<button type="button" class="addonFilterChip${!activeFilter ? ' on' : ''}" data-addon-filter="">All</button>`,
+      ...names.map((nm) => `<button type="button" class="addonFilterChip${activeFilter === nm ? ' on' : ''}" data-addon-filter="${html(nm)}">${html(nm)}</button>`),
+    ].join('');
+    $$('[data-addon-filter]', addonBar).forEach((b) => b.addEventListener('click', () => {
+      activeFilter = b.dataset.addonFilter || '';
+      paint();
+    }));
+    addonBar.hidden = names.length <= 0;
+    const visible = activeFilter
+      ? visibleAll.filter(({ e }) => String(e.addonName || '').trim() === activeFilter)
+      : visibleAll;
+    const keepScroll = content.scrollTop;
+    if (loading && !visible.length) {
+      content.innerHTML = `<div class="streamLoading">${spin}<small>Fetching links…</small></div>`;
+    } else if (!visible.length) {
+      content.innerHTML = `<div class="addonEmpty"><p>No streams found${activeFilter ? ' for ' + html(activeFilter) : ''}.</p>
+        ${errorMsg ? `<small class="streamErr">${html(errorMsg)}</small>` : '<small>Try another title or source.</small>'}
+        <div class="streamEmptyActs"><button type="button" class="cta primary full" id="streamRetryBtn">Retry</button></div></div>`;
+      $('#streamRetryBtn', content)?.addEventListener('click', () => load(true));
+    } else {
+      content.innerHTML = `<div class="streamList">${visible.map(({ e, i }) => renderStreamCardHtml(e, i, lastUrl)).join('')}</div>`;
+    }
+    if (keepScroll > 0) content.scrollTop = keepScroll;
+  };
+  const load = async (force) => {
+    loading = true;
+    errorMsg = '';
+    streamChoices = [];
+    paint();
+    try {
+      const entries = await fetchEntries(force);
+      const seen = new Set();
+      streamChoices = (entries || []).filter((e) => {
+        const dk = streamDedupKey(e.stream);
+        if (!dk || seen.has(dk)) return false;
+        seen.add(dk);
+        return true;
+      });
+    } catch (e) {
+      errorMsg = e?.message || 'Failed to load streams';
+    }
+    loading = false;
+    paint();
+  };
+  $('#streamRefreshBtn', sheetLayer).addEventListener('click', () => load(true));
+  await load(false);
+}
+
+
 async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   const eligible = S.addons.filter((a) => Stremio.addonSupports(a, 'stream', mediaType, stremioId));
   if (!eligible.length) {
@@ -1780,6 +1935,13 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   try { ctrl.abort(); } catch (_) {}
   if (activeStreamAbort === ctrl) activeStreamAbort = null;
 
+  await pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, () =>
+    openStreamPicker(mediaType, stremioId, displayTitle, playKey, imdbId));
+}
+// Shared fastest-pick: addon aur CS3 dono ke liye ek hi rules
+// (3GB cap, CW last-link exempt/first, CAM last, PAGE bahar,
+// duplicates bahar, probe se least-buffering) KING 2026-12-22.
+async function pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, onNoCandidates) {
   const lastInfo = getLastLink(playKey);
   const lastUrl = lastInfo?.url || '';
   const isCam = (st) => /\b(cam|hdcam|hdts|telesync|predvd)\b/i.test(
@@ -1800,6 +1962,9 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   // Known-size files over 3 GB are out; unknown size stays.
   // Nothing under the cap: smallest known file wins.
   const CAP = 3 * 1024 * 1024 * 1024;
+  // CW/resume ka last link cap se bahar hai (KING 2026-12-22):
+  // wahi link pehle chalega, size kitna bhi ho.
+  const lastBeforeCap = candidates.find(({ e }) => e.stream.url === lastUrl);
   const underCap = candidates.filter(({ e }) => {
     const sz = streamSizeBytes(e.stream);
     return !sz || sz <= CAP;
@@ -1809,10 +1974,11 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
     candidates = [...candidates].sort((a, b) =>
       streamSizeBytes(a.e.stream) - streamSizeBytes(b.e.stream)).slice(0, 5);
   }
+  if (lastBeforeCap && !candidates.includes(lastBeforeCap)) candidates.push(lastBeforeCap);
   if (!candidates.length) {
     pop(true);
     notify('No playable link — pick manually');
-    openStreamPicker(mediaType, stremioId, displayTitle, playKey, imdbId);
+    if (onNoCandidates) onNoCandidates();
     return;
   }
 
@@ -1926,6 +2092,7 @@ async function resolveSeriesEpisode(item) {
 async function playTitleAction(key, manual) {
   const item = getItem(key);
   if (!item) return;
+  if (item.cs3Plugin) { playTitleCs3(key, manual); return; }
   if (item.type === 'series') {
     const ep = await resolveSeriesEpisode(item).catch(() => null);
     if (!ep) { openDetail(key); return; }
@@ -2244,6 +2411,7 @@ function buildSeriesLaunchPayload(entry) {
       epId,
       episodes,
       streamAddons,
+      cs3: entry.cs3 || cached.cs3 || null,
     });
   } catch (_) {
     return '';
@@ -2261,6 +2429,11 @@ function openSettings() {
     <div class="group">
       ${btn('addons', 'Manage Stremio Addons', icon('link', 22) + `<span class="flex">Manage Stremio Addons<small>${addonSub}</small></span>` + icon('right', 16), 'setting')}
       ${btn('catalogManager', 'Catalog Manager', icon('rows', 22) + `<span class="flex">Catalog Manager<small id="catMgrSub">${html(catalogSummaryText())}</small></span>` + icon('right', 16), 'setting')}
+    </div>
+
+    <h2 class="sub">CS3 Plugins</h2>
+    <div class="group">
+      ${btn('cs3Plugins', 'CS3 Plugins', icon('link', 22) + `<span class="flex">CS3 Plugins<small>${Cs3.installed().length} installed · ${Cs3.state().repos.length} repos</small></span>` + icon('right', 16), 'setting')}
     </div>
 
     <h2 class="sub">Playback</h2>
@@ -2655,6 +2828,27 @@ async function openCatalogPage(rowKey) {
       moreBtn.disabled = true;
       moreBtn.textContent = 'Loading…';
       try {
+        if (row.cs3) {
+          // CS3 catalog page: agli page, duplicate/dead-poster
+          // bahar — addon Load more wale hi rules.
+          let fresh = [];
+          for (let attempt = 0; attempt < 6 && !fresh.length; attempt++) {
+            row.cs3Page = (row.cs3Page || 1) + 1;
+            const next = await Cs3.homeRowPage(row, row.cs3Page);
+            if (!next.length) break;
+            fresh = next.filter((m) => {
+              const k = itemKey(m);
+              if (seenItems.has(k)) return false;
+              seenItems.add(k);
+              return true;
+            });
+          }
+          if (!fresh.length) { moreBtn.textContent = 'No more titles'; return; }
+          $('#catGrid', layer).insertAdjacentHTML('beforeend', fresh.map((m) => posterCard(m)).join(''));
+          moreBtn.disabled = false;
+          moreBtn.textContent = 'Load more';
+          return;
+        }
         const addon = S.addons.find((a) => a.url === row.addonUrl) ||
           S.addons.find((a) => a.name === row.addonName);
         if (!addon) { moreBtn.disabled = false; moreBtn.textContent = 'Retry'; return; }
@@ -2700,7 +2894,24 @@ async function openCatalogPage(rowKey) {
 // ---------------------------------------------------------------------------
 // Global Event Delegation
 // ---------------------------------------------------------------------------
+// Home button long press = CS3 plugin list (koi button nahi).
+let homePressTimer = 0;
+let homeLongPressed = false;
+document.addEventListener('pointerdown', (e) => {
+  const b = e.target.closest('[data-do="tab"][data-key="home"]');
+  if (!b) return;
+  homeLongPressed = false;
+  clearTimeout(homePressTimer);
+  homePressTimer = setTimeout(() => { homeLongPressed = true; openCs3Switch(); }, 550);
+});
+document.addEventListener('pointerup', () => clearTimeout(homePressTimer));
+document.addEventListener('pointercancel', () => clearTimeout(homePressTimer));
+
 document.addEventListener('click', async (e) => {
+  if (homeLongPressed && e.target.closest('[data-do="tab"][data-key="home"]')) {
+    homeLongPressed = false;
+    return;
+  }
   const b = e.target.closest('[data-do]');
   if (!b) return;
   const act = b.dataset.do;
@@ -2753,11 +2964,15 @@ document.addEventListener('click', async (e) => {
     case 'catalogManager':
       openCatalogManager();
       break;
+    case 'cs3Plugins':
+      openCs3Page();
+      break;
     case 'playerLogs':
       openPlayerLogs();
       break;
     case 'clearCache':
       Stremio.clearCaches();
+      Cs3.clearCaches();
       if (native?.clearCache) native.clearCache();
       else notify('WebView cache cleared');
       break;

@@ -23,3 +23,9 @@
 # verbatim.
 -keep class dev.jdtech.mpv.** { *; }
 -dontwarn dev.jdtech.mpv.**
+
+# CS3: plugin dex host classes ko naam se dhoondhta hai.
+-keep class com.lagradost.** { *; }
+-dontwarn com.lagradost.**
+-dontwarn org.mozilla.**
+-dontwarn com.github.Blatzar.**

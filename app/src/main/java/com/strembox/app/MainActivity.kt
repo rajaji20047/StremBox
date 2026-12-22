@@ -451,6 +451,20 @@ class MainActivity : AppCompatActivity() {
     inner class Bridge {
 
         @JavascriptInterface
+        fun cs3Call(requestId: String, json: String) {
+            Cs3Host.attach(this@MainActivity)
+            Cs3Host.call(this@MainActivity, requestId, json) { id, out ->
+                runOnUiThread {
+                    webView.evaluateJavascript(
+                        "window.__cs3Result&&window.__cs3Result(" +
+                            JSONObject.quote(id) + "," + JSONObject.quote(out) + ")",
+                        null,
+                    )
+                }
+            }
+        }
+
+        @JavascriptInterface
         fun probeLinks(requestId: String, json: String) {
             this@MainActivity.probeLinks(requestId, json)
         }

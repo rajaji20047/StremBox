@@ -223,6 +223,7 @@ class PlayerActivity : AppCompatActivity() {
     private var curEpId = ""
     private var episodesArray = JSONArray()
     private var streamAddons = JSONArray()
+    private var cs3Launch: JSONObject? = null
     private var episodeFetchGen = 0
 
     @Volatile private var playbackGeneration = 0
@@ -4394,6 +4395,7 @@ class PlayerActivity : AppCompatActivity() {
             curEpId = obj.optString("epId", "")
             episodesArray = obj.optJSONArray("episodes") ?: JSONArray()
             streamAddons = obj.optJSONArray("streamAddons") ?: JSONArray()
+            cs3Launch = obj.optJSONObject("cs3")
         } catch (_: Throwable) {
         }
     }
@@ -4725,7 +4727,8 @@ class PlayerActivity : AppCompatActivity() {
             evalJs("window._showToast&&window._showToast('Episode ID unavailable')")
             return
         }
-        if (streamAddons.length() == 0) {
+        val cs3 = cs3Launch
+        if (cs3 == null && streamAddons.length() == 0) {
             evalJs("window._showToast&&window._showToast('No streaming addons available')")
             return
         }
@@ -4753,6 +4756,87 @@ class PlayerActivity : AppCompatActivity() {
         val fallbackEp = if (baseId.isNotBlank()) "$baseId:$nextSeason:$nextEp" else ""
 
         Thread {
+            if (cs3 != null) {
+                // CS3 episode switch: addon wale hi rules —
+                // dedupe, PAGE bahar, remembered last link pehle,
+                // cap 60, headers saath.
+                val epData = cs3.optJSONObject("episodes")?.optString(nextEpId, "").orEmpty()
+                val rows = mutableListOf<JSONArray>()
+                if (epData.isNotBlank()) {
+                    runCatching {
+                        val links = Cs3Host.fetchLinks(
+                            this, cs3.optString("pluginId"), cs3.optString("pluginName"),
+                            cs3.optString("provider"), epData,
+                        )
+                        val seen = HashSet<String>()
+                        for (j in 0 until links.length()) {
+                            val l = links.optJSONObject(j) ?: continue
+                            val directUrl = l.optString("url", "").trim()
+                            if ((!directUrl.startsWith("http://") &&
+                                    !directUrl.startsWith("https://")) ||
+                                isLandingPageUrl(directUrl) || !seen.add(directUrl)
+                            ) continue
+                            val lbl = l.optString("name", cs3.optString("provider"))
+                                .replace(Regex("\\s+"), " ").trim().take(300)
+                            val sub = (if (l.optInt("quality") > 0) "${l.optInt("quality")}p · " else "") +
+                                l.optString("source", "")
+                            val srcRow = JSONArray().put(lbl).put(sub.trim().take(500)).put(directUrl).put(0)
+                            val hdrs = JSONObject()
+                            l.optJSONObject("headers")?.let { h ->
+                                h.keys().forEach { k -> hdrs.put(k, h.optString(k)) }
+                            }
+                            val referer = l.optString("referer", "")
+                            if (referer.isNotBlank() && !hdrs.has("Referer")) hdrs.put("Referer", referer)
+                            if (hdrs.length() > 0) srcRow.put(hdrs)
+                            rows.add(srcRow)
+                            if (rows.size >= 60) break
+                        }
+                    }
+                }
+                if (destroyed || reqGen != episodeFetchGen) return@Thread
+                val foundSources = JSONArray()
+                rows.forEach { foundSources.put(it) }
+                val firstUrl = rows.firstOrNull()?.optString(2).orEmpty()
+                val chosenUrl = if (rememberedUrl.isNotBlank() &&
+                    rows.any { it.optString(2) == rememberedUrl }) rememberedUrl else firstUrl
+                handler.post {
+                    if (destroyed || reqGen != episodeFetchGen) return@post
+                    if (chosenUrl.isBlank()) {
+                        isBuffering = false
+                        playbackStopped = true
+                        evalJs("UI.buffering(false)")
+                        showFreezeFrame()
+                        evalJs("window._showToast&&window._showToast('No direct streams found for S$nextSeason E$nextEp', 2600)")
+                        return@post
+                    }
+                    curSeason = nextSeason
+                    curEpisode = nextEp
+                    curEpId = nextEpId
+                    streamKey = nextKey
+                    streamTitle = "$baseTitle · S$nextSeason E$nextEp"
+                    streamPoster = nextThumb
+                    streamUrl = chosenUrl
+                    sourcesJson = foundSources.toString()
+                    markActiveSourceInJson(chosenUrl)
+                    streamHeadersJson = rows.firstOrNull { it.optString(2) == chosenUrl }
+                        ?.optJSONObject(4)?.toString().orEmpty()
+                    PlayerPrefs.recordLaunch(this, streamKey, streamTitle, streamPoster, streamUrl, activeSourceLabel())
+                    lastPositionMs = 0L
+                    lastDurationMs = 0L
+                    failedEngines.clear()
+                    triedSourceUrls.clear()
+                    triedSourceUrls.add(chosenUrl)
+                    mpvRetryCount = 0
+                    mpvRetryAtPosMs = -1L
+                    pendingResumeMs = PlayerPrefs.getPositionMs(this, streamKey)
+                    userPaused = false
+                    realFrameShown = false
+                    loadPosterFreeze(nextThumb, replaceExisting = true)
+                    evalJs("UI.setup(${buildSetupConfig()})")
+                    startPlayback(pendingResumeMs)
+                }
+                return@Thread
+            }
             // Fetch every addon in parallel: sequential fetching
             // meant one slow addon (8s connect + 12s read timeout)
             // stalled the whole episode switch. Results merge back

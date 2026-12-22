@@ -13,8 +13,8 @@ android {
         applicationId = "com.strembox.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 57
-        versionName = "1.7.0"
+        versionCode = 58
+        versionName = "1.8.0"
         // TMDB key from GitHub secret, XOR-obfuscated at build
         // time so it is not a plain string in the APK (KING
         // 2026-12-22); empty in local builds.
@@ -139,4 +139,20 @@ dependencies {
     // 8.13 compile against SDK 36. Rename and metadata patch
     // must be redone if this AAR is ever updated.
     implementation(files("libs/stremio-mpv2.aar"))
+
+    // CS3 (CloudStream) runtime: user khud repo/provider add
+    // karta hai, pehle se kuch bundle nahi (KING 2026-12-22).
+    implementation(files("libs/cloudstream-runtime-api-4.8.0-3496e5f.aar"))
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.squareup.okhttp3:okhttp-dnsoverhttps:4.12.0")
+    implementation("com.google.code.gson:gson:2.11.0")
+    implementation("com.fasterxml.jackson.module:jackson-module-kotlin:2.13.1")
+    implementation("org.jsoup:jsoup:1.22.1")
+    implementation("org.jetbrains.kotlinx:kotlinx-datetime:0.8.0")
+    implementation("com.github.Blatzar:NiceHttp:0.4.18")
+    implementation("me.xdrop:fuzzywuzzy:1.4.0")
+    implementation("org.mozilla:rhino:1.8.1")
+    implementation("com.uwetrottmann.tmdb2:tmdb-java:2.13.0")
+    implementation(kotlin("reflect"))
 }
