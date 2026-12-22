@@ -1152,21 +1152,22 @@
         padding: 0 !important;
         box-sizing: border-box !important;
         display: flex !important;
-        align-items: flex-end !important;
-        justify-content: stretch !important;
+        align-items: stretch !important;
+        justify-content: flex-end !important;
       }
       #modal[hidden] { display: none !important; }
       #modal #picker,
       #modal.wide #picker,
       #modal.trackPane #picker,
       #modal.lookPane #picker {
-        width: 100% !important;
-        max-width: none !important;
-        max-height: 82vh !important;
+        width: min(420px, 50vw) !important;
+        max-width: 50vw !important;
+        max-height: 100vh !important;
+        height: 100% !important;
         height: auto !important;
         margin: 0 !important;
         padding: 0 !important;
-        border-radius: 18px 18px 0 0 !important;
+        border-radius: 18px 0 0 18px !important;
         background: rgba(24, 24, 24, 0.72) !important;
         backdrop-filter: blur(20px) saturate(1.3) !important;
         -webkit-backdrop-filter: blur(20px) saturate(1.3) !important;
@@ -1208,25 +1209,25 @@
         overflow-y: auto !important;
         overflow-x: hidden !important;
         box-sizing: border-box !important;
-        max-height: calc(82vh - 54px) !important;
+        max-height: calc(100vh - 54px) !important;
         height: auto !important;
         background: transparent !important;
       }
       #modal #options button {
-        border-radius: 0 !important;
-        padding: 14px 2px !important;
+        border-radius: 14px !important;
+        padding: 13px 14px !important;
         min-height: 48px !important;
         font-size: 15px !important;
         box-sizing: border-box !important;
-        background: transparent !important;
-        border: 0 !important;
-        border-bottom: 1px solid #2a2a2a !important;
+        background: rgba(255, 255, 255, 0.07) !important;
+        border: 1px solid rgba(255, 255, 255, 0.12) !important;
         box-shadow: none !important;
-        margin-bottom: 0 !important;
+        margin-bottom: 8px !important;
       }
       #modal #options button:last-child { margin-bottom: 0 !important; }
       #modal #options button.on {
-        background: transparent !important;
+        background: rgba(255, 255, 255, 0.14) !important;
+        border-color: rgba(255, 255, 255, 0.25) !important;
         color: #fff !important;
         font-weight: 700 !important;
       }
@@ -1258,6 +1259,10 @@
         line-height: 1.25 !important;
         min-width: 0 !important;
         word-break: break-word !important;
+        overflow-wrap: anywhere !important;
+        white-space: normal !important;
+        overflow: visible !important;
+        text-overflow: clip !important;
         flex: 1 !important;
       }
       #modal #options .srcMeta {
@@ -1290,6 +1295,10 @@
         color: rgba(255, 255, 255, 0.72) !important;
         line-height: 1.38 !important;
         word-break: break-word !important;
+        overflow-wrap: anywhere !important;
+        white-space: normal !important;
+        overflow: visible !important;
+        text-overflow: clip !important;
         width: 100% !important;
       }
       #modal #options .setting {

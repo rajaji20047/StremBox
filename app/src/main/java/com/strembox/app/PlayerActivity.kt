@@ -898,6 +898,11 @@ class PlayerActivity : AppCompatActivity() {
     // Other apps (YouTube etc.) must stop when StremBox plays
     // (KING 2026-12-22): request audio focus on every start.
     private fun requestAudioFocus() {
+        // Ek hi request reuse (KING 2026-12-22): har start par
+        // nayi request purani ko LOSS bhejti thi, listener pause
+        // kar deta tha -- source change par auto play isiliye
+        // nahi hota tha, sab player me.
+        if (audioFocusRequest != null) return
         try {
             val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
             val attrs = AndroidAudioAttributes.Builder()

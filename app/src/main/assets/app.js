@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Asal app version native se; hardcode sirf fallback hai.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '1.6.3'; } catch (_) { return '1.6.3'; }
+  try { return native?.getAppVersion?.() || '1.6.4'; } catch (_) { return '1.6.4'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -2137,8 +2137,8 @@ function launchStream(idx) {
       // retried again and again when it dies (KING 2026-12-22).
       if (seenUrls.has(e.stream.url)) continue;
       seenUrls.add(e.stream.url);
-      const lbl = String(e.stream.name || e.addonName || 'Source').replace(/\s+/g, ' ').trim().slice(0, 80);
-      const sub = String(e.stream.title || e.stream.description || e.addonName || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+      const lbl = String(e.stream.name || e.addonName || 'Source').replace(/\s+/g, ' ').trim().slice(0, 300);
+      const sub = String(e.stream.title || e.stream.description || e.addonName || '').replace(/\s+/g, ' ').trim().slice(0, 500);
       const hdrs = e.stream.behaviorHints?.proxyHeaders?.request;
       const row = [lbl, sub, e.stream.url, e === entry ? 1 : 0];
       if (hdrs && typeof hdrs === 'object' && Object.keys(hdrs).length) row.push(hdrs);
