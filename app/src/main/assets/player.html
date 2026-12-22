@@ -1101,7 +1101,7 @@
       }
       #actions { display: flex; flex-wrap: nowrap; overflow-x: auto; gap: 6px; justify-content: safe center; padding-inline: 8px; }
       #actions button { white-space: nowrap; flex-shrink: 0; padding: 6px 10px; font-size: 12.5px; }
-      #bar #engine {
+      #bar #playerName {
         display: flex !important;
         align-items: center !important;
         justify-content: center !important;
@@ -1125,10 +1125,10 @@
         text-shadow: 0 1px 4px rgba(0, 0, 0, 0.85) !important;
         white-space: nowrap !important;
       }
-      #bar #engine svg {
+      #bar #playerName svg {
         display: none !important;
       }
-      /* HW/SW is auto by source; label only, not a button. */
+      /* MPV naam aur HW/SW label only, button nahi. */
       #bar #decoder {
         display: flex;
         align-items: center;
@@ -1377,7 +1377,7 @@
       <div id="bar">
         <div class="tools"><button id="back" aria-label="Back"></button><span id="caption"></span></div>
         <div class="tools">
-          <button id="engine" aria-label="Switch player engine">MPV</button>
+          <span id="playerName" aria-label="Player">MPV</span>
           <span id="decoder" aria-label="Decoder">HW</span>
           <button id="muteAudio" aria-label="Mute"></button>
           <button id="lock" aria-label="Lock screen"></button>
@@ -1754,7 +1754,6 @@
         }
         if (!data || !Number.isFinite(data.d) || data.d <= 0) {
           if (data) {
-            if (data.engine) state.engine = data.engine;
             if (data.decoderMode) state.decoderMode = data.decoderMode;
             buffering(!!data.lost || data.wait !== false);
             syncActions();
@@ -2115,12 +2114,10 @@
           epBtn.disabled = false;
           if (!epBtn.hidden && epBtn.textContent !== 'Episodes') label('episodes', 'Episodes', 'episodes');
         }
-        const engBtn = $('engine');
+        const engBtn = $('playerName');
         if (engBtn) {
           engBtn.hidden = false;
-          engBtn.disabled = false;
-          const engLabel = { exo: 'EXO', exn: 'N-EXO', mpv2: 'N-MPV' }[state.engine] || 'MPV';
-          if (engBtn.textContent !== engLabel) engBtn.textContent = engLabel;
+          if (engBtn.textContent !== 'MPV') engBtn.textContent = 'MPV';
         }
         const decBtn = $('decoder');
         if (decBtn) {
@@ -2238,7 +2235,6 @@
           resolution: 'Video quality',
           timing: 'Subtitle timing',
           appearance:'Subtitle appearance',
-          engine:'Player',
         }[id];
         if (!title) return;
         menu(title);
@@ -2280,13 +2276,6 @@
           if(fresh&&!state.checking&&(state.hasMenu||hadLevels&&!hasQuality()))send('discover');
         } else if (id==='format'){
           formats.forEach((name,i)=>row(name,(state.formatMode||0)===i,()=>send('format',i)));
-        } else if (id==='engine'){
-          // Selection, not tap-cycle (KING 2026-12-21).
-          [['mpv','MPV',0],['mpv2','N-MPV',3],['exo','EXO',1],['exn','N-EXO',2]]
-            .forEach(([key,label,val])=>row(label,state.engine===key,()=>{
-              closeMenu();
-              if(state.engine!==key)send('engine',val);
-            }));
         } else if (id==='sources'){
           (window._streamSources||[]).forEach((srcRow,i)=>{
             const title = String(srcRow[0] || ('Source '+(i+1)));
@@ -2850,9 +2839,6 @@
             break;
           case 'audio':
             openPanel('audio');
-            break;
-          case 'engine':
-            openPanel('engine');
             break;
           case 'return':
             if (previousPane) openPanel(previousPane);

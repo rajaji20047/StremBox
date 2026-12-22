@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Asal app version native se; hardcode sirf fallback hai.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '1.8.0'; } catch (_) { return '1.8.0'; }
+  try { return native?.getAppVersion?.() || '1.9.0'; } catch (_) { return '1.9.0'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -104,8 +104,6 @@ function loadState() {
         if (!Array.isArray(s.history)) s.history = [];
         if (typeof s.reduceMotion !== 'boolean') s.reduceMotion = false;
         if (typeof s.hwDecodeMpv !== 'boolean') s.hwDecodeMpv = true;
-        if (typeof s.hwDecodeExo !== 'boolean') s.hwDecodeExo = true;
-        if (typeof s.playerFallback !== 'boolean') s.playerFallback = true;
         if (typeof s.pauseHistory !== 'boolean') s.pauseHistory = false;
         if (!s.catalogPrefs || typeof s.catalogPrefs !== 'object') {
           s.catalogPrefs = { order: [], hidden: [], layout: {} };
@@ -118,11 +116,11 @@ function loadState() {
         if (!s.metaMap || typeof s.metaMap !== 'object') s.metaMap = {};
         if (!s.lastSeason || typeof s.lastSeason !== 'object') s.lastSeason = {};
         if (!s.lastEpisode || typeof s.lastEpisode !== 'object') s.lastEpisode = {};
-        // MPV first, EXO second, N-EXO third, N-MPV fourth. Old
-        // NEXT/VLC choices return to Auto.
+        // Ek hi player hai: MPV. Purani player choices saaf.
         delete s.autoFallback;
-        if (s.engine === 'fs') s.engine = 'mpv2';
-        if (!['auto', 'mpv', 'exo', 'exn', 'mpv2'].includes(s.engine)) s.engine = 'auto';
+        delete s.engine;
+        delete s.hwDecodeExo;
+        delete s.playerFallback;
         // HW/SW is always auto by source; drop old manual choices.
         Object.keys(s).forEach((k) => {
           if (k.endsWith('HwDecode')) delete s[k];
@@ -139,14 +137,11 @@ function loadState() {
     history: [],    // recent viewed/searched history
     reduceMotion: false,
     hwDecodeMpv: true,
-    hwDecodeExo: true,
-    playerFallback: true,
     pauseHistory: false,
     catalogPrefs: { order: [], hidden: [], layout: {} },
     metaMap: {},    // cached minimal item summaries by `${type}:${id}`
     lastSeason: {}, // remembered selected season per `series:<id>`
     lastEpisode: {}, // remembered last played episode per `series:<id>`
-    engine: 'auto',
   };
 }
 
@@ -193,24 +188,6 @@ function getLastLink(pk) {
   return null;
 }
 
-function syncPrefsFromNative() {
-  if (!native?.getPrefs) return;
-  try {
-    const p = JSON.parse(native.getPrefs() || '{}');
-    if (p.engine === 'fs') p.engine = 'mpv2';
-    if (['auto', 'mpv', 'exo', 'exn', 'mpv2'].includes(p.engine)) S.engine = p.engine;
-  } catch (_) {}
-}
-
-function savePrefsToNative() {
-  if (!native?.savePrefs) return;
-  try {
-    native.savePrefs(JSON.stringify({
-      engine: ['auto', 'mpv', 'exo', 'exn', 'mpv2'].includes(S.engine) ? S.engine : 'auto',
-    }));
-  } catch (_) {}
-}
-
 function refreshProgress() {
   if (!native?.getAllProgress) return;
   try {
@@ -229,7 +206,6 @@ function save() {
     localStorage.setItem(STORE_KEY, JSON.stringify(S));
   } catch (_) {}
   applyMotionPref();
-  savePrefsToNative();
 }
 
 function notify(msg) {
@@ -1583,7 +1559,7 @@ function streamDedupKey(s) {
 
 // Some addons hand back a file-host landing page as the stream
 // url (log 2026-12-21: hubcloud.mov/drive/... for Red One).
-// That page is HTML, not media: every engine fails with
+// That page is HTML, not media: playback fails with
 // "unrecognized file format". Treat it as a web page, never as
 // a direct stream, so auto-play skips it and the link box only
 // shows it when no real direct link exists.
@@ -1594,7 +1570,7 @@ function isLandingPageUrl(raw) {
     const path = u.pathname.toLowerCase();
     if (/\.(m3u8|mpd|mp4|mkv|webm|avi|mov|ts|m4v)$/.test(path)) return false;
     // Log 2026-12-21: a hubcloud.mov source (not /drive/) reached
-    // the player source list and failed on all four engines.
+    // the player source list and failed as not-media.
     // Any non-media hubcloud/drive URL is a landing page.
     if (/(^|\.)hubcloud\./.test(host)) return true;
     if (host === 'drive.google.com') return true;
@@ -1742,7 +1718,6 @@ function makePlayLoading(displayTitle, playKey) {
 // provider filter chips, refresh, WEB/PAGE sirf tab jab playable
 // kuch na ho, LAST badge, badges, external button.
 async function openEntriesPicker(displayTitle, playKey, fetchEntries) {
-  syncPrefsFromNative();
   const lastUrl = getLastLink(playKey)?.url || '';
   let activeFilter = '';
   const sheetLayer = openSheet(
@@ -2001,8 +1976,7 @@ async function pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, o
       ...entries.filter((e) => e !== lastCandidate.e &&
         !byScore.some((c) => c.e === e)),
     ];
-    syncPrefsFromNative();
-    launchStream(0);
+      launchStream(0);
     return;
   }
   const msg = $('#autoPlayMsg', sheetLayer);
@@ -2059,7 +2033,6 @@ async function pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, o
     metaPromise,
     new Promise((r) => setTimeout(r, 4000)),
   ]);
-  syncPrefsFromNative();
   launchStream(0);
 }
 
@@ -2121,7 +2094,6 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
   }
   let abortCtrl = null;
 
-  syncPrefsFromNative();
   const lastUrl = getLastLink(playKey)?.url || '';
   let activeAddonFilter = '';
   const sheetLayer = openSheet(
@@ -2422,7 +2394,6 @@ function buildSeriesLaunchPayload(entry) {
 // Settings & Stremio Addons Manager
 // ---------------------------------------------------------------------------
 function openSettings() {
-  syncPrefsFromNative();
   const addonSub = `${S.addons.filter((a) => a.enabled !== false).length} enabled · ${S.addons.length} total`;
   const body = `<div class="pad addonsPage">
     <h2 class="sub">Stremio Addons</h2>
@@ -2438,25 +2409,10 @@ function openSettings() {
 
     <h2 class="sub">Playback</h2>
     <div class="group">
-      <button type="button" class="setting" id="playerEngine">
-        ${icon('play', 22)}
-        <span class="flex">Player<small id="playerEngineSub">${{ auto: 'Auto plays MPV first; on error N-MPV, EXO, then N-EXO.', mpv: 'MPV first; on error N-MPV, EXO, then N-EXO.', exo: 'EXO first; on error MPV, N-MPV, then N-EXO.', exn: 'N-EXO first; on error MPV, N-MPV, then EXO.', mpv2: 'N-MPV first; on error MPV, EXO, then N-EXO.' }[S.engine] || 'Auto plays MPV first; on error N-MPV, EXO, then N-EXO.'}</small></span>
-        <strong id="playerEngineValue">${{ auto: 'Auto', mpv: 'MPV', exo: 'EXO', exn: 'N-EXO', mpv2: 'N-MPV' }[S.engine] || 'Auto'}</strong>
-      </button>
       <button type="button" class="setting" id="tgHwDecodeMpv" role="switch" aria-checked="${S.hwDecodeMpv !== false}">
         ${icon('play', 22)}
-        <span class="flex">MPV hardware decoding<small id="hwMpvSub">MPV / N-MPV · ${S.hwDecodeMpv !== false ? 'HW on' : 'SW on'}</small></span>
+        <span class="flex">MPV hardware decoding<small id="hwMpvSub">MPV · ${S.hwDecodeMpv !== false ? 'HW on' : 'SW on'}</small></span>
         <i class="switch${S.hwDecodeMpv !== false ? ' yes' : ''}"></i>
-      </button>
-      <button type="button" class="setting" id="tgHwDecodeExo" role="switch" aria-checked="${S.hwDecodeExo !== false}">
-        ${icon('play', 22)}
-        <span class="flex">N-EXO hardware decoding<small id="hwExoSub">N-EXO · ${S.hwDecodeExo !== false ? 'HW on' : 'SW on'} · EXO always HW</small></span>
-        <i class="switch${S.hwDecodeExo !== false ? ' yes' : ''}"></i>
-      </button>
-      <button type="button" class="setting" id="tgPlayerFallback" role="switch" aria-checked="${S.playerFallback !== false}">
-        ${icon('play', 22)}
-        <span class="flex">Player fallback<small>On: error switches source and player. Off: only source changes.</small></span>
-        <i class="switch${S.playerFallback !== false ? ' yes' : ''}"></i>
       </button>
     </div>
 
@@ -2483,7 +2439,7 @@ function openSettings() {
       <img src="logo.webp" alt="StremBox" style="width:72px;height:72px;object-fit:contain;display:block;margin:0 auto;">
       <div style="font-size:21px;font-weight:850;letter-spacing:.02em;margin-top:8px;">STREM<span style="color:#e50914;">BOX</span></div>
       <div style="font-size:10px;font-weight:600;letter-spacing:.42em;color:var(--dim);margin-top:3px;padding-left:.42em;">STREAMING HUB</div>
-      <div style="font-size:12px;color:var(--dim);margin-top:14px;">MPV &middot; N-MPV &middot; EXO &middot; N-EXO players</div>
+      <div style="font-size:12px;color:var(--dim);margin-top:14px;">MPV player</div>
       <p style="font-size:11px;line-height:1.55;color:var(--dim);margin:10px auto 0;max-width:420px;padding:0 18px;">Disclaimer: This app does not host, store, or bundle any copyrighted media content. Out of the box, it connects to metadata catalogs (TMDB / Cinemeta) and lets users bring their own Stremio-compatible HTTP addons or direct media URLs.</p>
     </div>
   </div>`;
@@ -2500,43 +2456,11 @@ function openSettings() {
       if (onChange) onChange(!!S[key]);
     });
   };
-  const engineBtn = $('#playerEngine', layer);
-  if (engineBtn) {
-    engineBtn.addEventListener('click', () => {
-      // Selection sheet, not tap-cycle (KING 2026-12-21).
-      const opts = [['auto','Auto'],['mpv','MPV'],['mpv2','N-MPV'],['exo','EXO'],['exn','N-EXO']];
-      const sheet = openSheet('Player', `<div class="group">${opts.map(([k,label]) =>
-        `<button type="button" class="setting" data-engine-pick="${k}"><span class="flex">${label}</span>${S.engine===k?'<strong>✓</strong>':''}</button>`).join('')}</div>`);
-      $$('[data-engine-pick]', sheet).forEach((b) => b.addEventListener('click', () => {
-        S.engine = b.dataset.enginePick;
-        save();
-        pop();
-      $('#playerEngineValue', layer).textContent = { auto: 'Auto', mpv: 'MPV', exo: 'EXO', exn: 'N-EXO', mpv2: 'N-MPV' }[S.engine];
-      $('#playerEngineSub', layer).textContent = {
-        auto: 'Auto plays MPV first; on error N-MPV, EXO, then N-EXO.',
-        mpv: 'MPV first; on error N-MPV, EXO, then N-EXO.',
-        exo: 'EXO first; on error MPV, N-MPV, then N-EXO.',
-        exn: 'N-EXO first; on error MPV, N-MPV, then EXO.',
-        mpv2: 'N-MPV first; on error MPV, EXO, then N-EXO.',
-      }[S.engine];
-      }));
-    });
-  }
   wireSwitch('#tgHwDecodeMpv', 'hwDecodeMpv', (on) => {
     try { native?.setHwDecodeMpv?.(on); } catch (_) {}
     const sub = $('#hwMpvSub', layer);
-    if (sub) sub.textContent = 'MPV / N-MPV · ' + (on ? 'HW on' : 'SW on');
+    if (sub) sub.textContent = 'MPV · ' + (on ? 'HW on' : 'SW on');
     notify(on ? 'MPV HW on' : 'MPV SW on');
-  });
-  wireSwitch('#tgHwDecodeExo', 'hwDecodeExo', (on) => {
-    try { native?.setHwDecodeExo?.(on); } catch (_) {}
-    const sub = $('#hwExoSub', layer);
-    if (sub) sub.textContent = 'N-EXO · ' + (on ? 'HW on' : 'SW on') + ' · EXO always HW';
-    notify(on ? 'N-EXO HW on' : 'N-EXO SW on');
-  });
-  wireSwitch('#tgPlayerFallback', 'playerFallback', (on) => {
-    try { native?.setPlayerFallback?.(on); } catch (_) {}
-    notify(on ? 'Player fallback on' : 'Only source will change on error');
   });
   wireSwitch('#tgMotion', 'reduceMotion', (on) => notify(on ? 'Reduced motion enabled' : 'Animations enabled'));
   wireSwitch('#tgHistory', 'pauseHistory', (on) => notify(on ? 'History paused' : 'History resumed'));
@@ -3216,7 +3140,6 @@ window.onAppResume = () => {
 
 // Boot
 applyMotionPref();
-syncPrefsFromNative();
 refreshProgress();
 refreshLastLinks();
 renderDock();

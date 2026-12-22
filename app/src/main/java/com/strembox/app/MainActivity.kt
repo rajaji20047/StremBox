@@ -583,14 +583,6 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun getPrefs(): String = PlayerPrefs.toJson(this@MainActivity)
-
-        @JavascriptInterface
-        fun savePrefs(json: String) {
-            PlayerPrefs.updateFromJson(this@MainActivity, json)
-        }
-
-        @JavascriptInterface
         fun getAllProgress(): String = PlayerPrefs.getAllProgressJson(this@MainActivity)
 
         @JavascriptInterface
@@ -669,16 +661,6 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun setHwDecodeMpv(on: Boolean) {
             PlayerPrefs.setHwDecodeMpv(this@MainActivity, on)
-        }
-
-        @JavascriptInterface
-        fun setHwDecodeExo(on: Boolean) {
-            PlayerPrefs.setHwDecodeExo(this@MainActivity, on)
-        }
-
-        @JavascriptInterface
-        fun setPlayerFallback(on: Boolean) {
-            PlayerPrefs.setPlayerFallback(this@MainActivity, on)
         }
 
         @JavascriptInterface

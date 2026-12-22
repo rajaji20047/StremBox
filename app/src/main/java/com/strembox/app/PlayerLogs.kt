@@ -9,7 +9,7 @@ import java.util.Locale
 
 /**
  * In-app player process log (KING 2026-12-21: "Guess kuch nhi
- * hoga" -- every engine event must be evidence he can copy from
+ * hoga" -- every playback event must be evidence he can copy from
  * Settings > Player Logs, not a theory).
  *
  * File-backed in filesDir so the log survives the player closing
@@ -21,12 +21,12 @@ import java.util.Locale
  * Repeated libmpv warn lines (same text, only a temp filename
  * or counter changed) collapse over a 60s window into one line
  * plus a "(same warn xN)" summary -- log evidence 2026-12-21:
- * MPV2's screenshot warn trio every 5s filled the whole log.
+ * The screenshot warn trio every 5s filled the whole log.
  *
  * Nothing sensitive is written: stream URLs are reduced to
  * scheme://host/...ext (no path, query, userinfo or token),
  * header values are never logged, and sanitize() redacts any
- * URL or key=value secret that slips into an engine message.
+ * URL or key=value secret that slips into a playback message.
  */
 object PlayerLogs {
 
