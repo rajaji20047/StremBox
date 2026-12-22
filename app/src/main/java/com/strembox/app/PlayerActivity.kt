@@ -4856,14 +4856,18 @@ class PlayerActivity : AppCompatActivity() {
             startPlayback(if (lastDurationMs > 0L) min(resume, lastDurationMs) else resume, activeEngine)
             // Pakka play: nayi link load hote hi pause hatao
             // (KING 2026-12-22 manual change par play nahi hota tha).
-            handler.postDelayed({
-                if (destroyed || userPaused) return@postDelayed
-                when {
-                    activeEngine == PlayerPrefs.ENGINE_MPV2 -> if (mpv2Active) mpv2Exec { it.setPropertyBoolean("pause", false) }
-                    isExoFamily(activeEngine) -> exoPlayer?.play()
-                    mpvActive -> mpvExec { it.setPropertyBoolean("pause", false) }
-                }
-            }, 600)
+            for (delayMs in longArrayOf(600L, 2_000L, 4_000L)) {
+                handler.postDelayed({
+                    if (destroyed || userPaused) return@postDelayed
+                    plog("source switch force play delay=$delayMs engine=$activeEngine")
+                    when {
+                        activeEngine == PlayerPrefs.ENGINE_MPV2 -> if (mpv2Active) mpv2Exec { it.setPropertyBoolean("pause", false) }
+                        isExoFamily(activeEngine) -> exoPlayer?.play()
+                        mpvActive -> mpvExec { it.setPropertyBoolean("pause", false) }
+                    }
+                    sendState()
+                }, delayMs)
+            }
         } catch (_: Throwable) {
         }
     }

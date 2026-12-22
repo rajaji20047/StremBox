@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Asal app version native se; hardcode sirf fallback hai.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '1.6.2'; } catch (_) { return '1.6.2'; }
+  try { return native?.getAppVersion?.() || '1.6.3'; } catch (_) { return '1.6.3'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -1700,6 +1700,29 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   });
   obs.observe($('#layers'), { childList: true });
 
+  // CW se play par metadata nahi aata tha, player me episode
+  // nahi dikhte the (KING 2026-12-22): streams ke saath-saath
+  // series metadata bhi le aao.
+  const metaPromise = (mediaType === 'series' && playKey && playKey.includes('|'))
+    ? (async () => {
+        const baseKey = playKey.split('|')[0];
+        if (seriesEpisodesMap.get(baseKey)?.videos?.length) return;
+        const sid = imdbId || baseKey.slice(baseKey.indexOf(':') + 1);
+        const meta = await Stremio.fetchMeta(
+          S.addons.filter((a) => a.enabled !== false), 'series', sid, displayTitle,
+        ).catch(() => null);
+        if (meta && Array.isArray(meta.videos) && meta.videos.length) {
+          seriesEpisodesMap.set(baseKey, {
+            seriesId: sid,
+            seriesName: meta.name || displayTitle,
+            background: meta.background || meta.poster || '',
+            videos: meta.videos.filter((v) => v && v.id),
+          });
+          rememberItem(meta);
+        }
+      })()
+    : Promise.resolve();
+
   const entries = [];
   const seen = new Set();
   let done = 0;
@@ -1860,6 +1883,10 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
     ...ordered.map(({ e }) => e),
     ...entries.filter((_, i) => !orderedIndexes.has(i)),
   ];
+  await Promise.race([
+    metaPromise,
+    new Promise((r) => setTimeout(r, 4000)),
+  ]);
   syncPrefsFromNative();
   launchStream(0);
 }
