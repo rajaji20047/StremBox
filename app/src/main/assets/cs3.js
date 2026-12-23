@@ -323,6 +323,18 @@ const Cs3 = (() => {
     } else if (!state().active) {
       state().active = p.id;
     }
+    // Installed/updated plugin = new catalog code: the
+    // pick's 5-minute fresh stamp and any in-flight fetch
+    // from the old build must not serve the home load that
+    // follows, or the change waits for a restart/refresh.
+    // Cached rows stay for instant paint behind the fetch.
+    homeRowsGen++;
+    for (const k of [...homeRowsInflight.keys()]) {
+      if (k.startsWith(p.id + '|')) homeRowsInflight.delete(k);
+    }
+    for (const k of [...homeRowsFreshAt.keys()]) {
+      if (k.startsWith(p.id + '|')) homeRowsFreshAt.delete(k);
+    }
     save();
     return p;
   }
@@ -630,13 +642,20 @@ const Cs3 = (() => {
   // far at once, then follow live like the first caller.
   const homeRowsInflight = new Map();
   const homeRowsFreshAt = new Map();
+  const homeRowsSeq = new Map();
   let homeRowsGen = 0;
   function homeRows(onRows = null, force = false) {
     const p = activePlugin();
     if (!p) return Promise.resolve([]);
     const key = p.id + '|' + activeProvider();
     const hit = homeRowsInflight.get(key);
-    if (hit) {
+    // The refresh button (force) must adapt whatever
+    // changed since a fetch started: joining a non-forced
+    // in-flight fetch returned its pre-change rows and the
+    // change waited for the next refresh/restart. A forced
+    // call starts its own fetch; the sequence guard below
+    // keeps the older fetch from overwriting its cache.
+    if (hit && (!force || hit.force)) {
       if (onRows) {
         hit.listeners.add(onRows);
         if (hit.rows.length) {
@@ -656,7 +675,10 @@ const Cs3 = (() => {
       const cached = cachedHomeRows();
       if (cached.length) return Promise.resolve(cached);
     }
-    const entry = { listeners: new Set(onRows ? [onRows] : []), rows: [], promise: null };
+    const seq = (homeRowsSeq.get(key) || 0) + 1;
+    homeRowsSeq.set(key, seq);
+    const isLatest = () => homeRowsSeq.get(key) === seq;
+    const entry = { listeners: new Set(onRows ? [onRows] : []), rows: [], promise: null, force };
     const emit = (rows) => {
       entry.rows = rows;
       for (const fn of entry.listeners) {
@@ -689,7 +711,7 @@ const Cs3 = (() => {
         if (!noEligible) {
           providersFreshAt.delete(p.id);
           fetchHomeRowsOnce(p, null, true).then((fresh) => {
-            if (fresh?.length && gen === homeRowsGen) {
+            if (fresh?.length && gen === homeRowsGen && isLatest()) {
               writeHomeCache(fresh, p.id);
               markFresh(fresh);
             }
@@ -711,7 +733,7 @@ const Cs3 = (() => {
         if (rows === null) rows = [];
       }
       if (rows.length) {
-        if (gen === homeRowsGen) {
+        if (gen === homeRowsGen && isLatest()) {
           writeHomeCache(rows, p.id);
           markFresh(rows);
         }
@@ -760,15 +782,32 @@ const Cs3 = (() => {
       const perPlugin = await Promise.all(installed().map(async (p) => {
         const providers = await providersOf(p, true).catch(() => { incomplete = true; return []; });
         if (!providers.length) incomplete = true;
-        return providers.filter((x) => providerOn(p, x.name)).map((prov) =>
-          call({ op: 'search', id: p.id, name: p.name, provider: prov.name, query }, 95000)
-            .then((r) => {
-              if (!r.ok) { incomplete = true; return []; }
-              return cleanItems(r.items, keepNoPoster);
-            })
-            .catch(() => { incomplete = true; return []; }));
+        return providers.filter((x) => providerOn(p, x.name))
+          .map((prov) => ({ p, prov }));
       }));
-      const all = (await Promise.all(perPlugin.flat())).flat();
+      // Dispatch gate: native search runs on a 4-thread pool,
+      // and the JS timeout used to start at enqueue — queued
+      // providers timed out before ever running, so their
+      // cross links silently never came. Queue here instead:
+      // the timeout starts when a worker actually sends it.
+      const jobs = perPlugin.flat();
+      const found = new Array(jobs.length).fill(null);
+      let cursor = 0;
+      await Promise.all(Array.from(
+        { length: Math.min(4, jobs.length) }, async () => {
+          while (cursor < jobs.length) {
+            const i = cursor++;
+            const { p, prov } = jobs[i];
+            found[i] = await call(
+              { op: 'search', id: p.id, name: p.name, provider: prov.name, query }, 95000)
+              .then((r) => {
+                if (!r.ok) { incomplete = true; return []; }
+                return cleanItems(r.items, keepNoPoster);
+              })
+              .catch(() => { incomplete = true; return []; });
+          }
+        }));
+      const all = found.flat();
       const seen = new Set();
       const items = all.filter((m) => {
         const k = m.type + ':' + m.id;
@@ -1246,8 +1285,15 @@ const Cs3 = (() => {
 
   // --- Cross links: Stremio <-> CS3 both ways (KING 2026-12-23) ---
   const crossLaunch = new Map();
+  // Provider titles carry season/quality/language tags the
+  // catalog title never has ("Dark Season 2 Hindi Dubbed"):
+  // exact-match on the raw name dropped every such plugin
+  // from cross links, so a catalog-addon title got no CS3
+  // links at all (KING 2026-12-23).
   const normT = (x) => String(x || '').toLowerCase()
-    .replace(/\b(hindi|dubbed|dual audio|multi audio|web[- ]?dl|bluray|hdrip)\b/g, ' ')
+    .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
+    .replace(/\b(season\s*\d+|s\d{1,2}e\d{1,3}|s\d{1,2}|complete|pack|full series|full movie)\b/g, ' ')
+    .replace(/\b(hindi|dubbed|dual audio|multi audio|web[- ]?dl|webrip|bluray|blu[- ]ray|hdrip|brrip|dvdrip|hdtv|camrip|hdcam|hdts|predvd|esubs?|subs?|org|amzn|nf|hotstar|zee5|sonyliv|jiocinema|prime video|netflix|4k|uhd|2160p|1080p|720p|480p|360p|hevc|x264|x265|h264|h265|10bit)\b/g, ' ')
     .replace(/\b(19|20)\d{2}\b/g, ' ').replace(/[^a-z0-9]+/g, ' ').trim();
   const cleanT = (x) => String(x || '').replace(/\s*·\s*S\d+\s*E\d+.*$/i, '').trim();
 
@@ -1288,26 +1334,47 @@ const Cs3 = (() => {
 
   // On a Stremio detail, CS3 links too via strict title match.
   async function crossEntries(opts) {
-    const { type, title, year, season, episode, playKey, displayTitle, imdbId, force, onPartial, exclude } = opts || {};
+    const { type, title, year, yearEnd, season, episode, playKey, displayTitle, imdbId, force, onPartial, exclude } = opts || {};
     if (!installed().length || !title) return [];
     const clean = cleanT(title);
     const want = normT(clean);
     if (!want) return [];
+    // Year compatibility: series releaseInfo is a range and
+    // a provider year is often a season year inside it.
+    const yearFits = (y) => {
+      const n = Number(y) || 0;
+      if (!year || !n) return true;
+      const end = Math.max(Number(year), Number(yearEnd) || 0);
+      return n >= Number(year) - 1 && n <= end + 1;
+    };
+    // Exact title, or one side carrying a subtitle the other
+    // lacks ("Pushpa 2" / "Pushpa 2: The Rule") — the prefix
+    // form only counts with a compatible year, so a spin-off
+    // or same-name remake never attaches.
+    const titleFits = (name, y) => {
+      const a = normT(name);
+      if (!a) return false;
+      if (a === want) return true;
+      const short = a.length < want.length ? a : want;
+      const long = a.length < want.length ? want : a;
+      return short.length >= 6 && long.startsWith(short + ' ') &&
+        !!year && !!Number(y) && yearFits(y);
+    };
     let found = await searchAll(clean, true).catch(() => []);
     let matches = found.filter((m) =>
-      m.type === type && normT(m.name) === want);
+      m.type === type && titleFits(m.name, m.year));
     if (!matches.length && want !== clean.toLowerCase()) {
       // Punctuation/year in the Stremio title can make plugin
       // search miss; one retry with the plain normalized title.
       const more = await searchAll(want, true).catch(() => []);
       const seenIds = new Set(found.map((m) => m.type + ':' + m.id));
       found = found.concat(more.filter((m) => !seenIds.has(m.type + ':' + m.id)));
-      matches = found.filter((m) => m.type === type && normT(m.name) === want);
+      matches = found.filter((m) => m.type === type && titleFits(m.name, m.year));
     }
     if (!matches.length) {
       // Provider type can be wrong (series tagged movie); exact
       // title still counts, verified by episodes below.
-      matches = found.filter((m) => normT(m.name) === want);
+      matches = found.filter((m) => titleFits(m.name, m.year));
     }
     // No match cap: every exact-title plugin's links belong
     // in the list (KING 2026-12-23); workers below stay
@@ -1330,9 +1397,9 @@ const Cs3 = (() => {
         await (async () => {
       try {
         const detail = await loadDetail(item, !!force);
-        if (normT(detail.name) !== want && normT(item.name) !== want) return;
+        if (!titleFits(detail.name, detail.year) &&
+            !titleFits(item.name, item.year)) return;
         const dy = Number(detail.year) || 0;
-        if (year && dy && Math.abs(dy - Number(year)) > 1) return;
         let data = detail.data;
         if (type === 'movie' && (detail.episodes || []).length) return;
         if (type === 'series') {
@@ -1340,6 +1407,14 @@ const Cs3 = (() => {
             (e.season || 1) === Number(season) && (e.episode || 0) === Number(episode));
           if (!ep) return;
           data = ep.data;
+        }
+        // Year gate after the episode check: a series detail
+        // year past the range is a season year when the exact
+        // episode exists under the exact title; a year before
+        // the range (or any movie mismatch) is a wrong title.
+        if (year && dy && !yearFits(dy) &&
+            !(type === 'series' && dy > Number(year))) return;
+        if (type === 'series') {
           const baseKey = String(playKey || '').split('|')[0];
           if (baseKey) crossLaunch.set(baseKey, {
             pluginId: detail.plugin.id, pluginName: detail.plugin.name,

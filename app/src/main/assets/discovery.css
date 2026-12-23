@@ -691,15 +691,15 @@
 }
 
 /* Tab/view switch: gentle fade-rise, no jump. */
-.view { animation: viewIn 260ms var(--ease-out) backwards; }
+.view { animation: viewIn 200ms var(--ease-out) backwards; }
 @keyframes viewIn {
   from { opacity: 0.82; transform: translate3d(0, 6px, 0); }
   to { opacity: 1; transform: none; }
 }
 
 /* Pages push in from the right, detail layers rise. */
-.layer { animation: slide 280ms var(--ease-out) backwards; }
-.layer.page { animation: push 280ms var(--ease-out) backwards; }
+.layer { animation: slide 230ms var(--ease-out) backwards; }
+.layer.page { animation: push 230ms var(--ease-out) backwards; }
 /* Transform only: fading an opaque page/layer lets the page
    behind ghost through it, which read as flicker. */
 @keyframes push {
@@ -716,20 +716,28 @@
 /* Shade lives on ::before: fading the veil element itself
    also faded the sheet inside it (double motion + ghost). */
 .layer.veil { animation: none; }
-/* Veil blur back (KING 2026-12-23), optimized: blur sits on
-   the shade layer itself so it fades in/out with the shade
-   (no pop on close), small 8px radius, no saturate pass.
-   The page behind a sheet does not scroll, so this blur is
-   painted once, not per scroll frame. Always on, no pause. */
+/* Veil blur (KING 2026-12-23): little blur only, no
+   flicker. Blur sits on the shade layer itself so it fades
+   in/out with the shade (no pop on close), small 5px
+   radius, no saturate pass. The page behind a sheet does
+   not scroll, so this blur is painted once, not per scroll
+   frame. Always on, no pause. Shade fade-out is 190ms to
+   finish with the sheet drop before pop() removes the
+   layer at 205ms -- a longer fade snapped the blur off
+   mid-fade on close. */
 .layer.veil::before {
   content: ''; position: absolute; inset: 0;
-  background: rgba(0, 0, 0, 0.46);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  background: rgba(0, 0, 0, 0.42);
+  backdrop-filter: blur(5px);
+  -webkit-backdrop-filter: blur(5px);
   animation: fade 220ms ease-out backwards;
-  transition: opacity 220ms ease;
+  transition: opacity 190ms ease;
+  will-change: opacity;
 }
-.layer.veil .sheet { animation: sheet 320ms var(--ease-spring) backwards; }
+/* No spring overshoot on the sheet: a backdrop-blurred
+   surface bouncing back and forth repaints its blur every
+   frame and read as flicker. One smooth rise instead. */
+.layer.veil .sheet { animation: sheet 260ms cubic-bezier(0.32, 0.72, 0, 1) backwards; }
 @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
 
 /* Exit states, driven by pop(): page slides back right,
@@ -764,15 +772,27 @@
 .layer.veil.backPeek::before {
   transition: none;
   opacity: calc(1 - var(--backP, 0) * 0.75);
+  /* Moving a backdrop-blurred surface repaints the blur every
+     frame -- the gesture stuttered/atak (KING 2026-12-23).
+     Blur pauses only while the finger is dragging the peek;
+     fill deepens to compensate and blur returns on settle. */
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  background: rgba(0, 0, 0, 0.52);
 }
-.layer.veil.backPeek .sheet { animation: none; transition: none; }
+.layer.veil.backPeek .sheet {
+  animation: none; transition: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  background: rgba(24,24,28,.88);
+}
 
 /* Cards: press shrinks fast, release settles slower.
    No will-change on hundreds of cards; that alone eats
    memory and makes home scroll stutter. */
 .card, .wideCard, .cwCard, .poster, .rank, .wide {
   will-change: auto;
-  transition: transform 240ms var(--ease-out), opacity 200ms ease;
+  transition: transform 190ms var(--ease-out), opacity 160ms ease;
 }
 .card:active, .wideCard:active, .cwCard:active,
 .poster:active, .rank:active, .wide:active {
@@ -781,19 +801,19 @@
   transition-delay: 55ms;
 }
 .strip .poster, .strip .rank, .strip .wide, .grid .poster {
-  animation: cardIn 260ms var(--ease-out) backwards;
+  animation: cardIn 210ms var(--ease-out) backwards;
 }
 @keyframes cardIn {
   from { opacity: 0.55; transform: translateY(8px) scale(0.985); }
   to { opacity: 1; transform: none; }
 }
-.strip > *:nth-child(2), .grid > *:nth-child(2) { animation-delay: 12ms; }
-.strip > *:nth-child(3), .grid > *:nth-child(3) { animation-delay: 24ms; }
-.strip > *:nth-child(4), .grid > *:nth-child(4) { animation-delay: 36ms; }
-.strip > *:nth-child(5), .grid > *:nth-child(5) { animation-delay: 48ms; }
-.strip > *:nth-child(6), .grid > *:nth-child(6) { animation-delay: 60ms; }
-.strip > *:nth-child(7), .grid > *:nth-child(7) { animation-delay: 72ms; }
-.strip > *:nth-child(8), .grid > *:nth-child(8) { animation-delay: 84ms; }
+.strip > *:nth-child(2), .grid > *:nth-child(2) { animation-delay: 8ms; }
+.strip > *:nth-child(3), .grid > *:nth-child(3) { animation-delay: 16ms; }
+.strip > *:nth-child(4), .grid > *:nth-child(4) { animation-delay: 24ms; }
+.strip > *:nth-child(5), .grid > *:nth-child(5) { animation-delay: 32ms; }
+.strip > *:nth-child(6), .grid > *:nth-child(6) { animation-delay: 40ms; }
+.strip > *:nth-child(7), .grid > *:nth-child(7) { animation-delay: 48ms; }
+.strip > *:nth-child(8), .grid > *:nth-child(8) { animation-delay: 48ms; }
 
 /* No content-visibility on home rows: the reserved size never
    matched the real row height (portrait/wide/ranking rows all
@@ -803,7 +823,7 @@
    stable without it. */
 
 /* Hero: logo/title fade in, dots stretch smoothly. */
-.logotype, .heroInfo h1 { animation: heroTextIn 520ms var(--ease-out) backwards; }
+.logotype, .heroInfo h1 { animation: heroTextIn 380ms var(--ease-out) backwards; }
 @keyframes heroTextIn {
   from { opacity: 0.55; transform: translateY(5px); }
   to { opacity: 1; transform: none; }
@@ -814,16 +834,16 @@
 }
 
 /* Details: artwork settles, logo and actions rise in order. */
-.dtLogo, .dtTitle { animation: heroTextIn 480ms var(--ease-out) backwards; }
-.dtPlayBtn { animation: heroTextIn 480ms var(--ease-out) 60ms backwards; }
-.dtActionBar { animation: heroTextIn 480ms var(--ease-out) 120ms backwards; }
+.dtLogo, .dtTitle { animation: heroTextIn 360ms var(--ease-out) backwards; }
+.dtPlayBtn { animation: heroTextIn 360ms var(--ease-out) 45ms backwards; }
+.dtActionBar { animation: heroTextIn 360ms var(--ease-out) 90ms backwards; }
 .dtTabBtn { transition: color 200ms ease, background-color 200ms ease, transform 160ms var(--ease-out); }
 .dtTabBtn:active { transform: scale(0.95); }
 
 /* Dock and chips respond with a soft pop. */
 #dock button { transition: color 200ms ease, transform 180ms var(--ease-out); }
 #dock button:active { transform: scale(0.92); }
-#dock .on .ic { animation: pop 300ms var(--ease-spring); }
+#dock .on .ic { animation: pop 220ms var(--ease-spring); }
 .pill { transition: background-color 200ms ease, color 200ms ease, transform 180ms var(--ease-out); }
 .pill:active { transform: scale(0.94); }
 
@@ -833,7 +853,7 @@
 }
 
 /* Toast springs up and fades back down. */
-#toast { transition: opacity 220ms ease, transform 320ms var(--ease-spring); }
+#toast { transition: opacity 180ms ease, transform 240ms var(--ease-spring); }
 
 /* Momentum scrolling everywhere it scrolls. */
 .view, .layer, .rail, .strip, .sheetBody, .streamScroll, .sheet {
@@ -868,7 +888,7 @@
    finished before slow art arrived, then it popped in).
    Cached covers are marked .imgLoaded before paint by JS,
    so they never dip. */
-.banner .cover { opacity: 0; transition: opacity 420ms ease; }
+.banner .cover { opacity: 0; transition: opacity 300ms ease; }
 .banner .cover.imgLoaded { opacity: 1; }
 .heroIntro .banner:first-child::after {
   content: '';
@@ -877,24 +897,24 @@
   background: linear-gradient(105deg, transparent 35%,
     rgba(255,255,255,0.14) 50%, transparent 65%);
   transform: translateX(110%);
-  animation: heroSheen 1500ms ease-out 150ms backwards;
+  animation: heroSheen 900ms ease-out 100ms backwards;
 }
 .heroIntro .banner:first-child .shade {
-  animation: heroShadeIn 1100ms ease-out backwards;
+  animation: heroShadeIn 700ms ease-out backwards;
 }
 .heroIntro .banner:first-child .stremHeroLogo,
 .heroIntro .banner:first-child .stremHeroTitle {
-  animation-delay: 300ms;
+  animation-delay: 180ms;
 }
-.heroIntro .banner:first-child .tags { animation-delay: 480ms; }
-.heroIntro .banner:first-child .actions { animation-delay: 580ms; }
+.heroIntro .banner:first-child .tags { animation-delay: 300ms; }
+.heroIntro .banner:first-child .actions { animation-delay: 380ms; }
 @keyframes logoGrow {
   from { opacity: 0.25; transform: translateY(10px) scale(0.96); }
   to { opacity: 1; transform: none; }
 }
-.stremHeroLogo, .stremHeroTitle { animation: logoGrow 480ms var(--ease-out) backwards; }
-.heroInfo .tags { animation: heroTextIn 440ms var(--ease-out) 140ms backwards; }
-.heroInfo .actions { animation: heroTextIn 440ms var(--ease-out) 210ms backwards; }
+.stremHeroLogo, .stremHeroTitle { animation: logoGrow 360ms var(--ease-out) backwards; }
+.heroInfo .tags { animation: heroTextIn 340ms var(--ease-out) 100ms backwards; }
+.heroInfo .actions { animation: heroTextIn 340ms var(--ease-out) 150ms backwards; }
 .heroInfo .cta { transition: transform 180ms var(--ease-out), background-color 200ms ease; }
 .heroInfo .cta:active { transform: scale(0.94); }
 
@@ -911,7 +931,7 @@
   to { transform: none; }
 }
 .layer.detail {
-  animation: detailIn 480ms cubic-bezier(0.32, 0.72, 0, 1) backwards;
+  animation: detailIn 360ms cubic-bezier(0.32, 0.72, 0, 1) backwards;
   transform-origin: 50% 100%;
   backface-visibility: hidden;
 }
@@ -926,36 +946,36 @@
 .artTop { overflow: hidden; }
 .artTop > img:first-child {
   opacity: 0;
-  transition: opacity 450ms ease;
+  transition: opacity 300ms ease;
 }
 .artTop > img:first-child.imgLoaded { opacity: 1; }
-.dtLogo, .dtTitle { animation: logoGrow 460ms var(--ease-out) backwards; }
-.dtMetaLine { animation: heroTextIn 420ms var(--ease-out) 110ms backwards; }
-.dtGenreText { animation: heroTextIn 420ms var(--ease-out) 150ms backwards; }
-.dtOverview { animation: heroTextIn 420ms var(--ease-out) 200ms backwards; }
-.dtTabPane > * { animation: viewIn 320ms var(--ease-out) backwards; }
+.dtLogo, .dtTitle { animation: logoGrow 360ms var(--ease-out) backwards; }
+.dtMetaLine { animation: heroTextIn 330ms var(--ease-out) 80ms backwards; }
+.dtGenreText { animation: heroTextIn 330ms var(--ease-out) 110ms backwards; }
+.dtOverview { animation: heroTextIn 330ms var(--ease-out) 140ms backwards; }
+.dtTabPane > * { animation: viewIn 240ms var(--ease-out) backwards; }
 .dtActBtn { transition: transform 180ms var(--ease-out), color 200ms ease; }
 .dtActBtn:active { transform: scale(0.9); }
 
 /* Sheets: content rises in a short stagger behind the
    springing sheet; link rows and episodes do the same. */
 .sheetBody > *, .streamItem, .epRow {
-  animation: heroTextIn 240ms var(--ease-out) backwards;
+  animation: heroTextIn 200ms var(--ease-out) backwards;
 }
-.sheetBody > *:nth-child(2), .streamItem:nth-child(2), .epRow:nth-child(2) { animation-delay: 16ms; }
-.sheetBody > *:nth-child(3), .streamItem:nth-child(3), .epRow:nth-child(3) { animation-delay: 32ms; }
-.sheetBody > *:nth-child(4), .streamItem:nth-child(4), .epRow:nth-child(4) { animation-delay: 48ms; }
-.sheetBody > *:nth-child(5), .streamItem:nth-child(5), .epRow:nth-child(5) { animation-delay: 64ms; }
-.sheetBody > *:nth-child(6), .streamItem:nth-child(6), .epRow:nth-child(6) { animation-delay: 72ms; }
-.sheetBody > *:nth-child(7), .streamItem:nth-child(7), .epRow:nth-child(7) { animation-delay: 72ms; }
-.sheetBody > *:nth-child(8), .streamItem:nth-child(8), .epRow:nth-child(8) { animation-delay: 72ms; }
+.sheetBody > *:nth-child(2), .streamItem:nth-child(2), .epRow:nth-child(2) { animation-delay: 10ms; }
+.sheetBody > *:nth-child(3), .streamItem:nth-child(3), .epRow:nth-child(3) { animation-delay: 20ms; }
+.sheetBody > *:nth-child(4), .streamItem:nth-child(4), .epRow:nth-child(4) { animation-delay: 30ms; }
+.sheetBody > *:nth-child(5), .streamItem:nth-child(5), .epRow:nth-child(5) { animation-delay: 40ms; }
+.sheetBody > *:nth-child(6), .streamItem:nth-child(6), .epRow:nth-child(6) { animation-delay: 48ms; }
+.sheetBody > *:nth-child(7), .streamItem:nth-child(7), .epRow:nth-child(7) { animation-delay: 48ms; }
+.sheetBody > *:nth-child(8), .streamItem:nth-child(8), .epRow:nth-child(8) { animation-delay: 48ms; }
 .streamItem, .epRow { transition: transform 160ms var(--ease-out); }
 .streamItem:active, .epRow:active { transform: scale(0.985); }
 
 /* Cards: artwork zooms inside the frame on press while the
    card itself settles, like a preview about to open. */
 .poster img, .wide img, .cwCard img, .rank img {
-  transition: transform 320ms var(--ease-out);
+  transition: transform 240ms var(--ease-out);
 }
 .poster:active img, .wide:active img, .cwCard:active img, .rank:active img {
   transform: scale(1.045);
@@ -991,7 +1011,7 @@
   box-shadow: inset 0 1px 0 rgba(255,255,255,.14);
   color: #fff;
   overflow: hidden;
-  transition: flex-basis 220ms var(--ease-out), width 220ms var(--ease-out),
+  transition: flex-basis 180ms var(--ease-out), width 180ms var(--ease-out),
     background 180ms ease, border-color 180ms ease;
 }
 .bar.home .homeCs3Search.open {
@@ -1077,7 +1097,7 @@
   background: rgba(18,18,22,.94);
   border: 1px solid rgba(255,255,255,.14);
   box-shadow: 0 18px 50px rgba(0,0,0,.55);
-  animation: heroTextIn 220ms var(--ease-out) backwards;
+  animation: heroTextIn 180ms var(--ease-out) backwards;
 }
 .homeCs3Results[hidden] { display: none; }
 .homeCs3Head {
@@ -1155,7 +1175,7 @@ img.swapLogo { animation: logoSwapIn 200ms ease-out backwards; }
 .poster img[data-img-kind], .wideCard img[data-img-kind]:not(.wideLogo),
 .cwCard img[data-img-kind], .epThumb[data-img-kind] {
   opacity: 0;
-  transition: opacity 280ms ease, transform 320ms var(--ease-out);
+  transition: opacity 200ms ease, transform 240ms var(--ease-out);
 }
 .poster img[data-img-kind].imgLoaded,
 .wideCard img[data-img-kind].imgLoaded,
@@ -1168,7 +1188,7 @@ img.swapLogo { animation: logoSwapIn 200ms ease-out backwards; }
 .wideLogo, .pilotImage > img, .genreTile img, .boxArt img,
 .thumb img, .cwMenuBg, .playLoadingPoster, .playLoadingLogo {
   opacity: 0;
-  transition: opacity 300ms ease;
+  transition: opacity 210ms ease;
 }
 .wideLogo.imgLoaded, .pilotImage > img.imgLoaded,
 .genreTile img.imgLoaded, .boxArt img.imgLoaded,
@@ -1176,23 +1196,23 @@ img.swapLogo { animation: logoSwapIn 200ms ease-out backwards; }
 .playLoadingPoster.imgLoaded, .playLoadingLogo.imgLoaded { opacity: 1; }
 /* Hero/detail logos: entrance animation first; if the logo
    file lands after it, fade in instead of popping. */
-.stremHeroLogo, .dtLogo { transition: opacity 260ms ease; }
+.stremHeroLogo, .dtLogo { transition: opacity 200ms ease; }
 .stremHeroLogo:not(.imgLoaded):not(.swapLogo),
 .dtLogo:not(.imgLoaded):not(.swapLogo) { opacity: 0; }
 /* CW menu / play loading: fade in place, never slide the
    full-screen blurred backdrop (repaint flicker). */
-.layer.cwMenuLayer, .layer.playLoading { animation: fade 240ms ease-out backwards; }
+.layer.cwMenuLayer, .layer.playLoading { animation: fade 190ms ease-out backwards; }
 .cwMenuCard, .cwMenuTitle, .cwMenuType, .cwMenuList {
-  animation: heroTextIn 340ms var(--ease-out) backwards;
+  animation: heroTextIn 260ms var(--ease-out) backwards;
 }
-.cwMenuTitle { animation-delay: 50ms; }
-.cwMenuType { animation-delay: 90ms; }
-.cwMenuList { animation-delay: 130ms; }
-.playLoadingInner { animation: heroTextIn 340ms var(--ease-out) backwards; }
+.cwMenuTitle { animation-delay: 35ms; }
+.cwMenuType { animation-delay: 65ms; }
+.cwMenuList { animation-delay: 95ms; }
+.playLoadingInner { animation: heroTextIn 260ms var(--ease-out) backwards; }
 /* Detail tab underline grows in instead of popping. */
 .dtTabBtn.on::before {
   transform-origin: left center;
-  animation: dtTabIn 240ms var(--ease-out) backwards;
+  animation: dtTabIn 190ms var(--ease-out) backwards;
 }
 @keyframes dtTabIn {
   from { opacity: 0.3; transform: scaleX(0.55); }

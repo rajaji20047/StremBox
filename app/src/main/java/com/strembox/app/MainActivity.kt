@@ -124,8 +124,23 @@ class MainActivity : AppCompatActivity() {
                 // throttled: a JS eval per touch sample would
                 // jank the very motion it drives.
                 private var lastProgress = -1f
+                // Coalesce progress evals (KING 2026-12-23:
+                // gesture atak raha hai): a JS eval per touch
+                // sample queues behind any busy JS and replays
+                // stale positions, so the peek froze then
+                // jumped. Only the latest progress is sent, at
+                // most once per frame.
+                private val progressHandler =
+                    android.os.Handler(android.os.Looper.getMainLooper())
+                private var pendingProgress: Runnable? = null
+
+                private fun dropPendingProgress() {
+                    pendingProgress?.let { progressHandler.removeCallbacks(it) }
+                    pendingProgress = null
+                }
 
                 override fun handleOnBackStarted(backEvent: BackEventCompat) {
+                    dropPendingProgress()
                     lastProgress = 0f
                     webView.evaluateJavascript(
                         "window.handleBackGestureStart&&" +
@@ -136,16 +151,24 @@ class MainActivity : AppCompatActivity() {
 
                 override fun handleOnBackProgressed(backEvent: BackEventCompat) {
                     val p = backEvent.progress
-                    if (kotlin.math.abs(p - lastProgress) < 0.008f && p < 1f) return
+                    if (kotlin.math.abs(p - lastProgress) < 0.004f && p < 1f) return
                     lastProgress = p
-                    webView.evaluateJavascript(
-                        "window.handleBackGestureProgress&&" +
-                            "window.handleBackGestureProgress($p,${backEvent.swipeEdge})",
-                        null,
-                    )
+                    val edge = backEvent.swipeEdge
+                    dropPendingProgress()
+                    val send = Runnable {
+                        pendingProgress = null
+                        webView.evaluateJavascript(
+                            "window.handleBackGestureProgress&&" +
+                                "window.handleBackGestureProgress($p,$edge)",
+                            null,
+                        )
+                    }
+                    pendingProgress = send
+                    progressHandler.postDelayed(send, 16)
                 }
 
                 override fun handleOnBackCancelled() {
+                    dropPendingProgress()
                     lastProgress = -1f
                     webView.evaluateJavascript(
                         "window.handleBackGestureCancel&&window.handleBackGestureCancel()",
@@ -154,6 +177,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 override fun handleOnBackPressed() {
+                    dropPendingProgress()
                     webView.evaluateJavascript(
                         "(function(){return window.handleAndroidBack?window.handleAndroidBack():false;})()",
                     ) { res ->

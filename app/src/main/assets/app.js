@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '2.1.5'; } catch (_) { return '2.1.5'; }
+  try { return native?.getAppVersion?.() || '2.1.6'; } catch (_) { return '2.1.6'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -274,6 +274,7 @@ function topLayer() {
 
 let backGesture = null;
 let backGestureRaf = 0;
+let backGestureWatchdog = 0;
 
 function pop(immediate = false) {
   const el = topLayer();
@@ -287,6 +288,7 @@ function pop(immediate = false) {
   // A predictive-back commit continues from the peek position
   // instead of restarting, and exits fast (KING 2026-12-23).
   const peeked = backGesture && backGesture.el === el;
+  if (backGesture && !peeked) backGestureCleanup();
   if (peeked) {
     const sheet = el.querySelector('.sheet');
     el.classList.remove('backPeek');
@@ -310,44 +312,89 @@ function pop(immediate = false) {
 // shrinks at the root. Cancel settles back, commit hands the
 // current position to pop() above. rAF-coalesced so a burst
 // of progress events paints once per frame.
+function backGestureCleanup() {
+  // A lost cancel (system took the gesture over, second swipe
+  // started) used to leave the old elements shifted with
+  // backPeek stuck on -- the screen sat frozen mid-peek
+  // (KING 2026-12-23: gesture atak raha hai). Always clean the
+  // previous gesture before starting or committing a new one.
+  const g = backGesture;
+  backGesture = null;
+  if (backGestureWatchdog) { clearTimeout(backGestureWatchdog); backGestureWatchdog = 0; }
+  if (!g) return;
+  g.els.forEach((el) => {
+    el.classList.remove('backPeek');
+    el.style.transition = '';
+    el.style.transform = '';
+    el.style.removeProperty('--backP');
+  });
+  if (g.sheet) { g.sheet.style.transition = ''; g.sheet.style.transform = ''; }
+}
+function backGestureArmWatchdog() {
+  if (backGestureWatchdog) clearTimeout(backGestureWatchdog);
+  // No progress/cancel/commit for 1.5s means the system dropped
+  // the gesture without telling us: settle instead of staying
+  // frozen mid-peek. A finger held still then moving again
+  // simply restarts the peek from handleBackGestureProgress.
+  backGestureWatchdog = setTimeout(() => {
+    backGestureWatchdog = 0;
+    if (backGesture) window.handleBackGestureCancel();
+  }, 1500);
+}
 function backGestureApply() {
   backGestureRaf = 0;
   const g = backGesture;
   if (!g) return;
-  const p = Math.min(1, Math.max(0, g.progress));
+  const raw = Math.min(1, Math.max(0, g.progress));
+  // Ease the mapping so the layer visibly follows from the
+  // first part of the swipe instead of barely moving, then
+  // jumping at the end.
+  const p = Math.pow(raw, 0.8);
   const dir = g.edge === 1 ? -1 : 1;
   if (g.sheet) {
     g.sheet.style.transform = `translate3d(0, ${(p * 30).toFixed(2)}%, 0)`;
-    g.el.style.setProperty('--backP', p.toFixed(3));
+    if (Math.abs(p - g.lastShade) > 0.01) {
+      g.lastShade = p;
+      g.el.style.setProperty('--backP', p.toFixed(3));
+    }
   } else {
     const t = `translate3d(${(dir * p * 9).toFixed(2)}%, 0, 0) scale(${(1 - p * 0.045).toFixed(4)})`;
     g.els.forEach((el) => { el.style.transform = t; });
   }
 }
 window.handleBackGestureStart = (edge) => {
+  backGestureCleanup();
   const layer = topLayer();
   if (layer && !layer.classList.contains('closing')) {
     const sheet = layer.classList.contains('veil')
       ? layer.querySelector('.sheet') : null;
     layer.classList.add('backPeek');
-    backGesture = { el: layer, els: [layer], sheet, edge, progress: 0 };
+    backGesture = { el: layer, els: [layer], sheet, edge, progress: 0, lastShade: -1 };
   } else {
     const els = [$('#main'), $('#dock')].filter(Boolean);
     els.forEach((el) => el.classList.add('backPeek'));
-    backGesture = { el: null, els, sheet: null, edge, progress: 0 };
+    backGesture = { el: null, els, sheet: null, edge, progress: 0, lastShade: -1 };
   }
+  backGestureArmWatchdog();
 };
 window.handleBackGestureProgress = (progress, edge) => {
   if (!backGesture) window.handleBackGestureStart(edge);
   backGesture.progress = progress;
   backGesture.edge = edge;
+  backGestureArmWatchdog();
   if (!backGestureRaf) backGestureRaf = requestAnimationFrame(backGestureApply);
 };
 window.handleBackGestureCancel = () => {
   const g = backGesture;
   backGesture = null;
+  if (backGestureWatchdog) { clearTimeout(backGestureWatchdog); backGestureWatchdog = 0; }
   if (!g) return;
   const settle = 'transform 180ms cubic-bezier(0.32,0.72,0,1), opacity 180ms ease';
+  // backPeek carries transition:none !important -- it must come
+  // off BEFORE the settle transition is set, or the inline
+  // transition loses and the layer snaps instead of settling.
+  g.els.forEach((el) => el.classList.remove('backPeek'));
+  void document.body.offsetWidth;
   g.els.forEach((el) => {
     el.style.transition = settle;
     el.style.transform = '';
@@ -358,10 +405,7 @@ window.handleBackGestureCancel = () => {
     g.sheet.style.transform = '';
   }
   setTimeout(() => {
-    g.els.forEach((el) => {
-      el.classList.remove('backPeek');
-      el.style.transition = '';
-    });
+    g.els.forEach((el) => { el.style.transition = ''; });
     if (g.sheet) g.sheet.style.transition = '';
   }, 195);
 };
@@ -420,7 +464,13 @@ function rememberItem(m) {
     logo: m.logo || prevItem.logo || '',
     releaseInfo: m.releaseInfo || (m.year ? String(m.year) : '') || prevItem.releaseInfo || '',
     imdbRating: m.imdbRating || prevItem.imdbRating || '',
-    imdbId: m.imdbId || prevItem.imdbId || '',
+    // Catalog addons (Cinemeta) carry imdb_id, not imdbId:
+    // dropping it meant tt-keyed stream addons were never
+    // queried for a title whose own id is tmdb:/other, so
+    // no Stremio links came on catalog-addon titles.
+    imdbId: m.imdbId || m.imdb_id ||
+      (/^tt\d+$/.test(String(m.id || '')) ? String(m.id) : '') ||
+      prevItem.imdbId || '',
     genres: Array.isArray(m.genres) && m.genres.length
       ? m.genres.slice(0, 4) : (prevItem.genres || []),
     description: m.description
@@ -869,10 +919,21 @@ function pickHeroItems(rows) {
   }
   return out;
 }
+// Hero identity is everything the slide paints, not just
+// the title id: same titles with new art/logo/rating or a
+// changed My List state must adapt live on refresh, with
+// no app restart (KING 2026-12-23).
+function heroSig(items = heroItems) {
+  return items.slice(0, HERO_MAX).map((m) => [
+    itemKey(m), m.name || '', m.background || '', m.poster || '',
+    m.logo || '', m.imdbRating || '', m.releaseInfo || '',
+    (m.genres || []).join(','), isSaved(itemKey(m)) ? 1 : 0,
+  ].join(':')).join('|');
+}
 function setHeroFromRows(rows) {
   const next = pickHeroItems(rows);
-  const sig = next.map((m) => itemKey(m)).join('|');
-  const curSig = heroItems.map((m) => itemKey(m)).join('|');
+  const sig = heroSig(next);
+  const curSig = heroSig(heroItems);
   if (sig === curSig) return; // same hero: no re-render jump
   const curKey = heroItems[heroIdx] ? itemKey(heroItems[heroIdx]) : '';
   heroItems = next;
@@ -1078,7 +1139,7 @@ function wireHeroCarousel() {
     const to = target * w;
     const dist = Math.abs(to - from);
     if (dist < 1) { cancelTween(); if (wrap) snapTo(0); return; }
-    const dur = Math.min(650, 380 + dist / Math.max(1, w) * 220);
+    const dur = Math.min(520, 300 + dist / Math.max(1, w) * 180);
     const t0 = performance.now();
     const step = (now) => {
       const p = Math.min(1, (now - t0) / dur);
@@ -1178,13 +1239,20 @@ function cwEntry(pk) {
 }
 
 const cwPrefetched = new Set();
-function renderContinueRow() {
+// Descriptor first, HTML only when the row actually
+// changed: the in-place sync used to build every row's
+// full card HTML on every publish just to compare sigs,
+// which taxed the main thread while catalogs streamed.
+// The sig carries everything the card paints (progress,
+// time left, title, art), so a resume-point change adapts
+// live instead of waiting for a restart.
+function continueRowDescriptor() {
   refreshProgress();
   const entries = Object.entries(progressMap)
     .filter(([, v]) => v && (v.p > 0.001 || (Number(v.t) || 0) >= 3 || v.started) && (Number(v.p) || 0) < 0.96)
     .sort((a, b) => (b[1].at || 0) - (a[1].at || 0))
     .slice(0, 30);
-  if (!entries.length) return '';
+  if (!entries.length) return null;
   // CW meta warm once per session, not on every home render.
   entries.forEach(([pk], i) => {
     if (cwPrefetched.has(pk)) return;
@@ -1195,8 +1263,14 @@ function renderContinueRow() {
       Stremio.fetchMeta(S.addons.filter((a) => a.enabled !== false), pk.includes('|') ? 'series' : 'movie', metaId, e.title).catch(() => {});
     }, 1500 + i * 150);
   });
-  const cards = entries.map(([pk]) => {
-    const e = cwEntry(pk);
+  const painted = entries.map(([pk]) => cwEntry(pk));
+  const cwSig = painted.map((e) => [
+    e.pk, e.pct, Math.round(Number(e.v.t) || 0),
+    Math.round(Number(e.v.d) || 0), e.title, e.img || '', e.left,
+  ].join(':')).join('|');
+  const buildHtml = () => {
+  const cards = painted.map((e) => {
+    const pk = e.pk;
     return `<div class="cwItem" data-cw-pk="${html(pk)}">${btn(
       'playKey',
       e.title,
@@ -1205,8 +1279,12 @@ function renderContinueRow() {
       pk,
     )}<button type="button" class="cwRemove" data-do="cwRemove" data-key="${html(pk)}" aria-label="Remove ${html(e.title)} from Continue Watching">${icon('close', 15)}</button></div>`;
   }).join('');
-  const cwSig = entries.map(([pk, v]) => pk + ':' + Math.round((Number(v.p) || 0) * 100)).join('|');
   return `<section class="row" data-row-key="__cw" data-row-sig="${html(cwSig)}"><h2 class="rowTitle">Continue Watching</h2><div class="rail land">${cards}</div></section>`;
+  };
+  return { key: '__cw', sig: cwSig, html: buildHtml };
+}
+function renderContinueRow() {
+  return continueRowDescriptor()?.html() || '';
 }
 
 function playContinue(pk, manual = false) {
@@ -1469,7 +1547,10 @@ function homeChipsHtml() {
 
 function homeRowsHtml() {
   if (!homeRows.length) {
-    return `<div class="mid" style="padding:90px var(--gap) 40px;text-align:center;">
+    // Continue Watching is local progress, not a catalog:
+    // removing/disabling every catalog must not take it
+    // away until a restart.
+    return renderContinueRow() + `<div class="mid" style="padding:90px var(--gap) 40px;text-align:center;">
            ${icon('link', 40)}
            <h2>No catalogs loaded</h2>
            <p style="color:var(--dim);margin:-6px 0 6px;">Add or enable a Stremio catalog addon in Settings to load movies and shows.</p>
@@ -1479,17 +1560,39 @@ function homeRowsHtml() {
   return renderContinueRow() + homeRows.map(homeRowHtml).join('');
 }
 
-function homeRowHtml(r, idx) {
+function homeRowLayout(r, idx) {
   // User layout override from Catalog Manager: 'auto' | 'portrait' | 'land'
   const prefLay = S.catalogPrefs?.layout?.[r.key] || 'auto';
   const isRank = prefLay === 'auto' && idx === 0 && r.items.length >= 5;
   const isLand = prefLay === 'land' || (prefLay === 'auto' && !isRank && (idx % 3 === 1));
+  return { prefLay, isRank, isLand, count: isLand ? 16 : (isRank ? 10 : 20) };
+}
+// Row identity is everything the row paints: layout pick,
+// heading, and each visible card's name/art/rating. The old
+// sig (index + title + item ids) kept the live DOM node
+// when only the Catalog Manager layout changed or a poster
+// was replaced, so the change waited for an app restart
+// (KING 2026-12-23: home changes adapt live, refresh
+// button included).
+function homeRowSig(r, idx) {
+  const lay = homeRowLayout(r, idx);
+  return [
+    idx, lay.prefLay, lay.isRank ? 'rank' : (lay.isLand ? 'land' : 'poster'),
+    r.title || '', r.addonName || '', r.type || '',
+    ...r.items.slice(0, lay.count).map((m) => [
+      itemKey(m), m.name || '', m.poster || '', m.background || '',
+      m.logo || '', m.imdbRating || '',
+    ].join(':')),
+  ].join('|');
+}
+function homeRowHtml(r, idx) {
+  const { isRank, isLand } = homeRowLayout(r, idx);
   const label = `${r.title} · ${r.type === 'series' ? 'Series' : 'Movies'}`;
   const railCls = isRank ? 'ranking' : (isLand ? 'land' : '');
   const cardsHtml = isLand
     ? r.items.slice(0, 16).map((m, i) => wideCard(m, idx === 0 && i < 4)).join('')
     : r.items.slice(0, isRank ? 10 : 20).map((m, i) => posterCard(m, isRank ? i + 1 : 0, idx === 0 && i < 6)).join('');
-  const rowSig = idx + '|' + r.title + '|' + r.items.slice(0, 20).map((m) => itemKey(m)).join('|');
+  const rowSig = homeRowSig(r, idx);
   return `<section class="row" data-row-key="${html(r.key)}" data-row-sig="${html(rowSig)}">
     <h2>${btn('openCatalog', label, html(r.title) + `<span class="rowHeadMeta">${html(r.type === 'series' ? 'Series' : 'Movies')} · ${html(r.addonName)}</span>` + icon('right', 18), 'rowTitle', r.key)}</h2>
     <div class="rail ${railCls}">${cardsHtml}</div>
@@ -1528,7 +1631,7 @@ function syncHeroInPlace(chips) {
   const heroHtml = homeRows.length ? renderHeroHtml() : '';
   const oldHero = $('#main .heroWrap');
   if (heroHtml) {
-    const sig = heroItems.map((m) => itemKey(m)).join('|');
+    const sig = heroSig();
     if (!oldHero || (oldHero.dataset.sig || '') !== sig) {
       const tpl = document.createElement('template');
       tpl.innerHTML = heroHtml.trim();
@@ -1560,20 +1663,26 @@ function syncHomeRowsInPlace() {
   const wrap = $('#homeRowsWrap');
   if (!wrap) return false;
   if (!homeRows.length) { wrap.innerHTML = homeRowsHtml(); return true; }
-  const desiredHtml = [renderContinueRow(), ...homeRows.map(homeRowHtml)]
-    .filter(Boolean);
-  const tpl = document.createElement('template');
-  tpl.innerHTML = desiredHtml.join('');
-  const desired = [...tpl.content.querySelectorAll('section.row')];
+  // Descriptors only: card HTML is built solely for a new
+  // or changed row. Building every row on every partial
+  // publish (then throwing most of it away) was main-thread
+  // work competing with scroll/animation (KING 2026-12-23:
+  // smoother animation, app fast).
+  const desired = [
+    continueRowDescriptor(),
+    ...homeRows.map((r, idx) => ({
+      key: r.key, sig: homeRowSig(r, idx), html: () => homeRowHtml(r, idx),
+    })),
+  ].filter(Boolean);
   const existing = new Map();
   wrap.querySelectorAll('section.row[data-row-key]').forEach((sec) => {
     if (!existing.has(sec.dataset.rowKey)) existing.set(sec.dataset.rowKey, sec);
   });
   const keep = new Set();
-  desired.forEach((sec, i) => {
-    const key = sec.dataset.rowKey || '';
+  desired.forEach((desc, i) => {
+    const key = desc.key || '';
     const old = existing.get(key);
-    if (old && old.dataset.rowSig === sec.dataset.rowSig) {
+    if (old && old.dataset.rowSig === desc.sig) {
       keep.add(old);
       // Move only when the order actually changed: re-inserting
       // a DOM node restarts its CSS entrance animations, so
@@ -1582,6 +1691,10 @@ function syncHomeRowsInPlace() {
         wrap.insertBefore(old, wrap.children[i] || null);
       }
     } else {
+      const tpl = document.createElement('template');
+      tpl.innerHTML = desc.html().trim();
+      const sec = tpl.content.querySelector('section.row');
+      if (!sec) return;
       if (old) {
         const oldRail = old.querySelector('.rail');
         const newRail = sec.querySelector('.rail');
@@ -1890,7 +2003,7 @@ function renderHomeShell(loading = false) {
   </div>`;
   const newHero = $('#main .heroWrap');
   if (newHero) {
-    const sig = heroItems.map((m) => itemKey(m)).join('|');
+    const sig = heroSig();
     newHero.dataset.sig = sig;
     if (prevHero && prevHeroSig && prevHeroSig === sig) {
       // Transplanting the node restarts its entrance animations;
@@ -1970,6 +2083,26 @@ function filterCs3HomeRows(cs3Rows) {
     .slice(0, 14);
 }
 
+// Catalog Manager hide/order/layout adapt on the live home
+// page at once (KING 2026-12-23): repaint from the rows
+// already loaded instead of a catalog fetch + spin for a
+// purely local pick. Unhiding a row that was never loaded
+// still goes through loadHomeCatalogs in the manager.
+function applyCatalogPrefsLive() {
+  const hiddenSet = new Set(Array.isArray(S.catalogPrefs?.hidden) ? S.catalogPrefs.hidden : []);
+  const order = Array.isArray(S.catalogPrefs?.order) ? S.catalogPrefs.order : [];
+  const orderIdx = new Map(order.map((k, i) => [k, i]));
+  const byOrder = (a, b) =>
+    (orderIdx.has(a.key) ? orderIdx.get(a.key) : 100000) -
+    (orderIdx.has(b.key) ? orderIdx.get(b.key) : 100000);
+  homeRows = [
+    ...homeRows.filter((r) => !r.cs3 && !hiddenSet.has(r.key)).sort(byOrder),
+    ...filterCs3HomeRows(homeRows.filter((r) => r.cs3)),
+  ];
+  setHeroFromRows(homeRows);
+  if (tab === 'home') updateHomeRowsInPlace();
+}
+
 let homeLoadGen = 0;
 // Playback is the memory peak (OOM kill, KING 2026-12-23,
 // exit reason=2): while the player is open, home does no
@@ -1979,6 +2112,7 @@ let homeLoadGen = 0;
 // return via onAppResume.
 let playerOpen = false;
 let catalogDeferred = false;
+let catalogDeferredForce = false;
 window.onPlayerOpen = () => {
   playerOpen = true;
   // Shed home in-memory caches before the playback peak,
@@ -1994,7 +2128,14 @@ window.onTrimMemory = () => {
   try { Cs3.trimMemory && Cs3.trimMemory(); } catch (_) {}
 };
 async function loadHomeCatalogs(force = false) {
-  if (playerOpen) { catalogDeferred = true; return; }
+  if (playerOpen) {
+    catalogDeferred = true;
+    // A forced refresh asked for during playback stays
+    // forced on return; downgrading it to a cached load
+    // left the home change unapplied until a restart.
+    if (force) catalogDeferredForce = true;
+    return;
+  }
   // Only the newest load publishes rows; an old load
   // arriving late won't push duplicate/stale rows.
   const gen = ++homeLoadGen;
@@ -2118,8 +2259,7 @@ async function loadHomeCatalogsInner(force, gen) {
     // Same rows as last paint: no rebuild. The first item id
     // is in the sig so a row whose titles changed under the
     // same count still repaints live.
-    const sig = nextRows.map((r) =>
-      r.key + ':' + r.items.length + ':' + (r.items[0]?.id || '')).join('|');
+    const sig = nextRows.map((r, i) => r.key + '=' + homeRowSig(r, i)).join('|');
     if (sig === lastPublishSig) return;
     lastPublishSig = sig;
     lastPublishAt = Date.now();
@@ -2285,7 +2425,7 @@ async function loadHomeCatalogsInner(force, gen) {
     localStorage.setItem('strembox_home_cache', JSON.stringify(stremioRows.slice(0, 14)));
   } catch (_) {}
   catalogRefreshing = false;
-  const finalSig = homeRows.map((r) => r.key + ':' + r.items.length).join('|');
+  const finalSig = homeRows.map((r, i) => r.key + '=' + homeRowSig(r, i)).join('|');
   if (tab === 'home' && inPlace) {
     if (!updateHomeRowsInPlace()) renderHomeShell(false);
   } else if (tab === 'home' && finalSig !== lastPublishSig) {
@@ -2343,8 +2483,8 @@ async function switchCs3Home() {
         visible = merged;
       }
     }
-    const sig = visible.map((r) =>
-      r.key + ':' + r.items.length + ':' + (r.items[0]?.id || '')).join('|');
+    const sig = visible.map((r, i) =>
+      r.key + '=' + homeRowSig(r, stremioRows.length + i)).join('|');
     catalogRefreshing = spin;
     if (sig === paintedSig) {
       const chips = $('#main .chips');
@@ -2945,7 +3085,7 @@ function renderEpisodes(layer, meta, selectedSeason = null) {
     const epKey = `${baseKey}|${ep.id}`;
     const isLast = !!(lastEpId && ep.id === lastEpId);
     const label = `${meta.name} · S${curSeason} E${eNum}`;
-    return `<button type="button" class="epRow${isLast ? ' lastEp' : ''}" data-do="playEp" data-key="${html(epKey)}" data-title="${html(label)}" data-imdb="${html(meta.imdbId || meta.id)}" data-ep="${html(ep.id)}">
+    return `<button type="button" class="epRow${isLast ? ' lastEp' : ''}" data-do="playEp" data-key="${html(epKey)}" data-title="${html(label)}" data-imdb="${html(meta.imdbId || meta.imdb_id || meta.id)}" data-ep="${html(ep.id)}">
       ${thumb ? `<img class="epThumb" loading="lazy" decoding="async" data-img-kind="bg" ${epImdb ? `data-imdb="${html(epImdb)}"` : ''}${imgFbAttr(epFb)} alt="" src="${html(thumb)}">` : '<div class="epThumb"></div>'}
       <div class="epMeta">
         <strong><span class="epTitle">${eNum}. ${html(title)}</span>${isLast ? '<span class="epLastTag">Last played</span>' : ''}</strong>
@@ -3097,6 +3237,22 @@ function playKeyEpisode(playKey) {
   const m = String(playKey || '').match(/\|s(\d+)e(\d+)$/i) ||
     String(playKey || '').match(/:(\d+):(\d+)$/);
   return m ? { season: Number(m[1]), episode: Number(m[2]) } : null;
+}
+// Link box episode filter, same season-pack fallback as
+// auto-play: pack streams all carry the first episode's
+// label, so filtering them out left an empty box even
+// though both sides had fetched links.
+function episodeVisible(indexed, epReq) {
+  if (!epReq) return indexed;
+  const exact = indexed.filter(({ e }) =>
+    !episodeMismatch(e.stream, epReq.season, epReq.episode));
+  if (exact.length) return exact;
+  return indexed.filter(({ e }) => {
+    const txt = [e.stream.name, e.stream.title, e.stream.description,
+      e.stream.behaviorHints?.filename].filter(Boolean).join(' ');
+    const m = txt.match(/\bs(\d{1,2})[ ._-]?e\d{1,3}\b/i);
+    return m && Number(m[1]) === epReq.season;
+  });
 }
 // Manual box order: last link first, CAM last, arrival order
 // otherwise (stable).
@@ -3287,8 +3443,8 @@ async function openEntriesPicker(displayTitle, playKey, fetchEntries) {
     const refBtn = $('#streamRefreshBtn', sheetLayer);
     if (refBtn) refBtn.classList.toggle('spinning', loading);
     const epReq = playKeyEpisode(playKey);
-    const indexed = streamChoices.map((e, i) => ({ e, i }))
-      .filter(({ e }) => !epReq || !episodeMismatch(e.stream, epReq.season, epReq.episode));
+    const indexed = episodeVisible(
+      streamChoices.map((e, i) => ({ e, i })), epReq);
     const playable = indexed.filter(({ e }) => !isWebStream(e));
     const visibleAll = playable.length || loading ? playable : indexed;
     const sources = [];
@@ -3392,12 +3548,28 @@ function cs3CrossOpts(mediaType, stremioId, displayTitle, playKey, imdbId, force
   const m2 = String(playKey || '').match(/\|s(\d+)e(\d+)$/i);
   if (m1) { season = Number(m1[1]); episode = Number(m1[2]); }
   else if (m2) { season = Number(m2[1]); episode = Number(m2[2]); }
+  // A pruned remembered copy makes getItem answer with the
+  // bare id as the name: cross search then searched for the
+  // tt id itself and no CS3 link ever matched. The display
+  // title (episode suffix stripped) is the real title.
+  const baseName = String(baseItem?.name || '').trim();
+  const title = (baseName && baseName !== String(baseItem?.id || '') &&
+      !/^tt\d+$/.test(baseName))
+    ? baseName
+    : String(displayTitle || '').replace(/\s*·\s*S\d+\s*E\d+.*$/i, '').trim();
+  // Series releaseInfo is a range (2017-2020): a CS3 detail
+  // year is often a season year inside that range, and the
+  // old first-year +-1 gate dropped the match whole.
+  const years = String(baseItem?.releaseInfo || baseItem?.year || '')
+    .match(/\b(19|20)\d{2}\b/g) || [];
   return {
     type: mediaType,
-    title: baseItem?.name || displayTitle,
-    year: Number(String(baseItem?.releaseInfo || baseItem?.year || '').slice(0, 4)) || 0,
+    title,
+    year: Number(years[0]) || 0,
+    yearEnd: Number(years[years.length - 1]) || 0,
     season, episode, playKey, displayTitle,
-    imdbId: imdbId || (/^tt\d+$/.test(String(baseItem?.id || '')) ? baseItem.id : ''),
+    imdbId: imdbId || baseItem?.imdbId || baseItem?.imdb_id ||
+      (/^tt\d+$/.test(String(baseItem?.id || '')) ? baseItem.id : ''),
     force,
   };
 }
@@ -3775,12 +3947,12 @@ async function playTitleAction(key, manual) {
   if (item.type === 'series') {
     const ep = await resolveSeriesEpisode(item).catch(() => null);
     if (!ep) { openDetail(key); return; }
-    if (manual) openStreamPicker('series', ep.epId, ep.label, ep.playKey, item.imdbId || item.id);
-    else autoPlay('series', ep.epId, ep.label, ep.playKey, item.imdbId || item.id);
+    if (manual) openStreamPicker('series', ep.epId, ep.label, ep.playKey, item.imdbId || item.imdb_id || item.id);
+    else autoPlay('series', ep.epId, ep.label, ep.playKey, item.imdbId || item.imdb_id || item.id);
   } else if (manual) {
-    openStreamPicker('movie', item.id, item.name, key, item.imdbId || item.id);
+    openStreamPicker('movie', item.id, item.name, key, item.imdbId || item.imdb_id || item.id);
   } else {
-    autoPlay('movie', item.id, item.name, key, item.imdbId || item.id);
+    autoPlay('movie', item.id, item.name, key, item.imdbId || item.imdb_id || item.id);
   }
 }
 
@@ -3876,8 +4048,8 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
     // show them (at the bottom) instead of an empty box. Original indexes are
     // kept so pick/external still point at the right stream.
     const epReq = playKeyEpisode(playKey);
-    const indexed = streamChoices.map((e, i) => ({ e, i }))
-      .filter(({ e }) => !epReq || !episodeMismatch(e.stream, epReq.season, epReq.episode));
+    const indexed = episodeVisible(
+      streamChoices.map((e, i) => ({ e, i })), epReq);
     const playable = indexed.filter(({ e }) => !isWebStream(e));
     const visibleAll = playable.length || stillLoading ? playable : indexed;
     renderAddonChips(visibleAll);
@@ -4396,21 +4568,24 @@ function renderCatalogManagerList(root) {
     </div>`;
   }).join('');
 
-  const applyUpdate = (reload = false) => {
+  const applyUpdate = () => {
     save();
     const subEl = $('#catMgrSub');
     if (subEl) subEl.textContent = catalogSummaryText();
     renderCatalogManagerList(root);
-    loadHomeCatalogs(reload);
+    applyCatalogPrefsLive();
   };
   // Toggle/layout update in place: rebuilding the whole list
   // made the switch knob jump instead of slide and flashed
   // every card. Only reorder rebuilds.
-  const applyInPlace = () => {
+  const applyInPlace = (reload = false) => {
     save();
     const subEl = $('#catMgrSub');
     if (subEl) subEl.textContent = catalogSummaryText();
-    loadHomeCatalogs(false);
+    // Hide/layout repaint live from loaded rows; unhide may
+    // need a row that was never fetched, so it reloads.
+    if (reload) loadHomeCatalogs(false);
+    else applyCatalogPrefsLive();
   };
 
   $$('[data-cat-toggle]', box).forEach((b) => {
@@ -4425,7 +4600,7 @@ function renderCatalogManagerList(root) {
       b.setAttribute('aria-checked', String(on));
       $('.switch', b)?.classList.toggle('yes', on);
       b.closest('.catCard')?.classList.toggle('hiddenCat', !on);
-      applyInPlace();
+      applyInPlace(on);
     });
   });
 
@@ -4436,7 +4611,7 @@ function renderCatalogManagerList(root) {
       const arr = [...S.catalogPrefs.order];
       [arr[i - 1], arr[i]] = [arr[i], arr[i - 1]];
       S.catalogPrefs.order = arr;
-      applyUpdate(false);
+      applyUpdate();
     });
   });
 
@@ -4447,7 +4622,7 @@ function renderCatalogManagerList(root) {
       const arr = [...S.catalogPrefs.order];
       [arr[i], arr[i + 1]] = [arr[i + 1], arr[i]];
       S.catalogPrefs.order = arr;
-      applyUpdate(false);
+      applyUpdate();
     });
   });
 
@@ -4534,7 +4709,7 @@ function openAddonsPage() {
       inp.value = '';
       msg.textContent = 'Installed: ' + addon.name;
       renderAddonsList(layer);
-      if (tab === 'home') loadHomeCatalogs(true);
+      loadHomeCatalogs(true);
     } catch (e) {
       msg.textContent = 'Could not load addon: ' + (e.name === 'AbortError' ? 'Timed out' : (e.message || 'Network error'));
     } finally {
@@ -4752,6 +4927,9 @@ document.addEventListener('click', async (e) => {
       Cs3.clearCaches();
       if (native?.clearCache) native.clearCache();
       else notify('WebView cache cleared');
+      // Home adapts live: cleared caches refill through the
+      // same forced path as the refresh button, no restart.
+      loadHomeCatalogs(true);
       break;
     case 'aboutApp': {
       const sheetLayer = openSheet(
@@ -4979,8 +5157,9 @@ window.handleAndroidBack = () => {
   if (backGesture) window.handleBackGestureCancel();
   if (tab !== 'home') {
     tab = 'home';
-    renderDock();
-    renderHomeShell(false);
+    // Render next frame: a heavy home render inside the commit
+    // froze the gesture's last frames.
+    requestAnimationFrame(() => { renderDock(); renderHomeShell(false); });
     return true;
   }
   return false;
@@ -4994,8 +5173,15 @@ window.onAppResume = () => {
   refreshProgress();
   refreshLastLinks();
   if (catalogDeferred) {
+    const force = catalogDeferredForce;
     catalogDeferred = false;
-    loadHomeCatalogs(false);
+    catalogDeferredForce = false;
+    loadHomeCatalogs(force);
+  } else if (tab === 'home') {
+    // Progress changed while away (player/minimize): the
+    // Continue Watching row adapts in place, no restart
+    // and no catalog fetch.
+    updateHomeRowsInPlace();
   }
 };
 

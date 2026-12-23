@@ -197,6 +197,13 @@ class PlayerActivity : AppCompatActivity() {
     private var pendingResumeMs = 0L
     private var panelOpen = false
     private var screenLocked = false
+    // Pinch zoom/pan truth lives native too: an overlay
+    // recreated after renderer death must restore it in
+    // setup, or JS restarts at 100% and the next pinch
+    // snaps the scaled video back.
+    private var zoomScale = 1f
+    private var panXFrac = 0f
+    private var panYFrac = 0f
     // Subtitle timing/appearance from the player panels: the
     // Timing button never showed (no timing in state) and
     // Appearance only styled external cues, so both were
@@ -741,6 +748,9 @@ class PlayerActivity : AppCompatActivity() {
                 if (sendSurfaceSize(w, h)) applyMpvAspect()
             }
             syncFreezeFrame()
+            // Pan translation is px from a fraction: rotation
+            // changes the size it must be recomputed from.
+            applyZoom()
             sendState()
         }
     }
@@ -2320,6 +2330,36 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
+    // Zoom scales the video container AND the freeze/poster
+    // frame above it: scaling only the container left the
+    // freeze frame unzoomed, so pinch during loading/pause
+    // looked dead and then jumped when the frame faded.
+    // Pan is a fraction of the view size, clamped so the
+    // cropped edges are reachable but never past them.
+    private fun applyZoom() {
+        if (!::videoContainer.isInitialized) return
+        val z = zoomScale.coerceIn(1f, 3f)
+        zoomScale = z
+        if (z <= 1.001f) {
+            panXFrac = 0f
+            panYFrac = 0f
+        }
+        val maxFrac = (z - 1f) / 2f
+        panXFrac = panXFrac.coerceIn(-maxFrac, maxFrac)
+        panYFrac = panYFrac.coerceIn(-maxFrac, maxFrac)
+        val views = if (::freezeView.isInitialized) {
+            listOf(videoContainer, freezeView)
+        } else {
+            listOf(videoContainer)
+        }
+        for (view in views) {
+            view.scaleX = z
+            view.scaleY = z
+            view.translationX = panXFrac * view.width
+            view.translationY = panYFrac * view.height
+        }
+    }
+
     private fun getSystemVolumePct(): Int {
         val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return 100
         val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
@@ -3310,6 +3350,10 @@ class PlayerActivity : AppCompatActivity() {
             },
         )
         .put("formatMode", formatMode)
+        .put("locked", screenLocked)
+        .put("zoom", zoomScale.toDouble())
+        .put("panX", panXFrac.toDouble())
+        .put("panY", panYFrac.toDouble())
         .put(
             "brightness",
             window.attributes.screenBrightness
@@ -3366,11 +3410,18 @@ class PlayerActivity : AppCompatActivity() {
             }
 
             "zoom" -> {
-                val z = value.coerceIn(1.0, 3.0).toFloat()
-                if (::videoContainer.isInitialized) {
-                    videoContainer.scaleX = z
-                    videoContainer.scaleY = z
-                }
+                zoomScale = value.coerceIn(1.0, 3.0).toFloat()
+                applyZoom()
+            }
+
+            "panX" -> {
+                panXFrac = value.toFloat()
+                applyZoom()
+            }
+
+            "panY" -> {
+                panYFrac = value.toFloat()
+                applyZoom()
             }
 
             "back" -> {

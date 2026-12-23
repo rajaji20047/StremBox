@@ -34,6 +34,8 @@ const DEFAULT_CINEMETA = {
 
 const Stremio = (() => {
   const catalogCache = new Map();
+  const catalogFetchSeq = new Map();
+  let catalogCacheGen = 0;
   const metaCache = new Map();
   const metaInflight = new Map();
   const logoRetry = new Map();
@@ -316,6 +318,9 @@ const Stremio = (() => {
       const hit = catalogCache.get(url);
       if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit.data;
     }
+    const seq = (catalogFetchSeq.get(url) || 0) + 1;
+    catalogFetchSeq.set(url, seq);
+    const gen = catalogCacheGen;
     const data = await fetchJson(url, 15000);
     // Each title (type + id) once per row; if the addon
     // sends duplicates keep the first, order stays as-is.
@@ -330,7 +335,12 @@ const Stremio = (() => {
       seenMeta.add(k);
       return true;
     });
-    cacheSet(catalogCache, url, { at: Date.now(), data: metas }, 40);
+    // Only the newest fetch for this catalog writes the
+    // cache: a slow pre-refresh reply landing after the
+    // refresh button's fetch used to restore stale rows.
+    if (gen === catalogCacheGen && catalogFetchSeq.get(url) === seq) {
+      cacheSet(catalogCache, url, { at: Date.now(), data: metas }, 40);
+    }
     return metas;
   }
 
@@ -1638,6 +1648,8 @@ const Stremio = (() => {
 
   function clearCaches() {
     metaCacheGen++;
+    catalogCacheGen++;
+    catalogFetchSeq.clear();
     logoRetry.forEach((entry) => clearTimeout(entry.timer));
     logoRetry.clear();
     catalogCache.clear();
