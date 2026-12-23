@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '2.0.4'; } catch (_) { return '2.0.4'; }
+  try { return native?.getAppVersion?.() || '2.0.5'; } catch (_) { return '2.0.5'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }

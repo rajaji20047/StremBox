@@ -1170,10 +1170,26 @@ class PlayerActivity : AppCompatActivity() {
         m.setOptionString("cache-dir", cacheDir.path)
         m.setOptionString("vo", "gpu-next")
         m.setOptionString("profile", "fast")
-        // Two frames in flight instead of the default three:
+        // One frame in flight instead of the default three:
         // each swapchain frame is a full-screen texture held
-        // in RAM/GPU memory during the OOM peak.
-        m.setOptionString("swapchain-depth", "2")
+        // in RAM/GPU memory during the OOM peak. gfx was
+        // 104->114MB of the 315MB PSS at the fifth oom_kill
+        // (KING 2026-12-23 16:27 log) -- the biggest pool.
+        // Bilinear render is ~1-2ms against an 8.3ms vsync
+        // on this 120Hz panel, so depth 1 still paces; if
+        // BufferQueue forces 2 anyway this is a no-op.
+        m.setOptionString("swapchain-depth", "1")
+        // Intermediate FBOs at 8-bit: gpu-next's auto format
+        // can pick rgba16f, doubling every scaler FBO
+        // (1080p FBO 16.6MB vs 8.3MB). SDR/fast profile does
+        // not need float precision; manual 4K HDR may band
+        // slightly -- a kill mid-playback is worse.
+        val fbo = m.setOptionString("fbo-format", "rgba8")
+        if (fbo != 0) plog("fbo-format option rejected rc=$fbo")
+        // App overlay draws all UI; mpv OSD is never shown,
+        // so its full-screen OSD texture/FBO is pure waste.
+        // Subtitles are separate from OSD and unaffected.
+        m.setOptionString("osd-level", "0")
         m.setOptionString("force-window", "no")
         m.setOptionString("idle", "yes")
         // Decoder switch: Auto = auto-safe (based on the
@@ -1198,8 +1214,8 @@ class PlayerActivity : AppCompatActivity() {
         // 2026-12-23 log: PSS stable 271-286MB, cache caps
         // already 32+8MiB, still oom_kill). 8 samples is
         // ~0.3s at 24fps, plenty for display-vdrop pacing.
-        val vdq = m.setOptionString("vd-queue-max-samples", "6")
-        m.setOptionString("vd-queue-max-bytes", "12MiB")
+        val vdq = m.setOptionString("vd-queue-max-samples", "4")
+        m.setOptionString("vd-queue-max-bytes", "8MiB")
         m.setOptionString("vd-queue-max-secs", "2")
         if (vdq != 0) plog("vd-queue option rejected rc=$vdq")
         // Smooth playback (KING 2026-12-23), normal-player
@@ -1251,11 +1267,17 @@ class PlayerActivity : AppCompatActivity() {
         // headroom does not save it. Peak must sit well
         // under that: demuxer ceiling 16+4MiB (still ~15s
         // of an 8.5Mbps stream banked), frame queue 12MiB.
+        // Fifth kill (16:27 log) still landed at PSS 315MB
+        // (gfx 114, native 72, cacheAhead 26s): native grew
+        // 30->72MB as the caps filled, so demuxer drops to
+        // 12+2MiB and the frame queue to 8MiB. Banked
+        // seconds shrink on fat streams -- re-buffer beats
+        // process death.
         m.setOptionString("cache", "yes")
         m.setOptionString("cache-secs", "30")
         m.setOptionString("demuxer-readahead-secs", "30")
-        m.setOptionString("demuxer-max-bytes", "16MiB")
-        m.setOptionString("demuxer-max-back-bytes", "4MiB")
+        m.setOptionString("demuxer-max-bytes", "12MiB")
+        m.setOptionString("demuxer-max-back-bytes", "2MiB")
         m.setOptionString("user-agent", DEFAULT_UA)
         // Zoom must not move subtitle position.
         m.setOptionString("sub-use-margins", "yes")
@@ -2040,6 +2062,12 @@ class PlayerActivity : AppCompatActivity() {
                     freezeFading = false
                     freezeView.visibility = View.GONE
                     freezeView.alpha = 1f
+                    // Release the full-screen poster texture
+                    // HWUI holds for this view; the small
+                    // bitmap itself stays for reuse. gfx is
+                    // the biggest pool at the OOM peak.
+                    freezeView.tag = null
+                    freezeView.setImageDrawable(null)
                 }
             }
             .start()
