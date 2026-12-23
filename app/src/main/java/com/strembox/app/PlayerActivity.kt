@@ -193,6 +193,7 @@ class PlayerActivity : AppCompatActivity() {
     private var lastTickSendAtMs = 0L
     private var lastMemLogAtMs = 0L
     private var lastMemShedAtMs = 0L
+    @Volatile private var lastUserSeekAtMs = 0L
     private lateinit var backCallback: OnBackPressedCallback
     @Volatile private var destroyed = false
 
@@ -767,6 +768,13 @@ class PlayerActivity : AppCompatActivity() {
         // Seek bar must show the resume point we are connecting at, not
         // a stale position from the previous source (full bar + 00:00 bug).
         lastPositionMs = safeSeek
+        // Duration/cache belong to the previous source until
+        // FILE_LOADED reports the new one; keeping them made
+        // the seekbar show the old duration and cacheAhead
+        // read 55-73s stale after a switch (KING log
+        // 2026-12-23 17:20).
+        lastDurationMs = 0L
+        mpvCacheTimeMs = 0L
         // Preserve pause across source switches and reconnects,
         // like normal players. A fresh title/episode sets
         // userPaused=false before calling this.
@@ -1254,6 +1262,10 @@ class PlayerActivity : AppCompatActivity() {
         m.setOptionString("interpolation", "no")
         m.setOptionString("stream-buffer-size", "512KiB")
         m.setOptionString("audio-buffer", "0.4")
+        // Resume after a stall only with ~3s banked: the 1s
+        // default flickered buffering on/off every few
+        // seconds on a thin bank (KING log 2026-12-23 17:21).
+        m.setOptionString("cache-pause-wait", "3")
         m.setOptionString("demuxer-seekable-cache", "yes")
         m.setOptionString("msg-level", "all=warn")
         m.setOptionString("ytdl", "no")
@@ -1562,6 +1574,18 @@ class PlayerActivity : AppCompatActivity() {
             when (property) {
                 "time-pos" -> if (value >= 0.0 && mpvFileLoaded) {
                     val newPosMs = (value * 1000.0).toLong()
+                    // A big backward jump with no user seek is a
+                    // stale artifact (shed seek in KING log
+                    // 2026-12-23 17:20 reset pos to the loadfile
+                    // start while audio/cache stayed ~60s ahead:
+                    // resume, seekbar and A/V sync all broke).
+                    // Ignore it; real position keeps arriving.
+                    if (lastPositionMs - newPosMs > 15_000L &&
+                        System.currentTimeMillis() - lastUserSeekAtMs > 10_000L &&
+                        System.currentTimeMillis() - playbackStartedAtMs > 10_000L
+                    ) {
+                        return
+                    }
                     if (newPosMs > lastPositionMs + 250L) {
                         lastPosAdvanceAtMs = System.currentTimeMillis()
                     }
@@ -1682,6 +1706,11 @@ class PlayerActivity : AppCompatActivity() {
                             } else {
                                 0.0
                             }
+                            // Shed may have shrunk the ceilings on
+                            // the previous title; a fresh load
+                            // starts from the normal bank again.
+                            m.setPropertyString("demuxer-max-bytes", "12MiB")
+                            m.setPropertyString("demuxer-max-back-bytes", "2MiB")
                             plog("loadfile source=${PlayerLogs.safeUrl(u)} startSec=$startSec subs=off")
                             mpvStartTimeApplied = startSec > 0.0
                             if (startSec > 0.0) {
@@ -2334,7 +2363,12 @@ class PlayerActivity : AppCompatActivity() {
                             nowMs - playbackStartedAtMs > 40_000L
                         val stalled = hasReportedStart && isBuffering &&
                             lastPosAdvanceAtMs > 0L &&
-                            nowMs - lastPosAdvanceAtMs > 45_000L
+                            nowMs - lastPosAdvanceAtMs > 45_000L &&
+                            // Bank ahead means the stream is alive;
+                            // a stuck position reading alone must
+                            // not auto-switch/close (KING log
+                            // 2026-12-23: switches at stale resume).
+                            mpvCacheTimeMs <= lastPositionMs + 2_000L
                         if (noFrame || stalled) {
                             watchdogGen = playbackGeneration
                             plog("watchdog fallback noFrame=$noFrame stalled=$stalled")
@@ -2404,7 +2438,7 @@ class PlayerActivity : AppCompatActivity() {
                                 "video=${mpvDisplayW}x${mpvDisplayH}",
                         )
                         if (pssMb >= 285 && mpvActive &&
-                            now - lastMemShedAtMs >= 20_000L
+                            now - lastMemShedAtMs >= 60_000L
                         ) {
                             lastMemShedAtMs = now
                             plog("memory shed pssMb=$pssMb")
@@ -2412,15 +2446,19 @@ class PlayerActivity : AppCompatActivity() {
                                 try { overlay.clearCache(false) } catch (_: Throwable) {}
                             }
                             if (realFrameShown) clearPosterBitmap()
-                            val shrink = pssMb >= 310
+                            // No drop-buffers: it seeks, and in
+                            // KING log 2026-12-23 17:19-17:22 every
+                            // shed reset position to the loadfile
+                            // start, desynced audio ~60s, rebuffered
+                            // and saved a stale resume. Shrinking
+                            // the ceilings lets the bank drain as
+                            // playback consumes it, no seek.
+                            val ceil = if (pssMb >= 310) "6MiB" else "8MiB"
                             mpvExec { m ->
-                                try { m.command(arrayOf("drop-buffers")) } catch (_: Throwable) {}
-                                if (shrink) {
-                                    try {
-                                        m.setPropertyString("demuxer-max-bytes", "6MiB")
-                                        m.setPropertyString("demuxer-max-back-bytes", "1MiB")
-                                    } catch (_: Throwable) {}
-                                }
+                                try {
+                                    m.setPropertyString("demuxer-max-bytes", ceil)
+                                    m.setPropertyString("demuxer-max-back-bytes", "1MiB")
+                                } catch (_: Throwable) {}
                             }
                         }
                     }
@@ -2837,8 +2875,13 @@ class PlayerActivity : AppCompatActivity() {
         // LMK at all, so waiting for critical is waiting
         // too long. Re-buffer beats process death.
         if (level >= TRIM_MEMORY_RUNNING_LOW && mpvActive) {
+            // Ceiling shrink, not drop-buffers (its seek reset
+            // position/desynced audio, KING log 2026-12-23).
             mpvExec { m ->
-                try { m.command(arrayOf("drop-buffers")) } catch (_: Throwable) {}
+                try {
+                    m.setPropertyString("demuxer-max-bytes", "6MiB")
+                    m.setPropertyString("demuxer-max-back-bytes", "1MiB")
+                } catch (_: Throwable) {}
             }
         }
     }
@@ -3090,6 +3133,7 @@ class PlayerActivity : AppCompatActivity() {
                 val inBuffer = mpvFileLoaded && targetMs <= mpvCacheTimeMs &&
                     targetMs >= lastPositionMs - 32_000L
                 plog("user seek targetMs=$targetMs inBuffer=$inBuffer")
+                lastUserSeekAtMs = System.currentTimeMillis()
                 if (!inBuffer) captureFreezeNow()
                 isBuffering = !userPaused && !inBuffer
                 evalJs("UI.buffering(${isBuffering})")
