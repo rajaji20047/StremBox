@@ -92,6 +92,10 @@ android {
 
 dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
+    // Predictive back progress callbacks (BackEventCompat)
+    // need activity 1.8+; the transitive copy from appcompat
+    // is older and failed compileReleaseKotlin (2026-12-23).
+    implementation("androidx.activity:activity:1.9.3")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.work:work-runtime-ktx:2.10.0")
 
