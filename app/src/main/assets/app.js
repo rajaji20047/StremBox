@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '1.9.7'; } catch (_) { return '1.9.7'; }
+  try { return native?.getAppVersion?.() || '1.9.8'; } catch (_) { return '1.9.8'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -393,13 +393,51 @@ function metahubCandidates(imdbId, kind) {
   return [];
 }
 
+function normalizeImgUrl(u) {
+  const t = String(u || '').trim();
+  if (!t) return '';
+  // Protocol-relative art (common from CS3 plugin sites)
+  // would resolve against the file:// WebView origin and
+  // stay blank; bare relative art has no base at all, so it
+  // is dropped and the fallback art wins instead.
+  if (t.startsWith('//')) return 'https:' + t;
+  if (/^(https?:|data:image\/)/i.test(t)) return t;
+  return '';
+}
+
 function resolveInitialImg(primary, fallback, idSource, kind) {
   const imdb = extractImdbId(idSource);
-  const picks = [primary, fallback, ...metahubCandidates(imdb, kind)].filter(Boolean);
-  for (const u of picks) {
-    if (!deadImgUrls.has(u)) return { src: u, imdb };
-  }
-  return { src: '', imdb };
+  const picks = [...new Set(
+    [primary, fallback].flat()
+      .concat(metahubCandidates(imdb, kind))
+      .map(normalizeImgUrl).filter(Boolean))];
+  const live = picks.filter((u) => !deadImgUrls.has(u));
+  // fallbacks ride on the img element: when the first URL
+  // dies at runtime the error handler walks this chain
+  // (background -> poster -> Metahub) instead of jumping
+  // straight to Metahub or blanking the thumbnail, which
+  // is what left CS3/no-IMDb thumbs empty.
+  return { src: live[0] || '', imdb, fallbacks: live.slice(1) };
+}
+
+function imgFbAttr(fallbacks) {
+  return fallbacks?.length
+    ? ` data-img-fb="${html(JSON.stringify(fallbacks))}"` : '';
+}
+
+// Swap an img to new art with a clean retry/fallback state:
+// a stale imgDead/retry from the old URL must not hide or
+// kill the new one.
+function setImgSrc(img, src, fallbacks, imdb) {
+  if (!img || !src) return;
+  img.dataset.imgKind = img.dataset.imgKind || 'bg';
+  if (imdb) img.dataset.imdb = imdb;
+  if (fallbacks?.length) img.dataset.imgFb = JSON.stringify(fallbacks);
+  else img.removeAttribute('data-img-fb');
+  img.removeAttribute('data-img-retry');
+  img.removeAttribute('data-img-retry-src');
+  img.classList.remove('imgDead');
+  img.src = src;
 }
 
 function rememberDeadImg(url) {
@@ -416,18 +454,24 @@ document.addEventListener('error', (ev) => {
   if (!img || img.tagName !== 'IMG') return;
   const curSrc = img.getAttribute('src') || '';
   if (!curSrc || curSrc.startsWith('data:') || !/^https?:\/\//i.test(curSrc)) return;
-  // Transient network failure must not poison the URL for the
-  // whole session (catalog thumbnails stayed blank): retry the
-  // same image twice with backoff before marking it dead.
+  // Transient network failure must not poison the URL for
+  // the whole session (catalog thumbnails stayed blank):
+  // retry each URL once before marking it dead and walking
+  // to the next fallback. One retry, not two: a truly dead
+  // URL must reach its fallback fast, not sit blank ~5s.
+  if (img.dataset.imgRetrySrc !== curSrc) {
+    img.dataset.imgRetrySrc = curSrc;
+    img.dataset.imgRetry = '0';
+  }
   const retryN = Number(img.dataset.imgRetry || 0);
-  if (retryN < 2 && !img.dataset.fbStep) {
+  if (retryN < 1) {
     img.dataset.imgRetry = String(retryN + 1);
     setTimeout(() => {
-      if (img.isConnected) {
+      if (img.isConnected && img.getAttribute('src') === curSrc) {
         img.removeAttribute('src');
         img.setAttribute('src', curSrc);
       }
-    }, 1500 * (retryN + 1));
+    }, 1000);
     return;
   }
   rememberDeadImg(curSrc);
@@ -455,27 +499,36 @@ document.addEventListener('error', (ev) => {
     }
   }
 
-  const tries = Number(img.dataset.fbStep || 0);
   const dropCard = () => {
-    // Poster dead after all retries: title leaves the row.
-    const card = img.closest('.top10Item,.wideCard,.banner,button.poster');
+    // Poster dead after the whole chain: title leaves the
+    // row. Hero/CW/episode thumbs never drop their card —
+    // a dead thumb must not delete a slide, a Continue
+    // Watching entry or an episode row.
+    const card = img.closest('.top10Item,button.poster,.wideCard:not(.cwCard)');
     if (card && !img.closest('.dtCover')) card.remove();
     else img.classList.add('imgDead');
   };
-  if (!imdb || tries >= 2) { dropCard(); return; }
-
-  const cands = metahubCandidates(imdb, kind).filter((u) => u !== curSrc && !deadImgUrls.has(u));
+  let chain = [];
+  try { chain = JSON.parse(img.dataset.imgFb || '[]'); } catch (_) {}
+  const cands = [...new Set(
+    (Array.isArray(chain) ? chain : [])
+      .concat(metahubCandidates(imdb, kind))
+      .map(normalizeImgUrl)
+      .filter((u) => u && u !== curSrc && !deadImgUrls.has(u)))];
   if (!cands.length) { dropCard(); return; }
-  img.dataset.fbStep = String(tries + 1);
+  img.dataset.imgFb = JSON.stringify(cands.slice(1));
+  img.removeAttribute('data-img-retry');
+  img.removeAttribute('data-img-retry-src');
+  img.classList.remove('imgDead');
   img.setAttribute('src', cands[0]);
 }, true);
 
 function posterCard(m, rank = 0, eager = false) {
   rememberItem(m);
   const k = itemKey(m);
-  const { src: imgSrc, imdb } = resolveInitialImg(m.poster, m.background, `${m.id || ''} ${m.imdb_id || ''}`, 'poster');
+  const { src: imgSrc, imdb, fallbacks } = resolveInitialImg(m.poster, m.background, `${m.id || ''} ${m.imdb_id || ''}`, 'poster');
   const imgHtml = imgSrc
-    ? `<img alt="${html(m.name)}" ${eager ? 'fetchpriority="high"' : 'loading="lazy"'} decoding="async" data-img-kind="poster" ${imdb ? `data-imdb="${html(imdb)}"` : ''} src="${html(imgSrc)}">`
+    ? `<img alt="${html(m.name)}" ${eager ? 'fetchpriority="high"' : 'loading="lazy"'} decoding="async" data-img-kind="poster" ${imdb ? `data-imdb="${html(imdb)}"` : ''}${imgFbAttr(fallbacks)} src="${html(imgSrc)}">`
     : `<div style="aspect-ratio:2/3;background:#19191f;width:100%"></div>`;
   const capHtml = `<span class="stremCardTitle">${html(m.name)}</span>`;
   if (rank > 0) {
@@ -487,7 +540,7 @@ function posterCard(m, rank = 0, eager = false) {
 function wideCard(m, eager = false) {
   rememberItem(m);
   const k = itemKey(m);
-  const { src: imgSrc, imdb } = resolveInitialImg(m.background, m.poster, `${m.id || ''} ${m.imdb_id || ''}`, 'bg');
+  const { src: imgSrc, imdb, fallbacks } = resolveInitialImg(m.background, m.poster, `${m.id || ''} ${m.imdb_id || ''}`, 'bg');
   const ratingBadge = m.imdbRating ? `<span class="wideMeta">★ ${html(m.imdbRating)}</span>` : '';
   const titleEl = m.logo
     ? `<img class="wideLogo" alt="${html(m.name)}" loading="lazy" decoding="async" data-img-kind="logo" src="${html(m.logo)}">`
@@ -495,7 +548,7 @@ function wideCard(m, eager = false) {
   return btn(
     'detail',
     m.name,
-    `${imgSrc ? `<img alt="${html(m.name)}" ${eager ? 'fetchpriority="high"' : 'loading="lazy"'} decoding="async" data-img-kind="bg" ${imdb ? `data-imdb="${html(imdb)}"` : ''} src="${html(imgSrc)}">` : ''}<span class="wideShade"></span>${ratingBadge}${titleEl}`,
+    `${imgSrc ? `<img alt="${html(m.name)}" ${eager ? 'fetchpriority="high"' : 'loading="lazy"'} decoding="async" data-img-kind="bg" ${imdb ? `data-imdb="${html(imdb)}"` : ''}${imgFbAttr(fallbacks)} src="${html(imgSrc)}">` : ''}<span class="wideShade"></span>${ratingBadge}${titleEl}`,
     'wideCard',
     k,
   );
@@ -664,15 +717,17 @@ function enrichHeroLogos() {
     if (m.logo) continue;
     const k = itemKey(m);
     const pfYear = Number(m.year) || Number(String(m.releaseInfo || '').slice(0, 4)) || Stremio.yearHint(m.name);
-    const opts = m.cs3Plugin ? { strict: true, year: pfYear } : undefined;
     const apply = (meta) => {
-      if (!meta?.logo) return;
-      m.logo = meta.logo;
-      if (!m.background && meta.background) m.background = meta.background;
-      rememberItem(m);
+      if (!meta?.logo || m.logo === meta.logo) return;
       document.querySelectorAll(`.banner[data-id="${CSS.escape(k)}"] .stremHeroTitle`).forEach((t) => {
         const probe = new Image();
         probe.onload = () => {
+          // Only a logo that actually loads sticks; a dead URL
+          // must not block the keep-fetching retry (KING
+          // 2026-12-23).
+          m.logo = meta.logo;
+          if (!m.background && meta.background) m.background = meta.background;
+          rememberItem(m);
           if (!t.isConnected) return;
           const img = document.createElement('img');
           img.className = 'stremHeroLogo';
@@ -684,19 +739,36 @@ function enrichHeroLogos() {
         };
         probe.src = meta.logo;
       });
+      // No banner painted yet (tab switch): still probe so
+      // the logo is remembered for the next hero render.
+      if (!document.querySelector(`.banner[data-id="${CSS.escape(k)}"] .stremHeroTitle`)) {
+        const probe = new Image();
+        probe.onload = () => {
+          m.logo = meta.logo;
+          if (!m.background && meta.background) m.background = meta.background;
+          rememberItem(m);
+        };
+        probe.src = meta.logo;
+      }
     };
+    // onPartial subscribes this hero slide to the logo
+    // keep-fetching retry: it swaps in whenever a logo
+    // finally lands, no home refresh needed.
+    const opts = m.cs3Plugin
+      ? { strict: true, year: pfYear, onPartial: apply }
+      : { onPartial: apply };
     try {
       const cm = Stremio.cachedMeta(m.type || 'movie', m.id, m.name, opts);
-      if (cm?.logo) { apply(cm); continue; }
+      if (cm?.logo) apply(cm);
     } catch (_) {}
     if (heroLogoTried.has(k)) continue;
     heroLogoTried.add(k);
     Stremio.fetchMeta(addons, m.type || 'movie', m.id, m.name, opts)
       .then((meta) => {
         apply(meta);
-        // Transient/incomplete miss must not block the logo
-        // for the whole session; cached meta prevents refetch
-        // storms until its expiry.
+        // Miss/dead logo: central retry keeps fetching and
+        // calls apply again; tried only guards duplicate
+        // fetchMeta calls from repeated home renders.
         if (!meta?.logo) heroLogoTried.delete(k);
       }).catch(() => { heroLogoTried.delete(k); });
   }
@@ -708,7 +780,7 @@ function renderHeroHtml() {
   const slidesHtml = slides.map((m, i) => {
     rememberItem(m);
     const k = itemKey(m);
-    const { src: cover, imdb } = resolveInitialImg(m.background, m.poster, `${m.id || ''} ${m.imdb_id || ''}`, 'bg');
+    const { src: cover, imdb, fallbacks } = resolveInitialImg(m.background, m.poster, `${m.id || ''} ${m.imdb_id || ''}`, 'bg');
     const tags = Array.isArray(m.genres) && m.genres.length
       ? m.genres.slice(0, 3)
       : [m.type === 'series' ? 'Series' : 'Movie', m.releaseInfo || ''].filter(Boolean);
@@ -717,7 +789,7 @@ function renderHeroHtml() {
       : `<h2 class="stremHeroTitle">${html(m.name)}</h2>`;
     const saved = isSaved(k);
     return `<article class="banner" data-id="${html(k)}">
-      ${cover ? `<img class="cover" alt="" decoding="async" data-img-kind="bg" ${imdb ? `data-imdb="${html(imdb)}"` : ''} src="${html(cover)}" ${i === 0 ? 'fetchpriority="high"' : 'loading="eager" fetchpriority="low"'}>` : ''}
+      ${cover ? `<img class="cover" alt="" decoding="async" data-img-kind="bg" ${imdb ? `data-imdb="${html(imdb)}"` : ''}${imgFbAttr(fallbacks)} src="${html(cover)}" ${i === 0 ? 'fetchpriority="high"' : 'loading="eager" fetchpriority="low"'}>` : ''}
       <div class="shade"></div>
       ${btn('detail', m.name, '', 'heroOpen', k)}
       <div class="heroInfo">
@@ -892,7 +964,7 @@ function cwEntry(pk) {
   const baseKey = pk.includes('|') ? pk.split('|')[0] : pk;
   const item = getItem(baseKey);
   const rawName = (item && item.name && item.name !== item.id) ? item.name : '';
-  const { src: img, imdb } = resolveInitialImg(v.poster, item?.background || item?.poster, baseKey, 'bg');
+  const { src: img, imdb, fallbacks } = resolveInitialImg(v.poster, [item?.background, item?.poster], baseKey, 'bg');
   return {
     pk,
     v,
@@ -901,6 +973,7 @@ function cwEntry(pk) {
     imdb,
     title: v.title || rawName || 'Resume',
     img,
+    fallbacks,
     left: cwLeftLabel(v),
     pct: Math.round((Number(v.p) || 0) * 100),
   };
@@ -929,7 +1002,7 @@ function renderContinueRow() {
     return `<div class="cwItem" data-cw-pk="${html(pk)}">${btn(
       'playKey',
       e.title,
-      `${e.img ? `<img class="cwImg" alt="${html(e.title)}" loading="lazy" decoding="async" data-img-kind="bg" ${e.imdb ? `data-imdb="${html(e.imdb)}"` : ''} src="${html(e.img)}">` : ''}<span class="wideShade"></span>${e.left ? `<span class="cwLeft">${html(e.left)}</span>` : ''}<span class="wideTitle">${html(e.title)}</span><span class="progBar"><i style="width:${e.pct}%"></i></span>`,
+      `${e.img ? `<img class="cwImg" alt="${html(e.title)}" loading="lazy" decoding="async" data-img-kind="bg" ${e.imdb ? `data-imdb="${html(e.imdb)}"` : ''}${imgFbAttr(e.fallbacks)} src="${html(e.img)}">` : ''}<span class="wideShade"></span>${e.left ? `<span class="cwLeft">${html(e.left)}</span>` : ''}<span class="wideTitle">${html(e.title)}</span><span class="progBar"><i style="width:${e.pct}%"></i></span>`,
       'wideCard cwCard',
       pk,
     )}<button type="button" class="cwRemove" data-do="cwRemove" data-key="${html(pk)}" aria-label="Remove ${html(e.title)} from Continue Watching">${icon('close', 15)}</button></div>`;
@@ -1018,11 +1091,11 @@ function openContinueMenu(pk) {
   const layer = document.createElement('div');
   layer.className = 'layer cwMenuLayer';
   layer.innerHTML = `
-    ${e.img ? `<img class="cwMenuBg" alt="" src="${html(e.img)}">` : ''}
+    ${e.img ? `<img class="cwMenuBg" alt="" data-img-kind="bg" ${e.imdb ? `data-imdb="${html(e.imdb)}"` : ''}${imgFbAttr(e.fallbacks)} src="${html(e.img)}">` : ''}
     <div class="cwMenuShade"></div>
     <div class="cwMenu" role="dialog" aria-label="${html(e.title)}">
       <div class="cwMenuCard">
-        ${e.img ? `<img class="cwImg" alt="${html(e.title)}" src="${html(e.img)}">` : ''}
+        ${e.img ? `<img class="cwImg" alt="${html(e.title)}" data-img-kind="bg" ${e.imdb ? `data-imdb="${html(e.imdb)}"` : ''}${imgFbAttr(e.fallbacks)} src="${html(e.img)}">` : ''}
         <span class="wideShade"></span>
         ${e.left ? `<span class="cwLeft cwLeftRight">${html(e.left)}</span>` : ''}
         <span class="wideTitle">${html(e.title)}</span>
@@ -1519,6 +1592,21 @@ async function loadHomeCatalogsInner(force, gen) {
       return { m, warmDetail };
     });
     let running = 0;
+    // CS3 detail warming has its own small cap: a slow native
+    // series load used to hold a metadata slot until it
+    // finished, so later titles' metadata never prefetched
+    // before the tap (KING 2026-12-23).
+    let detailRunning = 0;
+    const detailQueue = [];
+    const pumpDetail = () => {
+      while (detailRunning < 2 && detailQueue.length) {
+        if (gen !== homeLoadGen) { detailQueue.length = 0; return; }
+        const m = detailQueue.shift();
+        detailRunning++;
+        Cs3.loadDetail(m).catch(() => null)
+          .then(() => { detailRunning--; pumpDetail(); });
+      }
+    };
     const pump = () => {
       while (running < 4 && queue.length) {
         if (gen !== homeLoadGen) { queue.length = 0; return; }
@@ -1534,8 +1622,8 @@ async function loadHomeCatalogsInner(force, gen) {
         // Cache CS3 details in background too (first 12 CS3
         // titles), so details open instantly — like addon
         // metadata prefetch.
-        const detailP = warmDetail ? Cs3.loadDetail(m).catch(() => null) : Promise.resolve();
-        Promise.allSettled([metaP, detailP]).then(() => { running--; pump(); });
+        if (warmDetail) { detailQueue.push(m); pumpDetail(); }
+        metaP.then(() => { running--; pump(); });
       }
     };
     pump();
@@ -1792,7 +1880,7 @@ async function openDetail(key) {
   }
   const type = base.type || 'movie';
   const id = base.id;
-  const { src: cover, imdb: coverImdb } = resolveInitialImg(base.background, base.poster, `${id || ''} ${base.imdb_id || ''}`, 'bg');
+  const { src: cover, imdb: coverImdb, fallbacks: coverFb } = resolveInitialImg(base.background, base.poster, `${id || ''} ${base.imdb_id || ''}`, 'bg');
   const saved = isSaved(key);
   const liked = isLiked(key);
   const watched = isWatched(key);
@@ -1811,7 +1899,7 @@ async function openDetail(key) {
     </div>
     <div class="scroll">
       <div class="artTop">
-        ${cover ? `<img alt="" fetchpriority="high" decoding="async" data-img-kind="bg" ${coverImdb ? `data-imdb="${html(coverImdb)}"` : ''} src="${html(cover)}">` : ''}
+        ${cover ? `<img alt="" fetchpriority="high" decoding="async" data-img-kind="bg" ${coverImdb ? `data-imdb="${html(coverImdb)}"` : ''}${imgFbAttr(coverFb)} src="${html(cover)}">` : ''}
         <div class="vignette"></div>
         <div class="dtTitleWrap">
           ${base.logo ? `<img class="dtLogo" alt="${html(base.name)}" data-title="${html(base.name)}" fetchpriority="high" decoding="async" data-img-kind="logo" src="${html(base.logo)}">` : `<h1 class="dtTitle">${html(base.name)}</h1>`}
@@ -1844,7 +1932,27 @@ async function openDetail(key) {
   });
   renderDetailTab(layer, currentMeta, initialTab);
 
-  const meta = await Stremio.fetchMeta(S.addons, type, id, base.name);
+  // Title logo keep-fetching (KING 2026-12-23): onPartial
+  // subscribes this page to the logo retry, so a logo that
+  // lands after first paint swaps in on its own. Swap only
+  // after the logo actually loads; a dead URL must not
+  // blank the title.
+  const applyLogo = (m) => {
+    if (!m?.logo || !layer.isConnected) return;
+    const cur = $('.dtLogo', layer);
+    if (cur && cur.getAttribute('src') === m.logo) return;
+    const tw = $('.dtTitleWrap', layer);
+    if (!tw) return;
+    const probe = new Image();
+    probe.onload = () => {
+      if (layer.isConnected) {
+        tw.innerHTML = `<img class="dtLogo" alt="${html(m.name || base.name)}" data-title="${html(m.name || base.name)}" fetchpriority="high" decoding="async" data-img-kind="logo" src="${html(m.logo)}">`;
+      }
+    };
+    probe.src = m.logo;
+  };
+  const meta = await Stremio.fetchMeta(S.addons, type, id, base.name,
+    { onPartial: applyLogo });
   if (!layer.isConnected) return;
   if (!meta) {
     // No meta anywhere: stop the loading text, keep catalog data.
@@ -1859,11 +1967,12 @@ async function openDetail(key) {
       seriesId: meta.id,
       seriesName: meta.name || meta.id,
       background: meta.background || meta.poster || '',
+      poster: meta.poster || '',
       videos: meta.videos.filter((v) => v && v.id),
     });
   }
 
-  const { src: bg, imdb: bgImdb } = resolveInitialImg(meta.background, meta.poster || cover, `${meta.id || id || ''} ${meta.imdb_id || ''}`, 'bg');
+  const { src: bg, imdb: bgImdb, fallbacks: bgFb } = resolveInitialImg(meta.background, [meta.poster, cover], `${meta.id || id || ''} ${meta.imdb_id || ''}`, 'bg');
   if (bg) {
     let topImg = $('.artTop > img:first-child', layer);
     if (!topImg) {
@@ -1875,26 +1984,10 @@ async function openDetail(key) {
       if (art) art.prepend(topImg);
     }
     if (topImg && topImg.getAttribute('src') !== bg && !deadImgUrls.has(bg)) {
-      if (bgImdb) topImg.dataset.imdb = bgImdb;
-      topImg.removeAttribute('data-fb-step');
-      topImg.classList.remove('imgDead');
-      topImg.src = bg;
+      setImgSrc(topImg, bg, bgFb, bgImdb);
     }
   }
-  if (meta.logo && !$('.dtLogo', layer)) {
-    // Swap title -> logo only after the logo actually loads;
-    // a dead logo URL must not blank the title.
-    const tw = $('.dtTitleWrap', layer);
-    if (tw) {
-      const probe = new Image();
-      probe.onload = () => {
-        if (layer.isConnected) {
-          tw.innerHTML = `<img class="dtLogo" alt="${html(meta.name)}" data-title="${html(meta.name)}" fetchpriority="high" decoding="async" data-img-kind="logo" src="${html(meta.logo)}">`;
-        }
-      };
-      probe.src = meta.logo;
-    }
-  }
+  applyLogo(meta);
   const ml = $('#dtMetaLine', layer);
   if (ml) ml.innerHTML = formatMetaRow(meta);
   const gt = $('#dtGenreText', layer);
@@ -1967,12 +2060,12 @@ function renderEpisodes(layer, meta, selectedSeason = null) {
   box.innerHTML = `${seasonBtns}<div>${list.map((ep) => {
     const eNum = Number(ep.episode ?? ep.number ?? 0);
     const title = ep.title || ep.name || ('Episode ' + eNum);
-    const { src: thumb, imdb: epImdb } = resolveInitialImg(ep.thumbnail, meta.background || meta.poster, meta.id, 'bg');
+    const { src: thumb, imdb: epImdb, fallbacks: epFb } = resolveInitialImg(ep.thumbnail, [meta.background, meta.poster], `${meta.id || ''} ${meta.imdbId || ''}`, 'bg');
     const epKey = `${baseKey}|${ep.id}`;
     const isLast = !!(lastEpId && ep.id === lastEpId);
     const label = `${meta.name} · S${curSeason} E${eNum}`;
     return `<button type="button" class="epRow${isLast ? ' lastEp' : ''}" data-do="playEp" data-key="${html(epKey)}" data-title="${html(label)}" data-imdb="${html(meta.id)}" data-ep="${html(ep.id)}">
-      ${thumb ? `<img class="epThumb" loading="lazy" decoding="async" data-img-kind="bg" ${epImdb ? `data-imdb="${html(epImdb)}"` : ''} alt="" src="${html(thumb)}">` : '<div class="epThumb"></div>'}
+      ${thumb ? `<img class="epThumb" loading="lazy" decoding="async" data-img-kind="bg" ${epImdb ? `data-imdb="${html(epImdb)}"` : ''}${imgFbAttr(epFb)} alt="" src="${html(thumb)}">` : '<div class="epThumb"></div>'}
       <div class="epMeta">
         <strong>${eNum}. ${html(title)}${isLast ? ' <span class="epLastTag">Last played</span>' : ''}</strong>
         ${ep.overview ? `<small>${html(ep.overview)}</small>` : ''}
@@ -2437,6 +2530,7 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
             seriesId: sid,
             seriesName: meta.name || displayTitle,
             background: meta.background || meta.poster || '',
+            poster: meta.poster || '',
             videos: meta.videos.filter((v) => v && v.id),
           });
           rememberItem(meta);
@@ -2694,7 +2788,7 @@ async function resolveSeriesEpisode(item) {
     videos = Array.isArray(meta?.videos) ? meta.videos.filter((v) => v && v.id) : [];
     if (videos.length) {
       seriesEpisodesMap.set(baseKey, {
-        seriesId: item.id, seriesName: item.name, background: item.background || '', videos,
+        seriesId: item.id, seriesName: item.name, background: item.background || '', poster: item.poster || '', videos,
       });
     }
   }
@@ -3061,8 +3155,10 @@ function buildSeriesLaunchPayload(entry) {
       const ov = v.overview ? String(v.overview).slice(0, 120) : '';
       const prog = progressForKey(`${baseKey}|${v.id}`);
       const pct = prog ? Math.round(prog.p * 100) : 0;
-      const thumb = v.thumbnail || cached.background || '';
-      return [sn, en, ttl, rel, ov, pct, String(v.id), thumb];
+      const thumb = normalizeImgUrl(v.thumbnail) || normalizeImgUrl(cached.background);
+      const alt = [cached.background, cached.poster]
+        .map(normalizeImgUrl).find((u) => u && u !== thumb) || '';
+      return [sn, en, ttl, rel, ov, pct, String(v.id), thumb, alt];
     });
 
     const addonEpId = /^tt\d+:/.test(epId) ? epId

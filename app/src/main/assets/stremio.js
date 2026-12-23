@@ -36,6 +36,7 @@ const Stremio = (() => {
   const catalogCache = new Map();
   const metaCache = new Map();
   const metaInflight = new Map();
+  const logoRetry = new Map();
   const streamCache = new Map();
   const inflight = new Map();
   const CACHE_TTL_MS = 10 * 60 * 1000;
@@ -566,12 +567,33 @@ const Stremio = (() => {
         return hit;
       };
       if (opts.strict) {
-        let hit = await searchStrict(clean, true);
-        // Year filter can miss (season/re-release year): retry
-        // unfiltered, same scoring rules.
-        if ((!hit || hit._yearRelaxed) && opts.year) {
-          hit = await searchStrict(clean, false) || hit;
-        }
+        // Series catalog year is often a season/latest year,
+        // not first-air year: the year-filtered search then
+        // misses and the unfiltered retry added a whole serial
+        // round trip (KING 2026-12-23 series metadata late).
+        // Series searches unfiltered first (scoring still uses
+        // the year); the filtered search only runs when that
+        // gives no solid match, e.g. a same-name remake.
+        const searchBoth = async (target) => {
+          if (kind !== 'tv' || !opts.year) {
+            const first = await searchStrict(target, true);
+            if (first && !first._yearRelaxed) return first;
+            return (opts.year ? await searchStrict(target, false) : null) || first;
+          }
+          const unfiltered = await searchStrict(target, false);
+          if (unfiltered && !unfiltered._yearRelaxed) return unfiltered;
+          // "Season 3" in the provider title proves the year
+          // is a season year: a first-air-year filtered search
+          // cannot match this series, only waste a round trip.
+          if (/\bseason\s*\d+|\bs\d{1,2}(?:e\d{1,3})?\b/i.test(String(nameHint || ''))) {
+            return unfiltered;
+          }
+          const filtered = await searchStrict(target, true);
+          const solid = [filtered, unfiltered].filter((h) => h && !h._yearRelaxed);
+          return solid.find((h) => h._matchYearExact) || solid[0] ||
+            filtered || unfiltered || null;
+        };
+        let hit = await searchBoth(clean);
         if (!hit || hit._yearRelaxed) {
           const alts = [...new Set([
             clean.split(':')[0].trim(),
@@ -580,9 +602,7 @@ const Stremio = (() => {
           ])].filter((a) => a && a !== clean && a.length >= 3);
           // Alt titles in parallel: serial retries made a
           // miss take three search round trips in a row.
-          const altHits = await Promise.all(alts.map(async (alt) =>
-            await searchStrict(alt, true) ||
-            (opts.year ? await searchStrict(alt, false) : null)));
+          const altHits = await Promise.all(alts.map((alt) => searchBoth(alt)));
           const altHit = altHits.find((h) => h && !h._yearRelaxed) ||
             altHits.find(Boolean);
           if (altHit && (!hit || !altHit._yearRelaxed)) hit = altHit;
@@ -784,6 +804,104 @@ const Stremio = (() => {
     }
     return saved;
   }
+  // Title logo keep-fetching (KING 2026-12-23): a missing or
+  // dead logo must not settle on plain text after one try.
+  // Visible consumers (hero/details, i.e. onPartial callers)
+  // keep retrying with backoff until a logo actually loads;
+  // prefetch without a subscriber never starts a retry loop.
+  function probeLogo(url) {
+    if (!url || typeof Image === 'undefined') return Promise.resolve(!!url);
+    return new Promise((resolve) => {
+      const img = new Image();
+      const timer = setTimeout(() => resolve(false), 8000);
+      img.onload = () => { clearTimeout(timer); resolve(true); };
+      img.onerror = () => { clearTimeout(timer); resolve(false); };
+      img.src = url;
+    });
+  }
+  function scheduleLogoRetry(cacheKey, addons, type, id, nameHint, opts, subs, deadUrl) {
+    if (!subs || !subs.size) return;
+    let entry = logoRetry.get(cacheKey);
+    if (!entry) {
+      // Cap live retry loops: oldest title gives up its slot
+      // to the one on screen now.
+      while (logoRetry.size >= 24) {
+        const oldest = logoRetry.keys().next().value;
+        clearTimeout(logoRetry.get(oldest)?.timer);
+        logoRetry.delete(oldest);
+      }
+      entry = { attempt: 0, timer: 0, subs: new Set(), dead: new Set(),
+        addons, type, id, nameHint, opts: { ...opts }, gen: metaCacheGen };
+      delete entry.opts.onPartial;
+      logoRetry.set(cacheKey, entry);
+    }
+    subs.forEach((fn) => entry.subs.add(fn));
+    entry.addons = addons; entry.type = type; entry.id = id;
+    entry.nameHint = nameHint;
+    entry.opts = { ...opts }; delete entry.opts.onPartial;
+    if (deadUrl) entry.dead.add(deadUrl);
+    if (entry.timer) return;
+    const delays = [4000, 10000, 20000, 40000, 60000];
+    const delay = delays[Math.min(entry.attempt, delays.length - 1)];
+    entry.timer = setTimeout(async () => {
+      entry.timer = 0;
+      if (entry.gen !== metaCacheGen || logoRetry.get(cacheKey) !== entry) return;
+      entry.attempt++;
+      const prev = metaCache.get(cacheKey)?.data ||
+        loadSavedMeta()[cacheKey] || null;
+      const fanout = (meta) => {
+        if (meta) entry.subs.forEach((fn) => { try { fn(meta); } catch (_) {} });
+      };
+      let meta = null;
+      try {
+        meta = await fetchMeta(entry.addons, entry.type, entry.id,
+          entry.nameHint, {
+            ...entry.opts, _force: true, _logoRetryInternal: true,
+            _deadLogos: [...entry.dead], onPartial: fanout,
+          });
+      } catch (_) {}
+      if (entry.gen !== metaCacheGen || logoRetry.get(cacheKey) !== entry) return;
+      if (meta?.logo && entry.dead.has(meta.logo)) meta = { ...meta, logo: '' };
+      // Same sources, different logo: IMDb id alone can still
+      // give one from the logo CDN when the picked URL is dead.
+      if (meta && !meta.logo) {
+        const imdb = meta.imdbId ||
+          (/^tt\d+$/.test(String(meta.id)) ? String(meta.id) : '');
+        const alt = imdb
+          ? `https://images.metahub.space/logo/medium/${imdb}/img` : '';
+        if (alt && !entry.dead.has(alt)) meta = { ...meta, logo: alt };
+      }
+      if (meta?.logo && await probeLogo(meta.logo)) {
+        // Persist the working logo so restart paints it at once.
+        cacheSet(metaCache, cacheKey,
+          { at: Date.now(), data: meta }, 60);
+        try {
+          const saved = loadSavedMeta();
+          saved[cacheKey] = meta;
+          persistSavedMeta();
+        } catch (_) {}
+        fanout(meta);
+        logoRetry.delete(cacheKey);
+        return;
+      }
+      if (meta?.logo) entry.dead.add(meta.logo);
+      // A failed retry must not erase metadata already known.
+      if (prev && !meta?.logo) {
+        const kept = meta ? { ...prev, ...meta, logo: prev.logo || '' } : prev;
+        cacheSet(metaCache, cacheKey, {
+          at: Date.now(), data: kept,
+          expiresAt: Date.now() + 30 * 60 * 1000,
+        }, 60);
+        try {
+          const saved = loadSavedMeta();
+          saved[cacheKey] = kept;
+          persistSavedMeta();
+        } catch (_) {}
+      }
+      scheduleLogoRetry(cacheKey, entry.addons, entry.type, entry.id,
+        entry.nameHint, entry.opts, entry.subs);
+    }, delay);
+  }
   async function fetchMeta(addons, type, id, nameHint, opts = {}) {
     const cacheKey = metaCacheKey(type, id, nameHint, opts);
     // Prefetch + tap share one fetch; without this the tap
@@ -794,6 +912,8 @@ const Stremio = (() => {
     const existing = metaInflight.get(cacheKey);
     if (existing) {
       if (opts.onPartial) existing.subs.add(opts.onPartial);
+      const retry = logoRetry.get(cacheKey);
+      if (retry && opts.onPartial) retry.subs.add(opts.onPartial);
       return existing.task;
     }
     const subs = new Set(opts.onPartial ? [opts.onPartial] : []);
@@ -806,11 +926,28 @@ const Stremio = (() => {
         if (metaInflight.get(cacheKey)?.task === task) metaInflight.delete(cacheKey);
       });
     metaInflight.set(cacheKey, { task, subs });
+    if (subs.size && !opts._logoRetryInternal) {
+      task.then(async (meta) => {
+        if (meta?.logo) {
+          if (await probeLogo(meta.logo)) {
+            const retry = logoRetry.get(cacheKey);
+            if (retry) { clearTimeout(retry.timer); logoRetry.delete(cacheKey); }
+            return;
+          }
+          scheduleLogoRetry(cacheKey, addons, type, id, nameHint,
+            opts, subs, meta.logo);
+          return;
+        }
+        scheduleLogoRetry(cacheKey, addons, type, id, nameHint, opts, subs);
+      }).catch(() => {
+        scheduleLogoRetry(cacheKey, addons, type, id, nameHint, opts, subs);
+      });
+    }
     return task;
   }
   async function fetchMetaOnce(addons, type, id, nameHint, opts, cacheKey) {
     const gen = metaCacheGen;
-    const hit = metaCache.get(cacheKey);
+    const hit = opts._force ? null : metaCache.get(cacheKey);
     // Complete positive hit: forever. Incomplete/transient
     // results carry an expiry so a later open can finish them
     // instead of being stuck with half metadata forever.
@@ -823,7 +960,7 @@ const Stremio = (() => {
     // persistent cache survives app restart.
     try {
       const saved = loadSavedMeta();
-      if (saved[cacheKey]) {
+      if (!opts._force && saved[cacheKey]) {
         if (!opts.strict || validStrictMeta(saved[cacheKey], type, id, nameHint, opts)) {
           cacheSet(metaCache, cacheKey, { at: Date.now(), data: saved[cacheKey] }, 60);
           return saved[cacheKey];
@@ -902,7 +1039,7 @@ const Stremio = (() => {
             clean, clean.split(':')[0].trim(),
             clean.replace(/^the\s+/i, '').trim(),
           ])].filter((a) => a && a.length >= 3) : [clean];
-          for (const target of targets) {
+          const searchTarget = async (target) => {
             const found = await fetchJson(
               `https://v3-cinemeta.strem.io/catalog/${t}/top/search=${encodeURIComponent(target)}.json`,
               6000, { retries: 1 });
@@ -910,15 +1047,25 @@ const Stremio = (() => {
               .filter((m) => m && /^tt\d+$/.test(String(m.id)) &&
                 (!m.type || m.type === t));
             if (opts.strict) {
-              hitM = pickStrictCandidate(
+              return pickStrictCandidate(
                 metas, target, opts.year, (m) => [m.name],
                 (m) => m.releaseInfo,
                 (m) => Math.min(3, (Number(m.imdbRating) || 0) / 3));
-            } else {
-              hitM = metas.find((m) => norm(m.name) === norm(clean)) ||
-                metas.find((m) => norm(m.name).startsWith(norm(clean)));
             }
-            if (hitM) break;
+            return metas.find((m) => norm(m.name) === norm(clean)) ||
+              metas.find((m) => norm(m.name).startsWith(norm(clean))) || null;
+          };
+          if (opts.strict && type === 'series' && targets.length > 1) {
+            // Variants together, preference order kept: serial
+            // misses cost a round trip each on series details.
+            const hits = await Promise.all(targets.map((target) =>
+              searchTarget(target).catch((e) => { noteImdbFailure(e); return null; })));
+            hitM = hits.find(Boolean) || null;
+          } else {
+            for (const target of targets) {
+              hitM = await searchTarget(target);
+              if (hitM) break;
+            }
           }
           if (!hitM) continue;
           // Catalog hit already has art/logo/rating: paint it
@@ -997,9 +1144,17 @@ const Stremio = (() => {
     // maybe-wrong title first and flipping it later is worse
     // than waiting for agreement. Exact title + exact year
     // (or no year hint) paints at once.
-    const highConfidence = (m) => !!m && !m._yearRelaxed &&
+    // Series exception (KING 2026-12-23): catalog year is a
+    // season year, first-air year differs, so exact-title
+    // series matches never passed the year-exact gate and
+    // nothing painted until every source + seasons finished.
+    // A strict-validated exact title paints at once; a later
+    // source conflict still overturns it via the merge.
+    const highConfidence = (m) => !!m &&
       (m._matchExact || opts.authoritativeId) &&
-      (!opts.year || m._matchYearExact);
+      (type === 'series'
+        ? !!m._matchExact || !!opts.authoritativeId
+        : !m._yearRelaxed && (!opts.year || m._matchYearExact));
     const gatedPartial = (m) => {
       if (opts.strict && !highConfidence(m)) return;
       if (opts.onPartial) { try { opts.onPartial(m); } catch (_) {} }
@@ -1032,8 +1187,15 @@ const Stremio = (() => {
       const asList = (v) => (Array.isArray(v) ? v : (v ? [v] : []));
       const mergeStrict = (tmdb, imdbMeta) => {
         if (!tmdb && !imdbMeta) return null;
-        if (!tmdb) return { ...imdbMeta, imdbId: imdbOf(imdbMeta) };
-        if (!imdbMeta) return { ...tmdb, imdbId: imdbOf(tmdb) };
+        const dead = new Set(opts._deadLogos || []);
+        const pickLogo = (m) => {
+          const imdb = imdbOf(m);
+          return [m.logo,
+            imdb ? `https://images.metahub.space/logo/medium/${imdb}/img` : '',
+          ].find((u) => u && !dead.has(u)) || '';
+        };
+        if (!tmdb) return { ...imdbMeta, imdbId: imdbOf(imdbMeta), logo: pickLogo(imdbMeta) };
+        if (!imdbMeta) return { ...tmdb, imdbId: imdbOf(tmdb), logo: pickLogo(tmdb) };
         const tmdbImdb = imdbOf(tmdb);
         const cineImdb = imdbOf(imdbMeta);
         if (tmdbImdb && cineImdb && tmdbImdb !== cineImdb) {
@@ -1043,8 +1205,10 @@ const Stremio = (() => {
         }
         const out = { ...tmdb };
         out.imdbId = tmdbImdb || cineImdb;
-        out.logo = tmdb.logo || imdbMeta.logo ||
-          (out.imdbId ? `https://images.metahub.space/logo/medium/${out.imdbId}/img` : '');
+        const deadLogos = new Set(opts._deadLogos || []);
+        out.logo = [tmdb.logo, imdbMeta.logo,
+          out.imdbId ? `https://images.metahub.space/logo/medium/${out.imdbId}/img` : '',
+        ].find((u) => u && !deadLogos.has(u)) || '';
         out.background = tmdb.background || imdbMeta.background || '';
         out.poster = tmdb.poster || imdbMeta.poster || '';
         out.description = tmdb.description || imdbMeta.description || '';
@@ -1084,6 +1248,14 @@ const Stremio = (() => {
         pTmdb.then((r) => { tmdb = okMeta(r.v) ? r.v : null; tmdbDone = true; emitPartial(); }),
         pImdb.then((r) => { imdbMeta = okMeta(r.v) ? r.v : null; imdbDone = true; emitPartial(); }),
       ]);
+      // Both sources settled: paint the merged metadata NOW.
+      // Cross-fill and TMDB season fetches below only enrich
+      // it; they used to hold the first paint hostage, worst
+      // on series (KING 2026-12-23).
+      const settled = mergeStrict(tmdb, imdbMeta);
+      if (settled && opts.onPartial) {
+        try { opts.onPartial(settled); } catch (_) {}
+      }
       // Cross-fill by IMDb id: one source matched and knows
       // the id, the other's title search missed. Fetch the
       // missing side directly by id instead of settling for
@@ -1110,33 +1282,36 @@ const Stremio = (() => {
         if (found && imdbOf(found) === want) tmdb = found;
       }
       let out = mergeStrict(tmdb, imdbMeta);
+      if (out && opts.onPartial) {
+        try { opts.onPartial(out); } catch (_) {}
+      }
       // Episodes from TMDB seasons when Cinemeta gave none
       // (miss, failure, or no episode data): episode
       // thumb/title/overview fill must not depend on one
-      // source. Seasons fetched capped-parallel, only on
-      // this miss, partial paint already done.
+      // source. Seasons fetched in parallel, only on this
+      // miss, partial paint already done.
       if (out && type === 'series' && !out.videos?.length &&
           tmdb?._tmdbId && tmdb._seasons?.length) {
         const seasons = tmdb._seasons.slice(0, 16);
         const videos = [];
         let seasonFailed = false;
-        for (let i = 0; i < seasons.length; i += 4) {
-          const batch = await Promise.all(seasons.slice(i, i + 4).map((n) =>
-            tmdbFetch(`/tv/${tmdb._tmdbId}/season/${n}`, tmdbNet)));
-          for (const sd of batch) {
-            if (!sd?.episodes?.length) { seasonFailed = true; continue; }
-            for (const e of sd.episodes) {
-              if (e?.episode_number == null) continue;
-              videos.push({
-                season: sd.season_number ?? e.season_number ?? 1,
-                episode: e.episode_number, number: e.episode_number,
-                title: e.name || '', name: e.name || '',
-                overview: e.overview || '',
-                thumbnail: e.still_path
-                  ? `https://image.tmdb.org/t/p/w300${e.still_path}` : '',
-                released: e.air_date || '',
-              });
-            }
+        // All seasons together: batches of 4 made an 8-season
+        // series wait two serial round trips for episode fill.
+        const batch = await Promise.all(seasons.map((n) =>
+          tmdbFetch(`/tv/${tmdb._tmdbId}/season/${n}`, tmdbNet)));
+        for (const sd of batch) {
+          if (!sd?.episodes?.length) { seasonFailed = true; continue; }
+          for (const e of sd.episodes) {
+            if (e?.episode_number == null) continue;
+            videos.push({
+              season: sd.season_number ?? e.season_number ?? 1,
+              episode: e.episode_number, number: e.episode_number,
+              title: e.name || '', name: e.name || '',
+              overview: e.overview || '',
+              thumbnail: e.still_path
+                ? `https://image.tmdb.org/t/p/w300${e.still_path}` : '',
+              released: e.air_date || '',
+            });
           }
         }
         if (videos.length) {
@@ -1157,7 +1332,7 @@ const Stremio = (() => {
         }
         return null;
       }
-      const incomplete = out._incomplete ||
+      const incomplete = out._incomplete || !out.logo ||
         (sourceFailed && (!imdbOf(out) ||
           (type === 'series' && !out.videos?.length) ||
           (!out.logo && !out.background && !out.poster)));
@@ -1185,17 +1360,31 @@ const Stremio = (() => {
       const rest = await Promise.all([pImdb, pAddon]);
       imdbMeta = rest[0].v; meta = rest[1].v;
     }
+    const finishMeta = (out) => {
+      if (!out) return null;
+      const deadLogos = new Set(opts._deadLogos || []);
+      if (out.logo && deadLogos.has(out.logo)) out = { ...out, logo: '' };
+      if (!out.logo) {
+        const imdb = out.imdbId ||
+          (/^tt\d+$/.test(String(out.id)) ? String(out.id) : '');
+        const alt = imdb
+          ? `https://images.metahub.space/logo/medium/${imdb}/img` : '';
+        if (alt && !deadLogos.has(alt)) out = { ...out, logo: alt };
+      }
+      // Logo-less metadata is never cached forever: the logo
+      // retry (and the next open) must be able to complete it.
+      return out.logo ? saveMeta(out) : saveIncomplete(out);
+    };
     if (tmdb) {
       if (type === 'series' && !tmdb.videos?.length) {
         const eps = imdbMeta?.videos?.length ? imdbMeta : meta;
         if (eps?.videos?.length) tmdb.videos = eps.videos;
       }
-      return saveMeta(tmdb);
+      return finishMeta(tmdb);
     }
-    if (imdbMeta) return saveMeta(imdbMeta);
+    if (imdbMeta) return finishMeta(imdbMeta);
     if (!meta) return null;
-    const out = meta;
-    return saveMeta(out);
+    return finishMeta(meta);
   }
 
   function sanitizeStream(s) {
@@ -1414,6 +1603,8 @@ const Stremio = (() => {
 
   function clearCaches() {
     metaCacheGen++;
+    logoRetry.forEach((entry) => clearTimeout(entry.timer));
+    logoRetry.clear();
     catalogCache.clear();
     metaCache.clear();
     metaInflight.clear();

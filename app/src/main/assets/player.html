@@ -724,11 +724,14 @@
         max-width: 90%;
         text-align: center;
       }
+      /* Reload sits where Skip Intro/Credits sits
+         (right, above the seekbar), not over the
+         volume slider on the right edge. */
       #retryStream {
         position: absolute;
-        right: var(--edge);
-        top: 47%;
-        transform: translateY(-50%);
+        right: 5vw;
+        bottom: 18vh;
+        z-index: 30;
         background: rgba(25, 25, 29, 0.949);
         border: 1px solid rgba(255, 255, 255, 0.161);
         border-radius: 23px;
@@ -742,6 +745,10 @@
       #modal:not([hidden]) ~ #retryStream,
       body.locked #retryStream {
         display: none;
+      }
+      /* Same spot as Skip Intro/Credits: never stack both. */
+      #retryStream:not([hidden]) ~ #skipBtn {
+        display: none !important;
       }
       body.show #buffer {
         top: 49.4%;
@@ -769,7 +776,6 @@
         }
         #retryStream {
           padding: 0 11px;
-          right: 3vw;
         }
       }
       @media (max-width: 540px) {
@@ -2817,20 +2823,29 @@
           card.setAttribute('aria-label',title+(i===idx?', current episode':''));
           const scene=make('span','scene',null,card);
           const img=make('img','',null,scene);img.alt='';img.id='episode-image-'+i;
-          const thumbUrl = entry[7] && /^https?:\/\//i.test(entry[7]) ? entry[7]
-            : (() => { const m = String(entry[6] || '').match(/\b(tt\d{5,10})\b/i);
-                return m ? 'https://images.metahub.space/background/medium/' + m[1].toLowerCase() + '/img' : ''; })();
-          if(thumbUrl){
+          // Thumb chain: episode still -> series background/
+          // poster (entry[8]) -> Metahub background/poster.
+          // A dead still used to blank the card whenever the
+          // episode id carried no IMDb id (CS3), and a
+          // transient failure got no retry at all.
+          const ttMatch=String(entry[6]||'').match(/\b(tt\d{5,10})\b/i);
+          const thumbChain=[entry[7],entry[8],
+            ttMatch?'https://images.metahub.space/background/medium/'+ttMatch[1].toLowerCase()+'/img':'',
+            ttMatch?'https://images.metahub.space/poster/medium/'+ttMatch[1].toLowerCase()+'/img':'']
+            .filter((u,i,a)=>u&&/^https?:\/\//i.test(u)&&a.indexOf(u)===i);
+          if(thumbChain.length){
+            let ti=0,retried=false;
             img.onload=()=>img.classList.add('live');
             img.onerror=()=>{
-              if(img.dataset.fb)return;
-              img.dataset.fb='1';
-              const m=String(entry[6]||'').match(/\b(tt\d{5,10})\b/i);
-              if(m)img.src='https://images.metahub.space/background/medium/'+m[1].toLowerCase()+'/img';
+              if(!retried){retried=true;
+                setTimeout(()=>{if(img.isConnected)img.src=thumbChain[ti];},1000);
+                return;}
+              retried=false;ti++;
+              if(ti<thumbChain.length)img.src=thumbChain[ti];
             };
             img.loading='lazy';
             img.decoding='async';
-            img.src=thumbUrl;
+            img.src=thumbChain[0];
           }
           if(i!==idx)make('i','',null,scene).innerHTML=icon('play');
           const pct=i===idx&&state.d?current()*100/state.d:entry[5]||0;

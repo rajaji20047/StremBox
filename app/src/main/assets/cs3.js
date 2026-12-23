@@ -235,13 +235,21 @@ const Cs3 = (() => {
     save();
   }
 
+  function artUrl(u, base) {
+    const t = String(u || '').trim();
+    if (!t) return '';
+    if (t.startsWith('//')) return 'https:' + t;
+    if (/^(https?:|data:image\/)/i.test(t)) return t;
+    try { return new URL(t, base).href; } catch (_) { return ''; }
+  }
+
   function toItem(m) {
     return {
       id: 'cs3:' + m.cs3Plugin + ':' + encodeURIComponent(m.cs3Provider || '') + ':' + encodeURIComponent(m.url),
       type: m.type === 'series' ? 'series' : 'movie',
       name: m.name,
-      poster: m.poster || '',
-      background: m.poster || '',
+      poster: artUrl(m.poster, m.url),
+      background: artUrl(m.poster, m.url),
       genres: Array.isArray(m.genres) ? m.genres : [],
       year: Number(m.year) || 0,
       releaseInfo: m.year ? String(m.year) : '',
@@ -257,7 +265,7 @@ const Cs3 = (() => {
     const out = [];
     for (const m of list || []) {
       if (!m || !m.name || !m.url) continue;
-      if (!m.poster && !keepNoPoster) continue;
+      if (!artUrl(m.poster, m.url) && !keepNoPoster) continue;
       const item = toItem(m);
       const k = item.type + ':' + item.id;
       if (seen.has(k)) continue;
@@ -487,7 +495,20 @@ const Cs3 = (() => {
       return Promise.reject(new Error('Provider is off'));
     }
     const cachedDetail = detailCache.get(cacheKey);
-    if (!force && cachedDetail && Date.now() - (cachedDetail._cachedAt || 0) < 15 * 60 * 1000) {
+    if (cachedDetail) {
+      // The disk cache strips `plugin` before saving, so a
+      // detail restored after restart has none — link
+      // fetching then died on plugin.id (KING 2026-12-23).
+      // Reattach the live plugin/provider on every return.
+      cachedDetail.plugin = plugin;
+      if (!cachedDetail.provider) cachedDetail.provider = item.cs3Provider;
+    }
+    // Fresh cached detail returns at once only with a logo:
+    // logo-less cache goes through stale-while-revalidate so
+    // the title logo keeps fetching until it lands (KING
+    // 2026-12-23) instead of settling on plain text.
+    if (!force && cachedDetail && cachedDetail.logo &&
+        Date.now() - (cachedDetail._cachedAt || 0) < 15 * 60 * 1000) {
       return Promise.resolve(cachedDetail);
     }
     const startLoad = () => {
@@ -581,8 +602,10 @@ const Cs3 = (() => {
     r.recommendations = cleanItems(r.recommendations)
       .filter((m) => providerOn(p, m.cs3Provider));
     r.episodes = (r.episodes || []).filter((e) => e && e.data);
-    r.logo = r.logo || '';
-    r.background = r.background || r.poster || '';
+    r.poster = artUrl(r.poster, item.cs3Url);
+    r.background = artUrl(r.background, item.cs3Url) || r.poster;
+    r.logo = artUrl(r.logo, item.cs3Url);
+    for (const e of r.episodes) e.poster = artUrl(e.poster, item.cs3Url);
     r.cast = Array.isArray(r.cast) ? r.cast : [];
     r.director = [];
     r.writer = [];
@@ -656,13 +679,15 @@ const Cs3 = (() => {
         meta = await Stremio.fetchMeta(addons, detailType, item.id, r.name || item.name,
           { strict: true, year: detailYear, onPartial }).catch(() => null);
       } else if (r.name && !ttInUrl &&
-          (!meta || !meta.imdbId ||
-           (detailType === 'series' && !meta.videos?.length)) &&
+          (!meta || !meta.imdbId) &&
           (r.name !== item.name || detailYear !== matchOpts.year ||
            detailType !== item.type)) {
         // Catalog match landed but without an IMDb id (cross
-        // links) or episodes: the detail's own name/year/type
-        // gets one strict retry before settling for incomplete.
+        // links): the detail's own name/year/type gets one
+        // strict retry. Missing episode fill alone no longer
+        // triggers a second full metadata race — cross-fill
+        // and TMDB seasons already tried, and the retry made
+        // series metadata land twice as late (KING 2026-12-23).
         const retry = await Stremio.fetchMeta(addons, detailType, item.id, r.name,
           { strict: true, year: detailYear, onPartial }).catch(() => null);
         if (retry && (!meta || retry.imdbId || retry.videos?.length)) meta = retry;
@@ -695,6 +720,7 @@ const Cs3 = (() => {
   // apply exactly like addons. Order is not built here — auto
   // pick by probe, link box by arrival order (addon rule).
   async function linkEntries(plugin, provider, data, title, playKey, force = false) {
+    if (!plugin) throw new Error('Plugin not installed');
     if (!providerOn(plugin, provider)) return [];
     const cacheKey = plugin.id + '|' + provider + '|' + data;
     if (!force && linksCache.has(cacheKey)) {
@@ -969,7 +995,7 @@ function openCs3Page() {
     const repos = Cs3.state().repos;
     box.innerHTML = repos.length ? repos.map((r, i) => `
       <div class="setting">${icon('link', 22)}
-        <span class="flex">${html(r.name)}<small>${html(r.url)}</small></span>
+        <span class="flex"><span class="cs3RepoName">${html(r.name)}</span><small>${html(r.url)}</small></span>
         <button type="button" class="cta" style="padding:0 16px;flex:none;color:#ff6b6b;"
           data-cs3-remove-repo="${i}">Remove</button>
       </div>`).join('')
@@ -1232,7 +1258,8 @@ function rememberCs3Episodes(item, detail) {
   seriesEpisodesMap.set(baseKey, {
     seriesId: item.id,
     seriesName: detail.name,
-    background: detail.poster || item.background || '',
+    background: detail.background || detail.poster || item.background || '',
+    poster: detail.poster || item.poster || '',
     videos: detail.episodes.map((e) => ({
       id: cs3EpisodeId(e),
       season: e.season || 1,
@@ -1314,8 +1341,8 @@ function cs3DetailMeta(item, detail) {
     id: item.id,
     type: eps.length ? 'series' : item.type,
     name: detail?.name || item.name,
-    poster: detail?.poster || item.poster || '',
-    background: detail?.background || detail?.poster || item.background || item.poster || '',
+    poster: normalizeImgUrl(detail?.poster) || normalizeImgUrl(item.poster),
+    background: normalizeImgUrl(detail?.background) || normalizeImgUrl(detail?.poster) || normalizeImgUrl(item.background) || normalizeImgUrl(item.poster),
     logo: detail?.logo || item.logo ||
       (detail?.imdbId ? 'https://images.metahub.space/logo/medium/' + detail.imdbId + '/img' : ''),
     description: detail?.plot || item.description || '',
@@ -1336,7 +1363,7 @@ function cs3DetailMeta(item, detail) {
       episode: e.episode || 0,
       title: e.name || '',
       overview: e.description || '',
-      thumbnail: e.poster || '',
+      thumbnail: normalizeImgUrl(e.poster),
     })),
   };
 }
@@ -1373,7 +1400,9 @@ async function openCs3Detail(key) {
   // when the metadata is already on the phone.
   try {
     const cm = Stremio.cachedMeta(item.type, item.id, item.name,
-      { strict: true, year: Number(item.year) || Stremio.yearHint(item.name) });
+      { strict: true, year: Number(item.year) ||
+        Number(String(item.releaseInfo || '').slice(0, 4)) ||
+        Stremio.yearHint(item.name) });
     if (cm) {
       currentMeta = {
         ...currentMeta,
@@ -1395,7 +1424,7 @@ async function openCs3Detail(key) {
   } catch (_) {}
   let isSeries = item.type === 'series';
   let activeTab = isSeries ? 'episodes' : 'similar';
-  const cover = currentMeta.background || item.background || item.poster || '';
+  const { src: cover, imdb: coverImdb, fallbacks: coverFb } = resolveInitialImg(currentMeta.background, [currentMeta.poster, item.poster], currentMeta.imdbId, 'bg');
   const genreText = currentMeta.genres.length
     ? currentMeta.genres.slice(0, 4).map(html).join(' &bull; ')
     : (isSeries ? 'TV Series' : 'Movie');
@@ -1407,7 +1436,7 @@ async function openCs3Detail(key) {
     </div>
     <div class="scroll">
       <div class="artTop">
-        ${cover ? `<img alt="" fetchpriority="high" decoding="async" data-img-kind="bg" src="${html(cover)}">` : ''}
+        ${cover ? `<img alt="" fetchpriority="high" decoding="async" data-img-kind="bg" ${coverImdb ? `data-imdb="${html(coverImdb)}"` : ''}${imgFbAttr(coverFb)} src="${html(cover)}">` : ''}
         <div class="vignette"></div>
         <div class="dtTitleWrap">
           ${currentMeta.logo ? `<img class="dtLogo" alt="${html(item.name)}" data-title="${html(item.name)}" fetchpriority="high" decoding="async" data-img-kind="logo" src="${html(currentMeta.logo)}">` : `<h1 class="dtTitle">${html(item.name)}</h1>`}
@@ -1463,7 +1492,10 @@ async function openCs3Detail(key) {
       // logo/meta back to the plugin item before rematching.
       currentMeta = cs3DetailMeta(item, null);
       const bg0 = $('.artTop > img:first-child', layer);
-      if (bg0 && currentMeta.background) bg0.src = currentMeta.background;
+      if (bg0 && currentMeta.background) {
+        setImgSrc(bg0, normalizeImgUrl(currentMeta.background),
+          [normalizeImgUrl(currentMeta.poster)].filter(Boolean), currentMeta.imdbId);
+      }
       const tw0 = $('.dtTitleWrap', layer);
       if (tw0) tw0.innerHTML = `<h1 class="dtTitle">${html(item.name)}</h1>`;
       const ml0 = $('#dtMetaLine', layer);
@@ -1494,18 +1526,22 @@ async function openCs3Detail(key) {
     };
     const bgImg = $('.artTop > img:first-child', layer);
     if (bgImg && currentMeta.background && bgImg.getAttribute('src') !== currentMeta.background) {
-      bgImg.src = currentMeta.background;
+      setImgSrc(bgImg, normalizeImgUrl(currentMeta.background),
+        [normalizeImgUrl(currentMeta.poster)].filter(Boolean), imdbId);
     }
-    if (currentMeta.logo && !$('.dtLogo', layer)) {
+    const logoEl0 = $('.dtLogo', layer);
+    if (currentMeta.logo &&
+        (!logoEl0 || logoEl0.getAttribute('src') !== currentMeta.logo)) {
       const tw = $('.dtTitleWrap', layer);
       if (tw) {
+        const logoUrl = currentMeta.logo;
         const probe = new Image();
         probe.onload = () => {
-          if (layer.isConnected && !$('.dtLogo', layer)) {
-            tw.innerHTML = `<img class="dtLogo" alt="${html(item.name)}" data-title="${html(item.name)}" fetchpriority="high" decoding="async" data-img-kind="logo" src="${html(currentMeta.logo)}">`;
+          if (layer.isConnected) {
+            tw.innerHTML = `<img class="dtLogo" alt="${html(item.name)}" data-title="${html(item.name)}" fetchpriority="high" decoding="async" data-img-kind="logo" src="${html(logoUrl)}">`;
           }
         };
-        probe.src = currentMeta.logo;
+        probe.src = logoUrl;
       }
     }
     const ml = $('#dtMetaLine', layer);
@@ -1549,8 +1585,9 @@ async function openCs3Detail(key) {
   });
   rememberCs3Episodes(item, detail);
 
-  const bg = currentMeta.background;
-  if (bg && !deadImgUrls.has(bg)) {
+  const { src: bg, imdb: bgImdb, fallbacks: bgFb } = resolveInitialImg(
+    currentMeta.background, [currentMeta.poster, item.poster], currentMeta.imdbId, 'bg');
+  if (bg) {
     let topImg = $('.artTop > img:first-child', layer);
     if (!topImg) {
       topImg = document.createElement('img');
@@ -1559,9 +1596,7 @@ async function openCs3Detail(key) {
       $('.artTop', layer)?.prepend(topImg);
     }
     if (topImg && topImg.getAttribute('src') !== bg) {
-      topImg.removeAttribute('data-fb-step');
-      topImg.classList.remove('imgDead');
-      topImg.src = bg;
+      setImgSrc(topImg, bg, bgFb, bgImdb);
     }
   }
   const logoEl = $('.dtLogo', layer);
