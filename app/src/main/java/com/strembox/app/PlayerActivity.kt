@@ -1125,6 +1125,10 @@ class PlayerActivity : AppCompatActivity() {
         m.setOptionString("cache-dir", cacheDir.path)
         m.setOptionString("vo", "gpu-next")
         m.setOptionString("profile", "fast")
+        // Two frames in flight instead of the default three:
+        // each swapchain frame is a full-screen texture held
+        // in RAM/GPU memory during the OOM peak.
+        m.setOptionString("swapchain-depth", "2")
         m.setOptionString("force-window", "no")
         m.setOptionString("idle", "yes")
         // Decoder switch: Auto = auto-safe (based on the
@@ -1134,10 +1138,12 @@ class PlayerActivity : AppCompatActivity() {
         m.setOptionString("hr-seek-framedrop", "yes")
         m.setOptionString("framedrop", "decoder+vo")
         // Decoder threads capped: 0 = one thread per core,
-        // every thread holds frame buffers; in SW decode of
-        // 4K that is a memory peak of its own (OOM kill,
-        // KING 2026-12-23, exit reason=2 oom_kill).
-        m.setOptionString("vd-lavc-threads", "4")
+        // every thread buffers extra frames (mpv's own
+        // low-latency profile note). 2 after the second OOM
+        // kill (KING 2026-12-23, PSS 241->382MB in a minute
+        // on mediacodec-copy, where every queued frame is a
+        // full RAM copy).
+        m.setOptionString("vd-lavc-threads", "2")
         // Smooth playback (KING 2026-12-23), normal-player
         // settings only: display-vdrop paces frames to the
         // display (drop/repeat) instead of audio-clock judder;
@@ -1162,18 +1168,22 @@ class PlayerActivity : AppCompatActivity() {
         m.setOptionString("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5")
         // KING 2026-12-21: MPV keeps 30s ahead cache.
         // cache-secs stays the 30s target; the byte caps are
-        // the memory ceiling and came down after the OOM
-        // kill (KING 2026-12-23, exit reason=2 oom_kill):
-        // 192+32MiB of demuxer cache on top of two WebViews,
-        // CS3 catalogs and mediacodec-copy frames is what
-        // the low-memory killer took. 64MiB still holds 30s
-        // of a ~17Mbps stream, past the 3GB pick cap. No
+        // the memory ceiling. 192+32MiB was OOM-killed, then
+        // 64+16MiB was killed again (KING 2026-12-23 log:
+        // PSS 241->382MB within a minute, oom_kill): the
+        // cache filling to its cap is most of that growth,
+        // on top of mediacodec-copy frame copies (direct
+        // mediacodec needs the mediacodec_embed VO, so with
+        // gpu-next copy is the only hardware path). 32MiB
+        // still holds 30s of a ~8.5Mbps stream, which covers
+        // the 3GB pick cap for a typical episode/movie; a
+        // fatter stream just banks fewer seconds. No
         // cache-pause: play does not wait for the full bank.
         m.setOptionString("cache", "yes")
         m.setOptionString("cache-secs", "30")
         m.setOptionString("demuxer-readahead-secs", "30")
-        m.setOptionString("demuxer-max-bytes", "64MiB")
-        m.setOptionString("demuxer-max-back-bytes", "16MiB")
+        m.setOptionString("demuxer-max-bytes", "32MiB")
+        m.setOptionString("demuxer-max-back-bytes", "8MiB")
         m.setOptionString("user-agent", DEFAULT_UA)
         // Zoom must not move subtitle position.
         m.setOptionString("sub-use-margins", "yes")
@@ -2108,14 +2118,17 @@ class PlayerActivity : AppCompatActivity() {
                     // Save resume point every 5s while playing, so a crash
                     // or force-stop does not lose the whole session.
                     val now = System.currentTimeMillis()
-                    // Memory evidence once a minute: if the
+                    // Memory evidence every 20s: if the
                     // low-memory killer takes the process
                     // again, Player Logs shows how big it had
                     // grown instead of another guess.
-                    if (hasReportedStart && now - lastMemLogAtMs >= 60_000L) {
+                    if (hasReportedStart && now - lastMemLogAtMs >= 20_000L) {
                         lastMemLogAtMs = now
                         val pssKb = android.os.Debug.getPss()
-                        plog("memory pssMb=${pssKb / 1024} hwdec=${mpvHwdecCurrent ?: "-"}")
+                        plog(
+                            "memory pssMb=${pssKb / 1024} hwdec=${mpvHwdecCurrent ?: "-"} " +
+                                "cacheSec=${mpvCacheTimeMs / 1000} video=${mpvDisplayW}x${mpvDisplayH}",
+                        )
                     }
                     if (hasReportedStart && !userPaused && lastPositionMs > 3000L &&
                         now - lastProgressSaveAtMs >= 5_000L
@@ -2502,6 +2515,28 @@ class PlayerActivity : AppCompatActivity() {
         if (wasPlayingBeforePause && !userPaused) {
             wasPlayingBeforePause = false
             if (mpvActive) mpvExec { it.setPropertyBoolean("pause", false) }
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        // The player is the foreground memory peak, so the
+        // trim callback must shed here too, not only in
+        // MainActivity (second OOM kill, KING 2026-12-23).
+        // Critical: drop the demuxer bank before the
+        // low-memory killer takes the whole process; play
+        // re-buffers from the network instead of dying.
+        if (level >= TRIM_MEMORY_RUNNING_LOW) {
+            plog("trim memory level=$level pssMb=${android.os.Debug.getPss() / 1024}")
+            if (::overlay.isInitialized) {
+                try { overlay.clearCache(false) } catch (_: Throwable) {}
+            }
+            if (realFrameShown) clearPosterBitmap()
+        }
+        if (level >= TRIM_MEMORY_RUNNING_CRITICAL && mpvActive) {
+            mpvExec { m ->
+                try { m.command(arrayOf("drop-buffers")) } catch (_: Throwable) {}
+            }
         }
     }
 

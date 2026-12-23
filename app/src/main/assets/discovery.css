@@ -766,13 +766,25 @@
 /* Detail page expands up like a preview opening; artwork
    settles, logo grows, info lines rise in order. */
 /* Transform only: fading the whole opaque layer lets the
-   page behind ghost through the poster and text. */
+   page behind ghost through the poster and text.
+   Gentler curve and shorter travel than the generic layer
+   slide: the old front-loaded ease-out did most of the
+   move in the first frames, then crept, which read as a
+   jump-then-drift from the poster tap. */
 @keyframes detailIn {
-  from { transform: translate3d(0, 26px, 0) scale(0.98); }
+  from { transform: translate3d(0, 18px, 0) scale(0.985); }
   to { transform: none; }
 }
-.layer.detail { animation: detailIn 430ms var(--ease-out) both; transform-origin: 50% 100%; }
-.artTop > img { animation: billboardSettle 1100ms var(--ease-out) both; }
+.layer.detail {
+  animation: detailIn 480ms cubic-bezier(0.32, 0.72, 0, 1) both;
+  transform-origin: 50% 100%;
+  will-change: transform;
+  backface-visibility: hidden;
+}
+/* Artwork settle starts as the layer lands, not during it:
+   two nested transforms resampling one full-width bitmap
+   at once is what made the open stutter on mid phones. */
+.artTop > img { animation: billboardSettle 900ms var(--ease-out) 160ms both; }
 .dtLogo, .dtTitle { animation: logoGrow 500ms var(--ease-out) 40ms both; }
 .dtMetaLine { animation: heroTextIn 420ms var(--ease-out) 110ms both; }
 .dtGenreText { animation: heroTextIn 420ms var(--ease-out) 150ms both; }
@@ -808,8 +820,8 @@
 /* Detail close must win over the detail entrance animation. */
 .layer.detail.closing {
   animation: none;
-  transition: transform 240ms cubic-bezier(0.4, 0, 0.7, 0.4), opacity 220ms ease;
-  transform: translate3d(0, 26px, 0) scale(0.98);
+  transition: transform 260ms cubic-bezier(0.4, 0, 0.7, 0.4), opacity 240ms ease;
+  transform: translate3d(0, 18px, 0) scale(0.985);
   opacity: 0;
   pointer-events: none;
 }
