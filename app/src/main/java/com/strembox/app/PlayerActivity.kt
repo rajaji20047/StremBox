@@ -535,6 +535,28 @@ class PlayerActivity : AppCompatActivity() {
                 override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
                     return !(url?.startsWith("file:///android_asset/") ?: false)
                 }
+
+                override fun onRenderProcessGone(
+                    view: WebView?,
+                    detail: android.webkit.RenderProcessGoneDetail?,
+                ): Boolean {
+                    // The recreated overlay must handle a
+                    // second renderer death too; without this
+                    // the default kills the whole app process
+                    // mid-playback (KING 2026-12-23).
+                    plog("overlay render gone crashed=${detail?.didCrash()}")
+                    overlayReady = false
+                    handler.post {
+                        if (destroyed) return@post
+                        try {
+                            (this@PlayerActivity.overlay.parent as? ViewGroup)
+                                ?.removeView(this@PlayerActivity.overlay)
+                            this@PlayerActivity.overlay.destroy()
+                        } catch (_: Throwable) {}
+                        buildOverlayAgain()
+                    }
+                    return true
+                }
             }
         }
         root.addView(overlay)
@@ -2062,6 +2084,7 @@ class PlayerActivity : AppCompatActivity() {
     private fun startTicker() {
         val r = object : Runnable {
             override fun run() {
+                try {
                 if (!destroyed) {
                     maybeCaptureFreezeFrame()
                     syncFreezeFrame()
@@ -2083,6 +2106,9 @@ class PlayerActivity : AppCompatActivity() {
                         lastProgressSaveAtMs = now
                         saveCurrentProgress()
                     }
+                }
+                } catch (t: Throwable) {
+                    plog("ticker failed: ${t.javaClass.simpleName}: ${t.message}")
                 }
                 handler.postDelayed(this, 500)
             }
@@ -2443,7 +2469,9 @@ class PlayerActivity : AppCompatActivity() {
         // rebind it, otherwise audio will play and video stays black
         // (KING 2026-12-22).
         handler.postDelayed({
-            if (destroyed || isFinishing) return@postDelayed
+            if (destroyed || isFinishing || !::mpvSurface.isInitialized) {
+                return@postDelayed
+            }
             val surf = mpvSurface.holder.surface
             if (mpvActive && surf?.isValid == true && !mpvSurfaceAttached) {
                 attachMpvSurfaceAndLoad(surf, mpvSurface.width, mpvSurface.height)

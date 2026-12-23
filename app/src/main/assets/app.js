@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '1.9.8'; } catch (_) { return '1.9.8'; }
+  try { return native?.getAppVersion?.() || '1.9.9'; } catch (_) { return '1.9.9'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -1276,22 +1276,23 @@ function homeRowsHtml() {
            ${btn('addons', 'Manage Addons', 'Manage Stremio Addons', 'cta primary')}
          </div>`;
   }
-  return renderContinueRow() +
-        homeRows.map((r, idx) => {
-          // User layout override from Catalog Manager: 'auto' | 'portrait' | 'land'
-          const prefLay = S.catalogPrefs?.layout?.[r.key] || 'auto';
-          const isRank = prefLay === 'auto' && idx === 0 && r.items.length >= 5;
-          const isLand = prefLay === 'land' || (prefLay === 'auto' && !isRank && (idx % 3 === 1));
-          const label = `${r.title} · ${r.type === 'series' ? 'Series' : 'Movies'}`;
-          const railCls = isRank ? 'ranking' : (isLand ? 'land' : '');
-          const cardsHtml = isLand
-            ? r.items.slice(0, 16).map((m, i) => wideCard(m, idx === 0 && i < 4)).join('')
-            : r.items.slice(0, isRank ? 10 : 20).map((m, i) => posterCard(m, isRank ? i + 1 : 0, idx === 0 && i < 6)).join('');
-          return `<section class="row">
-            <h2>${btn('openCatalog', label, html(r.title) + `<span class="rowHeadMeta">${html(r.type === 'series' ? 'Series' : 'Movies')} · ${html(r.addonName)}</span>` + icon('right', 18), 'rowTitle', r.key)}</h2>
-            <div class="rail ${railCls}">${cardsHtml}</div>
-          </section>`;
-        }).join('');
+  return renderContinueRow() + homeRows.map(homeRowHtml).join('');
+}
+
+function homeRowHtml(r, idx) {
+  // User layout override from Catalog Manager: 'auto' | 'portrait' | 'land'
+  const prefLay = S.catalogPrefs?.layout?.[r.key] || 'auto';
+  const isRank = prefLay === 'auto' && idx === 0 && r.items.length >= 5;
+  const isLand = prefLay === 'land' || (prefLay === 'auto' && !isRank && (idx % 3 === 1));
+  const label = `${r.title} · ${r.type === 'series' ? 'Series' : 'Movies'}`;
+  const railCls = isRank ? 'ranking' : (isLand ? 'land' : '');
+  const cardsHtml = isLand
+    ? r.items.slice(0, 16).map((m, i) => wideCard(m, idx === 0 && i < 4)).join('')
+    : r.items.slice(0, isRank ? 10 : 20).map((m, i) => posterCard(m, isRank ? i + 1 : 0, idx === 0 && i < 6)).join('');
+  return `<section class="row">
+    <h2>${btn('openCatalog', label, html(r.title) + `<span class="rowHeadMeta">${html(r.type === 'series' ? 'Series' : 'Movies')} · ${html(r.addonName)}</span>` + icon('right', 18), 'rowTitle', r.key)}</h2>
+    <div class="rail ${railCls}">${cardsHtml}</div>
+  </section>`;
 }
 
 // Spin/stop the chips-row refresh button in place. Only the
@@ -1307,11 +1308,7 @@ function setCatalogRefreshing(on) {
 // Catalog refresh finished: swap only hero (if its set
 // changed) + chips + rows inside the live home page.
 // Header, dock and scroll position are never rebuilt.
-function updateHomeRowsInPlace() {
-  if (tab !== 'home') return false;
-  const wrap = $('#homeRowsWrap');
-  const chips = $('#main .chips');
-  if (!wrap || !chips) return false;
+function syncHeroInPlace(chips) {
   const heroHtml = homeRows.length ? renderHeroHtml() : '';
   const oldHero = $('#main .heroWrap');
   if (heroHtml) {
@@ -1331,6 +1328,14 @@ function updateHomeRowsInPlace() {
     oldHero.remove();
     clearInterval(heroTimer);
   }
+}
+
+function updateHomeRowsInPlace() {
+  if (tab !== 'home') return false;
+  const wrap = $('#homeRowsWrap');
+  const chips = $('#main .chips');
+  if (!wrap || !chips) return false;
+  syncHeroInPlace(chips);
   chips.outerHTML = homeChipsHtml();
   wrap.innerHTML = homeRowsHtml();
   enrichHeroLogos();
@@ -1650,6 +1655,71 @@ async function loadHomeCatalogsInner(force, gen) {
   }
 }
 
+// CS3 plugin/provider switch (KING 2026-12-23 smoother/
+// faster): only the CS3 rows change, so Stremio catalogs are
+// not refetched and their rows/posters stay untouched in the
+// DOM — no whole-home rebuild, no flicker, scroll stays.
+// Cached rows for the picked provider paint in the same
+// frame the sheet closes; fresh rows swap in behind, and
+// only if they actually differ from what is already shown.
+async function switchCs3Home() {
+  const wasHome = tab === 'home';
+  tab = 'home';
+  if (!wasHome) renderDock();
+  const gen = ++homeLoadGen;
+  const stremioRows = homeRows.filter((r) => !r.cs3);
+  const cached = (typeof Cs3 !== 'undefined' && Cs3.cachedHomeRows)
+    ? Cs3.cachedHomeRows() : [];
+  if (!stremioRows.length && !cached.length && !$('#homeRowsWrap')) {
+    loadHomeCatalogs(false);
+    return;
+  }
+  setCatalogRefreshing(true);
+  let paintedSig = '';
+  const paint = (cs3Rows, spin) => {
+    if (gen !== homeLoadGen) return;
+    const visible = filterCs3HomeRows(cs3Rows || []);
+    const sig = visible.map((r) =>
+      r.key + ':' + r.items.length + ':' + (r.items[0]?.id || '')).join('|');
+    catalogRefreshing = spin;
+    if (sig === paintedSig) {
+      const chips = $('#main .chips');
+      if (chips && chips.querySelector('[data-do]')) chips.outerHTML = homeChipsHtml();
+      return;
+    }
+    paintedSig = sig;
+    homeRows = [...stremioRows, ...visible];
+    setHeroFromRows(homeRows);
+    // User moved to another tab mid-fetch: keep the data,
+    // paint nothing — returning home renders it then.
+    if (tab !== 'home') return;
+    const wrap = $('#homeRowsWrap');
+    const chips = $('#main .chips');
+    if (wrap && chips && (stremioRows.length || visible.length) &&
+        !wrap.querySelector('.mid')) {
+      syncHeroInPlace(chips);
+      chips.outerHTML = homeChipsHtml();
+      wrap.querySelectorAll('section.row').forEach((sec) => {
+        const k = sec.querySelector('[data-do="openCatalog"]')?.dataset.key || '';
+        if (k.startsWith('cs3:')) sec.remove();
+      });
+      wrap.insertAdjacentHTML('beforeend',
+        visible.map((r, i) => homeRowHtml(r, stremioRows.length + i)).join(''));
+      enrichHeroLogos();
+    } else if (!updateHomeRowsInPlace()) {
+      renderHomeShell(false);
+    }
+  };
+  if (cached.length) paint(cached, true);
+  else if (!$('#homeRowsWrap')) renderHomeShell(false);
+  try {
+    const fresh = await Cs3.homeRows();
+    if (gen === homeLoadGen) paint(fresh, false);
+  } catch (_) {
+    if (gen === homeLoadGen) setCatalogRefreshing(false);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Search Screen — Live across ALL enabled Stremio search catalogs
 // ---------------------------------------------------------------------------
@@ -1721,6 +1791,82 @@ function wireSearchHistory(inp) {
   });
 }
 
+// Search dedupe (KING 2026-12-23): the same title arrives once
+// per addon catalog and once per CS3 plugin/provider, each with
+// a different id (tt..., tmdb:..., cs3:plugin:provider:url), so
+// type:id alone showed "Dark" five times. One card per title:
+// same IMDb id, or same cleaned title + type with a compatible
+// year (unknown year joins, season year joins on the same
+// poster), is one title. Same name with a clearly different
+// year and poster (Dune 1984 vs 2021) stays separate. The
+// richest copy wins (IMDb id, year, poster), missing fields
+// fill in from the duplicates. UI search only: CS3 cross-link
+// search keeps every plugin, links need all of them.
+function searchTitleKey(name) {
+  let out = String(name || '').toLowerCase()
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/&/g, ' and ').replace(/[^a-z0-9]+/g, ' ').trim();
+  const tag = /\s+(19|20)\d{2}$|\s+season\s*\d+$|\s+s\d{1,2}(e\d{1,3})?$|\s+(hindi|dubbed|dual audio|multi audio|english|web dl|webrip|hdrip|bluray|brrip|dvdrip|hdtv|camrip|4k|uhd|2160p|1080p|720p|480p|360p|hdr|hevc|x264|x265|complete|full movie)$/;
+  while (tag.test(out)) out = out.replace(tag, '').trim();
+  return out.replace(/^(the|a|an)\s+/, '') || out;
+}
+function dedupeSearchItems(list) {
+  const groups = [];
+  const byId = new Map();
+  const byImdb = new Map();
+  const posterKeyOf = (m) => {
+    try {
+      const base = new URL(String(m.poster || '')).pathname.split('/').pop().toLowerCase();
+      return base.length >= 8 && !/^(img|image|poster|default|placeholder)\./.test(base) ? base : '';
+    } catch (_) { return ''; }
+  };
+  for (const { m, rank } of list) {
+    const type = m.type === 'series' || m.type === 'tv' ? 'series' : 'movie';
+    const title = searchTitleKey(m.name);
+    let year = Number(m.year) || Number(String(m.releaseInfo || '').match(/(19|20)\d{2}/)?.[0]) || 0;
+    if (!year && typeof Stremio !== 'undefined' && Stremio.yearHint) year = Stremio.yearHint(m.name) || 0;
+    if (year < 1900 || year > 2100) year = 0;
+    const imdb = extractImdbId(`${m.id || ''} ${m.imdb_id || ''} ${m.imdbId || ''}`);
+    const posterKey = posterKeyOf(m);
+    const score = (imdb ? 4 : 0) + (year ? 2 : 0) + (m.poster ? 1 : 0) +
+      (String(m.id || '').startsWith('cs3:') ? 0 : 1);
+    let g = byId.get(`${type}:${m.id}`) || (imdb ? byImdb.get(imdb) : null);
+    if (!g && title) {
+      g = groups.find((x) => x.title === title &&
+        ((x.type === type &&
+          (!year || !x.year || Math.abs(year - x.year) <= 1 ||
+            (posterKey && posterKey === x.posterKey))) ||
+          (posterKey && posterKey === x.posterKey &&
+            (!year || !x.year || Math.abs(year - x.year) <= 1))));
+    }
+    if (!g) {
+      g = { m: { ...m }, rank, title, type, year, imdb, posterKey, score };
+      groups.push(g);
+    } else {
+      g.rank = Math.min(g.rank, rank);
+      if (score > g.score) {
+        const old = g.m;
+        g.m = { ...m };
+        for (const f of ['poster', 'background', 'logo', 'releaseInfo', 'imdbRating', 'description']) {
+          if (!g.m[f] && old[f]) g.m[f] = old[f];
+        }
+        g.score = score;
+        g.type = type;
+      } else {
+        for (const f of ['poster', 'background', 'logo', 'releaseInfo', 'imdbRating', 'description']) {
+          if (!g.m[f] && m[f]) g.m[f] = m[f];
+        }
+      }
+      if (!g.year && year) g.year = year;
+      if (!g.imdb && imdb) g.imdb = imdb;
+      if (!g.posterKey && posterKey) g.posterKey = posterKey;
+    }
+    byId.set(`${type}:${m.id}`, g);
+    if (imdb) byImdb.set(imdb, g);
+  }
+  return groups.map(({ m, rank }) => ({ m, rank }));
+}
+
 async function runSearch(query) {
   saveSearchHistory(query);
   const box = $('#searchResults');
@@ -1758,20 +1904,17 @@ async function runSearch(query) {
   const norm = (x) => String(x || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
   const q = norm(query);
   const words = q.split(' ').filter(Boolean);
-  const seen = new Set();
-  const all = [];
+  const found = [];
   for (const r of results) {
     if (r.status !== 'fulfilled') continue;
     for (const m of r.value.items) {
-      const k = itemKey(m);
-      if (seen.has(k)) continue;
       const name = norm(m.name);
       if (!words.every((w) => name.includes(w))) continue;
-      seen.add(k);
       const rank = name === q ? 0 : name.startsWith(q) ? 1 : name.includes(q) ? 2 : 3;
-      all.push({ m, rank });
+      found.push({ m, rank });
     }
   }
+  const all = dedupeSearchItems(found);
   if (!all.length) {
     box.innerHTML = `<p style="color:var(--dim);text-align:center;padding:40px 0;">No results found for "${html(query)}".</p>`;
     return;
@@ -3226,6 +3369,11 @@ function openSettings() {
       </button>
     </div>
 
+    <h2 class="sub">Diagnostic</h2>
+    <div class="group">
+      ${btn('playerLogs', 'Player Logs', icon('rows', 22) + '<span class="flex">Player Logs<small>Playback, buffering, error, reconnect and exit logs. Share as .txt or copy.</small></span>' + icon('right', 16), 'setting')}
+    </div>
+
     <h2 class="sub">Browsing</h2>
     <div class="group">
       <button type="button" class="setting" id="tgMotion" role="switch" aria-checked="${!!S.reduceMotion}">
@@ -3631,15 +3779,37 @@ async function openCatalogPage(rowKey) {
 // Home button long press = CS3 plugin list (no button).
 let homePressTimer = 0;
 let homeLongPressed = false;
+let homePressAt = null;
 document.addEventListener('pointerdown', (e) => {
   const b = e.target.closest('[data-do="tab"][data-key="home"]');
   if (!b) return;
   homeLongPressed = false;
+  homePressAt = { x: e.clientX, y: e.clientY };
   clearTimeout(homePressTimer);
-  homePressTimer = setTimeout(() => { homeLongPressed = true; openCs3Switch(); }, 550);
+  // Warm stale provider lists behind the press so the switch
+  // sheet opens complete instead of loading (KING 2026-12-23).
+  if (typeof Cs3 !== 'undefined' && Cs3.warmSwitch) Cs3.warmSwitch();
+  homePressTimer = setTimeout(() => {
+    homeLongPressed = true;
+    openCs3Switch();
+  }, 450);
 });
-document.addEventListener('pointerup', () => clearTimeout(homePressTimer));
-document.addEventListener('pointercancel', () => clearTimeout(homePressTimer));
+document.addEventListener('pointermove', (e) => {
+  if (!homePressAt) return;
+  if (Math.abs(e.clientX - homePressAt.x) > 12 ||
+      Math.abs(e.clientY - homePressAt.y) > 12) {
+    clearTimeout(homePressTimer);
+    homePressAt = null;
+  }
+}, { passive: true });
+document.addEventListener('pointerup', () => {
+  clearTimeout(homePressTimer);
+  homePressAt = null;
+});
+document.addEventListener('pointercancel', () => {
+  clearTimeout(homePressTimer);
+  homePressAt = null;
+});
 
 // Touch-down prefetch (KING 2026-12-23 CS3 details slow): the
 // native plugin load starts on finger-down, not on click, so

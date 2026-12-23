@@ -40,6 +40,27 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         PlayerLogs.init(this)
+        // Why did the last process die? If playback auto-closed
+        // and the app restarted, the system exit reason (low
+        // memory / native crash / ANR) is evidence in Player
+        // Logs instead of a guess (KING 2026-12-23).
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                val am = getSystemService(Context.ACTIVITY_SERVICE)
+                    as android.app.ActivityManager
+                val last = am.getHistoricalProcessExitReasons(
+                    packageName, 0, 1,
+                ).firstOrNull()
+                if (last != null) {
+                    PlayerLogs.log(
+                        "APP",
+                        "last exit reason=${last.reason} " +
+                            "status=${last.status} " +
+                            "desc=${last.description ?: "-"}",
+                    )
+                }
+            } catch (_: Throwable) {}
+        }
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
@@ -60,41 +81,7 @@ class MainActivity : AppCompatActivity() {
                 View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
         }
 
-        webView = WebView(this).apply {
-            setBackgroundColor(Color.parseColor("#070708"))
-            settings.apply {
-                javaScriptEnabled = true
-                domStorageEnabled = true
-                allowFileAccess = true
-                // The app never fetches content:// or file://.
-                allowContentAccess = false
-                @Suppress("DEPRECATION")
-                allowFileAccessFromFileURLs = false
-                @Suppress("DEPRECATION")
-                allowUniversalAccessFromFileURLs = true
-                mediaPlaybackRequiresUserGesture = false
-                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                // HTTP cache on: posters/backgrounds reuse instead of
-                // re-downloading on slow mobile data every launch.
-                // Addon JSON stays fresh via fetch cache:'no-store'.
-                cacheMode = WebSettings.LOAD_DEFAULT
-                userAgentString = "$userAgentString StremBox/1.0"
-            }
-            addJavascriptInterface(Bridge(), "Native")
-            webChromeClient = WebChromeClient()
-            webViewClient = object : WebViewClient() {
-                override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
-                    if (url.isNullOrBlank()) return false
-                    return if (url.startsWith("file:///android_asset/")) {
-                        false
-                    } else {
-                        openExternalUrl(url)
-                        true
-                    }
-                }
-            }
-        }
-
+        webView = createWebView()
         setContentView(webView)
         // Background + notification permission (KING 2026-12-22):
         // poster notification on a new release.
@@ -134,6 +121,79 @@ class MainActivity : AppCompatActivity() {
                 }
             },
         )
+    }
+
+    private fun createWebView(): WebView {
+        return WebView(this).apply {
+                setBackgroundColor(Color.parseColor("#070708"))
+                settings.apply {
+                    javaScriptEnabled = true
+                    domStorageEnabled = true
+                    allowFileAccess = true
+                    // The app never fetches content:// or file://.
+                    allowContentAccess = false
+                    @Suppress("DEPRECATION")
+                    allowFileAccessFromFileURLs = false
+                    @Suppress("DEPRECATION")
+                    allowUniversalAccessFromFileURLs = true
+                    mediaPlaybackRequiresUserGesture = false
+                    mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                    // HTTP cache on: posters/backgrounds reuse instead of
+                    // re-downloading on slow mobile data every launch.
+                    // Addon JSON stays fresh via fetch cache:'no-store'.
+                    cacheMode = WebSettings.LOAD_DEFAULT
+                    userAgentString = "$userAgentString StremBox/1.0"
+                }
+                addJavascriptInterface(Bridge(), "Native")
+                webChromeClient = WebChromeClient()
+                webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+                        if (url.isNullOrBlank()) return false
+                        return if (url.startsWith("file:///android_asset/")) {
+                            false
+                        } else {
+                            openExternalUrl(url)
+                            true
+                        }
+                    }
+
+                    override fun onRenderProcessGone(
+                        view: WebView?,
+                        detail: android.webkit.RenderProcessGoneDetail?,
+                    ): Boolean {
+                        // Playback is the memory peak (mpv cache +
+                        // decoder + two WebViews): if the renderer
+                        // is killed there and nobody handles it,
+                        // Android kills the whole app process --
+                        // play karte time auto close / app restart
+                        // (KING 2026-12-23). The player overlay
+                        // handled its side; this home WebView did
+                        // not, and one unhandled WebView kills the
+                        // process for both. Recreate and reload;
+                        // state returns from localStorage and the
+                        // native CS3 backup.
+                        PlayerLogs.log(
+                            "APP",
+                            "home render gone crashed=${detail?.didCrash()}, recreating",
+                        )
+                        val dead = view ?: return true
+                        dead.post {
+                            if (isFinishing || isDestroyed) return@post
+                            try {
+                                (dead.parent as? android.view.ViewGroup)
+                                    ?.removeView(dead)
+                                dead.destroy()
+                            } catch (_: Throwable) {}
+                            if (webView === dead) {
+                                webView = createWebView()
+                                setContentView(webView)
+                                webView.loadUrl("file:///android_asset/index.html")
+                            }
+                        }
+                        return true
+                    }
+                }
+            }
     }
 
     override fun onResume() {

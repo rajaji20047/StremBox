@@ -91,6 +91,8 @@ const Cs3 = (() => {
   const activeProvider = () => state().activeProvider || '';
   function clearCaches() {
     detailCacheGen++;
+    providersFreshAt.clear();
+    homeRowsMemory.clear();
     detailCache.clear(); linksCache.clear(); detailInflight.clear();
     detailMetaSubs.clear();
     searchCache.clear(); crossLaunch.clear();
@@ -218,6 +220,7 @@ const Cs3 = (() => {
     p.installed = true;
     if (p.enabled === undefined) p.enabled = true;
     p.providers = r.providers || [];
+    if (p.providers.length) providersFreshAt.set(p.id, Date.now());
     p.installedVersion = p.version;
     if (!state().active) state().active = p.id;
     save();
@@ -225,6 +228,7 @@ const Cs3 = (() => {
   }
 
   async function removePlugin(p) {
+    providersFreshAt.delete(p.id);
     await call({ op: 'remove', id: p.id });
     p.installed = false;
     p.providers = [];
@@ -275,12 +279,33 @@ const Cs3 = (() => {
     return out;
   }
 
+  // Provider lists only change on install/update, so a list
+  // fetched this session stays fresh for a few minutes. The
+  // switch sheet and home fetch used to pay a native providers
+  // call for every plugin on every open/switch, even when the
+  // saved list was already complete (KING 2026-12-23 switch
+  // smoother/faster). First force fetch after boot still goes
+  // native, so a stale/partial saved list gets completed once.
+  const providersFreshAt = new Map();
+  const providersFresh = (p) =>
+    Date.now() - (providersFreshAt.get(p.id) || 0) < 5 * 60 * 1000;
   async function providersOf(p, force = false) {
-    if (!force && p.providers?.length) return p.providers;
+    if (p.providers?.length && (!force || providersFresh(p))) return p.providers;
     const r = await call({ op: 'providers', id: p.id, name: p.name });
     // A failed fetch must not wipe the saved provider list.
-    if (r.ok && r.providers?.length) { p.providers = r.providers; save(); }
+    if (r.ok && r.providers?.length) {
+      p.providers = r.providers;
+      providersFreshAt.set(p.id, Date.now());
+      save();
+    }
     return p.providers || [];
+  }
+  // Long-press starts on finger-down: warm stale provider
+  // lists behind the press so the sheet opens complete.
+  function warmSwitch() {
+    for (const p of installed()) {
+      if (!providersFresh(p)) providersOf(p, true).catch(() => {});
+    }
   }
 
   function registerCatalog(row) {
@@ -301,18 +326,90 @@ const Cs3 = (() => {
   // one retry, and a rows cache — on restart the catalog must not
   // disappear; it shows instantly from cache, fresh data follows behind.
   const HOME_CACHE_KEY = 'strembox_cs3_home_cache';
+  // Per-pick rows cache (KING 2026-12-23 switch smoother/
+  // faster): one shared slot meant switching provider always
+  // waited on the network, and switching back fetched again.
+  // Now each plugin/provider pick keeps its own rows (memory
+  // first, disk behind), so a switch paints instantly and
+  // fresh rows swap in behind. Capped at 4 picks.
+  const homeRowsMemory = new Map();
+  const homePickKey = () => {
+    const p = activePlugin();
+    return p ? p.id + '|' + activeProvider() : '';
+  };
   function cachedHomeRows() {
-    try {
-      const rows = JSON.parse(localStorage.getItem(HOME_CACHE_KEY) || '[]');
-      const p = activePlugin();
-      if (!p || !Array.isArray(rows)) return [];
-      const want = activeProvider();
-      return rows.filter((r) => r && r.cs3Plugin === p.id && r.items?.length &&
+    const p = activePlugin();
+    if (!p) return [];
+    const want = activeProvider();
+    const filt = (rows) => (Array.isArray(rows) ? rows : [])
+      .filter((r) => r && r.cs3Plugin === p.id && r.items?.length &&
         providerOn(p, r.cs3Provider) && (!want || r.cs3Provider === want));
-    } catch (_) { return []; }
+    const key = homePickKey();
+    let rows = filt(homeRowsMemory.get(key));
+    if (!rows.length) {
+      // Rows fetched under a legacy all-providers pick (or the
+      // reverse) still belong to this provider: scan the
+      // other picks before giving up.
+      for (const v of homeRowsMemory.values()) {
+        rows = filt(v);
+        if (rows.length) break;
+      }
+    }
+    if (rows.length) return rows;
+    try {
+      const raw = JSON.parse(localStorage.getItem(HOME_CACHE_KEY) || 'null');
+      if (Array.isArray(raw)) rows = filt(raw);
+      else if (raw && typeof raw === 'object') {
+        rows = filt(raw[key]);
+        if (!rows.length) {
+          for (const v of Object.values(raw)) {
+            rows = filt(v);
+            if (rows.length) break;
+          }
+        }
+      }
+    } catch (_) { rows = []; }
+    if (rows.length) homeRowsMemory.set(key, rows);
+    return rows;
+  }
+  function writeHomeCache(rows, pluginId) {
+    if (!rows?.length || !pluginId) return;
+    const trimmed = rows.slice(0, 14);
+    const provs = new Set(trimmed.map((r) => r.cs3Provider));
+    const key = pluginId + '|' + (provs.size === 1 ? [...provs][0] : '');
+    homeRowsMemory.delete(key);
+    homeRowsMemory.set(key, trimmed);
+    while (homeRowsMemory.size > 4) {
+      homeRowsMemory.delete(homeRowsMemory.keys().next().value);
+    }
+    try {
+      const raw = JSON.parse(localStorage.getItem(HOME_CACHE_KEY) || 'null');
+      const map = raw && !Array.isArray(raw) && typeof raw === 'object' ? raw : {};
+      delete map[key];
+      map[key] = trimmed;
+      while (Object.keys(map).length > 4) delete map[Object.keys(map)[0]];
+      localStorage.setItem(HOME_CACHE_KEY, JSON.stringify(map));
+    } catch (_) {}
   }
   async function fetchHomeRowsOnce(p) {
-    const providers = await providersOf(p, true);
+    // A picked provider already in the saved list needs no
+    // native providers call before its catalog fetch; the
+    // list refreshes behind. Legacy all-providers home only
+    // trusts the saved list once it was fetched this session,
+    // so a partial saved list cannot hide a provider.
+    const wantPick = activeProvider();
+    const saved = p.providers || [];
+    const savedUsable = wantPick
+      ? saved.some((x) => x.hasMainPage && x.name === wantPick && providerOn(p, x.name))
+      : (providersFresh(p) &&
+          saved.some((x) => x.hasMainPage && providerOn(p, x.name)));
+    let providers = saved;
+    if (!savedUsable) providers = await providersOf(p, true);
+    else if (!providersFresh(p)) {
+      // Behind the catalog fetch, never ahead of it in the
+      // native queue.
+      setTimeout(() => providersOf(p, true).catch(() => {}), 0);
+    }
     let eligible = providers.filter((x) => x.hasMainPage && providerOn(p, x.name));
     const want = activeProvider();
     if (want) {
@@ -366,9 +463,7 @@ const Cs3 = (() => {
       // catalog fetch when it already has rows to show.
       p.providers = [];
       fetchHomeRowsOnce(p).then((fresh) => {
-        if (fresh.length) {
-          try { localStorage.setItem(HOME_CACHE_KEY, JSON.stringify(fresh.slice(0, 14))); } catch (_) {}
-        }
+        writeHomeCache(fresh, p.id);
       }).catch(() => {});
       return cachedHomeRows();
     }
@@ -380,9 +475,7 @@ const Cs3 = (() => {
       rows = await fetchHomeRowsOnce(p).catch(() => []);
     }
     if (rows.length) {
-      try {
-        localStorage.setItem(HOME_CACHE_KEY, JSON.stringify(rows.slice(0, 14)));
-      } catch (_) {}
+      writeHomeCache(rows, p.id);
     } else {
       rows = cachedHomeRows();
     }
@@ -971,7 +1064,7 @@ const Cs3 = (() => {
   return {
     call, state, installed, activePlugin, addRepo, refreshRepos, removeRepo, pluginRepos,
     installPlugin, removePlugin, homeRows, homeRowPage, searchAll,
-    loadDetail, linkEntries, mergedEntries, crossEntries, getCrossLaunch, toItem, cleanItems, clearCaches, providersOf, cachedHomeRows, providerEnabled, activeProvider,
+    loadDetail, linkEntries, mergedEntries, crossEntries, getCrossLaunch, toItem, cleanItems, clearCaches, providersOf, providersFresh, warmSwitch, cachedHomeRows, providerEnabled, activeProvider,
   };
 })();
 
@@ -1155,41 +1248,66 @@ async function openCs3Switch() {
   const plugins = Cs3.installed();
   if (!plugins.length) { notify('No CS3 plugin installed — add one from Settings'); return; }
   const layer = openSheet('CS3 Plugin',
-    '<div class="group" id="cs3SwitchList"><div class="setting"><span class="flex">Loading providers…</span></div></div>');
-  // Saved provider lists can be stale/partial (only one of the
-  // three showed); fetch every plugin's providers fresh in
-  // parallel so all enabled providers appear.
-  await Promise.all(plugins.map((p) =>
-    Cs3.providersOf(p, true).catch(() => [])));
-  if (!layer.isConnected) return;
+    '<div class="group" id="cs3SwitchList"></div>');
   const box = $('#cs3SwitchList', layer);
   if (!box) return;
-  const entries = [];
-  for (const p of plugins) {
-    const enabled = (p.providers || []).filter((x) =>
-      !(p.disabledProviders || []).includes(x.name));
-    // Home catalog comes from main-page providers; a plugin
-    // with none still gets its providers listed so the switch
-    // never hides a provider the Settings switches show.
-    const main = enabled.filter((x) => x.hasMainPage);
-    const list = main.length ? main : enabled;
-    if (!list.length) entries.push({ p, prov: null });
-    else for (const prov of list) entries.push({ p, prov });
+  // Paint the saved provider list in the same frame the sheet
+  // opens (KING 2026-12-23 switch smoother/faster): it used to
+  // sit on "Loading providers…" until every plugin answered a
+  // native call. Stale lists still refresh behind, and the
+  // list re-renders only if the entries actually changed, so
+  // there is no flicker and a finger already on a row is safe.
+  let lastSig = '';
+  const render = () => {
+    const entries = [];
+    for (const p of plugins) {
+      const enabled = (p.providers || []).filter((x) =>
+        !(p.disabledProviders || []).includes(x.name));
+      // Home catalog comes from main-page providers; a plugin
+      // with none still gets its providers listed so the switch
+      // never hides a provider the Settings switches show.
+      const main = enabled.filter((x) => x.hasMainPage);
+      const list = main.length ? main : enabled;
+      if (!list.length) entries.push({ p, prov: null });
+      else for (const prov of list) entries.push({ p, prov });
+    }
+    const sig = entries.map(({ p, prov }) =>
+      p.id + '|' + (prov ? prov.name : '') + '|' +
+      (Cs3.state().active === p.id &&
+        Cs3.activeProvider() === (prov ? prov.name : '') ? '1' : '0')
+    ).join(';');
+    if (sig === lastSig) return;
+    lastSig = sig;
+    box.innerHTML = entries.map(({ p, prov }) => {
+      const title = prov ? prov.name : p.name;
+      const sub = prov && prov.name !== p.name ? p.name : '';
+      const on = Cs3.state().active === p.id &&
+        Cs3.activeProvider() === (prov ? prov.name : '');
+      return `<button type="button" class="setting" data-cs3-pick="${html(p.id)}" data-cs3-provider="${html(prov ? prov.name : '')}"><span class="flex">${html(title)}${sub ? `<small>${html(sub)}</small>` : ''}</span>${on ? '<strong>✓</strong>' : ''}</button>`;
+    }).join('');
+    $$('[data-cs3-pick]', box).forEach((b) => b.addEventListener('click', () => {
+      const pickId = b.dataset.cs3Pick;
+      const pickProv = b.dataset.cs3Provider || '';
+      const same = Cs3.state().active === pickId &&
+        Cs3.activeProvider() === pickProv;
+      pop(true);
+      if (same) {
+        // Already on this provider: just go home, no reload.
+        if (tab !== 'home') { tab = 'home'; renderDock(); renderHomeShell(false); }
+        return;
+      }
+      Cs3.state().active = pickId;
+      Cs3.state().activeProvider = pickProv;
+      save();
+      switchCs3Home();
+    }));
+  };
+  render();
+  const stale = plugins.filter((p) => !Cs3.providersFresh(p));
+  if (stale.length) {
+    Promise.all(stale.map((p) => Cs3.providersOf(p, true).catch(() => [])))
+      .then(() => { if (layer.isConnected) render(); });
   }
-  box.innerHTML = entries.map(({ p, prov }) => {
-    const title = prov ? prov.name : p.name;
-    const sub = prov && prov.name !== p.name ? p.name : '';
-    const on = Cs3.state().active === p.id &&
-      Cs3.activeProvider() === (prov ? prov.name : '');
-    return `<button type="button" class="setting" data-cs3-pick="${html(p.id)}" data-cs3-provider="${html(prov ? prov.name : '')}"><span class="flex">${html(title)}${sub ? `<small>${html(sub)}</small>` : ''}</span>${on ? '<strong>✓</strong>' : ''}</button>`;
-  }).join('');
-  $$('[data-cs3-pick]', box).forEach((b) => b.addEventListener('click', () => {
-    Cs3.state().active = b.dataset.cs3Pick;
-    Cs3.state().activeProvider = b.dataset.cs3Provider || '';
-    save(); pop(true);
-    tab = 'home'; renderDock();
-    loadHomeCatalogs(false);
-  }));
 }
 
 // --- CS3 play: same rules as addons ---
