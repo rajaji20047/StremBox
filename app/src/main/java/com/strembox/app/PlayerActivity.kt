@@ -393,6 +393,24 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
+    // Render-size cap: gfx stayed 107-114MB flat through
+    // playback and the vendor killer still landed at PSS
+    // 240MB with avail ~2GB (KING log 2026-12-23 21:24,
+    // ninth oom_kill) -- the kill is not PSS-driven, the
+    // graphics pool is the lever left. The panel is
+    // 2400x1080, so every swapchain/HWUI buffer is a
+    // 10.4MB full-screen texture; rendering at a 1920
+    // long edge (same aspect, SurfaceFlinger upscales)
+    // cuts each buffer ~36% with no UI change -- the
+    // overlay WebView stays full resolution.
+    private fun renderSize(w: Int, h: Int): Pair<Int, Int> {
+        if (w <= 0 || h <= 0) return w to h
+        val scale = minOf(1f, 1920f / maxOf(w, h))
+        if (scale >= 1f) return w to h
+        return (w * scale).toInt().coerceAtLeast(2) to
+            (h * scale).toInt().coerceAtLeast(2)
+    }
+
     private fun buildViews() {
         root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -412,13 +430,20 @@ class PlayerActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
             )
             visibility = View.GONE
+            addOnLayoutChangeListener { _, l, t, r, b, ol, ot, orr, ob ->
+                if (r - l != orr - ol || b - t != ob - ot) {
+                    val (rw, rh) = renderSize(r - l, b - t)
+                    if (rw > 0 && rh > 0) holder.setFixedSize(rw, rh)
+                }
+            }
             holder.addCallback(
                 object : SurfaceHolder.Callback {
                     override fun surfaceCreated(holder: SurfaceHolder) {
                         mpvSurfaceReady = true
                         applySurfaceFrameRate()
                         if (mpvActive && holder.surface?.isValid == true) {
-                            attachMpvSurfaceAndLoad(holder.surface, width, height)
+                            val (rw, rh) = renderSize(width, height)
+                            attachMpvSurfaceAndLoad(holder.surface, rw, rh)
                         }
                     }
                     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
@@ -453,6 +478,15 @@ class PlayerActivity : AppCompatActivity() {
         videoContainer.addView(mpvSurface)
 
         overlay = WebView(this).apply {
+            // Renderer expendable under pressure: LMK takes
+            // it (onRenderProcessGone recreates) instead of
+            // the player process (ninth oom_kill, KING log
+            // 2026-12-23 21:24, PSS only 240MB).
+            try {
+                setRendererPriorityPolicy(
+                    WebView.RENDERER_PRIORITY_WAIVED, true,
+                )
+            } catch (_: Throwable) {}
             setBackgroundColor(Color.TRANSPARENT)
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -533,6 +567,15 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun buildOverlayAgain() {
         overlay = WebView(this).apply {
+            // Renderer expendable under pressure: LMK takes
+            // it (onRenderProcessGone recreates) instead of
+            // the player process (ninth oom_kill, KING log
+            // 2026-12-23 21:24, PSS only 240MB).
+            try {
+                setRendererPriorityPolicy(
+                    WebView.RENDERER_PRIORITY_WAIVED, true,
+                )
+            } catch (_: Throwable) {}
             setBackgroundColor(Color.TRANSPARENT)
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -637,8 +680,7 @@ class PlayerActivity : AppCompatActivity() {
         }
         root.post {
             if (mpvActive && mpvSurface.width > 0 && mpvSurface.height > 0) {
-                val w = mpvSurface.width
-                val h = mpvSurface.height
+                val (w, h) = renderSize(mpvSurface.width, mpvSurface.height)
                 if (sendSurfaceSize(w, h)) applyMpvAspect()
             }
             syncFreezeFrame()
@@ -1221,6 +1263,13 @@ class PlayerActivity : AppCompatActivity() {
         // so its full-screen OSD texture/FBO is pure waste.
         // Subtitles are separate from OSD and unaffected.
         m.setOptionString("osd-level", "0")
+        // No deinterlace/blend passes: each is another
+        // intermediate FBO in the gfx pool (108MB flat at
+        // the ninth kill). Progressive sources and
+        // unblended subtitles lose nothing.
+        m.setOptionString("deinterlace", "no")
+        m.setOptionString("blend-subtitles", "no")
+        m.setOptionString("vd-lavc-dr", "no")
         m.setOptionString("force-window", "no")
         m.setOptionString("idle", "yes")
         // Decoder switch: Auto = auto-safe (based on the
@@ -1766,7 +1815,8 @@ class PlayerActivity : AppCompatActivity() {
         mpvActiveGen = gen
         val output = mpvSurface.holder.surface
         if (mpvSurfaceReady && output?.isValid == true) {
-            attachMpvSurfaceAndLoad(output, mpvSurface.width, mpvSurface.height)
+            val (rw, rh) = renderSize(mpvSurface.width, mpvSurface.height)
+            attachMpvSurfaceAndLoad(output, rw, rh)
         }
         // If the surface is not ready yet, surfaceCreated attaches and loads.
     }
@@ -2429,8 +2479,18 @@ class PlayerActivity : AppCompatActivity() {
                         val aheadSec = ((mpvCacheTimeMs - lastPositionMs) / 1000)
                             .coerceAtLeast(0)
                         val pssMb = mi.totalPss / 1024
+                        // Kill landed at PSS 240MB: PSS alone
+                        // is not what the vendor killer counts.
+                        // RSS + otherPss show the rest.
+                        val rssMb = try {
+                            java.io.File("/proc/self/status").useLines { lines ->
+                                lines.firstOrNull { it.startsWith("VmRSS:") }
+                                    ?.filter { it.isDigit() }?.toLongOrNull()
+                            }?.div(1024) ?: 0L
+                        } catch (_: Throwable) { 0L }
                         plog(
-                            "memory pssMb=$pssMb " +
+                            "memory pssMb=$pssMb rssMb=$rssMb " +
+                                "otherMb=${mi.otherPss / 1024} " +
                                 "gfxMb=${mb("summary.graphics")} " +
                                 "nativeMb=${mb("summary.native-heap")} " +
                                 "javaMb=${mb("summary.java-heap")} " +
