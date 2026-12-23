@@ -611,22 +611,47 @@
   display: flex; justify-content: center; gap: 6px;
 }
 .skelDots i { width: 6px; height: 6px; border-radius: 99px; background: rgba(255,255,255,.32); }
-.skelDots i.on { width: 16px; background: rgba(223,11,33,.6); }
+.skelDots i.on { width: 18px; background: rgba(223,11,33,.6); }
 /* Same slot as .rowTitle (2px top, 18px/1.2 text, 10px bottom). */
 .skelTitle { width: 170px; height: 22px; border-radius: 6px; background: #1e1e24; margin: 2px var(--gap) 10px; }
-/* Same slot as .rail / .rail.land. */
+.skelTitle.cw { width: 168px; }
+/* Same slot as .rail / .rail.land / .rail.ranking. */
 .skelRow { display: flex; gap: 9px; padding: 0 var(--gap) 4px; overflow: hidden; }
 .skelRow.wide { gap: 10px; }
-/* Same size as .poster. */
+.skelRow.ranking { gap: 10px; padding-bottom: 12px; }
+/* Same size as .poster, with its bottom caption line. */
 .skelCard {
-  flex: 0 0 var(--poster); width: var(--poster);
-  aspect-ratio: 2/3; border-radius: 8px; background: #17171c;
+  position: relative; flex: 0 0 var(--poster); width: var(--poster);
+  aspect-ratio: 2/3; border-radius: 8px; background: #16161a;
   animation: skelPulse 1.4s ease-in-out infinite;
 }
-/* Same size as .wideCard, with its bottom title line. */
+.skelCard i {
+  position: absolute; left: 7px; bottom: 6px;
+  width: 68%; height: 11px; border-radius: 4px;
+  background: rgba(255,255,255,.12);
+}
+/* Same slot as .top10Item / .top10Btn / .top10Num: number
+   behind a poster at 0.94 of the normal poster width. */
+.skelRank { position: relative; flex: 0 0 auto; padding-left: 26px; }
+.skelRank span {
+  position: absolute; left: -2px; bottom: -10px; z-index: 0;
+  font-size: 86px; font-weight: 900; line-height: .88; letter-spacing: -4px;
+  color: transparent; -webkit-text-stroke: 2.2px rgba(255,255,255,.16);
+}
+.skelRank .skelCard {
+  position: relative; z-index: 1;
+  flex: 0 0 calc(var(--poster) * 0.94); width: calc(var(--poster) * 0.94);
+  box-shadow: -4px 0 14px rgba(0,0,0,.7);
+}
+/* Same size as .wideCard / .cwItem: every card is the same
+   clamp(224px, 64vw, 298px) wide, none grows or shrinks; the
+   next card only peeks past the screen edge, like the real
+   rail. CW cards also carry the left chip, corner cross,
+   title line and progress bar in their real slots. */
 .skelWide {
   position: relative; flex: 0 0 clamp(224px, 64vw, 298px);
-  aspect-ratio: 16/9; border-radius: 10px; background: #17171c;
+  width: clamp(224px, 64vw, 298px);
+  aspect-ratio: 16/9; border-radius: 10px; background: #16161a;
   border: 1px solid rgba(255,255,255,.06);
   animation: skelPulse 1.4s ease-in-out infinite;
 }
@@ -635,6 +660,24 @@
   width: 46%; height: 13px; border-radius: 4px;
   background: rgba(255,255,255,.12);
 }
+.skelWide b {
+  position: absolute; top: 8px; left: 8px;
+  width: 64px; height: 18px; border-radius: 6px;
+  background: rgba(255,255,255,.12);
+}
+.skelWide b.meta { left: auto; right: 8px; width: 36px; height: 17px; border-radius: 5px; }
+.skelWide.cw::after {
+  content: '×'; position: absolute; top: 2px; right: 2px;
+  width: 30px; height: 30px; display: grid; place-items: center;
+  font-size: 15px; color: rgba(255,255,255,.35);
+}
+.skelWide.cw i { left: 12px; bottom: 16px; width: 62%; height: 14px; }
+.skelWide u {
+  position: absolute; left: 12px; right: 12px; bottom: 9px;
+  height: 3.5px; border-radius: 99px; overflow: hidden;
+  background: rgba(255,255,255,.22); text-decoration: none;
+}
+.skelWide u s { display: block; width: 45%; height: 100%; background: rgba(223,11,33,.55); text-decoration: none; }
 /* Opacity pulse stays on the compositor; animating
    background-position repainted every skeleton card. */
 @keyframes skelPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.86; } }

@@ -62,6 +62,16 @@ object Cs3Host {
     private val io = Executors.newFixedThreadPool(4) { r ->
         Thread(r, "cs3").apply { isDaemon = true }
     }
+    // Catalog ops get their own small pool: mainPage queued
+    // behind detail warming / search / link scrapes on the
+    // shared pool, so the home catalog started late and its
+    // JS timeout burned while it sat in the queue (KING
+    // 2026-12-23 catalog loading problem). Two threads so a
+    // provider switch fetch is not stuck behind the previous
+    // pick's fetch either.
+    private val catalogIo = Executors.newFixedThreadPool(2) { r ->
+        Thread(r, "cs3-catalog").apply { isDaemon = true }
+    }
     private val loaded = linkedMapOf<String, Loaded>()
     private val loadLocks = ConcurrentHashMap<String, Any>()
     private var hostReady = false
@@ -87,6 +97,17 @@ object Cs3Host {
         override fun getApplicationContext(): Context = this
     }
 
+    // Player opening: drop every in-flight/queued CS3 HTTP
+    // call in this (home) process. A catalog fetch started
+    // before Play kept connecting through playback (KING log
+    // 2026-12-23 22:52:43, op fail mid-playback) holding
+    // sockets/threads/pages in the home process while the
+    // vendor killer counted the app. Episode-switch fetches
+    // run in the player process on its own client, untouched.
+    fun cancelNetwork() {
+        runCatching { app.baseClient.dispatcher.cancelAll() }
+    }
+
     fun attach(activity: Activity) {
         activityRef = WeakReference(activity)
         CommonActivity.setActivityInstance(activity)
@@ -107,20 +128,36 @@ object Cs3Host {
             val ok = runCatching { app.initClient(ctx.applicationContext) }
                 .onFailure { PlayerLogs.log("CS3", "initClient fail: " + it.message) }
                 .isSuccess
-            runCatching { app.defaultTimeOut = 60L }
+            // 30s, not 60: a dead/blocked host burned a full
+            // minute per section connect (KING log 2026-12-23
+            // 22:44-22:54, HDHub4U/Hdmovie2 ETIMEDOUT after
+            // 60000ms again and again) and the socket stayed
+            // open past the 45s section cap. One HTTP request
+            // still gets a generous 30s; plugins that pass
+            // their own timeout keep it.
+            runCatching { app.defaultTimeOut = 30L }
             hostReady = ok
         }
     }
 
     // JS bridge: every call in the background, reply via callback.
     fun call(activity: Activity, requestId: String, json: String, reply: (String, String) -> Unit) {
-        io.execute {
+        val req = runCatching { JSONObject(json) }.getOrElse { JSONObject() }
+        val op = req.optString("op")
+        val pool = if (op == "mainPage" || op == "providers") catalogIo else io
+        // The JS timeout starts when the call is made, not
+        // when a thread picks it up: mainPage budgets from
+        // enqueue so queue + plugin load cannot push the
+        // final reply past the JS timeout, where it would be
+        // dropped and the catalog lost despite succeeding.
+        val enqueuedAt = System.currentTimeMillis()
+        pool.execute {
             val out = try {
                 // Live catalog (KING 2026-12-23): mainPage emits
                 // each section as it lands on this same request
                 // id, marked partial; the return value is still
                 // the complete final reply.
-                handle(activity, JSONObject(json)) { partial ->
+                handle(activity, req, enqueuedAt) { partial ->
                     reply(requestId, partial.toString())
                 }
             } catch (t: Throwable) {
@@ -140,6 +177,7 @@ object Cs3Host {
     private fun handle(
         activity: Activity,
         req: JSONObject,
+        enqueuedAt: Long,
         emit: (JSONObject) -> Unit,
     ): JSONObject {
         val ctx = activity.applicationContext
@@ -148,7 +186,7 @@ object Cs3Host {
             "install" -> install(ctx, req)
             "remove" -> remove(ctx, req)
             "providers" -> providers(ctx, req)
-            "mainPage" -> mainPage(ctx, req, emit)
+            "mainPage" -> mainPage(ctx, req, emit, enqueuedAt)
             "search" -> search(ctx, req)
             "load" -> load(ctx, req)
             "links" -> links(ctx, req)
@@ -424,6 +462,7 @@ object Cs3Host {
         ctx: Context,
         req: JSONObject,
         emit: (JSONObject) -> Unit,
+        enqueuedAt: Long,
     ): JSONObject {
         val api = api(ctx, req)
         val page = req.optInt("page", 1)
@@ -431,8 +470,13 @@ object Cs3Host {
         if (api.hasMainPage) {
             val pages = api.mainPage
             val targets = if (pages.isEmpty()) listOf(null) else pages
+            // Cap one section at 45s: a provider asking 90s
+            // held a sequential catalog blank for that long
+            // and squeezed every later section into the tail
+            // of the deadline. A dropped slow section beats a
+            // catalog that shows nothing.
             val sectionTimeout = (api.getMainPageTimeoutMs ?: 45000L)
-                .coerceIn(10000L, 90000L)
+                .coerceIn(10000L, 45000L)
             // On a sequential provider, parallel sections come back
             // blocked/empty from the site (upstream sequentialMainPage
             // rule); capped parallel on the rest. After the overall deadline,
@@ -440,7 +484,9 @@ object Cs3Host {
             // Overall deadline is hard: JS waits 120s, so the
             // native side must finish inside 100s whatever the
             // per-section timeouts add up to.
-            val deadline = System.currentTimeMillis() + 100000L
+            val nowMs = System.currentTimeMillis()
+            val deadline = minOf(nowMs + 100000L, enqueuedAt + 112000L)
+                .coerceAtLeast(nowMs + 1000L)
             fun remainingMs(): Long =
                 (deadline - System.currentTimeMillis()).coerceAtLeast(1L)
             var itemCount = 0
@@ -452,7 +498,12 @@ object Cs3Host {
             // nothing for a minute or more. The final reply
             // below still carries the complete set.
             val emitLock = Any()
+            // Final rows in the provider's section order, not
+            // landing order: parallel sections used to shuffle
+            // the catalog rows on every load.
+            val landedRows = arrayOfNulls<MutableList<JSONObject>>(targets.size)
             fun landed(
+                index: Int,
                 data: com.lagradost.cloudstream3.MainPageData?,
                 resp: com.lagradost.cloudstream3.HomePageResponse?,
             ) {
@@ -469,10 +520,12 @@ object Cs3Host {
                 }
                 if (chunk.length() == 0) return
                 synchronized(emitLock) {
+                    val slot = landedRows[index]
+                        ?: mutableListOf<JSONObject>().also { landedRows[index] = it }
                     for (i in 0 until chunk.length()) {
                         val row = chunk.getJSONObject(i)
                         itemCount += row.getJSONArray("items").length()
-                        rows.put(row)
+                        slot.add(row)
                     }
                     runCatching {
                         emit(JSONObject().put("ok", true)
@@ -482,7 +535,7 @@ object Cs3Host {
             }
             runBlocking {
                 if (api.sequentialMainPage) {
-                    for (data in targets) {
+                    for ((index, data) in targets.withIndex()) {
                         if (System.currentTimeMillis() > deadline) break
                         val request = if (data == null) MainPageRequest("", "", false)
                             else MainPageRequest(data.name, data.data, data.horizontalImages)
@@ -494,10 +547,10 @@ object Cs3Host {
                             PlayerLogs.log("CS3", "mainPage section fail " +
                                 api.name + ": " + (it.message ?: it.javaClass.simpleName))
                         }.getOrNull()
-                        landed(data, resp)
+                        landed(index, data, resp)
                         val delayMs = if (page > 1) api.sequentialMainPageScrollDelay
                             else api.sequentialMainPageDelay
-                        if (delayMs > 0) {
+                        if (delayMs > 0 && index < targets.lastIndex) {
                             kotlinx.coroutines.delay(minOf(delayMs, remainingMs()))
                         }
                     }
@@ -508,7 +561,7 @@ object Cs3Host {
                     withTimeoutOrNull(remainingMs()) {
                         coroutineScope {
                             val gate = kotlinx.coroutines.sync.Semaphore(4)
-                            targets.map { data ->
+                            targets.mapIndexed { index, data ->
                                 async {
                                     gate.acquire()
                                     try {
@@ -525,7 +578,7 @@ object Cs3Host {
                                             PlayerLogs.log("CS3", "mainPage section fail " +
                                                 api.name + ": " + (it.message ?: it.javaClass.simpleName))
                                         }.getOrNull()
-                                        landed(data, resp)
+                                        landed(index, data, resp)
                                     } finally {
                                         gate.release()
                                     }
@@ -534,6 +587,9 @@ object Cs3Host {
                         }
                     }
                 }
+            }
+            for (slot in landedRows) {
+                slot?.forEach { rows.put(it) }
             }
             PlayerLogs.log("CS3", "mainPage " + api.name + " rows=" + rows.length() +
                 " items=" + itemCount)

@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '2.1.3'; } catch (_) { return '2.1.3'; }
+  try { return native?.getAppVersion?.() || '2.1.4'; } catch (_) { return '2.1.4'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -25,6 +25,7 @@ function isNewerVersion(tag, cur) {
 }
 
 const $ = (sel, root = document) => root.querySelector(sel);
+
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
 const html = (v) =>
@@ -1746,6 +1747,24 @@ function wireHomeCs3Search(restoreFocus = false, selStart = null, selEnd = null)
 }
 
 function renderHomeShell(loading = false) {
+  // Skeleton rows follow the real home order: Continue
+  // Watching (only when progress exists, known locally before
+  // catalogs land), then the rank row, a landscape row and
+  // poster rows (homeRowHtml auto layout). Every card keeps
+  // its real size, so nothing jumps when catalogs land.
+  let skelRows = '';
+  if (loading) {
+    refreshProgress();
+    const hasCw = Object.values(progressMap).some((v) =>
+      v && (v.p > 0.001 || (Number(v.t) || 0) >= 3 || v.started) && (Number(v.p) || 0) < 0.96);
+    const cwRow = hasCw
+      ? `<section class="row"><div class="skelTitle cw"></div><div class="skelRow wide">${'<div class="skelWide cw"><b></b><i></i><u><s></s></u></div>'.repeat(3)}</div></section>`
+      : '';
+    const rankRow = `<section class="row"><div class="skelTitle"></div><div class="skelRow ranking">${[1, 2, 3, 4].map((n) => `<div class="skelRank"><span>${n}</span><div class="skelCard"><i></i></div></div>`).join('')}</div></section>`;
+    const landRow = `<section class="row"><div class="skelTitle"></div><div class="skelRow wide">${'<div class="skelWide"><b class="meta"></b><i></i></div>'.repeat(3)}</div></section>`;
+    const posterRow = `<section class="row"><div class="skelTitle"></div><div class="skelRow">${'<div class="skelCard"><i></i></div>'.repeat(5)}</div></section>`;
+    skelRows = cwRow + rankRow + landRow + posterRow + (hasCw ? '' : posterRow);
+  }
   const bodyHtml = loading
     ? `<div class="heroWrap"><div class="skelHero">
          <div class="skelHeroInfo"><div class="skelLogo"></div>
@@ -1755,10 +1774,7 @@ function renderHomeShell(loading = false) {
          <div class="skelDots"><i class="on"></i><i></i><i></i><i></i><i></i></div>
        </div></div>
        ${homeChipsHtml()}
-       <section class="row"><div class="skelTitle"></div><div class="skelRow wide">${'<div class="skelWide"><i></i></div>'.repeat(3)}</div></section>
-       <section class="row"><div class="skelTitle"></div><div class="skelRow">${'<div class="skelCard"></div>'.repeat(5)}</div></section>
-       <section class="row"><div class="skelTitle"></div><div class="skelRow">${'<div class="skelCard"></div>'.repeat(5)}</div></section>
-       <section class="row"><div class="skelTitle"></div><div class="skelRow">${'<div class="skelCard"></div>'.repeat(5)}</div></section>`
+       ${skelRows}`
     : (homeRows.length ? renderHeroHtml() : '') +
       homeChipsHtml() +
       `<div id="homeRowsWrap">${homeRowsHtml()}</div>`;
@@ -1947,7 +1963,7 @@ async function loadHomeCatalogsInner(force, gen) {
         if (gen !== homeLoadGen) return;
         cs3FreshRows = rows;
         publishPartial();
-      }).catch(() => [])
+      }, force).catch(() => [])
     : Promise.resolve([]);
   cs3Promise.then((rows) => { cs3FreshRows = rows; publishPartial(); });
 
@@ -2084,7 +2100,14 @@ async function loadHomeCatalogsInner(force, gen) {
   // already ran in parallel above; this only joins it.
   let visibleCs3 = [];
   try {
-    const cs3Rows = cs3FreshRows || await cs3Promise;
+    // Always join the complete CS3 set for the final swap:
+    // cs3FreshRows may still be a live partial subset, and
+    // finalising on it stopped the spin early with sections
+    // missing (late sections then merged over a "final"
+    // home, rows that truly went away stayed). Partials
+    // already painted live above, so waiting here only
+    // holds the spin, not the catalog.
+    const cs3Rows = await cs3Promise;
     if (gen !== homeLoadGen) return;
     visibleCs3 = filterCs3HomeRows(cs3Rows || []);
   } catch (_) {}
@@ -2274,7 +2297,12 @@ async function switchCs3Home() {
     const fresh = await Cs3.homeRows((rows) => {
       if (gen === homeLoadGen) paint(rows, true, true);
     });
-    if (gen === homeLoadGen) paint(fresh, false);
+    if (gen === homeLoadGen) {
+      paint(fresh, false);
+      // An empty catalog with no word looked like loading
+      // forever; say it failed so refresh is the next tap.
+      if (!fresh?.length) notify('Catalog failed to load');
+    }
   } catch (_) {
     if (gen === homeLoadGen) setCatalogRefreshing(false);
   }

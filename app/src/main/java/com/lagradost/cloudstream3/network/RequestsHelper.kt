@@ -10,6 +10,7 @@ import okhttp3.OkHttpClient
 import org.conscrypt.Conscrypt
 import java.io.File
 import java.security.Security
+import java.util.concurrent.TimeUnit
 
 private val defaultHeaders = mapOf("user-agent" to USER_AGENT)
 
@@ -31,6 +32,13 @@ fun buildDefaultClient(context: Context): OkHttpClient {
     runCatching { Security.insertProviderAt(Conscrypt.newProvider(), 1) }
 
     return OkHttpClient.Builder()
+        // Fail fast on dead/blocked hosts: default connect
+        // waits held catalog sections for a full minute
+        // (KING log 2026-12-23). Per-request plugin timeouts
+        // still override these.
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .cache(

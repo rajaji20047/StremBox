@@ -507,13 +507,17 @@ class PlayerActivity : AppCompatActivity() {
         videoContainer.addView(mpvSurface)
 
         overlay = WebView(this).apply {
-            // Renderer expendable under pressure: LMK takes
-            // it (onRenderProcessGone recreates) instead of
-            // the player process (ninth oom_kill, KING log
-            // 2026-12-23 21:24, PSS only 240MB).
+            // Renderer bound to the player, NOT expendable:
+            // waived priority backfired (KING log 2026-12-23
+            // 22:53) -- LMK took the overlay renderer 6 times
+            // in 9s, every recreate spiked code/other PSS
+            // (codeMb 11->50, PSS 212->245), controls churned,
+            // and the player process was oom_killed anyway at
+            // PSS 235MB. Important keeps the small overlay
+            // renderer with the foreground player.
             try {
                 setRendererPriorityPolicy(
-                    WebView.RENDERER_PRIORITY_WAIVED, true,
+                    WebView.RENDERER_PRIORITY_IMPORTANT, false,
                 )
             } catch (_: Throwable) {}
             setBackgroundColor(Color.TRANSPARENT)
@@ -549,16 +553,17 @@ class PlayerActivity : AppCompatActivity() {
                     // When the overlay renderer died, the whole app used to
                     // close (auto-close). Keep the video playing,
                     // recreate the overlay.
-                    plog("overlay render gone crashed=${detail?.didCrash()}")
+                    val delayMs = overlayRecreateDelayMs()
+                    plog("overlay render gone crashed=${detail?.didCrash()} recreateDelayMs=$delayMs")
                     overlayReady = false
-                    handler.post {
-                        if (destroyed) return@post
+                    handler.postDelayed({
+                        if (destroyed) return@postDelayed
                         try {
                             (this@PlayerActivity.overlay.parent as? ViewGroup)?.removeView(this@PlayerActivity.overlay)
                             this@PlayerActivity.overlay.destroy()
                         } catch (_: Throwable) {}
                         buildOverlayAgain()
-                    }
+                    }, delayMs)
                     return true
                 }
             }
@@ -594,15 +599,31 @@ class PlayerActivity : AppCompatActivity() {
         overlay.loadUrl("file:///android_asset/player.html")
     }
 
+    // Renderer-death timestamps: repeated deaths in a short
+    // window back the recreate off instead of churning a new
+    // WebView (and its code pages) every second (KING log
+    // 2026-12-23 22:53, 6 deaths in 9s before the kill).
+    private val overlayGoneAt = mutableListOf<Long>()
+    private fun overlayRecreateDelayMs(): Long {
+        val now = System.currentTimeMillis()
+        overlayGoneAt.removeAll { now - it > 20000L }
+        overlayGoneAt.add(now)
+        return if (overlayGoneAt.size >= 3) 2000L else 0L
+    }
+
     private fun buildOverlayAgain() {
         overlay = WebView(this).apply {
-            // Renderer expendable under pressure: LMK takes
-            // it (onRenderProcessGone recreates) instead of
-            // the player process (ninth oom_kill, KING log
-            // 2026-12-23 21:24, PSS only 240MB).
+            // Renderer bound to the player, NOT expendable:
+            // waived priority backfired (KING log 2026-12-23
+            // 22:53) -- LMK took the overlay renderer 6 times
+            // in 9s, every recreate spiked code/other PSS
+            // (codeMb 11->50, PSS 212->245), controls churned,
+            // and the player process was oom_killed anyway at
+            // PSS 235MB. Important keeps the small overlay
+            // renderer with the foreground player.
             try {
                 setRendererPriorityPolicy(
-                    WebView.RENDERER_PRIORITY_WAIVED, true,
+                    WebView.RENDERER_PRIORITY_IMPORTANT, false,
                 )
             } catch (_: Throwable) {}
             setBackgroundColor(Color.TRANSPARENT)
@@ -635,17 +656,18 @@ class PlayerActivity : AppCompatActivity() {
                     // second renderer death too; without this
                     // the default kills the whole app process
                     // mid-playback (KING 2026-12-23).
-                    plog("overlay render gone crashed=${detail?.didCrash()}")
+                    val delayMs = overlayRecreateDelayMs()
+                    plog("overlay render gone crashed=${detail?.didCrash()} recreateDelayMs=$delayMs")
                     overlayReady = false
-                    handler.post {
-                        if (destroyed) return@post
+                    handler.postDelayed({
+                        if (destroyed) return@postDelayed
                         try {
                             (this@PlayerActivity.overlay.parent as? ViewGroup)
                                 ?.removeView(this@PlayerActivity.overlay)
                             this@PlayerActivity.overlay.destroy()
                         } catch (_: Throwable) {}
                         buildOverlayAgain()
-                    }
+                    }, delayMs)
                     return true
                 }
             }

@@ -279,6 +279,12 @@ class MainActivity : AppCompatActivity() {
                 playerLaunching = false
                 homeRendererDead = true
                 try { webView.destroy() } catch (_: Throwable) {}
+                // In-flight CS3 catalog/search calls in this
+                // process die with the home WebView: they held
+                // sockets and pages through playback while the
+                // killer counted the app (KING log 2026-12-23
+                // 22:52, catalog op failing mid-playback).
+                Cs3Host.cancelNetwork()
             }
         }
         super.onPause()

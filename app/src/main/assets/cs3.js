@@ -143,6 +143,7 @@ const Cs3 = (() => {
     // into the cache over the new pick.
     homeRowsGen++;
     homeRowsInflight.clear();
+    homeRowsFreshAt.clear();
     providersFreshAt.clear();
     homeRowsMemory.clear();
     detailCache.clear(); linksCache.clear(); detailInflight.clear();
@@ -308,10 +309,16 @@ const Cs3 = (() => {
       // switch. Pick its first main-page provider too: one
       // provider fetches far faster than every provider in the
       // plugin. An update reinstall keeps the user's pick.
-      state().active = p.id;
       const first = p.providers.find((x) => x.hasMainPage &&
         providerOn(p, x.name));
-      state().activeProvider = first ? first.name : '';
+      // A search-only plugin has no catalog to show: making
+      // it active wiped the home catalog the user already
+      // had. It becomes active only with a main-page
+      // provider, or when nothing else is active yet.
+      if (first || !state().active) {
+        state().active = p.id;
+        state().activeProvider = first ? first.name : '';
+      }
       p.enabled = true;
     } else if (!state().active) {
       state().active = p.id;
@@ -382,16 +389,29 @@ const Cs3 = (() => {
   const providersFreshAt = new Map();
   const providersFresh = (p) =>
     Date.now() - (providersFreshAt.get(p.id) || 0) < 5 * 60 * 1000;
+  // One native providers call per plugin at a time: switch
+  // warm-up, catalog fetch and plugin settings used to queue
+  // duplicate calls on the native pool, delaying the catalog
+  // fetch queued behind them.
+  const providersInflight = new Map();
   async function providersOf(p, force = false) {
     if (p.providers?.length && (!force || providersFresh(p))) return p.providers;
-    const r = await call({ op: 'providers', id: p.id, name: p.name });
-    // A failed fetch must not wipe the saved provider list.
-    if (r.ok && r.providers?.length) {
-      p.providers = dedupeProviders(r.providers);
-      providersFreshAt.set(p.id, Date.now());
-      save();
+    const hit = providersInflight.get(p.id);
+    if (hit) return hit;
+    const task = (async () => {
+      const r = await call({ op: 'providers', id: p.id, name: p.name });
+      // A failed fetch must not wipe the saved provider list.
+      if (r.ok && r.providers?.length) {
+        p.providers = dedupeProviders(r.providers);
+        providersFreshAt.set(p.id, Date.now());
+        save();
+      }
+      return p.providers || [];
+    })();
+    providersInflight.set(p.id, task);
+    try { return await task; } finally {
+      if (providersInflight.get(p.id) === task) providersInflight.delete(p.id);
     }
-    return p.providers || [];
   }
   // Long-press starts on finger-down: warm stale provider
   // lists behind the press so the sheet opens complete.
@@ -492,7 +512,7 @@ const Cs3 = (() => {
   // onRows receives the full row set so far, in provider
   // order, every time a chunk lands; the final return is the
   // complete set and stays authoritative.
-  async function fetchHomeRowsOnce(p, onRows = null) {
+  async function fetchHomeRowsOnce(p, onRows = null, forceProviders = false) {
     // A picked provider already in the saved list needs no
     // native providers call before its catalog fetch; the
     // list refreshes behind. Legacy all-providers home only
@@ -505,7 +525,7 @@ const Cs3 = (() => {
       : (providersFresh(p) &&
           saved.some((x) => x.hasMainPage && providerOn(p, x.name)));
     let providers = saved;
-    if (!savedUsable) providers = await providersOf(p, true);
+    if (forceProviders || !savedUsable) providers = await providersOf(p, true);
     else if (!providersFresh(p)) {
       // Behind the catalog fetch, never ahead of it in the
       // native queue.
@@ -549,6 +569,24 @@ const Cs3 = (() => {
       }
       return rows;
     };
+    // No main-page provider can ever produce rows: null
+    // tells the caller not to burn a retry fetch on it.
+    if (!eligible.length) return null;
+    // Two sections can carry the same title; duplicate row
+    // keys on home confused the in-place row sync (one copy
+    // kept, one rebuilt every publish). Merge by key.
+    const dedupeRows = (rows) => {
+      const byKey = new Map();
+      for (const row of rows) {
+        const old = byKey.get(row.key);
+        if (!old) { byKey.set(row.key, row); continue; }
+        const seen = new Set(old.items.map((m) => m.id));
+        for (const m of row.items) {
+          if (!seen.has(m.id)) { seen.add(m.id); old.items.push(m); }
+        }
+      }
+      return [...byKey.values()];
+    };
     // Rows per provider, merged by row key: a partial chunk
     // adds its sections, the provider's final reply replaces
     // its set whole (same rows, complete).
@@ -564,9 +602,11 @@ const Cs3 = (() => {
           { op: 'mainPage', id: p.id, name: p.name, provider: prov.name, page: 1 },
           120000,
           (partial) => {
-            for (const row of toRows(prov, partial.rows)) {
-              byProvider[provIdx].set(row.key, row);
-            }
+            const merged = dedupeRows([
+              ...byProvider[provIdx].values(),
+              ...toRows(prov, partial.rows),
+            ]);
+            byProvider[provIdx] = new Map(merged.map((row) => [row.key, row]));
             emitLive();
           });
         if (!r.ok) {
@@ -575,12 +615,12 @@ const Cs3 = (() => {
           // catalog the user is already looking at.
           return [...byProvider[provIdx].values()];
         }
-        const rows = toRows(prov, r.rows);
+        const rows = dedupeRows(toRows(prov, r.rows));
         byProvider[provIdx] = new Map(rows.map((row) => [row.key, row]));
         emitLive();
         return rows;
       }));
-    return perProvider.flat();
+    return dedupeRows(perProvider.flat());
   }
   // One in-flight home fetch per pick, shared by every caller:
   // install, refresh tap, logo tap and tab return used to each
@@ -589,8 +629,9 @@ const Cs3 = (() => {
   // later, not sooner. Joiners replay the rows streamed so
   // far at once, then follow live like the first caller.
   const homeRowsInflight = new Map();
+  const homeRowsFreshAt = new Map();
   let homeRowsGen = 0;
-  function homeRows(onRows = null) {
+  function homeRows(onRows = null, force = false) {
     const p = activePlugin();
     if (!p) return Promise.resolve([]);
     const key = p.id + '|' + activeProvider();
@@ -604,6 +645,17 @@ const Cs3 = (() => {
       }
       return hit.promise;
     }
+    // Rows fetched moments ago are still the catalog: mode /
+    // genre / catalog-manager taps filter client-side, yet
+    // each one used to re-scrape the whole native catalog
+    // (spin, site load, sometimes an empty reply replacing
+    // good rows). Within 5 minutes serve the rows already
+    // fetched; the refresh button forces a real fetch.
+    if (!force &&
+        Date.now() - (homeRowsFreshAt.get(key) || 0) < 5 * 60 * 1000) {
+      const cached = cachedHomeRows();
+      if (cached.length) return Promise.resolve(cached);
+    }
     const entry = { listeners: new Set(onRows ? [onRows] : []), rows: [], promise: null };
     const emit = (rows) => {
       entry.rows = rows;
@@ -612,20 +664,41 @@ const Cs3 = (() => {
       }
     };
     const gen = homeRowsGen;
+    const markFresh = (rows) => {
+      homeRowsFreshAt.set(key, Date.now());
+      const provs = new Set(rows.map((r) => r.cs3Provider));
+      if (provs.size === 1) {
+        homeRowsFreshAt.set(p.id + '|' + [...provs][0], Date.now());
+      }
+    };
     entry.promise = (async () => {
       const startedAt = Date.now();
       let rows = await fetchHomeRowsOnce(p, emit).catch(() => []);
+      // Null = no main-page provider at all; a retry fetch
+      // can never produce rows, so skip straight to cache.
+      const noEligible = rows === null;
+      if (noEligible) rows = [];
       if (!rows.length && cachedHomeRows().length) {
         // Cached rows paint now; the retry runs behind and only
         // refreshes the cache — home must not wait a second full
         // catalog fetch when it already has rows to show.
-        p.providers = [];
-        fetchHomeRowsOnce(p).then((fresh) => {
-          if (gen === homeRowsGen) writeHomeCache(fresh, p.id);
-        }).catch(() => {});
+        // Retry forces a fresh providers fetch without wiping
+        // the saved list: clearing it here persisted an empty
+        // provider list on a transient failure, and the next
+        // catalog load started from nothing again.
+        if (!noEligible) {
+          providersFreshAt.delete(p.id);
+          fetchHomeRowsOnce(p, null, true).then((fresh) => {
+            if (fresh?.length && gen === homeRowsGen) {
+              writeHomeCache(fresh, p.id);
+              markFresh(fresh);
+            }
+          }).catch(() => {});
+        }
         return cachedHomeRows();
       }
-      if (!rows.length && Date.now() - startedAt < 15000) {
+      if (!rows.length && !noEligible &&
+          Date.now() - startedAt < 15000) {
         // Fast failure (plugin still loading after restart /
         // fresh install): fetch providers fresh and try once
         // more, the plugin will have loaded by then. A slow
@@ -633,11 +706,15 @@ const Cs3 = (() => {
         // it doubled the wait to minutes with nothing on
         // screen, so a slow empty stays empty until the next
         // refresh instead of fetching again at once.
-        p.providers = [];
-        rows = await fetchHomeRowsOnce(p, emit).catch(() => []);
+        providersFreshAt.delete(p.id);
+        rows = await fetchHomeRowsOnce(p, emit, true).catch(() => []);
+        if (rows === null) rows = [];
       }
       if (rows.length) {
-        if (gen === homeRowsGen) writeHomeCache(rows, p.id);
+        if (gen === homeRowsGen) {
+          writeHomeCache(rows, p.id);
+          markFresh(rows);
+        }
       } else {
         rows = cachedHomeRows();
       }
