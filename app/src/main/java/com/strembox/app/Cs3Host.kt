@@ -558,14 +558,13 @@ object Cs3Host {
         val found = mutableListOf<JSONObject>()
         val subs = mutableListOf<JSONObject>()
         var partial = false
-        // Early finish + partial on timeout/exception: links
-        // already arrived are used; one slow extractor no
-        // longer holds the whole play hostage for 90s, and an
-        // exception mid-load no longer throws away found links.
+        // Full fetch (KING 2026-12-23: links were incomplete
+        // and loading ended early): loadLinks runs to its own
+        // end; only the provider deadline cuts it, and links
+        // already found are kept even then.
         runBlocking {
             val deadlineMs = (api.loadLinksTimeoutMs ?: 60000L).coerceIn(20000L, 90000L)
             val startedAt = System.currentTimeMillis()
-            var firstAt = 0L
             val job = launch {
                 runCatching {
                     api.loadLinks(req.getString("data"), false,
@@ -579,7 +578,6 @@ object Cs3Host {
                             if (u.startsWith("http://") || u.startsWith("https://")) {
                                 synchronized(found) {
                                     if (found.none { it.optString("url") == u }) {
-                                        if (firstAt == 0L) firstAt = System.currentTimeMillis()
                                         found.add(JSONObject()
                                             .put("name", link.name)
                                             .put("source", link.source)
@@ -602,11 +600,7 @@ object Cs3Host {
                 }
             }
             while (job.isActive) {
-                val now = System.currentTimeMillis()
-                val count = synchronized(found) { found.size }
-                val enough = count >= 12 && firstAt > 0L && now - firstAt >= 4000L
-                val someGrace = count >= 4 && firstAt > 0L && now - firstAt >= 10000L
-                if (enough || someGrace || now - startedAt >= deadlineMs) {
+                if (System.currentTimeMillis() - startedAt >= deadlineMs) {
                     partial = true
                     job.cancel()
                     break

@@ -63,6 +63,7 @@
       .chips {
         padding: 0 12px 12px;
         display: flex;
+        flex-wrap: nowrap;
         align-items: center;
         justify-content: safe center;
         gap: 8px;
@@ -88,6 +89,50 @@
       .chips .pill.sel { background: #fff; color: #070708; border-color: #fff; }
       .chips .pill.cl { width: 29px; padding: 0; }
       .chips .pill svg { width: 14px; height: 14px; }
+      /* Catalog refresh button at the end of the Movies /
+         TV Shows / Categories row — same line, never wraps
+         below the chips; it spins while catalogs refresh
+         and the rest of home does not refresh
+         (KING 2026-12-23). The row compacts just enough
+         that chips + button fit one line on a narrow
+         phone; a long category name ellipsises instead of
+         pushing the button off the end. */
+      .chips:has(.catalogRefreshBtn) {
+        gap: 6px;
+        padding-left: 8px;
+        padding-right: 8px;
+        justify-content: center;
+        overflow-x: hidden;
+      }
+      .chips:has(.catalogRefreshBtn) .pill {
+        padding: 0 10px;
+        font-size: 11.8px;
+        flex-shrink: 1;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .chips:has(.catalogRefreshBtn) .pill span {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .chips:has(.catalogRefreshBtn) .pill.cl { flex-shrink: 0; }
+      .chips .catalogRefreshBtn {
+        width: 29px;
+        height: 29px;
+        padding: 0;
+        border-radius: 99px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+        background: #1c1c20;
+        color: rgba(255,255,255,.9);
+        border: 1px solid rgba(255,255,255,.12);
+      }
+      .chips .catalogRefreshBtn svg { width: 15px; height: 15px; display: block; }
+      .chips .catalogRefreshBtn.spinning svg { animation: rotate .8s linear infinite; }
 
       /* Category Picker Sheet Grid */
       .catGrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; padding-bottom: 10px; }
@@ -687,6 +732,12 @@
         border-color: rgba(255,255,255,.22);
         box-shadow: inset 0 1px 0 rgba(255,255,255,.28);
       }
+      /* Launch (KING 2026-12-23): the empty dock strip must not
+         paint before home. It stays hidden until boot has put
+         home (cached rows or skeleton) on screen, then both
+         appear in the same first paint. */
+      #dock { opacity: 0; visibility: hidden; }
+      body.booted #dock { opacity: 1; visibility: visible; }
     </style>
   </head>
   <body>
@@ -694,6 +745,7 @@
     <nav id="dock" aria-label="Main"></nav>
     <div id="layers"></div>
     <div id="toast" role="status" aria-live="polite"></div>
+    <script>setTimeout(function(){document.body.classList.add('booted')},4000)</script>
     <script defer src="icons.js"></script>
     <script defer src="stremio.js"></script>
     <script defer src="cs3.js"></script>

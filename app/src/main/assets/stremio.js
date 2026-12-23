@@ -61,7 +61,7 @@ const Stremio = (() => {
       // strict2 entries predate conflict/year scoring and may
       // hold a wrong or incomplete match: drop them once.
       Object.keys(savedMetaCache).forEach((k) => {
-        if (k.includes(':strict2:')) delete savedMetaCache[k];
+        if (k.includes(':strict2:') || k.includes(':strict3:')) delete savedMetaCache[k];
       });
     } catch (_) { savedMetaCache = {}; }
     return savedMetaCache;
@@ -332,11 +332,11 @@ const Stremio = (() => {
     // Secret-only key, hardened in native (KING 2026-12-22).
     try { return String(window.Native?.getTmdbKey?.() || '').trim(); } catch (_) { return ''; }
   }
-  async function tmdbFetch(path, net = null) {
+  async function tmdbFetch(path, net = null, lang = 'en-US') {
     const key = tmdbKey();
     if (!key) { if (net) net.unavailable = true; return null; }
     const isV4 = key.length > 60 || key.startsWith('eyJ');
-    const url = `https://api.themoviedb.org/3${path}${path.includes('?') ? '&' : '?'}language=en-US` +
+    const url = `https://api.themoviedb.org/3${path}${path.includes('?') ? '&' : '?'}language=${lang}` +
       (isV4 ? '' : `&api_key=${encodeURIComponent(key)}`);
     for (let attempt = 0; attempt < 2; attempt++) {
       const ac = new AbortController();
@@ -578,11 +578,14 @@ const Stremio = (() => {
             clean.replace(/^the\s+/i, '').trim(),
             clean.split(':')[0].replace(/^the\s+/i, '').trim(),
           ])].filter((a) => a && a !== clean && a.length >= 3);
-          for (const alt of alts) {
-            const altHit = await searchStrict(alt, true) ||
-              (opts.year ? await searchStrict(alt, false) : null);
-            if (altHit && (!hit || !altHit._yearRelaxed)) { hit = altHit; break; }
-          }
+          // Alt titles in parallel: serial retries made a
+          // miss take three search round trips in a row.
+          const altHits = await Promise.all(alts.map(async (alt) =>
+            await searchStrict(alt, true) ||
+            (opts.year ? await searchStrict(alt, false) : null)));
+          const altHit = altHits.find((h) => h && !h._yearRelaxed) ||
+            altHits.find(Boolean);
+          if (altHit && (!hit || !altHit._yearRelaxed)) hit = altHit;
         }
         if (hit) { tmdbId = hit.id; searchHit = hit; yearRelaxed = !!hit._yearRelaxed; }
       } else {
@@ -626,7 +629,8 @@ const Stremio = (() => {
       } catch (_) {}
     }
     const d = await tmdbFetch(
-      `/${kind}/${tmdbId}?append_to_response=images,credits,external_ids&include_image_language=en,hi,null`, net);
+      `/${kind}/${tmdbId}?append_to_response=images,credits,external_ids${kind === 'tv' ? ',aggregate_credits' : ''}` +
+      '&include_image_language=en,hi,ta,te,ml,kn,bn,mr,pa,ur,null', net);
     if (!d) {
       // Detail round trip failed but the search hit is already
       // a validated match: keep its art/rating as an incomplete
@@ -673,12 +677,29 @@ const Stremio = (() => {
           (b.vote_average || 0) - (a.vote_average || 0) ||
           (b.width || 0) - (a.width || 0))[0];
       }
-      return pool[0] || null;
+      return pool.slice().sort((a, b) =>
+        (b.vote_average || 0) - (a.vote_average || 0) ||
+        (b.width || 0) - (a.width || 0))[0] || null;
     };
-    const logo = bestArt(d.images?.logos, ['en', 'hi', null]);
+    const logo = bestArt(d.images?.logos, ['en', 'hi', null, 'ta', 'te', 'ml', 'kn', 'bn', 'mr', 'pa', 'ur']);
     const posterArt = bestArt(d.images?.posters, ['en', null, 'hi']);
     const backdropArt = bestArt(d.images?.backdrops, [null, 'en']);
     const year = String(d.release_date || d.first_air_date || '').slice(0, 4);
+    // English overview is often empty for Indian titles while
+    // the Hindi one exists: one extra fetch only on that miss.
+    let overview = d.overview || '';
+    if (!overview) {
+      const hi = await tmdbFetch(`/${kind}/${tmdbId}`, net, 'hi-IN');
+      overview = hi?.overview || '';
+    }
+    const endYear = String(d.last_air_date || '').slice(0, 4);
+    const releaseInfo = kind === 'tv' && year && endYear && endYear !== year &&
+      ['Ended', 'Canceled'].includes(d.status) ? `${year}-${endYear}` : year;
+    const aggCast = (d.aggregate_credits?.cast || []).slice().sort((a, b) =>
+      (a.order ?? 999) - (b.order ?? 999) ||
+      (b.total_episode_count || 0) - (a.total_episode_count || 0));
+    const castList = (kind === 'tv' && aggCast.length ? aggCast : (d.credits?.cast || []))
+      .slice(0, 15).map((c) => c.name).filter(Boolean);
     return {
       id: String(id),
       type,
@@ -686,15 +707,16 @@ const Stremio = (() => {
       altName: d.original_title || d.original_name || '',
       poster: img(posterArt?.file_path || d.poster_path, 'w780'),
       background: img(backdropArt?.file_path || d.backdrop_path, 'w1280'),
-      logo: logo ? img(logo.file_path, 'w500') : '',
-      description: d.overview || '',
+      logo: logo ? img(logo.file_path, logo.file_path.endsWith('.svg') ? 'original' : 'w500') : '',
+      description: overview,
       imdbRating: d.vote_average ? d.vote_average.toFixed(1) : '',
-      releaseInfo: year,
+      releaseInfo,
       runtime: d.runtime ? `${d.runtime} min`
         : (d.episode_run_time?.length
-          ? `${Math.round(d.episode_run_time.reduce((a, b) => a + b, 0) / d.episode_run_time.length)} min` : ''),
+          ? `${Math.round(d.episode_run_time.reduce((a, b) => a + b, 0) / d.episode_run_time.length)} min`
+          : (d.last_episode_to_air?.runtime ? `${d.last_episode_to_air.runtime} min` : '')),
       genres: (d.genres || []).map((g) => g.name),
-      cast: (d.credits?.cast || []).slice(0, 15).map((c) => c.name),
+      cast: castList,
       director: [...new Set([
         ...(d.credits?.crew || []).filter((c) => c.job === 'Director').map((c) => c.name),
         ...(d.created_by || []).map((c) => c.name),
@@ -710,6 +732,10 @@ const Stremio = (() => {
       _yearRelaxed: yearRelaxed,
       _matchExact: searchHit ? !!searchHit._matchExact : !!opts.authoritativeId,
       _matchYearExact: searchHit ? !!searchHit._matchYearExact : false,
+      _tmdbId: tmdbId,
+      _seasons: kind === 'tv' ? (d.seasons || [])
+        .filter((x) => x && x.episode_count > 0 && x.season_number != null)
+        .map((x) => x.season_number) : [],
     };
   }
 
@@ -718,7 +744,7 @@ const Stremio = (() => {
     // retry uses a different name/year and must not read the
     // catalog attempt's cached miss.
     return opts.strict
-      ? `${type}:${id}:strict3:${cleanTitleHint(nameHint).toLowerCase()}:${opts.year || ''}`
+      ? `${type}:${id}:strict4:${cleanTitleHint(nameHint).toLowerCase()}:${opts.year || ''}`
       : `${type}:${id}:v2`;
   }
   // A cached/fetched strict match must still prove itself:
@@ -815,6 +841,8 @@ const Stremio = (() => {
       delete cleanOut._matchExact;
       delete cleanOut._matchYearExact;
       delete cleanOut._conflict;
+      delete cleanOut._tmdbId;
+      delete cleanOut._seasons;
       return cleanOut;
     };
     const saveMeta = (out) => {
@@ -867,20 +895,30 @@ const Stremio = (() => {
       for (const t of types) {
         let hitM = null;
         try {
-          const found = await fetchJson(
-            `https://v3-cinemeta.strem.io/catalog/${t}/top/search=${encodeURIComponent(clean)}.json`,
-            6000, { retries: 1 });
-          const metas = (Array.isArray(found?.metas) ? found.metas : [])
-            .filter((m) => m && /^tt\d+$/.test(String(m.id)) &&
-              (!m.type || m.type === t));
-          if (opts.strict) {
-            hitM = pickStrictCandidate(
-              metas, clean, opts.year, (m) => [m.name],
-              (m) => m.releaseInfo,
-              (m) => Math.min(3, (Number(m.imdbRating) || 0) / 3));
-          } else {
-            hitM = metas.find((m) => norm(m.name) === norm(clean)) ||
-              metas.find((m) => norm(m.name).startsWith(norm(clean)));
+          // Subtitle-stripped / no-article alt search on a
+          // miss (strict only): Cinemeta indexes the short
+          // title, the provider often sends the long one.
+          const targets = opts.strict ? [...new Set([
+            clean, clean.split(':')[0].trim(),
+            clean.replace(/^the\s+/i, '').trim(),
+          ])].filter((a) => a && a.length >= 3) : [clean];
+          for (const target of targets) {
+            const found = await fetchJson(
+              `https://v3-cinemeta.strem.io/catalog/${t}/top/search=${encodeURIComponent(target)}.json`,
+              6000, { retries: 1 });
+            const metas = (Array.isArray(found?.metas) ? found.metas : [])
+              .filter((m) => m && /^tt\d+$/.test(String(m.id)) &&
+                (!m.type || m.type === t));
+            if (opts.strict) {
+              hitM = pickStrictCandidate(
+                metas, target, opts.year, (m) => [m.name],
+                (m) => m.releaseInfo,
+                (m) => Math.min(3, (Number(m.imdbRating) || 0) / 3));
+            } else {
+              hitM = metas.find((m) => norm(m.name) === norm(clean)) ||
+                metas.find((m) => norm(m.name).startsWith(norm(clean)));
+            }
+            if (hitM) break;
           }
           if (!hitM) continue;
           // Catalog hit already has art/logo/rating: paint it
@@ -1046,7 +1084,67 @@ const Stremio = (() => {
         pTmdb.then((r) => { tmdb = okMeta(r.v) ? r.v : null; tmdbDone = true; emitPartial(); }),
         pImdb.then((r) => { imdbMeta = okMeta(r.v) ? r.v : null; imdbDone = true; emitPartial(); }),
       ]);
-      const out = mergeStrict(tmdb, imdbMeta);
+      // Cross-fill by IMDb id: one source matched and knows
+      // the id, the other's title search missed. Fetch the
+      // missing side directly by id instead of settling for
+      // half metadata (no episodes/rating, or no logo/cast).
+      // Partial paint already happened, so this only delays
+      // the final merge, never the first paint.
+      if (tmdb && !imdbMeta && /^tt\d+$/.test(imdbOf(tmdb))) {
+        try {
+          const d = await fetchJson(
+            `https://v3-cinemeta.strem.io/meta/${encodeURIComponent(type)}/${imdbOf(tmdb)}.json`,
+            6000, { retries: 1 });
+          const meta = d?.meta;
+          if (meta && String(meta.id) === imdbOf(tmdb) &&
+              (!meta.type || meta.type === type)) {
+            meta._matchExact = true;
+            imdbMeta = meta;
+          }
+        } catch (e) { noteImdbFailure(e); }
+      } else if (imdbMeta && !tmdb && /^tt\d+$/.test(imdbOf(imdbMeta))) {
+        const want = imdbOf(imdbMeta);
+        const found = await tmdbMeta(type, want, nameHint,
+          { ...opts, authoritativeId: true, _net: tmdbNet, onPartial: gatedPartial })
+          .catch(() => null);
+        if (found && imdbOf(found) === want) tmdb = found;
+      }
+      let out = mergeStrict(tmdb, imdbMeta);
+      // Episodes from TMDB seasons when Cinemeta gave none
+      // (miss, failure, or no episode data): episode
+      // thumb/title/overview fill must not depend on one
+      // source. Seasons fetched capped-parallel, only on
+      // this miss, partial paint already done.
+      if (out && type === 'series' && !out.videos?.length &&
+          tmdb?._tmdbId && tmdb._seasons?.length) {
+        const seasons = tmdb._seasons.slice(0, 16);
+        const videos = [];
+        let seasonFailed = false;
+        for (let i = 0; i < seasons.length; i += 4) {
+          const batch = await Promise.all(seasons.slice(i, i + 4).map((n) =>
+            tmdbFetch(`/tv/${tmdb._tmdbId}/season/${n}`, tmdbNet)));
+          for (const sd of batch) {
+            if (!sd?.episodes?.length) { seasonFailed = true; continue; }
+            for (const e of sd.episodes) {
+              if (e?.episode_number == null) continue;
+              videos.push({
+                season: sd.season_number ?? e.season_number ?? 1,
+                episode: e.episode_number, number: e.episode_number,
+                title: e.name || '', name: e.name || '',
+                overview: e.overview || '',
+                thumbnail: e.still_path
+                  ? `https://image.tmdb.org/t/p/w300${e.still_path}` : '',
+                released: e.air_date || '',
+              });
+            }
+          }
+        }
+        if (videos.length) {
+          out = { ...out, videos: videos.slice(0, 600) };
+          if (opts.onPartial) { try { opts.onPartial(out); } catch (_) {} }
+        }
+        if (seasonFailed) out._incomplete = true; // partial seasons retry, never cached complete
+      }
       const sourceFailed = !!(tmdbNet.failed || imdbNet.failed);
       if (!out) {
         // A network blip is not a definitive no-match: retry
@@ -1186,7 +1284,7 @@ const Stremio = (() => {
         }
         // Short negative cache: a dead/slow addon must not burn
         // its full timeout on every Play tap.
-        if (!hit.streams.length && age < 20000) {
+        if (!hit.streams.length && age < 8000) {
           if (hit.error) throw new Error(hit.error);
           return { addonName: addon.name, streams: [], cached: true };
         }
@@ -1208,12 +1306,14 @@ const Stremio = (() => {
       let lastErr = null;
       const startedAt = Date.now();
       for (let i = 0; i < urls.length; i++) {
-        // Per-addon deadline: one slow addon cannot hold Play
-        // hostage through every id variant.
-        const remaining = 14000 - (Date.now() - startedAt);
+        // Per-addon deadline (KING 2026-12-23: links were
+        // incomplete, loading ended early): scraper addons
+        // often need well over 9s; give the fetch its real
+        // time, bounded so one dead addon cannot hang forever.
+        const remaining = 35000 - (Date.now() - startedAt);
         if (remaining < 1500) break;
         try {
-          const data = await fetchJson(urls[i], Math.min(9000, remaining),
+          const data = await fetchJson(urls[i], Math.min(25000, remaining),
             { retries: i === 0 ? 1 : 0 });
           const rawList = Array.isArray(data?.streams) ? data.streams : [];
           const clean = rawList.map(sanitizeStream).filter(Boolean);
@@ -1225,9 +1325,11 @@ const Stremio = (() => {
           // Empty: try the encoded/fallback id variant.
         } catch (e) {
           lastErr = new Error(`${addon.name}: ${e?.name === 'AbortError' ? 'Timed out' : (e?.message || 'Network error')}`);
-          // Only a 404 can be fixed by another id spelling;
-          // timeout/5xx on the next variant just doubles the wait.
-          if (e?.status !== 404) break;
+          // Another id spelling can still answer when the
+          // first variant 404s/403s/5xxs; the deadline above
+          // bounds the total wait. A timeout burned the
+          // budget already, so it does not retry variants.
+          if (e?.name === 'AbortError' || e?.status === 429) break;
         }
       }
       const err = lastErr || new Error(`${addon.name}: No streams`);

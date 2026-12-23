@@ -736,3 +736,65 @@
 .view, .layer, .rail, .strip, .sheetBody, .streamScroll {
   -webkit-overflow-scrolling: touch;
 }
+
+/* Cinematic app motion (KING 2026-12-23): billboard hero,
+   expanding detail page, staggered sheets and lists.
+   Transform/opacity/filter only; reduced-motion rules in
+   design.css still switch all of it off. */
+
+/* Hero billboard: artwork settles from a slow zoom, the
+   title logo grows in, tags and actions follow in order. */
+@keyframes billboardSettle {
+  from { transform: scale(1.14); }
+  to { transform: scale(1.02); }
+}
+.banner .cover { animation: billboardSettle 7s var(--ease-out) both; }
+@keyframes logoGrow {
+  from { opacity: 0; transform: translateY(16px) scale(0.9); filter: blur(6px); }
+  to { opacity: 1; transform: none; filter: blur(0); }
+}
+.stremHeroLogo, .stremHeroTitle { animation: logoGrow 700ms var(--ease-out) 120ms both; }
+.heroInfo .tags { animation: heroTextIn 560ms var(--ease-out) 320ms both; }
+.heroInfo .actions { animation: heroTextIn 560ms var(--ease-out) 440ms both; }
+.heroInfo .cta { transition: transform 180ms var(--ease-out), background-color 200ms ease; }
+.heroInfo .cta:active { transform: scale(0.94); }
+
+/* Detail page expands up like a preview opening; artwork
+   settles, logo grows, info lines rise in order. */
+@keyframes detailIn {
+  from { opacity: 0.35; transform: translate3d(0, 34px, 0) scale(0.965); }
+  to { opacity: 1; transform: none; }
+}
+.layer.detail { animation: detailIn 430ms var(--ease-out) both; transform-origin: 50% 100%; }
+.artTop > img { animation: billboardSettle 1100ms var(--ease-out) both; }
+.dtLogo, .dtTitle { animation: logoGrow 640ms var(--ease-out) 100ms both; }
+.dtMetaLine { animation: heroTextIn 520ms var(--ease-out) 200ms both; }
+.dtGenreText { animation: heroTextIn 520ms var(--ease-out) 260ms both; }
+.dtOverview { animation: heroTextIn 520ms var(--ease-out) 340ms both; }
+.dtTabPane > * { animation: viewIn 320ms var(--ease-out) both; }
+.dtActBtn { transition: transform 180ms var(--ease-out), color 200ms ease; }
+.dtActBtn:active { transform: scale(0.9); }
+
+/* Sheets: content rises in a short stagger behind the
+   springing sheet; link rows and episodes do the same. */
+.sheetBody > *, .streamItem, .epRow {
+  animation: heroTextIn 420ms var(--ease-out) both;
+}
+.sheetBody > *:nth-child(2), .streamItem:nth-child(2), .epRow:nth-child(2) { animation-delay: 35ms; }
+.sheetBody > *:nth-child(3), .streamItem:nth-child(3), .epRow:nth-child(3) { animation-delay: 70ms; }
+.sheetBody > *:nth-child(4), .streamItem:nth-child(4), .epRow:nth-child(4) { animation-delay: 105ms; }
+.sheetBody > *:nth-child(5), .streamItem:nth-child(5), .epRow:nth-child(5) { animation-delay: 140ms; }
+.sheetBody > *:nth-child(6), .streamItem:nth-child(6), .epRow:nth-child(6) { animation-delay: 175ms; }
+.sheetBody > *:nth-child(7), .streamItem:nth-child(7), .epRow:nth-child(7) { animation-delay: 210ms; }
+.sheetBody > *:nth-child(8), .streamItem:nth-child(8), .epRow:nth-child(8) { animation-delay: 245ms; }
+.streamItem:active, .epRow:active { transform: scale(0.985); }
+
+/* Cards: artwork zooms inside the frame on press while the
+   card itself settles, like a preview about to open. */
+.poster img, .wide img, .cwCard img, .rank img {
+  transition: transform 320ms var(--ease-out);
+}
+.poster:active img, .wide:active img, .cwCard:active img, .rank:active img {
+  transform: scale(1.07);
+}
+.row > h2 { animation: heroTextIn 460ms var(--ease-out) both; }

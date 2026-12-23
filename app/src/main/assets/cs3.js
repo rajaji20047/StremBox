@@ -130,6 +130,7 @@ const Cs3 = (() => {
       description: p.description || '',
       language: p.language || '',
       repoUrl,
+      repoUrls: [repoUrl],
       installed: false,
       enabled: true,
       providers: [],
@@ -154,7 +155,15 @@ const Cs3 = (() => {
         // only new information comes in (addon refresh rule).
         old.version = p.version; old.url = p.url; old.name = p.name;
         old.iconUrl = p.iconUrl; old.description = p.description;
-        old.language = p.language; old.repoUrl = url;
+        old.language = p.language;
+        // A plugin can sit in two repos; remember both so
+        // removing one repo only deletes plugins that live
+        // in that repo alone. Capture the old repo before
+        // repoUrl moves to this one.
+        const known = Array.isArray(old.repoUrls) && old.repoUrls.length
+          ? old.repoUrls : (old.repoUrl ? [old.repoUrl] : []);
+        old.repoUrls = [...new Set([...known, url])];
+        old.repoUrl = url;
       } else st.plugins.push(p);
     }
     save();
@@ -165,6 +174,42 @@ const Cs3 = (() => {
     for (const repo of [...state().repos]) {
       try { await addRepo(repo.url); } catch (_) {}
     }
+  }
+
+  const pluginRepos = (p) => (Array.isArray(p.repoUrls) && p.repoUrls.length
+    ? p.repoUrls : (p.repoUrl ? [p.repoUrl] : []));
+
+  // Remove a repository (KING 2026-12-23): plugins that live
+  // only in this repo go with it — native files, list entry,
+  // catalogs, active pick. A plugin also present in another
+  // repo stays, pointed at the remaining repo.
+  async function removeRepo(url) {
+    const st = state();
+    st.repos = st.repos.filter((r) => r.url !== url);
+    const remaining = new Set(st.repos.map((r) => r.url));
+    const doomed = [];
+    for (const p of st.plugins) {
+      const mine = pluginRepos(p);
+      if (!mine.includes(url)) continue;
+      const left = mine.filter((u) => remaining.has(u));
+      if (left.length) {
+        p.repoUrls = left;
+        if (p.repoUrl === url) p.repoUrl = left[0];
+      } else doomed.push(p);
+    }
+    await Promise.allSettled(doomed.filter((p) => p.installed)
+      .map((p) => call({ op: 'remove', id: p.id })));
+    const gone = new Set(doomed.map((p) => p.id));
+    st.plugins = st.plugins.filter((p) => !gone.has(p.id));
+    st.catalogs = st.catalogs.filter((c) => !gone.has(c.pluginId));
+    if (gone.has(st.active)) {
+      st.active = installed()[0]?.id || '';
+      st.activeProvider = '';
+    }
+    try { localStorage.removeItem('strembox_cs3_home_cache'); } catch (_) {}
+    clearCaches();
+    save();
+    return doomed.length;
   }
 
   async function installPlugin(p) {
@@ -364,12 +409,17 @@ const Cs3 = (() => {
     const task = (async () => {
       // providersOf in parallel: serial await meant one slow
       // plugin load delayed every other plugin's search.
+      let incomplete = false;
       const perPlugin = await Promise.all(installed().map(async (p) => {
-        const providers = await providersOf(p, true).catch(() => []);
+        const providers = await providersOf(p, true).catch(() => { incomplete = true; return []; });
+        if (!providers.length) incomplete = true;
         return providers.filter((x) => providerOn(p, x.name)).map((prov) =>
-          call({ op: 'search', id: p.id, name: p.name, provider: prov.name, query }, 45000)
-            .then((r) => (r.ok ? cleanItems(r.items, keepNoPoster) : []))
-            .catch(() => []));
+          call({ op: 'search', id: p.id, name: p.name, provider: prov.name, query }, 95000)
+            .then((r) => {
+              if (!r.ok) { incomplete = true; return []; }
+              return cleanItems(r.items, keepNoPoster);
+            })
+            .catch(() => { incomplete = true; return []; }));
       }));
       const all = (await Promise.all(perPlugin.flat())).flat();
       const seen = new Set();
@@ -379,8 +429,16 @@ const Cs3 = (() => {
         seen.add(k);
         return true;
       });
-      if (searchCache.size > 40) searchCache.delete(searchCache.keys().next().value);
-      searchCache.set(cacheKey, { at: Date.now(), items });
+      // An incomplete search (a provider timed out/failed)
+      // is never cached (KING 2026-12-23): caching it hid
+      // that plugin's cross links for 60s and loading ended
+      // with links missing. Next fetch searches again.
+      if (incomplete) {
+        if (searchCache.get(cacheKey)?.promise === task) searchCache.delete(cacheKey);
+      } else {
+        if (searchCache.size > 40) searchCache.delete(searchCache.keys().next().value);
+        searchCache.set(cacheKey, { at: Date.now(), items });
+      }
       return items;
     })();
     searchCache.set(cacheKey, { at: 0, promise: task });
@@ -790,9 +848,11 @@ const Cs3 = (() => {
       // title still counts, verified by episodes below.
       matches = found.filter((m) => normT(m.name) === want);
     }
+    // No match cap: every exact-title plugin's links belong
+    // in the list (KING 2026-12-23); workers below stay
+    // capped at 4 parallel so sites are not hammered.
     matches = matches
-      .sort((a, b) => (b.type === type) - (a.type === type))
-      .slice(0, 8);
+      .sort((a, b) => (b.type === type) - (a.type === type));
     const out = [];
     // Capped parallel: 12 simultaneous detail+links loads
     // hammered provider sites and slowed every match down.
@@ -861,9 +921,14 @@ const Cs3 = (() => {
     // serial 10s meta wait.
     const addonP = (async () => {
       if (detail.metaPromise && !detail.imdbId) {
+        // Wait for the match to actually finish (KING
+        // 2026-12-23): the old 10s cap gave up on addon
+        // links while the IMDb match was still coming, so
+        // loading ended with links missing. 60s is only a
+        // hang guard; the match has its own timeouts.
         await Promise.race([
           detail.metaPromise.catch(() => null),
-          new Promise((res) => setTimeout(res, 10000)),
+          new Promise((res) => setTimeout(res, 60000)),
         ]);
       }
       return addonEntries(detail, title, playKey, force, emit);
@@ -878,7 +943,7 @@ const Cs3 = (() => {
   }
 
   return {
-    call, state, installed, activePlugin, addRepo, refreshRepos,
+    call, state, installed, activePlugin, addRepo, refreshRepos, removeRepo, pluginRepos,
     installPlugin, removePlugin, homeRows, homeRowPage, searchAll,
     loadDetail, linkEntries, mergedEntries, crossEntries, getCrossLaunch, toItem, cleanItems, clearCaches, providersOf, cachedHomeRows, providerEnabled, activeProvider,
   };
@@ -886,12 +951,9 @@ const Cs3 = (() => {
 
 // --- Settings: CS3 Plugins page ---
 function openCs3Page() {
-  const st = Cs3.state();
   const body = `<div class="pad">
     <h2 class="sub">Repositories</h2>
-    <div class="group" id="cs3Repos">
-      ${st.repos.length ? st.repos.map((r) => `<div class="setting">${icon('link', 22)}<span class="flex">${html(r.name)}<small>${html(r.url)}</small></span></div>`).join('') : '<div class="setting"><span class="flex">No repository added<small>Add a CS3 repo URL below</small></span></div>'}
-    </div>
+    <div class="group" id="cs3Repos"></div>
     <div style="display:flex;gap:10px;margin:14px 0;">
       <input id="cs3RepoUrl" type="url" placeholder="Repo URL (plugins.json / repo.json)" style="flex:1;min-width:0;padding:14px 16px;border-radius:12px;font-size:15px;border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.06);color:#fff;">
       <button type="button" class="cta primary" id="cs3AddRepo" style="padding:0 22px;flex:none;">Add</button>
@@ -901,6 +963,45 @@ function openCs3Page() {
     <div class="group" id="cs3List"></div>
   </div>`;
   const layer = openPage('CS3 Plugins', body);
+  const renderRepos = () => {
+    const box = $('#cs3Repos', layer);
+    if (!box) return;
+    const repos = Cs3.state().repos;
+    box.innerHTML = repos.length ? repos.map((r, i) => `
+      <div class="setting">${icon('link', 22)}
+        <span class="flex">${html(r.name)}<small>${html(r.url)}</small></span>
+        <button type="button" class="cta" style="padding:0 16px;flex:none;color:#ff6b6b;"
+          data-cs3-remove-repo="${i}">Remove</button>
+      </div>`).join('')
+      : '<div class="setting"><span class="flex">No repository added<small>Add a CS3 repo URL below</small></span></div>';
+    $$('[data-cs3-remove-repo]', box).forEach((b) => b.addEventListener('click', () => {
+      const repo = Cs3.state().repos[Number(b.dataset.cs3RemoveRepo)];
+      if (!repo) return;
+      const others = new Set(Cs3.state().repos.filter((r) => r.url !== repo.url).map((r) => r.url));
+      const gone = Cs3.state().plugins.filter((p) => {
+        const mine = Cs3.pluginRepos(p);
+        return mine.includes(repo.url) && !mine.some((u) => others.has(u));
+      }).length;
+      const sheet = openSheet('Remove repository?', `
+        <p style="font-size:14px;line-height:1.55;margin:2px 2px 0;">
+          <strong>${html(repo.name)}</strong> will be removed${gone
+            ? ` along with its ${gone} plugin${gone === 1 ? '' : 's'}`
+            : ''}. Plugins also present in another repository will stay.</p>
+        <div style="display:flex;gap:10px;margin-top:16px;">
+          <button type="button" class="cta" id="cs3RepoCancel" style="flex:1;padding:0 16px;">Cancel</button>
+          <button type="button" class="cta" id="cs3RepoConfirm" style="flex:1;padding:0 16px;color:#ff6b6b;">Remove</button>
+        </div>`);
+      $('#cs3RepoCancel', sheet)?.addEventListener('click', () => pop());
+      $('#cs3RepoConfirm', sheet)?.addEventListener('click', async (e) => {
+        e.currentTarget.disabled = true;
+        e.currentTarget.textContent = 'Removing…';
+        const n = await Cs3.removeRepo(repo.url);
+        pop(true);
+        notify('Repository removed' + (n ? ' · ' + n + ' plugin' + (n === 1 ? '' : 's') + ' removed' : ''));
+        renderRepos(); renderList(); loadHomeCatalogs(false);
+      });
+    }));
+  };
   const renderList = () => {
     const box = $('#cs3List', layer);
     if (!box) return;
@@ -942,6 +1043,7 @@ function openCs3Page() {
       if (p) openCs3PluginSettings(p);
     }));
   };
+  renderRepos();
   renderList();
   $('#cs3AddRepo', layer)?.addEventListener('click', async () => {
     const url = $('#cs3RepoUrl', layer).value.trim();

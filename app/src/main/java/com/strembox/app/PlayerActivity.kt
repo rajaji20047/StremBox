@@ -491,11 +491,12 @@ class PlayerActivity : AppCompatActivity() {
                 Gravity.CENTER,
             )
             // Blurred poster fills the screen, cropped like a
-            // backdrop; the dark background stays behind it for
-            // the no-poster case and the fade-in.
+            // backdrop; pure black stays behind it for the
+            // no-poster case and the fade-in (no grey frame
+            // at play start, KING 2026-12-23).
             scaleType = ImageView.ScaleType.CENTER_CROP
             setBackgroundColor(Color.BLACK)
-            visibility = View.GONE
+            visibility = View.VISIBLE
         }
 
         root.addView(
@@ -1798,7 +1799,7 @@ class PlayerActivity : AppCompatActivity() {
         freezeView.animate().cancel()
         freezeFading = false
         freezeView.alpha = 1f
-        freezeView.setBackgroundColor(0xFF101820.toInt())
+        freezeView.setBackgroundColor(Color.BLACK)
         val bmp = posterBitmap
         if (bmp != null && !bmp.isRecycled) {
             if (freezeView.tag != posterBitmapUrl) {
@@ -3044,9 +3045,11 @@ class PlayerActivity : AppCompatActivity() {
                     }
                 }.apply { isDaemon = true; start() }
             }
-            // Overall deadline: one hung addon/CS3 cannot stall
-            // the episode switch forever.
-            val joinDeadline = System.currentTimeMillis() + 25000L
+            // Wait for fetching to actually finish (KING
+            // 2026-12-23: links were incomplete, loading ended
+            // early); 60s is only a hang guard so one dead
+            // source cannot stall the switch forever.
+            val joinDeadline = System.currentTimeMillis() + 60000L
             workers.forEach {
                 try { it.join(maxOf(1L, joinDeadline - System.currentTimeMillis())) }
                 catch (_: Throwable) {}

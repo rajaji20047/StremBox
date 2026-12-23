@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '1.9.6'; } catch (_) { return '1.9.6'; }
+  try { return native?.getAppVersion?.() || '1.9.7'; } catch (_) { return '1.9.7'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -150,6 +150,7 @@ let tab = 'home';
 let mode = ''; // '' | 'movie' | 'series'
 let selectedGenre = ''; // '' | genre name
 let homeRows = []; // [{ key, title, addonName, type, catalogId, items }]
+let catalogRefreshing = false; // catalog refresh in flight: refresh button spins
 const seriesEpisodesMap = new Map(); // 'series:<id>' -> { seriesId, seriesName, background, videos }
 let heroItems = [];
 let heroIdx = 0;
@@ -1162,7 +1163,12 @@ function openCategoriesSheet() {
   });
 }
 
-function renderHomeShell(loading = false) {
+// Movies / TV Shows / Categories chips row. A simple
+// refresh button sits at the end of this row: tap refreshes
+// the catalogs, and while they refresh the button spins —
+// no loading text, and the rest of home stays exactly as
+// it was, no whole-page refresh (KING 2026-12-23).
+function homeChipsHtml() {
   const hasFilter = !!(mode || selectedGenre);
   const catLabel = selectedGenre || 'Categories';
   const catChip = btn(
@@ -1177,25 +1183,27 @@ function renderHomeShell(loading = false) {
     ? pill('mode', mode === 'movie' ? 'Movies' : 'TV Shows', mode, true)
     : pill('mode', 'TV Shows', 'series') + pill('mode', 'Movies', 'movie');
   const filters = (hasFilter ? tool('close', 'clearHomeFilters', 'Clear filters', '', 'pill cl', 15) : '') + modeChips + catChip;
+  const refreshBtn = btn(
+    'refreshHome',
+    'Refresh catalogs',
+    icon('refresh', 15),
+    'catalogRefreshBtn' + (catalogRefreshing ? ' spinning' : ''),
+    '',
+    catalogRefreshing ? 'aria-busy="true"' : '',
+  );
+  return `<div class="chips">${filters}${refreshBtn}</div>`;
+}
 
-  const chipsRow = `<div class="chips">${filters}</div>`;
-  const bodyHtml = loading
-    ? `<div class="skelHero"><div class="skelHeroBtns"><div></div><div></div></div></div>
-       <div class="chips"><div class="skelChip"></div><div class="skelChip"></div><div class="skelChip wide"></div></div>
-       <section class="row"><div class="skelTitle"></div><div class="skelRow wide">${'<div class="skelWide"></div>'.repeat(3)}</div></section>
-       <section class="row"><div class="skelTitle"></div><div class="skelRow">${'<div class="skelCard"></div>'.repeat(5)}</div></section>
-       <section class="row"><div class="skelTitle"></div><div class="skelRow">${'<div class="skelCard"></div>'.repeat(5)}</div></section>`
-    : (!homeRows.length
-      ? `${chipsRow}
-         <div class="mid" style="padding:90px var(--gap) 40px;text-align:center;">
+function homeRowsHtml() {
+  if (!homeRows.length) {
+    return `<div class="mid" style="padding:90px var(--gap) 40px;text-align:center;">
            ${icon('link', 40)}
            <h2 style="margin-top:12px;">No catalogs loaded</h2>
            <p style="color:var(--dim);margin:8px 0 18px;">Add or enable a Stremio catalog addon in Settings to load movies and shows.</p>
            ${btn('addons', 'Manage Addons', 'Manage Stremio Addons', 'cta primary')}
-         </div>`
-      : renderHeroHtml() +
-        chipsRow +
-        renderContinueRow() +
+         </div>`;
+  }
+  return renderContinueRow() +
         homeRows.map((r, idx) => {
           // User layout override from Catalog Manager: 'auto' | 'portrait' | 'land'
           const prefLay = S.catalogPrefs?.layout?.[r.key] || 'auto';
@@ -1210,7 +1218,62 @@ function renderHomeShell(loading = false) {
             <h2>${btn('openCatalog', label, html(r.title) + `<span class="rowHeadMeta">${html(r.type === 'series' ? 'Series' : 'Movies')} · ${html(r.addonName)}</span>` + icon('right', 18), 'rowTitle', r.key)}</h2>
             <div class="rail ${railCls}">${cardsHtml}</div>
           </section>`;
-        }).join(''));
+        }).join('');
+}
+
+// Spin/stop the chips-row refresh button in place. Only the
+// chips row node is swapped (so a Movies/TV/category pick
+// also reflects at once); hero, rows and scroll stay put.
+function setCatalogRefreshing(on) {
+  catalogRefreshing = !!on;
+  if (tab !== 'home') return;
+  const chips = $('#main .chips');
+  if (chips && chips.querySelector('[data-do]')) chips.outerHTML = homeChipsHtml();
+}
+
+// Catalog refresh finished: swap only hero (if its set
+// changed) + chips + rows inside the live home page.
+// Header, dock and scroll position are never rebuilt.
+function updateHomeRowsInPlace() {
+  if (tab !== 'home') return false;
+  const wrap = $('#homeRowsWrap');
+  const chips = $('#main .chips');
+  if (!wrap || !chips) return false;
+  const heroHtml = homeRows.length ? renderHeroHtml() : '';
+  const oldHero = $('#main .heroWrap');
+  if (heroHtml) {
+    const sig = heroItems.map((m) => itemKey(m)).join('|');
+    if (!oldHero || (oldHero.dataset.sig || '') !== sig) {
+      const tpl = document.createElement('template');
+      tpl.innerHTML = heroHtml.trim();
+      const newHero = tpl.content.firstElementChild;
+      if (newHero) {
+        newHero.dataset.sig = sig;
+        if (oldHero) oldHero.replaceWith(newHero);
+        else chips.before(newHero);
+        startHeroRotation();
+      }
+    }
+  } else if (oldHero) {
+    oldHero.remove();
+    clearInterval(heroTimer);
+  }
+  chips.outerHTML = homeChipsHtml();
+  wrap.innerHTML = homeRowsHtml();
+  enrichHeroLogos();
+  return true;
+}
+
+function renderHomeShell(loading = false) {
+  const bodyHtml = loading
+    ? `<div class="skelHero"><div class="skelHeroBtns"><div></div><div></div></div></div>
+       ${homeChipsHtml()}
+       <section class="row"><div class="skelTitle"></div><div class="skelRow wide">${'<div class="skelWide"></div>'.repeat(3)}</div></section>
+       <section class="row"><div class="skelTitle"></div><div class="skelRow">${'<div class="skelCard"></div>'.repeat(5)}</div></section>
+       <section class="row"><div class="skelTitle"></div><div class="skelRow">${'<div class="skelCard"></div>'.repeat(5)}</div></section>`
+    : (homeRows.length ? renderHeroHtml() : '') +
+      homeChipsHtml() +
+      `<div id="homeRowsWrap">${homeRowsHtml()}</div>`;
 
   // Re-render while catalogs stream in must not restart the
   // hero carousel or lose scroll (home lag, KING 2026-12-23):
@@ -1287,19 +1350,35 @@ async function loadHomeCatalogs(force = false) {
   // Only the newest load publishes rows; an old load
   // arriving late won't push duplicate/stale rows.
   const gen = ++homeLoadGen;
+  try {
+    await loadHomeCatalogsInner(force, gen);
+  } catch (_) {
+    // A failed refresh must not leave the button spinning.
+    if (gen === homeLoadGen) setCatalogRefreshing(false);
+  }
+}
+
+async function loadHomeCatalogsInner(force, gen) {
   if (force) Stremio.clearCaches();
   const entries = getCatalogEntries().filter((e) => !e.cs3).slice(0, 14);
   const hasCs3 = typeof Cs3 !== 'undefined' && Cs3.installed().length > 0;
+  // Home already painted (rows or empty state): this is a
+  // refresh, not a first load. The page stays exactly as it
+  // is; only the refresh button at the end of the Movies /
+  // TV Shows / Categories row spins, and the new rows
+  // swap in place when fetching finishes (KING 2026-12-23).
+  const inPlace = tab === 'home' && !!$('#homeRowsWrap');
   if (!entries.length && !hasCs3) {
     homeRows = [];
     heroItems = [];
-    renderHomeShell(false);
+    catalogRefreshing = false;
+    if (tab === 'home' && !updateHomeRowsInPlace()) renderHomeShell(false);
     return;
   }
-  // Cached rows already painted: skeleton must not wipe them
-  // (extra rebuild + image restart + flash). Skeleton only
-  // on a truly empty first load.
-  if (!homeRows.length) renderHomeShell(true);
+  setCatalogRefreshing(true);
+  // Skeleton only on a truly empty first load; a painted
+  // home (cached rows included) is never wiped by refresh.
+  if (!inPlace && !homeRows.length) renderHomeShell(true);
   // CS3 catalog fetch starts NOW, in parallel with Stremio —
   // it used to start only after every addon catalog settled,
   // so CS3 rows (and the final re-render) landed seconds late.
@@ -1317,6 +1396,10 @@ async function loadHomeCatalogs(force = false) {
   let lastPublishSig = '';
   const publishPartialNow = () => {
     if (gen !== homeLoadGen) return;
+    // Refresh over a painted home: partial arrivals must not
+    // rebuild the page again and again. Rows collect quietly
+    // behind the spinning refresh button and swap once at the end.
+    if (inPlace) return;
     const stremioPart = partialRows.filter((r) => r && r.items.length);
     const cs3Part = cs3FreshRows && cs3FreshRows.length
       ? filterCs3HomeRows(cs3FreshRows)
@@ -1461,9 +1544,22 @@ async function loadHomeCatalogs(force = false) {
   else setTimeout(startPrefetch, 600);
 
   setHeroFromRows(homeRows);
+  try {
+    localStorage.setItem('strembox_home_cache', JSON.stringify(stremioRows.slice(0, 14)));
+  } catch (_) {}
+  catalogRefreshing = false;
   const finalSig = homeRows.map((r) => r.key + ':' + r.items.length).join('|');
-  if (tab === 'home' && finalSig !== lastPublishSig) renderHomeShell(false);
-  else if (tab === 'home') enrichHeroLogos();
+  if (tab === 'home' && inPlace) {
+    if (!updateHomeRowsInPlace()) renderHomeShell(false);
+  } else if (tab === 'home' && finalSig !== lastPublishSig) {
+    renderHomeShell(false);
+  } else if (tab === 'home') {
+    // Same rows already painted; just stop the spin if a
+    // tab switch back painted it during the load.
+    const chips = $('#main .chips');
+    if (chips && chips.querySelector('[data-do]')) chips.outerHTML = homeChipsHtml();
+    enrichHeroLogos();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2696,19 +2792,23 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
   let seenKeys = new Set();
   let errors = [];
   let doneCount = 0;
+  // Captured at load start: recomputing installed() on every
+  // paint could shrink the total mid-fetch and end loading
+  // before fetching actually finished (KING 2026-12-23).
+  let totalJobs = eligible.length + (Cs3.installed().length ? 1 : 0);
 
   const paintSheet = () => {
     // After loading finishes activeStreamAbort is null; chip taps
     // must still repaint (KING 2026-12-22).
     if (!sheetLayer.isConnected || !content) return;
     if (activeStreamAbort && abortCtrl && activeStreamAbort !== abortCtrl) return;
-    const stillLoading = doneCount < eligible.length + (Cs3.installed().length ? 1 : 0);
+    const stillLoading = doneCount < totalJobs;
 
     const refBtn = $('#streamRefreshBtn', sheetLayer);
     if (refBtn) refBtn.classList.toggle('spinning', stillLoading);
 
     const progressHtml = stillLoading
-      ? `<div class="streamProgressRow">${spin}<span>Loaded ${doneCount}/${eligible.length + (Cs3.installed().length ? 1 : 0)} sources…</span></div>`
+      ? `<div class="streamProgressRow">${spin}<span>Loaded ${doneCount}/${totalJobs} sources…</span></div>`
       : '';
 
     const warnHtml = errors.length
@@ -2779,6 +2879,7 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
     seenKeys = new Set();
     errors = [];
     doneCount = 0;
+    totalJobs = eligible.length + (Cs3.installed().length ? 1 : 0);
     paintSheet();
     const cs3Job = Cs3.installed().length ? (async () => {
       const addCross = (list) => {
@@ -2829,7 +2930,12 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
           }
         }
       })]);
-    if (activeStreamAbort === ctrl) activeStreamAbort = null;
+    // Loading ends only here, when every addon and CS3 fetch
+    // has actually finished (KING 2026-12-23).
+    if (activeStreamAbort === ctrl) {
+      activeStreamAbort = null;
+      paintSheet();
+    }
   };
 
   // The observer stays for the sheet's whole life so closing during a live
@@ -3762,12 +3868,15 @@ window.onAppResume = () => {
   refreshLastLinks();
 };
 
-// Boot
+// Boot. Home paints first, dock with it (KING 2026-12-23):
+// the nav bar used to show alone on launch while home was
+// still coming up. The dock stays hidden (index.html) until
+// home is in the DOM, then both show in the same paint.
 restoreCs3State();
 applyMotionPref();
 refreshProgress();
 refreshLastLinks();
-renderDock();
+let homePainted = false;
 try {
   const cachedRows = JSON.parse(localStorage.getItem('strembox_home_cache') || '[]');
   const cachedCs3Boot = (typeof Cs3 !== 'undefined' && Cs3.cachedHomeRows)
@@ -3776,6 +3885,12 @@ try {
     homeRows = [...(Array.isArray(cachedRows) ? cachedRows : []), ...cachedCs3Boot];
     setHeroFromRows(homeRows);
     renderHomeShell(false);
+    homePainted = true;
   }
 } catch (_) {}
+// No cache: home skeleton goes up now, so the dock never
+// appears over the bare splash.
+if (!homePainted) renderHomeShell(true);
+renderDock();
+document.body.classList.add('booted');
 loadHomeCatalogs(false);
