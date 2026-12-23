@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '2.0.1'; } catch (_) { return '2.0.1'; }
+  try { return native?.getAppVersion?.() || '2.0.2'; } catch (_) { return '2.0.2'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -1388,12 +1388,17 @@ function renderHomeShell(loading = false) {
   const bar = $('#main .bar.home');
   if (scroller && bar) {
     let lastY = 0;
+    let barRaf = 0;
     scroller.addEventListener('scroll', () => {
-      const y = scroller.scrollTop;
-      if (y > 90 && y > lastY + 4) bar.classList.add('away');
-      else if (y < lastY - 4 || y <= 90) bar.classList.remove('away');
-      bar.classList.toggle('floating', y > 40);
-      lastY = y;
+      if (barRaf) return;
+      barRaf = requestAnimationFrame(() => {
+        barRaf = 0;
+        const y = scroller.scrollTop;
+        if (y > 90 && y > lastY + 4) bar.classList.add('away');
+        else if (y < lastY - 4 || y <= 90) bar.classList.remove('away');
+        bar.classList.toggle('floating', y > 40);
+        lastY = y;
+      });
     }, { passive: true });
   }
 }

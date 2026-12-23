@@ -46,7 +46,7 @@
   grid-auto-columns: clamp(140px,40vw,217px);
   grid-auto-flow: column;
   gap: 8px;
-  scroll-snap-type: x proximity;
+  scroll-snap-type: none;
 }
 .discoveryGenres .genreTile {
   width: 100%;
@@ -64,7 +64,7 @@
 }
 .discoveryGenres .genreTile:active,
 #rails .poster:active, .pilotImage:active { opacity: .8; }
-.pilots { gap: 12px; scroll-snap-type: x proximity; }
+.pilots { gap: 12px; scroll-snap-type: none; }
 .pilot {
   width: clamp(217px, 63vw, 326px);
   flex: none;
@@ -528,11 +528,6 @@
 .strip > *:nth-child(8), .grid > *:nth-child(8) { animation-delay: .28s; }
 .poster, .rank, .wide { transition: transform .18s cubic-bezier(.2,.7,.2,1); }
 .poster:active, .rank:active, .wide:active { transform: scale(.95); }
-@keyframes heroZoom {
-  from { transform: scale(1); }
-  to { transform: scale(1.08); }
-}
-.heroOpen img, .hero img { animation: heroZoom 14s ease-out both; }
 
 .catMoreBtn {
   padding: 0 30px; min-width: 170px; box-sizing: border-box;
@@ -628,15 +623,15 @@
 }
 
 /* Tab/view switch: gentle fade-rise, no jump. */
-.view { animation: viewIn 260ms var(--ease-out) both; }
+.view { animation: viewIn 260ms var(--ease-out) backwards; }
 @keyframes viewIn {
   from { opacity: 0.6; transform: translate3d(0, 5px, 0); }
   to { opacity: 1; transform: none; }
 }
 
 /* Pages push in from the right, detail layers rise. */
-.layer { animation: slide 340ms var(--ease-out) both; }
-.layer.page { animation: push 340ms var(--ease-out) both; }
+.layer { animation: slide 340ms var(--ease-out) backwards; }
+.layer.page { animation: push 340ms var(--ease-out) backwards; }
 @keyframes push {
   from { opacity: 0.6; transform: translate3d(5%, 0, 0); }
   to { opacity: 1; transform: none; }
@@ -648,8 +643,8 @@
 
 /* Sheets: shade fades, sheet springs up. The veil itself must
    not slide, or shade and sheet move twice. */
-.layer.veil { animation: fade 220ms ease-out both; }
-.layer.veil .sheet { animation: sheet 380ms var(--ease-spring) both; }
+.layer.veil { animation: fade 220ms ease-out backwards; }
+.layer.veil .sheet { animation: sheet 380ms var(--ease-spring) backwards; }
 @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
 
 /* Exit states, driven by pop(): page slides back right,
@@ -680,21 +675,22 @@
 .poster:active, .rank:active, .wide:active {
   transform: scale(0.94);
   transition-duration: 110ms;
+  transition-delay: 50ms;
 }
 .strip .poster, .strip .rank, .strip .wide, .grid .poster {
-  animation: cardIn 260ms var(--ease-out) both;
+  animation: cardIn 220ms var(--ease-out) backwards;
 }
 @keyframes cardIn {
-  from { opacity: 0.35; transform: translateY(7px) scale(0.985); }
+  from { opacity: 0.6; transform: translateY(5px); }
   to { opacity: 1; transform: none; }
 }
-.strip > *:nth-child(2), .grid > *:nth-child(2) { animation-delay: 15ms; }
-.strip > *:nth-child(3), .grid > *:nth-child(3) { animation-delay: 30ms; }
-.strip > *:nth-child(4), .grid > *:nth-child(4) { animation-delay: 45ms; }
-.strip > *:nth-child(5), .grid > *:nth-child(5) { animation-delay: 60ms; }
-.strip > *:nth-child(6), .grid > *:nth-child(6) { animation-delay: 32ms; }
-.strip > *:nth-child(7), .grid > *:nth-child(7) { animation-delay: 80ms; }
-.strip > *:nth-child(8), .grid > *:nth-child(8) { animation-delay: 90ms; }
+.strip > *:nth-child(2), .grid > *:nth-child(2) { animation-delay: 12ms; }
+.strip > *:nth-child(3), .grid > *:nth-child(3) { animation-delay: 24ms; }
+.strip > *:nth-child(4), .grid > *:nth-child(4) { animation-delay: 36ms; }
+.strip > *:nth-child(5), .grid > *:nth-child(5) { animation-delay: 48ms; }
+.strip > *:nth-child(6), .grid > *:nth-child(6) { animation-delay: 60ms; }
+.strip > *:nth-child(7), .grid > *:nth-child(7) { animation-delay: 72ms; }
+.strip > *:nth-child(8), .grid > *:nth-child(8) { animation-delay: 84ms; }
 
 /* No content-visibility on home rows: the reserved size never
    matched the real row height (portrait/wide/ranking rows all
@@ -704,7 +700,7 @@
    stable without it. */
 
 /* Hero: logo/title fade in, dots stretch smoothly. */
-.logotype, .heroInfo h1 { animation: heroTextIn 520ms var(--ease-out) both; }
+.logotype, .heroInfo h1 { animation: heroTextIn 520ms var(--ease-out) backwards; }
 @keyframes heroTextIn {
   from { opacity: 0.35; transform: translateY(6px); }
   to { opacity: 1; transform: none; }
@@ -715,9 +711,9 @@
 }
 
 /* Details: artwork settles, logo and actions rise in order. */
-.dtLogo, .dtTitle { animation: heroTextIn 480ms var(--ease-out) both; }
-.dtPlayBtn { animation: heroTextIn 480ms var(--ease-out) 60ms both; }
-.dtActionBar { animation: heroTextIn 480ms var(--ease-out) 120ms both; }
+.dtLogo, .dtTitle { animation: heroTextIn 480ms var(--ease-out) backwards; }
+.dtPlayBtn { animation: heroTextIn 480ms var(--ease-out) 60ms backwards; }
+.dtActionBar { animation: heroTextIn 480ms var(--ease-out) 120ms backwards; }
 .dtTabBtn { transition: color 200ms ease, background-color 200ms ease, transform 160ms var(--ease-out); }
 .dtTabBtn:active { transform: scale(0.95); }
 
@@ -737,8 +733,9 @@
 #toast { transition: opacity 220ms ease, transform 320ms var(--ease-spring); }
 
 /* Momentum scrolling everywhere it scrolls. */
-.view, .layer, .rail, .strip, .sheetBody, .streamScroll {
+.view, .layer, .rail, .strip, .sheetBody, .streamScroll, .sheet {
   -webkit-overflow-scrolling: touch;
+  overflow-anchor: none;
 }
 
 /* Cinematic app motion (KING 2026-12-23): billboard hero,
@@ -752,14 +749,14 @@
   from { transform: scale(1.07); }
   to { transform: scale(1); }
 }
-.banner .cover { animation: billboardSettle 4.5s var(--ease-out) both; }
+.banner .cover { animation: billboardSettle 4.5s var(--ease-out) backwards; }
 @keyframes logoGrow {
   from { opacity: 0; transform: translateY(14px) scale(0.92); }
   to { opacity: 1; transform: none; }
 }
-.stremHeroLogo, .stremHeroTitle { animation: logoGrow 520ms var(--ease-out) 40ms both; }
-.heroInfo .tags { animation: heroTextIn 440ms var(--ease-out) 140ms both; }
-.heroInfo .actions { animation: heroTextIn 440ms var(--ease-out) 210ms both; }
+.stremHeroLogo, .stremHeroTitle { animation: logoGrow 520ms var(--ease-out) 40ms backwards; }
+.heroInfo .tags { animation: heroTextIn 440ms var(--ease-out) 140ms backwards; }
+.heroInfo .actions { animation: heroTextIn 440ms var(--ease-out) 210ms backwards; }
 .heroInfo .cta { transition: transform 180ms var(--ease-out), background-color 200ms ease; }
 .heroInfo .cta:active { transform: scale(0.94); }
 
@@ -776,35 +773,49 @@
   to { transform: none; }
 }
 .layer.detail {
-  animation: detailIn 480ms cubic-bezier(0.32, 0.72, 0, 1) both;
+  animation: detailIn 480ms cubic-bezier(0.32, 0.72, 0, 1) backwards;
   transform-origin: 50% 100%;
   will-change: transform;
   backface-visibility: hidden;
 }
 /* Artwork settle starts as the layer lands, not during it:
    two nested transforms resampling one full-width bitmap
-   at once is what made the open stutter on mid phones. */
-.artTop > img { animation: billboardSettle 900ms var(--ease-out) 160ms both; }
-.dtLogo, .dtTitle { animation: logoGrow 500ms var(--ease-out) 40ms both; }
-.dtMetaLine { animation: heroTextIn 420ms var(--ease-out) 110ms both; }
-.dtGenreText { animation: heroTextIn 420ms var(--ease-out) 150ms both; }
-.dtOverview { animation: heroTextIn 420ms var(--ease-out) 200ms both; }
-.dtTabPane > * { animation: viewIn 320ms var(--ease-out) both; }
+   at once is what made the open stutter on mid phones.
+   The artwork box must clip: unclipped, the scaled poster
+   spilled past the box bottom while the vignette gradient
+   ended at the box edge, leaving a hard crack/seam line
+   across the poster that shrank as the settle ran
+   (KING 2026-12-23). */
+.artTop { overflow: hidden; }
+@keyframes detailArtSettle {
+  from { transform: translate3d(0, 0, 0) scale(1.05); }
+  to { transform: translate3d(0, 0, 0) scale(1); }
+}
+.artTop > img:first-child {
+  animation: detailArtSettle 900ms var(--ease-out) 160ms backwards;
+  will-change: transform;
+  backface-visibility: hidden;
+}
+.dtLogo, .dtTitle { animation: logoGrow 500ms var(--ease-out) 40ms backwards; }
+.dtMetaLine { animation: heroTextIn 420ms var(--ease-out) 110ms backwards; }
+.dtGenreText { animation: heroTextIn 420ms var(--ease-out) 150ms backwards; }
+.dtOverview { animation: heroTextIn 420ms var(--ease-out) 200ms backwards; }
+.dtTabPane > * { animation: viewIn 320ms var(--ease-out) backwards; }
 .dtActBtn { transition: transform 180ms var(--ease-out), color 200ms ease; }
 .dtActBtn:active { transform: scale(0.9); }
 
 /* Sheets: content rises in a short stagger behind the
    springing sheet; link rows and episodes do the same. */
 .sheetBody > *, .streamItem, .epRow {
-  animation: heroTextIn 240ms var(--ease-out) both;
+  animation: heroTextIn 240ms var(--ease-out) backwards;
 }
 .sheetBody > *:nth-child(2), .streamItem:nth-child(2), .epRow:nth-child(2) { animation-delay: 16ms; }
-.sheetBody > *:nth-child(3), .streamItem:nth-child(3), .epRow:nth-child(3) { animation-delay: 70ms; }
+.sheetBody > *:nth-child(3), .streamItem:nth-child(3), .epRow:nth-child(3) { animation-delay: 32ms; }
 .sheetBody > *:nth-child(4), .streamItem:nth-child(4), .epRow:nth-child(4) { animation-delay: 48ms; }
 .sheetBody > *:nth-child(5), .streamItem:nth-child(5), .epRow:nth-child(5) { animation-delay: 64ms; }
-.sheetBody > *:nth-child(6), .streamItem:nth-child(6), .epRow:nth-child(6) { animation-delay: 80ms; }
-.sheetBody > *:nth-child(7), .streamItem:nth-child(7), .epRow:nth-child(7) { animation-delay: 80ms; }
-.sheetBody > *:nth-child(8), .streamItem:nth-child(8), .epRow:nth-child(8) { animation-delay: 80ms; }
+.sheetBody > *:nth-child(6), .streamItem:nth-child(6), .epRow:nth-child(6) { animation-delay: 72ms; }
+.sheetBody > *:nth-child(7), .streamItem:nth-child(7), .epRow:nth-child(7) { animation-delay: 72ms; }
+.sheetBody > *:nth-child(8), .streamItem:nth-child(8), .epRow:nth-child(8) { animation-delay: 72ms; }
 .streamItem:active, .epRow:active { transform: scale(0.985); }
 
 /* Cards: artwork zooms inside the frame on press while the
@@ -814,8 +825,8 @@
 }
 .poster:active img, .wide:active img, .cwCard:active img, .rank:active img {
   transform: scale(1.07);
+  transition-delay: 70ms;
 }
-.row > h2 { animation: heroTextIn 460ms var(--ease-out) both; }
 
 /* Detail close must win over the detail entrance animation. */
 .layer.detail.closing {
