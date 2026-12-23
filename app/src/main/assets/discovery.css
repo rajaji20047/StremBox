@@ -716,20 +716,13 @@
 /* Shade lives on ::before: fading the veil element itself
    also faded the sheet inside it (double motion + ghost). */
 .layer.veil { animation: none; }
-/* Veil blur (KING 2026-12-23): little blur only, no
-   flicker. Blur sits on the shade layer itself so it fades
-   in/out with the shade (no pop on close), small 5px
-   radius, no saturate pass. The page behind a sheet does
-   not scroll, so this blur is painted once, not per scroll
-   frame. Always on, no pause. Shade fade-out is 190ms to
-   finish with the sheet drop before pop() removes the
-   layer at 205ms -- a longer fade snapped the blur off
-   mid-fade on close. */
+/* Veil shade (KING 2026-12-24): no blur behind the link
+   box, only a light dark shade over the sharp page. Shade
+   fade-out is 190ms to finish with the sheet drop before
+   pop() removes the layer at 205ms. */
 .layer.veil::before {
   content: ''; position: absolute; inset: 0;
   background: rgba(0, 0, 0, 0.42);
-  backdrop-filter: blur(5px);
-  -webkit-backdrop-filter: blur(5px);
   animation: fade 220ms ease-out backwards;
   transition: opacity 190ms ease;
   will-change: opacity;
@@ -756,35 +749,6 @@
   animation: none;
   transition: transform 190ms cubic-bezier(0.4, 0, 0.7, 0.4);
   transform: translate3d(0, 100%, 0);
-}
-
-/* Predictive back peek (KING 2026-12-23): while the edge
-   swipe is held, JS drives the transform frame by frame --
-   no CSS transition or entrance animation may fight it.
-   The veil shade lifts with --backP, sheet drops inline. */
-.backPeek {
-  animation: none !important;
-  transition: none !important;
-  will-change: transform;
-}
-.layer.backPeek { border-radius: 18px; overflow: hidden; }
-.layer.veil.backPeek { border-radius: 0; overflow: visible; }
-.layer.veil.backPeek::before {
-  transition: none;
-  opacity: calc(1 - var(--backP, 0) * 0.75);
-  /* Moving a backdrop-blurred surface repaints the blur every
-     frame -- the gesture stuttered/atak (KING 2026-12-23).
-     Blur pauses only while the finger is dragging the peek;
-     fill deepens to compensate and blur returns on settle. */
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-  background: rgba(0, 0, 0, 0.52);
-}
-.layer.veil.backPeek .sheet {
-  animation: none; transition: none;
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-  background: rgba(24,24,28,.88);
 }
 
 /* Cards: press shrinks fast, release settles slower.
@@ -957,6 +921,14 @@
 .dtActBtn { transition: transform 180ms var(--ease-out), color 200ms ease; }
 .dtActBtn:active { transform: scale(0.9); }
 
+/* Long episode lists scroll without rendering every row:
+   height is fixed by the 64px thumb + 22px padding + border,
+   so the reserved size matches and nothing jumps. */
+.epRow {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 87px;
+}
+
 /* Sheets: content rises in a short stagger behind the
    springing sheet; link rows and episodes do the same. */
 .sheetBody > *, .streamItem, .epRow {
@@ -1043,7 +1015,7 @@
   height: 16px;
   opacity: .72;
 }
-.bar.home .homeCs3Search #homeCs3SearchOpen:disabled { opacity: .45; }
+.bar.home .homeCs3Search #homeCs3SearchOpen.noPlugin { opacity: .45; }
 .bar.home .homeCs3Search:not(.open) input,
 .bar.home .homeCs3Search:not(.open) #homeCs3SearchClear { display: none; }
 .bar.home .homeCs3Search input {
@@ -1062,6 +1034,10 @@
   text-overflow: ellipsis;
 }
 .bar.home .homeCs3Search input:disabled { opacity: .45; }
+/* The pill has its own clear button; the WebView native
+   search cancel would show a second X beside it. */
+.bar.home .homeCs3Search input::-webkit-search-cancel-button,
+.bar.home .homeCs3Search input::-webkit-search-decoration { display: none; }
 .bar.home .homeCs3Search #homeCs3SearchClear {
   flex: none;
   width: 24px;
@@ -1097,7 +1073,8 @@
   background: rgba(18,18,22,.94);
   border: 1px solid rgba(255,255,255,.14);
   box-shadow: 0 18px 50px rgba(0,0,0,.55);
-  animation: heroTextIn 180ms var(--ease-out) backwards;
+  /* No entrance animation: display none -> block replayed
+     it on every reopen/focus, flickering the same results. */
 }
 .homeCs3Results[hidden] { display: none; }
 .homeCs3Head {

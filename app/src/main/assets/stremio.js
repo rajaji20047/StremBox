@@ -723,13 +723,7 @@ const Stremio = (() => {
     const posterArt = bestArt(d.images?.posters, ['en', null, 'hi']);
     const backdropArt = bestArt(d.images?.backdrops, [null, 'en']);
     const year = String(d.release_date || d.first_air_date || '').slice(0, 4);
-    // English overview is often empty for Indian titles while
-    // the Hindi one exists: one extra fetch only on that miss.
-    let overview = d.overview || '';
-    if (!overview) {
-      const hi = await tmdbFetch(`/${kind}/${tmdbId}`, net, 'hi-IN');
-      overview = hi?.overview || '';
-    }
+    const overview = d.overview || '';
     const endYear = String(d.last_air_date || '').slice(0, 4);
     const releaseInfo = kind === 'tv' && year && endYear && endYear !== year &&
       ['Ended', 'Canceled'].includes(d.status) ? `${year}-${endYear}` : year;
@@ -738,7 +732,7 @@ const Stremio = (() => {
       (b.total_episode_count || 0) - (a.total_episode_count || 0));
     const castList = (kind === 'tv' && aggCast.length ? aggCast : (d.credits?.cast || []))
       .slice(0, 15).map((c) => c.name).filter(Boolean);
-    return {
+    const out = {
       id: String(id),
       type,
       name: d.title || d.name || nameHint || '',
@@ -775,6 +769,16 @@ const Stremio = (() => {
         .filter((x) => x && x.episode_count > 0 && x.season_number != null)
         .map((x) => x.season_number) : [],
     };
+    if (!overview) {
+      // English overview is often empty for Indian titles
+      // while the Hindi one exists: one extra fetch only on
+      // that miss. Logo/cast/rating are already in hand, so
+      // paint them now; that fetch must not hold them back.
+      if (opts.onPartial) { try { opts.onPartial({ ...out }); } catch (_) {} }
+      const hi = await tmdbFetch(`/${kind}/${tmdbId}`, net, 'hi-IN');
+      out.description = hi?.overview || '';
+    }
+    return out;
   }
 
   function metaCacheKey(type, id, nameHint, opts = {}) {
@@ -929,21 +933,35 @@ const Stremio = (() => {
     // silently dropped, so details logo/cast came late).
     const existing = metaInflight.get(cacheKey);
     if (existing) {
-      if (opts.onPartial) existing.subs.add(opts.onPartial);
+      if (opts.onPartial) {
+        existing.subs.add(opts.onPartial);
+        // Partials that landed before this caller joined
+        // (prefetch/warm started the fetch) replay at once:
+        // without this the tap waited for the final merge
+        // even though logo/cast were already in.
+        if (existing.lastPartial) {
+          try { opts.onPartial(existing.lastPartial); } catch (_) {}
+        }
+      }
       const retry = logoRetry.get(cacheKey);
       if (retry && opts.onPartial) retry.subs.add(opts.onPartial);
       return existing.task;
     }
     const subs = new Set(opts.onPartial ? [opts.onPartial] : []);
+    const entry = { task: null, subs, lastPartial: null };
     const wrapped = {
       ...opts,
-      onPartial: (meta) => { subs.forEach((fn) => { try { fn(meta); } catch (_) {} }); },
+      onPartial: (meta) => {
+        if (meta) entry.lastPartial = meta;
+        subs.forEach((fn) => { try { fn(meta); } catch (_) {} });
+      },
     };
     const task = fetchMetaOnce(addons, type, id, nameHint, wrapped, cacheKey)
       .finally(() => {
         if (metaInflight.get(cacheKey)?.task === task) metaInflight.delete(cacheKey);
       });
-    metaInflight.set(cacheKey, { task, subs });
+    entry.task = task;
+    metaInflight.set(cacheKey, entry);
     if (subs.size && !opts._logoRetryInternal) {
       task.then(async (meta) => {
         if (meta?.logo) {
@@ -1073,9 +1091,9 @@ const Stremio = (() => {
             return metas.find((m) => norm(m.name) === norm(clean)) ||
               metas.find((m) => norm(m.name).startsWith(norm(clean))) || null;
           };
-          if (opts.strict && type === 'series' && targets.length > 1) {
+          if (opts.strict && targets.length > 1) {
             // Variants together, preference order kept: serial
-            // misses cost a round trip each on series details.
+            // misses cost a round trip each on details.
             const hits = await Promise.all(targets.map((target) =>
               searchTarget(target).catch((e) => { noteImdbFailure(e); return null; })));
             hitM = hits.find(Boolean) || null;
@@ -1160,19 +1178,16 @@ const Stremio = (() => {
     // Low-confidence partials (subtitle prefix or relaxed
     // year) are held until both sources settle: painting a
     // maybe-wrong title first and flipping it later is worse
-    // than waiting for agreement. Exact title + exact year
-    // (or no year hint) paints at once.
-    // Series exception (KING 2026-12-23): catalog year is a
-    // season year, first-air year differs, so exact-title
-    // series matches never passed the year-exact gate and
-    // nothing painted until every source + seasons finished.
-    // A strict-validated exact title paints at once; a later
-    // source conflict still overturns it via the merge.
+    // than waiting for agreement.
+    // A strict-validated exact title paints at once: exact
+    // title + year within 1 is a valid strict match, so a
+    // movie whose year is off by one must not wait for the
+    // slowest source either (series catalog year is a season
+    // year, same rule). Prefix (subtitle) and year-relaxed
+    // matches stay held until both sources settle; a later
+    // source conflict still overturns via the merge.
     const highConfidence = (m) => !!m &&
-      (m._matchExact || opts.authoritativeId) &&
-      (type === 'series'
-        ? !!m._matchExact || !!opts.authoritativeId
-        : !m._yearRelaxed && (!opts.year || m._matchYearExact));
+      (!!opts.authoritativeId || (!!m._matchExact && !m._yearRelaxed));
     const gatedPartial = (m) => {
       if (opts.strict && !highConfidence(m)) return;
       if (opts.onPartial) { try { opts.onPartial(m); } catch (_) {} }

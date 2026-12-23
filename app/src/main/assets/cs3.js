@@ -147,7 +147,7 @@ const Cs3 = (() => {
     providersFreshAt.clear();
     homeRowsMemory.clear();
     detailCache.clear(); linksCache.clear(); detailInflight.clear();
-    detailMetaSubs.clear();
+    detailMetaSubs.clear(); detailMetaLast.clear();
     searchCache.clear(); crossLaunch.clear();
     try { localStorage.removeItem(DETAIL_CACHE_KEY); } catch (_) {}
   }
@@ -837,48 +837,144 @@ const Cs3 = (() => {
   // Home top-corner search (KING 2026-12-23): only the CS3
   // plugin active on home, and only its picked provider when
   // one is picked. No other plugin, no Stremio addon results.
-  async function searchActive(query) {
+  // Returns { items, provider }: provider is the label the
+  // results actually came from (a vanished/off pick repicks
+  // the first enabled provider, home catalog rule). Throws
+  // when the search itself failed with nothing landed, so
+  // the UI can say "failed" instead of a false "no results".
+  async function searchActive(query, onPartial = null) {
     const p = activePlugin();
-    if (!p) return [];
+    if (!p) return { items: [], provider: '' };
     const want = activeProvider();
     const sig = p.id + '|' + want + '|' +
       (p.disabledProviders || []).join(',');
     const cacheKey = 'active|' + sig + '|' +
       String(query || '').trim().toLowerCase();
     const hit = searchCache.get(cacheKey);
-    if (hit && Date.now() - hit.at < 60000) return hit.items;
-    if (hit?.promise) return hit.promise;
+    if (hit && Date.now() - hit.at < 60000 && hit.result) return hit.result;
+    if (hit?.promise) {
+      if (onPartial) {
+        if (!hit.listeners) hit.listeners = new Set();
+        hit.listeners.add(onPartial);
+        if (hit.partialItems?.length) {
+          try { onPartial(hit.partialItems, hit.partialLabel || ''); } catch (_) {}
+        }
+      }
+      return hit.promise;
+    }
+    const entry = { at: 0, promise: null, listeners: new Set(),
+      partialItems: null, partialLabel: '' };
+    if (onPartial) entry.listeners.add(onPartial);
     const task = (async () => {
       let incomplete = false;
-      const providers = await providersOf(p, true)
-        .catch(() => { incomplete = true; return []; });
+      // A picked provider already in the saved list needs no
+      // native providers call ahead of the search (catalog
+      // rule); the list refreshes behind it.
+      let providers = p.providers || [];
+      const savedPick = want && providers.some((x) =>
+        normName(x.name) === normName(want) && providerOn(p, x.name));
+      if (savedPick) {
+        if (!providersFresh(p)) {
+          setTimeout(() => providersOf(p, true).catch(() => {}), 0);
+        }
+      } else {
+        providers = await providersOf(p, true)
+          .catch(() => { incomplete = true; return providers; });
+      }
       if (!providers.length) incomplete = true;
-      const eligible = providers.filter((x) =>
-        providerOn(p, x.name) && (!want || x.name === want));
-      const all = (await Promise.all(eligible.map((prov) =>
-        call({ op: 'search', id: p.id, name: p.name, provider: prov.name, query }, 95000)
-          .then((r) => {
-            if (!r.ok) { incomplete = true; return []; }
-            return cleanItems(r.items);
-          })
-          .catch(() => { incomplete = true; return []; })))).flat();
+      const enabled = providers.filter((x) => providerOn(p, x.name));
+      let eligible = enabled;
+      let label = want || p.name;
+      if (want) {
+        const chosen = enabled.find((x) =>
+          normName(x.name) === normName(want));
+        if (chosen) {
+          eligible = [chosen];
+          label = chosen.name;
+        } else if (enabled.length) {
+          // Picked provider vanished or was turned off: stay
+          // in single-provider home on the first enabled one
+          // (main-page first, home catalog rule) instead of
+          // silently returning no results forever.
+          const next = enabled.find((x) => x.hasMainPage) || enabled[0];
+          state().activeProvider = next.name;
+          save();
+          eligible = [next];
+          label = next.name;
+        } else {
+          eligible = [];
+        }
+      }
+      if (!eligible.length) incomplete = true;
+      // Dispatch gate + live partials: native search runs on
+      // a 4-thread pool, and the JS timeout used to start at
+      // enqueue, so queued providers in an all-providers
+      // pick timed out before ever running; and Promise.all
+      // held every landed result until the slowest provider
+      // answered. Queue here, emit as each provider lands.
+      const found = new Array(eligible.length).fill(null);
+      const emitPartial = () => {
+        const seen = new Set();
+        const items = found.flatMap((x) => x || []).filter((m) => {
+          const k = m.type + ':' + m.id;
+          if (seen.has(k)) return false;
+          seen.add(k);
+          return true;
+        });
+        if (!items.length) return;
+        entry.partialItems = items;
+        entry.partialLabel = label;
+        entry.listeners.forEach((fn) => {
+          try { fn(items, label); } catch (_) {}
+        });
+      };
+      let cursor = 0;
+      await Promise.all(Array.from(
+        { length: Math.min(4, eligible.length) }, async () => {
+          while (cursor < eligible.length) {
+            const i = cursor++;
+            const prov = eligible[i];
+            found[i] = await call(
+              { op: 'search', id: p.id, name: p.name, provider: prov.name, query }, 95000)
+              .then((r) => {
+                if (!r.ok) { incomplete = true; return []; }
+                const items = cleanItems(r.items);
+                // A provider whose results carry no poster at
+                // all still has results: keep them (catalog
+                // rule) instead of a false "no results".
+                return items.length ? items : cleanItems(r.items, true);
+              })
+              .catch(() => { incomplete = true; return []; });
+            emitPartial();
+          }
+        }));
       const seen = new Set();
-      const items = all.filter((m) => {
+      const items = found.flatMap((x) => x || []).filter((m) => {
         const k = m.type + ':' + m.id;
         if (seen.has(k)) return false;
         seen.add(k);
         return true;
       });
-      if (incomplete) {
-        if (searchCache.get(cacheKey)?.promise === task) searchCache.delete(cacheKey);
+      const result = { items, provider: label };
+      // Incomplete and empty answers are never cached (search
+      // rule): caching either hid results for 60s after the
+      // site recovered.
+      if (incomplete || !items.length) {
+        if (searchCache.get(cacheKey) === entry) searchCache.delete(cacheKey);
       } else {
         if (searchCache.size > 40) searchCache.delete(searchCache.keys().next().value);
-        searchCache.set(cacheKey, { at: Date.now(), items });
+        searchCache.set(cacheKey, { at: Date.now(), result });
       }
-      return items;
+      if (incomplete && !items.length) {
+        throw new Error('Search failed');
+      }
+      return result;
     })();
-    searchCache.set(cacheKey, { at: 0, promise: task });
-    task.catch(() => searchCache.delete(cacheKey));
+    entry.promise = task;
+    searchCache.set(cacheKey, entry);
+    task.catch(() => {
+      if (searchCache.get(cacheKey) === entry) searchCache.delete(cacheKey);
+    });
     return task;
   }
 
@@ -896,8 +992,23 @@ const Cs3 = (() => {
   // the open details page even while the native plugin load
   // (serial site scrape) is still running (KING 2026-12-23).
   const detailMetaSubs = new Map();
+  // Last meta that landed per title, replayed to a details
+  // page that joins a warm/prefetch load late: its partials
+  // already fired before the tap, and without replay the
+  // page waited for the final merge despite logo/cast
+  // already being in.
+  const detailMetaLast = new Map();
   function notifyDetailMeta(cacheKey, meta) {
     if (!meta) return;
+    if (meta._clearMeta) detailMetaLast.delete(cacheKey);
+    else {
+      if (!detailMetaLast.has(cacheKey)) {
+        while (detailMetaLast.size >= 40) {
+          detailMetaLast.delete(detailMetaLast.keys().next().value);
+        }
+      }
+      detailMetaLast.set(cacheKey, meta);
+    }
     detailMetaSubs.get(cacheKey)?.forEach((fn) => { try { fn(meta); } catch (_) {} });
   }
   function loadDetail(item, force = false, onMeta = null) {
@@ -921,6 +1032,9 @@ const Cs3 = (() => {
     if (!plugin) return Promise.reject(new Error('Plugin not installed'));
     if (!providerOn(plugin, item.cs3Provider)) {
       return Promise.reject(new Error('Provider is off'));
+    }
+    if (onMeta && detailMetaLast.has(cacheKey)) {
+      try { onMeta(detailMetaLast.get(cacheKey)); } catch (_) {}
     }
     const cachedDetail = detailCache.get(cacheKey);
     if (cachedDetail) {
@@ -1009,8 +1123,11 @@ const Cs3 = (() => {
     const onPartial = (meta) => {
       if (!meta) return;
       pendingMetas.push(meta);
-      notifyDetailMeta(cacheKey, meta);
+      // Apply before notify: the open page re-applies the
+      // detail on notify, and must see this meta in it
+      // (episode thumb/title fill included).
       if (detailRef) { applyMeta(meta, detailRef); metaReadyResolve(); }
+      notifyDetailMeta(cacheKey, meta);
     };
     const matchOpts = { strict: true, year: yearFrom(item, null), onPartial };
     // Some providers carry the IMDb id in the title URL; that
@@ -2025,7 +2142,7 @@ async function openCs3Detail(key) {
   if (!S.pauseHistory) {
     if (!Array.isArray(S.history)) S.history = [];
     S.history = [item.name, ...S.history.filter((h) => h !== item.name)].slice(0, 30);
-    save();
+    saveSoon();
   }
   const saved = isSaved(key);
   const liked = isLiked(key);
@@ -2125,6 +2242,8 @@ async function openCs3Detail(key) {
   // is still running. Without this subscriber the logo only
   // appeared after the whole load finished (or never, when
   // the load was slow/failed).
+  let detail = null;
+  let applyDetailFn = null;
   const paintMetaEarly = (meta) => {
     if (!layer.isConnected || !meta) return;
     if (meta._clearMeta) {
@@ -2176,6 +2295,9 @@ async function openCs3Detail(key) {
       if (tw) {
         const logoUrl = currentMeta.logo;
         const probe = new Image();
+        // The probe is the real logo download (the swapped-in
+        // img then hits cache), so it carries the priority.
+        probe.fetchPriority = 'high';
         probe.onload = () => {
           if (layer.isConnected) {
             tw.innerHTML = `<img class="dtLogo swapLogo" alt="${html(item.name)}" data-title="${html(item.name)}" fetchpriority="high" decoding="async" data-img-kind="logo" src="${html(logoUrl)}">`;
@@ -2197,8 +2319,12 @@ async function openCs3Detail(key) {
         currentMeta.director.length ? `<div class="dtCredits"><b>Directed by</b>${html(currentMeta.director.slice(0, 3).join(', '))}</div>` : '',
       ].join('');
     }
+    // Meta that lands after the plugin detail (settled /
+    // cross-fill / seasons partials) also carries episode
+    // thumb/title/overview fill: re-apply the detail now
+    // instead of waiting for the whole meta promise.
+    if (detail && applyDetailFn) applyDetailFn();
   };
-  let detail;
   try { detail = await Cs3.loadDetail(item, false, paintMetaEarly); }
   catch (e) {
     if (!layer.isConnected) return;
@@ -2246,6 +2372,7 @@ async function openCs3Detail(key) {
     const tw = $('.dtTitleWrap', layer);
     if (tw) {
       const probe = new Image();
+      probe.fetchPriority = 'high';
       probe.onload = () => {
         if (layer.isConnected) {
           tw.innerHTML = `<img class="dtLogo swapLogo" alt="${html(currentMeta.name)}" data-title="${html(currentMeta.name)}" fetchpriority="high" decoding="async" data-img-kind="logo" src="${html(currentMeta.logo)}">`;
@@ -2280,6 +2407,7 @@ async function openCs3Detail(key) {
   renderTabs();
   renderDetailTab(layer, currentMeta, activeTab);
   };
+  applyDetailFn = applyDetail;
   applyDetail();
   // Match landed after first render: logo/background/rating/
   // cast update in place instead of staying missing.

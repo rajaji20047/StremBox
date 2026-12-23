@@ -19,7 +19,6 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebViewClient
 import android.widget.Toast
-import androidx.activity.BackEventCompat
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
@@ -118,73 +117,14 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Throwable) {}
         webView.loadUrl("file:///android_asset/index.html")
 
+        // Normal/stable back (KING 2026-12-24): commit only,
+        // no custom predictive peek. The page closes its top
+        // layer / returns home; at the root the activity
+        // finishes with the system transition.
         onBackPressedDispatcher.addCallback(
             this,
             object : OnBackPressedCallback(true) {
-                // Predictive back (KING 2026-12-23): the gesture
-                // progress used to go nowhere -- the screen sat
-                // still through the whole swipe, then closed in
-                // one jump at commit. Forward start/progress/
-                // cancel into the page so the top layer (or home)
-                // peeks with the finger and either completes or
-                // settles back, like a normal app. Progress is
-                // throttled: a JS eval per touch sample would
-                // jank the very motion it drives.
-                private var lastProgress = -1f
-                // Coalesce progress evals (KING 2026-12-23:
-                // gesture atak raha hai): a JS eval per touch
-                // sample queues behind any busy JS and replays
-                // stale positions, so the peek froze then
-                // jumped. Only the latest progress is sent, at
-                // most once per frame.
-                private val progressHandler =
-                    android.os.Handler(android.os.Looper.getMainLooper())
-                private var pendingProgress: Runnable? = null
-
-                private fun dropPendingProgress() {
-                    pendingProgress?.let { progressHandler.removeCallbacks(it) }
-                    pendingProgress = null
-                }
-
-                override fun handleOnBackStarted(backEvent: BackEventCompat) {
-                    dropPendingProgress()
-                    lastProgress = 0f
-                    webView.evaluateJavascript(
-                        "window.handleBackGestureStart&&" +
-                            "window.handleBackGestureStart(${backEvent.swipeEdge})",
-                        null,
-                    )
-                }
-
-                override fun handleOnBackProgressed(backEvent: BackEventCompat) {
-                    val p = backEvent.progress
-                    if (kotlin.math.abs(p - lastProgress) < 0.004f && p < 1f) return
-                    lastProgress = p
-                    val edge = backEvent.swipeEdge
-                    dropPendingProgress()
-                    val send = Runnable {
-                        pendingProgress = null
-                        webView.evaluateJavascript(
-                            "window.handleBackGestureProgress&&" +
-                                "window.handleBackGestureProgress($p,$edge)",
-                            null,
-                        )
-                    }
-                    pendingProgress = send
-                    progressHandler.postDelayed(send, 16)
-                }
-
-                override fun handleOnBackCancelled() {
-                    dropPendingProgress()
-                    lastProgress = -1f
-                    webView.evaluateJavascript(
-                        "window.handleBackGestureCancel&&window.handleBackGestureCancel()",
-                        null,
-                    )
-                }
-
                 override fun handleOnBackPressed() {
-                    dropPendingProgress()
                     webView.evaluateJavascript(
                         "(function(){return window.handleAndroidBack?window.handleAndroidBack():false;})()",
                     ) { res ->

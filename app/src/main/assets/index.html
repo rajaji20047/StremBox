@@ -66,6 +66,7 @@
         justify-content: safe center;
         gap: 8px;
         overflow-x: auto;
+        overscroll-behavior-x: contain;
         background: var(--black);
       }
       .chips .pill {
@@ -156,6 +157,7 @@
         border: 1px solid rgba(255,255,255,.08);
         background: #141418;
         touch-action: pan-x pan-y;
+        overscroll-behavior-x: contain;
       }
       .heroTrack::-webkit-scrollbar { display: none; }
       .heroTrack.noSnap { scroll-snap-type: none; }
@@ -376,6 +378,7 @@
       .cwMenuShade { position: absolute; inset: 0; background: rgba(0,0,0,.45); }
       .cwMenu {
         position: relative; z-index: 1; height: 100%; overflow-y: auto;
+        overscroll-behavior: contain;
         display: flex; flex-direction: column; align-items: center; justify-content: center;
         padding: calc(var(--top) + 18px) 22px calc(var(--bt) + 22px); box-sizing: border-box;
       }
@@ -438,6 +441,7 @@
       }
       .layer.page > .scroll {
         flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden;
+        overscroll-behavior: contain;
         -webkit-overflow-scrolling: touch;
         padding-bottom: calc(var(--bt) + 32px);
       }
@@ -476,6 +480,7 @@
       .layer.veil .sheetHead .round { width: 34px; height: 34px; border-radius: 99px; background: rgba(255,255,255,.1); flex-shrink: 0; }
       .layer.veil .sheetBody {
         flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden;
+        overscroll-behavior: contain;
         padding: 12px 0 calc(var(--bt) + 20px);
         -webkit-overflow-scrolling: touch;
       }
@@ -484,6 +489,7 @@
       }
       .streamScroll {
         flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden;
+        overscroll-behavior: contain;
         padding: 10px 0 calc(var(--bt) + 22px);
         -webkit-overflow-scrolling: touch;
       }
@@ -495,6 +501,7 @@
         padding: 7px 0; margin: 0;
         border-bottom: 1px solid rgba(255,255,255,.07);
         overflow-x: auto; overflow-y: hidden; flex-wrap: nowrap; flex-shrink: 0;
+        overscroll-behavior-x: contain;
         scrollbar-width: none; -webkit-overflow-scrolling: touch;
       }
       .streamAddonBar::-webkit-scrollbar { display: none; }
@@ -565,6 +572,7 @@
       }
       .detail .scroll {
         position: relative; height: 100%; overflow-y: auto; overflow-x: hidden;
+        overscroll-behavior: contain;
         background: #0b0b0d; -webkit-overflow-scrolling: touch;
         padding-bottom: calc(var(--bt) + 28px);
       }
@@ -602,7 +610,7 @@
       .dtActBtn { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 7px; color: rgba(255,255,255,.86); font-size: 11.5px; font-weight: 600; padding: 6px 2px; background: transparent; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
       .dtActBtn.on { color: #fff; }
       .dtActBtn svg { stroke-width: 1.85; }
-      .dtTabs { display: flex; gap: 22px; border-top: 1px solid rgba(255,255,255,.12); padding: 0 var(--gap); margin-top: 2px; overflow-x: auto; }
+      .dtTabs { display: flex; gap: 22px; border-top: 1px solid rgba(255,255,255,.12); padding: 0 var(--gap); margin-top: 2px; overflow-x: auto; overscroll-behavior-x: contain; }
       .dtTabBtn { position: relative; padding: 14px 0 12px; font-size: 15px; font-weight: 700; color: rgba(255,255,255,.58); background: transparent; white-space: nowrap; flex-shrink: 0; }
       .dtTabBtn.on { color: #fff; }
       .dtTabBtn.on::before { content: ''; position: absolute; top: -1px; left: 0; right: 0; height: 3.5px; background: var(--red); border-radius: 2px; }
@@ -614,7 +622,7 @@
       .dtInfoRow span:last-child { color: #fff; text-align: right; font-weight: 600; word-break: break-word; }
 
       /* Episodes List */
-      .seasonPills { position: relative; display: flex; align-items: center; gap: 8px; overflow-x: auto; padding: 2px 0 10px; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+      .seasonPills { position: relative; display: flex; align-items: center; gap: 8px; overflow-x: auto; overscroll-behavior-x: contain; padding: 2px 0 10px; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
       .seasonPills::-webkit-scrollbar { display: none; }
       .seasonPills .pill { height: 32px; padding: 0 14px; border-radius: 99px; font-size: 12.5px; font-weight: 700; white-space: nowrap; flex-shrink: 0; color: rgba(255,255,255,.9); }
       .seasonPills .pill.sel { background: rgba(229,9,20,.88); color: #fff; border-color: rgba(255,255,255,.28); }
@@ -678,15 +686,13 @@
          2026-12-23): small 10px radius, no saturate, only
          these two thin strips, blur stays on while
          scrolling too - no pause. */
-      /* Sheet + veil glass, little blur, no flicker (KING
-         2026-12-23): link box peeche halka blur. Veil shade
-         blur is discovery.css .layer.veil::before (5px,
-         fades with the shade). Sheet fill .85 with 6px
-         blur -- the old .74/12px double blur (sheet over
-         blurred veil) repainted hard while the sheet rose
-         and flickered. No saturate. Both always on, no
-         scroll pause; page behind a sheet is static and
-         the list scrolls inside the sheet. */
+      /* Sheet glass, little blur, no flicker (KING
+         2026-12-23; veil shade only 2026-12-24): behind
+         the link box there is no blur, only the light
+         dark shade in discovery.css .layer.veil::before.
+         Sheet fill .85 with 6px blur, no saturate, always
+         on, no scroll pause; page behind a sheet is
+         static and the list scrolls inside the sheet. */
       .layer.veil .sheet {
         background: rgba(24,24,28,.85);
         backdrop-filter: blur(6px);
@@ -714,6 +720,7 @@
         background: rgba(10,10,13,.68);
         backdrop-filter: blur(10px);
         -webkit-backdrop-filter: blur(10px);
+        transform: translateZ(0);
       }
       .bar.home {
         background: linear-gradient(180deg, rgba(7,7,8,.72) 0%, rgba(7,7,8,.38) 100%) !important;

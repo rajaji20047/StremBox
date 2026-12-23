@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '2.1.7'; } catch (_) { return '2.1.7'; }
+  try { return native?.getAppVersion?.() || '2.1.8'; } catch (_) { return '2.1.8'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -165,6 +165,8 @@ let homeCs3Query = '';
 let homeCs3ResultsHtml = '';
 let homeCs3ResultsOpen = false;
 let homeCs3SearchOpen = false; // collapsed round button until tapped
+let homeCs3SearchState = ''; // '' | loading | done | error | msg
+let homeCs3ResultsAt = 0;
 let toastTimer = null;
 let streamChoices = [];
 let progressMap = {};
@@ -229,6 +231,30 @@ function save() {
   applyMotionPref();
 }
 
+// Jitter guard: localStorage writes are synchronous and the
+// state blob is large, so a save on a tap/search/detail path
+// blocked the frame that should paint the response. The
+// in-memory state is already updated; persist it at idle.
+let saveSoonQueued = false;
+function saveSoon() {
+  if (saveSoonQueued) return;
+  saveSoonQueued = true;
+  const run = () => { saveSoonQueued = false; save(); };
+  if (window.requestIdleCallback) requestIdleCallback(run, { timeout: 1000 });
+  else setTimeout(run, 50);
+}
+// Progressive arrivals (search/link sources landing in a
+// burst) each rebuilt the whole list; coalesce a burst into
+// one paint per frame. Direct paints (tap, final) stay sync.
+function rafCoalesce(fn) {
+  let queued = false;
+  return () => {
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(() => { queued = false; fn(); });
+  };
+}
+
 // On restart, restore CS3 state from native backup (so
 // catalogs survive missing/stale localStorage).
 function restoreCs3State() {
@@ -272,10 +298,6 @@ function topLayer() {
   return layers ? layers.lastElementChild : null;
 }
 
-let backGesture = null;
-let backGestureRaf = 0;
-let backGestureWatchdog = 0;
-
 function pop(immediate = false) {
   const el = topLayer();
   if (!el) return false;
@@ -285,130 +307,10 @@ function pop(immediate = false) {
   }
   // Exit the way it entered: page slides right, sheet drops,
   // layer sinks, all with the shade fading (CSS .closing).
-  // A predictive-back commit continues from the peek position
-  // instead of restarting, and exits fast (KING 2026-12-23).
-  const peeked = backGesture && backGesture.el === el;
-  if (backGesture && !peeked) backGestureCleanup();
-  if (peeked) {
-    const sheet = el.querySelector('.sheet');
-    el.classList.remove('backPeek');
-    el.style.transition = 'transform 170ms cubic-bezier(0.4,0,0.7,0.4), opacity 150ms ease';
-    if (sheet) sheet.style.transition = 'transform 170ms cubic-bezier(0.4,0,0.7,0.4)';
-    void el.offsetWidth;
-    el.style.transform = '';
-    el.style.removeProperty('--backP');
-    if (sheet) sheet.style.transform = '';
-    backGesture = null;
-  }
   el.classList.add('closing');
-  setTimeout(() => el.remove(), peeked ? 185 : 205);
+  setTimeout(() => el.remove(), 205);
   return true;
 }
-
-// Predictive back peek (KING 2026-12-23): native forwards the
-// edge-swipe progress; the top layer follows the finger --
-// page/detail slides toward the swipe edge and shrinks a
-// little, a sheet drops with its shade lifting, home itself
-// shrinks at the root. Cancel settles back, commit hands the
-// current position to pop() above. rAF-coalesced so a burst
-// of progress events paints once per frame.
-function backGestureCleanup() {
-  // A lost cancel (system took the gesture over, second swipe
-  // started) used to leave the old elements shifted with
-  // backPeek stuck on -- the screen sat frozen mid-peek
-  // (KING 2026-12-23: gesture atak raha hai). Always clean the
-  // previous gesture before starting or committing a new one.
-  const g = backGesture;
-  backGesture = null;
-  if (backGestureWatchdog) { clearTimeout(backGestureWatchdog); backGestureWatchdog = 0; }
-  if (!g) return;
-  g.els.forEach((el) => {
-    el.classList.remove('backPeek');
-    el.style.transition = '';
-    el.style.transform = '';
-    el.style.removeProperty('--backP');
-  });
-  if (g.sheet) { g.sheet.style.transition = ''; g.sheet.style.transform = ''; }
-}
-function backGestureArmWatchdog() {
-  if (backGestureWatchdog) clearTimeout(backGestureWatchdog);
-  // No progress/cancel/commit for 1.5s means the system dropped
-  // the gesture without telling us: settle instead of staying
-  // frozen mid-peek. A finger held still then moving again
-  // simply restarts the peek from handleBackGestureProgress.
-  backGestureWatchdog = setTimeout(() => {
-    backGestureWatchdog = 0;
-    if (backGesture) window.handleBackGestureCancel();
-  }, 1500);
-}
-function backGestureApply() {
-  backGestureRaf = 0;
-  const g = backGesture;
-  if (!g) return;
-  const raw = Math.min(1, Math.max(0, g.progress));
-  // Ease the mapping so the layer visibly follows from the
-  // first part of the swipe instead of barely moving, then
-  // jumping at the end.
-  const p = Math.pow(raw, 0.8);
-  const dir = g.edge === 1 ? -1 : 1;
-  if (g.sheet) {
-    g.sheet.style.transform = `translate3d(0, ${(p * 30).toFixed(2)}%, 0)`;
-    if (Math.abs(p - g.lastShade) > 0.01) {
-      g.lastShade = p;
-      g.el.style.setProperty('--backP', p.toFixed(3));
-    }
-  } else {
-    const t = `translate3d(${(dir * p * 9).toFixed(2)}%, 0, 0) scale(${(1 - p * 0.045).toFixed(4)})`;
-    g.els.forEach((el) => { el.style.transform = t; });
-  }
-}
-window.handleBackGestureStart = (edge) => {
-  backGestureCleanup();
-  const layer = topLayer();
-  if (layer && !layer.classList.contains('closing')) {
-    const sheet = layer.classList.contains('veil')
-      ? layer.querySelector('.sheet') : null;
-    layer.classList.add('backPeek');
-    backGesture = { el: layer, els: [layer], sheet, edge, progress: 0, lastShade: -1 };
-  } else {
-    const els = [$('#main'), $('#dock')].filter(Boolean);
-    els.forEach((el) => el.classList.add('backPeek'));
-    backGesture = { el: null, els, sheet: null, edge, progress: 0, lastShade: -1 };
-  }
-  backGestureArmWatchdog();
-};
-window.handleBackGestureProgress = (progress, edge) => {
-  if (!backGesture) window.handleBackGestureStart(edge);
-  backGesture.progress = progress;
-  backGesture.edge = edge;
-  backGestureArmWatchdog();
-  if (!backGestureRaf) backGestureRaf = requestAnimationFrame(backGestureApply);
-};
-window.handleBackGestureCancel = () => {
-  const g = backGesture;
-  backGesture = null;
-  if (backGestureWatchdog) { clearTimeout(backGestureWatchdog); backGestureWatchdog = 0; }
-  if (!g) return;
-  const settle = 'transform 180ms cubic-bezier(0.32,0.72,0,1), opacity 180ms ease';
-  // backPeek carries transition:none !important -- it must come
-  // off BEFORE the settle transition is set, or the inline
-  // transition loses and the layer snaps instead of settling.
-  g.els.forEach((el) => el.classList.remove('backPeek'));
-  void document.body.offsetWidth;
-  g.els.forEach((el) => {
-    el.style.transition = settle;
-    el.style.transform = '';
-    el.style.removeProperty('--backP');
-  });
-  if (g.sheet) {
-    g.sheet.style.transition = settle;
-    g.sheet.style.transform = '';
-  }
-  setTimeout(() => {
-    g.els.forEach((el) => { el.style.transition = ''; });
-    if (g.sheet) g.sheet.style.transition = '';
-  }, 195);
-};
 
 function openPage(title, bodyHtml, cls = '') {
   const layer = document.createElement('section');
@@ -752,7 +654,7 @@ function posterCard(m, rank = 0, eager = false) {
   const k = itemKey(m);
   const { src: imgSrc, imdb, fallbacks } = resolveInitialImg(m.poster, m.background, `${m.id || ''} ${m.imdb_id || ''}`, 'poster');
   const imgHtml = imgSrc
-    ? `<img alt="${html(m.name)}" ${eager ? 'fetchpriority="high"' : 'loading="lazy"'} decoding="async" data-img-kind="poster" ${imdb ? `data-imdb="${html(imdb)}"` : ''}${imgFbAttr(fallbacks)} src="${html(imgSrc)}">`
+    ? `<img alt="${html(m.name)}" ${eager ? 'loading="eager" fetchpriority="low"' : 'loading="lazy"'} decoding="async" data-img-kind="poster" ${imdb ? `data-imdb="${html(imdb)}"` : ''}${imgFbAttr(fallbacks)} src="${html(imgSrc)}">`
     : `<div style="aspect-ratio:2/3;background:#19191f;width:100%"></div>`;
   const capHtml = `<span class="stremCardTitle">${html(m.name)}</span>`;
   if (rank > 0) {
@@ -772,7 +674,7 @@ function wideCard(m, eager = false) {
   return btn(
     'detail',
     m.name,
-    `${imgSrc ? `<img alt="${html(m.name)}" ${eager ? 'fetchpriority="high"' : 'loading="lazy"'} decoding="async" data-img-kind="bg" ${imdb ? `data-imdb="${html(imdb)}"` : ''}${imgFbAttr(fallbacks)} src="${html(imgSrc)}">` : ''}<span class="wideShade"></span>${ratingBadge}${titleEl}`,
+    `${imgSrc ? `<img alt="${html(m.name)}" ${eager ? 'loading="eager" fetchpriority="low"' : 'loading="lazy"'} decoding="async" data-img-kind="bg" ${imdb ? `data-imdb="${html(imdb)}"` : ''}${imgFbAttr(fallbacks)} src="${html(imgSrc)}">` : ''}<span class="wideShade"></span>${ratingBadge}${titleEl}`,
     'wideCard',
     k,
   );
@@ -1746,7 +1648,12 @@ function homeCs3SearchTarget() {
   return {
     plugin,
     provider,
-    key: plugin ? plugin.id + '|' + provider : '',
+    // Provider on/off (all-providers pick) and a plugin
+    // update change what search can return, so they are part
+    // of the identity: stale results from the old set clear.
+    key: plugin ? plugin.id + '|' + provider + '|' +
+      (plugin.disabledProviders || []).join(',') + '|' +
+      (plugin.installedVersion || plugin.version || '') : '',
     label: provider || plugin?.name || 'CS3',
   };
 }
@@ -1757,6 +1664,7 @@ function homeCs3SearchHtml() {
     homeCs3ResultsHtml = '';
     homeCs3ResultsOpen = false;
     homeCs3SearchOpen = false;
+    homeCs3SearchState = '';
     homeCs3SearchGen++;
     clearTimeout(homeCs3SearchTimer);
   }
@@ -1764,10 +1672,11 @@ function homeCs3SearchHtml() {
   const label = t.plugin ? `Search ${t.label}` : 'Search CS3';
   return `<div class="homeCs3Search${homeCs3SearchOpen ? ' open' : ''}">
       <button type="button" id="homeCs3SearchOpen" aria-label="${html(label)}"
-        title="${html(label)}" ${t.plugin ? '' : 'disabled'}>${icon('search', 18)}</button>
+        title="${html(label)}" class="${t.plugin ? '' : 'noPlugin'}">${icon('search', 18)}</button>
       <input id="homeCs3SearchInput" type="search" value="${html(homeCs3Query)}"
         placeholder="${html(label)}" aria-label="${html(label)}"
-        title="${html(label)}" autocomplete="off" ${t.plugin ? '' : 'disabled'} />
+        title="${html(label)}" autocomplete="off" enterkeyhint="search"
+        ${t.plugin ? '' : 'disabled'} />
       <button type="button" id="homeCs3SearchClear" aria-label="Clear">${icon('close', 14)}</button>
     </div>`;
 }
@@ -1780,8 +1689,12 @@ function paintHomeCs3Results(htmlText, open = true) {
   // Reopening with the same results must not rebuild the
   // grid (posters blinked on every focus).
   if (homeCs3PaintedHtml !== htmlText || !panel.innerHTML) {
+    // Progressive paints replace the grid while the user may
+    // already be scrolling it: keep their place.
+    const keepScroll = panel.scrollTop;
     panel.innerHTML = htmlText;
     homeCs3PaintedHtml = htmlText;
+    if (keepScroll > 0) panel.scrollTop = keepScroll;
   }
   panel.hidden = !open;
 }
@@ -1804,6 +1717,7 @@ function syncHomeCs3SearchBar() {
     homeCs3SearchKey = t.key;
     homeCs3Query = '';
     homeCs3ResultsHtml = '';
+    homeCs3SearchState = '';
     homeCs3SearchGen++;
     clearTimeout(homeCs3SearchTimer);
     collapseHomeCs3Search();
@@ -1819,45 +1733,107 @@ function syncHomeCs3SearchBar() {
   if (openBtn) {
     openBtn.title = label;
     openBtn.setAttribute('aria-label', label);
-    openBtn.disabled = !t.plugin;
+    // Never disabled: a dead grey button said nothing. The
+    // tap explains no plugin is active instead.
+    openBtn.classList.toggle('noPlugin', !t.plugin);
   }
+}
+function homeCs3ResultsVisible() {
+  // A search that lands after the user collapsed the pill,
+  // opened a detail/sheet or switched tab must store its
+  // results, never pop the panel back open on its own.
+  return tab === 'home' && homeCs3SearchOpen && !topLayer();
+}
+function paintHomeCs3Items(items, label, query, partial = false) {
+  const norm = (x) => String(x || '').toLowerCase()
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  const q = norm(query);
+  const ranked = (items || []).map((m, i) => {
+    const name = norm(m.name);
+    const rank = name === q ? 0 : name.startsWith(q) ? 1
+      : name.includes(q) ? 2 : 3;
+    return { m, rank, i };
+  });
+  const all = dedupeSearchItems(ranked)
+    .sort((a, b) => a.rank - b.rank);
+  if (!all.length) {
+    if (!partial) {
+      homeCs3SearchState = 'done';
+      homeCs3ResultsAt = Date.now();
+      paintHomeCs3Results(
+        `<p class="homeCs3Msg">No results in ${html(label)} for "${html(query)}".</p>`,
+        homeCs3ResultsVisible());
+    }
+    return;
+  }
+  if (!partial) {
+    homeCs3SearchState = 'done';
+    homeCs3ResultsAt = Date.now();
+  }
+  paintHomeCs3Results(
+    `<div class="homeCs3Head">${html(label)} results${partial ? ' · loading more…' : ''}</div>` +
+    `<div class="grid noEnter">${all.map(({ m }) => posterCard(m)).join('')}</div>`,
+    homeCs3ResultsVisible());
 }
 async function runHomeCs3Search(query, gen) {
   const t = homeCs3SearchTarget();
   if (!t.plugin) {
-    paintHomeCs3Results('<p class="homeCs3Msg">No CS3 plugin active on home.</p>');
+    homeCs3SearchState = 'msg';
+    paintHomeCs3Results('<p class="homeCs3Msg">No CS3 plugin active on home.</p>',
+      homeCs3ResultsVisible());
     return;
   }
+  homeCs3SearchState = 'loading';
   paintHomeCs3Results(
-    `<div class="streamLoading">${spin}<small>Searching ${html(t.label)}…</small></div>`);
-  try {
-    const items = await Cs3.searchActive(query);
-    if (gen !== homeCs3SearchGen || tab !== 'home' ||
-        homeCs3Query.trim() !== query ||
-        homeCs3SearchTarget().key !== t.key) return;
-    const norm = (x) => String(x || '').toLowerCase()
-      .replace(/[^a-z0-9]+/g, ' ').trim();
-    const q = norm(query);
-    const ranked = (items || []).map((m, i) => {
-      const name = norm(m.name);
-      const rank = name === q ? 0 : name.startsWith(q) ? 1
-        : name.includes(q) ? 2 : 3;
-      return { m, rank, i };
-    });
-    const all = dedupeSearchItems(ranked)
-      .sort((a, b) => a.rank - b.rank);
-    if (!all.length) {
-      paintHomeCs3Results(
-        `<p class="homeCs3Msg">No results in ${html(t.label)} for "${html(query)}".</p>`);
-      return;
+    `<div class="streamLoading">${spin}<small>Searching ${html(t.label)}…</small></div>`,
+    homeCs3ResultsVisible());
+  const stillMine = (providerLabel = '') => {
+    if (gen !== homeCs3SearchGen || homeCs3Query.trim() !== query) return false;
+    const now = homeCs3SearchTarget();
+    if (now.key === t.key) return true;
+    // The picked provider vanished/was turned off and search
+    // repicked the first enabled one (home catalog rule):
+    // the target identity moved to that provider, and this
+    // result belongs to it. Adopt the new identity so the
+    // bar label follows instead of clearing the results.
+    if (providerLabel && now.plugin?.id === t.plugin.id &&
+        now.provider === providerLabel) {
+      homeCs3SearchKey = now.key;
+      syncHomeCs3SearchBar();
+      return true;
     }
-    paintHomeCs3Results(
-      `<div class="homeCs3Head">${html(t.label)} results</div>` +
-      `<div class="grid noEnter">${all.map(({ m }) => posterCard(m)).join('')}</div>`);
+    return false;
+  };
+  let pendingPartial = null;
+  const paintPartialSoon = rafCoalesce(() => {
+    if (pendingPartial && gen === homeCs3SearchGen) {
+      paintHomeCs3Items(...pendingPartial);
+    }
+    pendingPartial = null;
+  });
+  try {
+    const out = await Cs3.searchActive(query, (items, providerLabel) => {
+      // Live results: a slow provider in an all-providers
+      // pick used to hold every landed result hostage.
+      if (stillMine(providerLabel)) {
+        pendingPartial = [items, providerLabel || t.label, query, true];
+        paintPartialSoon();
+      }
+    });
+    const items = Array.isArray(out) ? out : (out?.items || []);
+    const label = (!Array.isArray(out) && out?.provider) || t.label;
+    if (!stillMine(label)) return;
+    pendingPartial = null;
+    paintHomeCs3Items(items, label, query, false);
   } catch (_) {
-    if (gen !== homeCs3SearchGen || tab !== 'home') return;
+    pendingPartial = null;
+    if (!stillMine()) return;
+    homeCs3SearchState = 'error';
+    homeCs3ResultsAt = Date.now();
     paintHomeCs3Results(
-      `<p class="homeCs3Msg">Search failed in ${html(t.label)}. Try again.</p>`);
+      `<p class="homeCs3Msg">Search failed in ${html(t.label)}. Try again.</p>`,
+      homeCs3ResultsVisible());
   }
 }
 function wireHomeCs3Search(restoreFocus = false, selStart = null, selEnd = null) {
@@ -1868,24 +1844,46 @@ function wireHomeCs3Search(restoreFocus = false, selStart = null, selEnd = null)
   const view = $('#main .view.scroll');
   const bar = $('#main .bar.home');
   if (!input || !clr || !openBtn || !panel) return;
+  const maybeShowResults = () => {
+    const q = homeCs3Query.trim();
+    if (!q || q.length < 2 || !homeCs3ResultsHtml) return;
+    // Results older than the search cache, or a failed
+    // search, rerun on reopen instead of showing stale
+    // rows forever. A search already running just paints.
+    if (homeCs3SearchState === 'error' ||
+        (homeCs3SearchState === 'done' &&
+         Date.now() - homeCs3ResultsAt > 60000)) {
+      runHomeCs3Search(q, ++homeCs3SearchGen);
+      return;
+    }
+    paintHomeCs3Results(homeCs3ResultsHtml, true);
+  };
   openBtn.addEventListener('click', () => {
-    if (openBtn.disabled) return;
+    if (!homeCs3SearchTarget().plugin) {
+      notify('No CS3 plugin active on home — add one from Settings');
+      return;
+    }
     homeCs3SearchOpen = true;
     $('.homeCs3Search')?.classList.add('open');
     bar?.classList.remove('away');
     input.focus({ preventScroll: true });
-    if (homeCs3Query.trim() && homeCs3ResultsHtml) {
-      paintHomeCs3Results(homeCs3ResultsHtml, true);
-    }
+    maybeShowResults();
   });
   const queue = () => {
     const q = input.value.trim();
     homeCs3Query = input.value;
     const gen = ++homeCs3SearchGen;
     clearTimeout(homeCs3SearchTimer);
-    if (!q) { closeHomeCs3Results(); return; }
+    if (!q) {
+      homeCs3ResultsHtml = '';
+      homeCs3SearchState = '';
+      closeHomeCs3Results();
+      return;
+    }
     if (q.length < 2) {
-      paintHomeCs3Results('<p class="homeCs3Msg">Type at least 2 letters.</p>');
+      homeCs3SearchState = 'msg';
+      paintHomeCs3Results('<p class="homeCs3Msg">Type at least 2 letters.</p>',
+        homeCs3ResultsVisible());
       return;
     }
     homeCs3SearchTimer = setTimeout(() => runHomeCs3Search(q, gen), 340);
@@ -1893,9 +1891,7 @@ function wireHomeCs3Search(restoreFocus = false, selStart = null, selEnd = null)
   input.addEventListener('input', queue);
   input.addEventListener('focus', () => {
     bar?.classList.remove('away');
-    if (homeCs3Query.trim() && homeCs3ResultsHtml) {
-      paintHomeCs3Results(homeCs3ResultsHtml, true);
-    }
+    maybeShowResults();
   });
   input.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
@@ -1910,6 +1906,9 @@ function wireHomeCs3Search(restoreFocus = false, selStart = null, selEnd = null)
       if (q.length >= 2) runHomeCs3Search(q, ++homeCs3SearchGen);
     }
   });
+  // Keep keyboard/focus steady: the clear tap must not
+  // steal focus from the input and flicker the keyboard.
+  clr.addEventListener('mousedown', (e) => e.preventDefault());
   clr.addEventListener('click', () => {
     if (!input.value) {
       // X on an empty input closes back to the round button.
@@ -1983,6 +1982,8 @@ function renderHomeShell(loading = false) {
     const rail = sec.querySelector('.rail');
     if (rail && rail.scrollLeft > 0) prevRails.set(sec.dataset.rowKey, rail.scrollLeft);
   });
+  const prevResultsPanel = $('#homeCs3Results');
+  const prevResultsScroll = prevResultsPanel ? prevResultsPanel.scrollTop : 0;
   const prevSearch = $('#homeCs3SearchInput');
   const searchWasFocused = !!prevSearch &&
     document.activeElement === prevSearch;
@@ -2026,6 +2027,11 @@ function renderHomeShell(loading = false) {
       const left = prevRails.get(sec.dataset.rowKey);
       if (rail && left) rail.scrollLeft = left;
     });
+  }
+  homeCs3PaintedHtml = homeCs3ResultsHtml || null;
+  if (prevResultsScroll > 0) {
+    const panel = $('#homeCs3Results');
+    if (panel) panel.scrollTop = prevResultsScroll;
   }
   wireHomeCs3Search(searchWasFocused, searchSelStart, searchSelEnd);
   startHeroRotation();
@@ -2147,6 +2153,29 @@ async function loadHomeCatalogs(force = false) {
   }
 }
 
+// Home cache write deferred to idle (latest rows win): the
+// sync stringify+localStorage write sat on every partial
+// publish frame while catalogs streamed in.
+let homeCachePending = null;
+let homeCacheQueued = false;
+function queueHomeCacheWrite(rows) {
+  homeCachePending = rows;
+  if (homeCacheQueued) return;
+  homeCacheQueued = true;
+  const run = () => {
+    homeCacheQueued = false;
+    const pending = homeCachePending;
+    homeCachePending = null;
+    if (!pending) return;
+    try {
+      localStorage.setItem('strembox_home_cache',
+        JSON.stringify(pending.slice(0, 14)));
+    } catch (_) {}
+  };
+  if (window.requestIdleCallback) requestIdleCallback(run, { timeout: 1500 });
+  else setTimeout(run, 80);
+}
+
 async function loadHomeCatalogsInner(force, gen) {
   if (force) Stremio.clearCaches();
   const entries = getCatalogEntries().filter((e) => !e.cs3).slice(0, 14);
@@ -2264,11 +2293,7 @@ async function loadHomeCatalogsInner(force, gen) {
     lastPublishSig = sig;
     lastPublishAt = Date.now();
     homeRows = nextRows;
-    if (stremioPart.length) {
-      try {
-        localStorage.setItem('strembox_home_cache', JSON.stringify(stremioPart.slice(0, 14)));
-      } catch (_) {}
-    }
+    if (stremioPart.length) queueHomeCacheWrite(stremioPart);
     // Hero stays put while rows stream in over a painted
     // home; it recomputes once at the final swap. Only a
     // first paint (nothing shown yet) sets it live.
@@ -2387,9 +2412,22 @@ async function loadHomeCatalogsInner(force, gen) {
     // before the tap (KING 2026-12-23).
     let detailRunning = 0;
     const detailQueue = [];
+    // While a details page is open, starting new prefetch
+    // races only competes with that title's own metadata
+    // for network/native threads. Pause new starts (running
+    // ones finish), resume when the page closes.
+    let pfResumeTimer = 0;
+    const pfPaused = () => !!document.querySelector('.layer.detail');
+    const pfResumeSoon = () => {
+      if (pfResumeTimer) return;
+      pfResumeTimer = setTimeout(() => {
+        pfResumeTimer = 0; pumpDetail(); pump();
+      }, 800);
+    };
     const pumpDetail = () => {
       while (detailRunning < 2 && detailQueue.length) {
         if (gen !== homeLoadGen) { detailQueue.length = 0; return; }
+        if (pfPaused()) { pfResumeSoon(); return; }
         const m = detailQueue.shift();
         detailRunning++;
         Cs3.loadDetail(m).catch(() => null)
@@ -2399,7 +2437,8 @@ async function loadHomeCatalogsInner(force, gen) {
     const pump = () => {
       while (running < 4 && queue.length) {
         if (gen !== homeLoadGen || playerOpen) { queue.length = 0; return; }
-        const { m, warmDetail } = queue.shift();
+        if (pfPaused()) { pfResumeSoon(); return; }
+        const { m } = queue.shift();
         running++;
         const pfYear = Number(m.year) || Number(String(m.releaseInfo || '').slice(0, 4)) || Stremio.yearHint(m.name);
         const metaP = Stremio.fetchMeta(S.addons.filter((a) => a.enabled !== false), m.type || 'movie', m.id, m.name,
@@ -2408,22 +2447,26 @@ async function loadHomeCatalogsInner(force, gen) {
         metaP.then((meta) => {
           if (meta?.logo && !m.logo && heroItems.includes(m)) enrichHeroLogos();
         });
-        // Cache CS3 details in background too (first 12 CS3
-        // titles), so details open instantly — like addon
-        // metadata prefetch.
-        if (warmDetail) { detailQueue.push(m); pumpDetail(); }
         metaP.then(() => { running--; pump(); });
       }
     };
+    // Cache CS3 details in background too (first 12 CS3
+    // titles), so details open instantly. Warming starts at
+    // once under its own cap: it used to be enqueued only
+    // when the title reached a metadata slot, so a CS3 title
+    // behind slow Stremio metas warmed minutes late. Its
+    // metadata fetch dedupes with the prefetch fetch below.
+    for (const { m, warmDetail } of queue) {
+      if (warmDetail) detailQueue.push(m);
+    }
+    pumpDetail();
     pump();
   };
   if (window.requestIdleCallback) requestIdleCallback(startPrefetch, { timeout: 1500 });
   else setTimeout(startPrefetch, 600);
 
   setHeroFromRows(homeRows);
-  try {
-    localStorage.setItem('strembox_home_cache', JSON.stringify(stremioRows.slice(0, 14)));
-  } catch (_) {}
+  queueHomeCacheWrite(stremioRows);
   catalogRefreshing = false;
   const finalSig = homeRows.map((r, i) => r.key + '=' + homeRowSig(r, i)).join('|');
   if (tab === 'home' && inPlace) {
@@ -2699,7 +2742,7 @@ async function runSearch(query) {
   if (!Array.isArray(S.history)) S.history = [];
   if (!S.pauseHistory) {
     S.history = [query, ...S.history.filter((h) => h !== query)].slice(0, 30);
-    save();
+    saveSoon();
   }
   box.innerHTML = `<div class="streamLoading">${spin}<small>Searching "${html(query)}"…</small></div>`;
   // Movies + series combined, only titles matching the typed
@@ -2737,6 +2780,7 @@ async function runSearch(query) {
       `<div class="streamLoading" id="searchMoreFoot" ${pending > 0 ? '' : 'hidden'}>${spin}<small>Searching more…</small></div>`;
     paintedOnce = true;
   };
+  const paintSoon = rafCoalesce(paint);
   const addItems = (items) => {
     for (const m of items || []) {
       const name = norm(m.name);
@@ -2749,11 +2793,11 @@ async function runSearch(query) {
     ...targets.map(({ addon, cat }) => Stremio.fetchCatalog(addon, cat.type, cat.id, { search: query }, true)
       .then((items) => { addItems(items); })
       .catch(() => {})
-      .finally(() => { pending--; paint(); })),
+      .finally(() => { pending--; paintSoon(); })),
     Cs3.searchAll(query)
       .then((items) => { addItems(items); })
       .catch(() => {})
-      .finally(() => { pending--; paint(); }),
+      .finally(() => { pending--; paintSoon(); }),
   ]);
   paint();
 }
@@ -2824,12 +2868,19 @@ function renderDetailTab(layer, meta, activeTab) {
   // scroll flickered when meta landed with identical data).
   const sig = activeTab + '|' + (meta._pending ? 'pending' : '') + '|' +
     (activeTab === 'episodes'
-      ? (meta.videos || []).map((v) => v.id).join(',')
+      // Episode fill (thumb/title/overview from metadata)
+      // changes no id: ids alone kept the pane stale and
+      // the fill never painted until a tab switch.
+      ? (meta.videos || []).map((v) =>
+          v.id + ':' + (v.thumbnail || '') + ':' +
+          (v.title || v.name || '') + ':' + (v.overview || '').length).join(',')
       : activeTab === 'similar'
         ? (meta.recommendations || []).map((m) => itemKey(m)).join(',') +
           '|' + (meta.genres || []).join(',') + '|' + homeRows.length
         : [meta.releaseInfo, meta.runtime, meta.imdbRating,
-           (meta.cast || []).join(','), (meta.director || []).join(',')].join('|'));
+           (meta.genres || []).join(','), (meta.cast || []).join(','),
+           (meta.director || []).join(','), (meta.writer || []).join(','),
+           meta.country || '', meta.imdbId || ''].join('|'));
   if (layer._dtTabSig === sig && pane.innerHTML) return;
   // Same tab re-painted because metadata landed: content swaps
   // in place, episode/card entrances must not replay.
@@ -2889,7 +2940,7 @@ async function openDetail(key) {
   if (!S.pauseHistory) {
     if (!Array.isArray(S.history)) S.history = [];
     S.history = [base.name, ...S.history.filter((h) => h !== base.name)].slice(0, 30);
-    save();
+    saveSoon();
   }
   const type = base.type || 'movie';
   const id = base.id;
@@ -3058,7 +3109,7 @@ function renderEpisodes(layer, meta, selectedSeason = null) {
     curSeason = selectedSeason;
     if (!S.lastSeason || typeof S.lastSeason !== 'object') S.lastSeason = {};
     S.lastSeason[baseKey] = selectedSeason;
-    save();
+    saveSoon();
   } else if (Number.isFinite(savedSeason) && seasons.includes(savedSeason)) {
     curSeason = savedSeason;
   } else if (lastEpObj && seasons.includes(Number(lastEpObj.season ?? 1))) {
@@ -3503,6 +3554,7 @@ async function openEntriesPicker(displayTitle, playKey, fetchEntries) {
     }
     if (keepScroll > 0) content.scrollTop = keepScroll;
   };
+  const paintSoon = rafCoalesce(paint);
   let loadGen = 0;
   const load = async (force) => {
     const gen = ++loadGen;
@@ -3518,10 +3570,10 @@ async function openEntriesPicker(displayTitle, playKey, fetchEntries) {
       const entries = await fetchEntries(force, (fresh) => {
         if (gen !== loadGen || !sheetLayer.isConnected) return;
         streamChoices = dedupeEntries([...streamChoices, ...(fresh || [])]);
-        paint();
+        paintSoon();
       }, (msg) => {
         if (gen !== loadGen || !sheetLayer.isConnected) return;
-        if (msg && !errors.includes(msg)) { errors.push(msg); paint(); }
+        if (msg && !errors.includes(msg)) { errors.push(msg); paintSoon(); }
       });
       if (gen !== loadGen || !sheetLayer.isConnected) return;
       streamChoices = dedupeEntries(entries || []);
@@ -4094,6 +4146,7 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
     const retryBtn = $('#streamRetryBtn', content);
     if (retryBtn) retryBtn.addEventListener('click', () => loadStreams(true));
   };
+  const paintSheetSoon = rafCoalesce(paintSheet);
 
   // Abort pending addon fetches immediately if user closes the sheet
   const obs = new MutationObserver(() => {
@@ -4130,7 +4183,7 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
         if (!fresh.length) return;
         // Headers copy wins over a bare duplicate.
         streamChoices = dedupeEntries([...streamChoices, ...fresh]);
-        paintSheet();
+        paintSheetSoon();
       };
       try {
         const cross = await Cs3.crossEntries({
@@ -4145,7 +4198,7 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
           errors.push(`CloudStream: ${e?.message || 'No links'}`);
         }
       }
-      if (activeStreamAbort === ctrl) { doneCount++; paintSheet(); }
+      if (activeStreamAbort === ctrl) { doneCount++; paintSheetSoon(); }
     })() : Promise.resolve();
     await Promise.all([cs3Job,
       ...eligible.map(async (addon) => {
@@ -4167,7 +4220,7 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
         } finally {
           if (activeStreamAbort === ctrl) {
             doneCount++;
-            paintSheet();
+            paintSheetSoon();
           }
         }
       })]);
@@ -4925,6 +4978,7 @@ document.addEventListener('click', async (e) => {
 
   switch (act) {
     case 'tab':
+      collapseHomeCs3Search();
       if (k === 'settings') {
         openSettings();
         break;
@@ -5048,7 +5102,7 @@ document.addEventListener('click', async (e) => {
       const idx = S.saved.findIndex((x) => itemKey(x) === k);
       if (idx >= 0) { S.saved.splice(idx, 1); notify('Removed from My List'); }
       else { S.saved.unshift(item); notify('Added to My List'); }
-      save();
+      saveSoon();
       const on = isSaved(k);
       b.classList.toggle('on', on);
       b.innerHTML = icon(on ? 'tick' : 'plus', b.classList.contains('dtActBtn') ? 25 : 21) + '<span>My List</span>';
@@ -5060,7 +5114,7 @@ document.addEventListener('click', async (e) => {
       const idx = S.liked.indexOf(k);
       if (idx >= 0) { S.liked.splice(idx, 1); notify('Removed Like'); }
       else { S.liked.push(k); notify('Liked'); }
-      save();
+      saveSoon();
       const on = isLiked(k);
       b.classList.toggle('on', on);
       b.innerHTML = icon('like', 24, on) + '<span>Like</span>';
@@ -5070,7 +5124,7 @@ document.addEventListener('click', async (e) => {
       const idx = S.watched.indexOf(k);
       if (idx >= 0) { S.watched.splice(idx, 1); notify('Marked unwatched'); }
       else { S.watched.push(k); notify('Marked watched'); }
-      save();
+      saveSoon();
       const w = isWatched(k);
       b.classList.toggle('on', w);
       b.innerHTML = icon('seen', 25, w) + '<span>' + (w ? 'Watched' : 'Mark watched') + '</span>';
@@ -5211,12 +5265,14 @@ document.addEventListener('click', async (e) => {
 // Android lifecycle hooks
 window.handleAndroidBack = () => {
   if (topLayer()) { pop(); return true; }
-  if (backGesture) window.handleBackGestureCancel();
+  if (tab === 'home' && (homeCs3SearchOpen || homeCs3ResultsOpen)) {
+    collapseHomeCs3Search();
+    $('#homeCs3SearchInput')?.blur();
+    return true;
+  }
   if (tab !== 'home') {
     tab = 'home';
-    // Render next frame: a heavy home render inside the commit
-    // froze the gesture's last frames.
-    requestAnimationFrame(() => { renderDock(); renderHomeShell(false); });
+    renderDock(); renderHomeShell(false);
     return true;
   }
   return false;
