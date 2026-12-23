@@ -15,6 +15,8 @@ import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.activity.BackEventCompat
@@ -22,10 +24,11 @@ import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.net.HttpURLConnection
 import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -37,6 +40,10 @@ import java.util.concurrent.TimeUnit
 class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
+    // In-flight JS fetch calls (DNS bridge), by request id,
+    // so an AbortSignal in the page cancels the real call.
+    private val httpFetchCalls =
+        java.util.concurrent.ConcurrentHashMap<String, okhttp3.Call>()
     private var resumed = false
     private var homeRendererDead = false
     private var playerLaunching = false
@@ -221,6 +228,70 @@ class MainActivity : AppCompatActivity() {
                         } else {
                             openExternalUrl(url)
                             true
+                        }
+                    }
+
+                    // Poster/logo images through the app DNS
+                    // system (KING 2026-12-23): WebView loads
+                    // <img> with system DNS, so art on a
+                    // blocked host died even when the catalog
+                    // itself came through DoH. Only image GETs
+                    // are intercepted; any failure returns
+                    // null and WebView retries on system DNS,
+                    // so this can only help, never break art
+                    // that loaded before. System DNS pick =
+                    // no intercept at all.
+                    override fun shouldInterceptRequest(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                    ): WebResourceResponse? {
+                        val req = request ?: return null
+                        if (!req.method.equals("GET", true)) return null
+                        val url = req.url?.toString() ?: return null
+                        if (!url.startsWith("http://", true) &&
+                            !url.startsWith("https://", true)
+                        ) return null
+                        val accept = req.requestHeaders?.entries
+                            ?.firstOrNull { it.key.equals("Accept", true) }
+                            ?.value.orEmpty()
+                        if (!accept.contains("image/", true)) return null
+                        if (DnsSettings.currentId(this@MainActivity) ==
+                            "system"
+                        ) return null
+                        return try {
+                            val builder = okhttp3.Request.Builder().url(url)
+                            req.requestHeaders?.forEach { (k, v) ->
+                                if (!k.equals("Host", true) &&
+                                    !k.equals("Connection", true)
+                                ) {
+                                    runCatching { builder.header(k, v) }
+                                }
+                            }
+                            val response = DnsSettings.client(this@MainActivity)
+                                .newCall(builder.build()).execute()
+                            val body = response.body
+                            if (body == null) {
+                                response.close()
+                                return null
+                            }
+                            val contentType = body.contentType()
+                            val mime = contentType?.let {
+                                "${it.type}/${it.subtype}"
+                            } ?: "application/octet-stream"
+                            val headers = mutableMapOf<String, String>()
+                            for (name in response.headers.names()) {
+                                response.header(name)?.let { headers[name] = it }
+                            }
+                            WebResourceResponse(
+                                mime,
+                                contentType?.charset()?.name(),
+                                response.code,
+                                response.message.ifBlank { "OK" },
+                                headers,
+                                body.byteStream(),
+                            )
+                        } catch (_: Throwable) {
+                            null
                         }
                     }
 
@@ -450,12 +521,17 @@ class MainActivity : AppCompatActivity() {
             var file: File? = null
             try {
                 if (posterUrl.startsWith("http")) {
-                    val conn = URL(posterUrl).openConnection() as HttpURLConnection
-                    conn.connectTimeout = 8000
-                    conn.readTimeout = 8000
-                    conn.instanceFollowRedirects = true
-                    conn.setRequestProperty("User-Agent", "Mozilla/5.0")
-                    val bytes = conn.inputStream.use { it.readBytes() }
+                    val client = DnsSettings.client(this).newBuilder()
+                        .connectTimeout(8, TimeUnit.SECONDS)
+                        .readTimeout(8, TimeUnit.SECONDS)
+                        .build()
+                    val request = okhttp3.Request.Builder()
+                        .url(posterUrl)
+                        .header("User-Agent", "Mozilla/5.0")
+                        .build()
+                    val bytes = client.newCall(request).execute().use { response ->
+                        response.body?.bytes() ?: ByteArray(0)
+                    }
                     if (bytes.isNotEmpty()) {
                         val dir = File(cacheDir, "shared-posters").apply { mkdirs() }
                         file = File(dir, "poster.jpg").apply { writeBytes(bytes) }
@@ -532,47 +608,60 @@ class MainActivity : AppCompatActivity() {
         var current = url.trim()
         var status = 0
         var contentType = ""
+        // Probe through the app DNS system (KING 2026-12-23):
+        // a link whose host the carrier DNS intercepts probed
+        // dead and lost the auto-play pick even though the
+        // stream itself was up. No cache: latency must be the
+        // network, not a stored response.
+        val client = DnsSettings.client(this).newBuilder()
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(3, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .cache(null)
+            .build()
         try {
-            repeat(6) {
+            var hops = 0
+            while (hops < 6) {
+                hops++
                 val uri = Uri.parse(current)
                 if (uri.scheme?.lowercase(Locale.ROOT) !in setOf("http", "https")) {
                     return JSONObject().put("ok", false).put("ms", -1)
                 }
-                val conn = (URL(current).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 3_000
-                    readTimeout = 3_000
-                    instanceFollowRedirects = false
-                    requestMethod = "GET"
-                    setRequestProperty("Range", "bytes=0-262143")
-                    setRequestProperty("Accept", "*/*")
-                    setRequestProperty(
+                val builder = okhttp3.Request.Builder()
+                    .url(current)
+                    .header("Range", "bytes=0-262143")
+                    .header("Accept", "*/*")
+                    .header("Accept-Encoding", "identity")
+                    .header("Cache-Control", "no-store")
+                    .header(
                         "User-Agent",
                         "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 " +
                             "(KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
                     )
-                    if (headers != null) {
-                        val keys = headers.keys()
-                        while (keys.hasNext()) {
-                            val k = keys.next()
-                                .replace("\r", "").replace("\n", "").trim()
-                            val v = headers.optString(k, "")
-                                .replace("\r", "").replace("\n", "").trim()
-                            if (k.isNotBlank() && v.isNotBlank() &&
-                                k.lowercase(Locale.ROOT) !in setOf("range", "host", "content-length", "connection", "transfer-encoding")
-                            ) {
-                                setRequestProperty(k, v)
-                            }
+                if (headers != null) {
+                    val keys = headers.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                            .replace("\r", "").replace("\n", "").trim()
+                        val v = headers.optString(k, "")
+                            .replace("\r", "").replace("\n", "").trim()
+                        if (k.isNotBlank() && v.isNotBlank() &&
+                            k.lowercase(Locale.ROOT) !in setOf("range", "host", "content-length", "connection", "transfer-encoding")
+                        ) {
+                            runCatching { builder.header(k, v) }
                         }
                     }
                 }
-                try {
-                    status = conn.responseCode
-                    contentType = conn.contentType.orEmpty()
+                var redirectTo: String? = null
+                client.newCall(builder.build()).execute().use { response ->
+                    status = response.code
+                    contentType = response.body?.contentType()?.toString().orEmpty()
                     if (status in setOf(301, 302, 303, 307, 308)) {
-                        val location = conn.getHeaderField("Location")
+                        val location = response.header("Location")
                         if (!location.isNullOrBlank()) {
-                            current = URL(URL(current), location).toString()
-                            return@repeat
+                            redirectTo = URL(URL(current), location).toString()
+                            return@use
                         }
                     }
                     if (status !in 200..299) {
@@ -581,23 +670,24 @@ class MainActivity : AppCompatActivity() {
                     }
                     // Real total size for the 3GB cap / ranking:
                     // Content-Range total on 206, else length.
-                    val totalSize = conn.getHeaderField("Content-Range")
+                    val totalSize = response.header("Content-Range")
                         ?.substringAfter('/', "")?.toLongOrNull()
-                        ?: conn.contentLengthLong.takeIf { it > 0L } ?: 0L
+                        ?: (response.body?.contentLength() ?: -1L)
+                            .takeIf { it > 0L } ?: 0L
                     if (contentType.contains("text/html", true)) {
                         return JSONObject()
                             .put("ok", false).put("ms", -1)
                             .put("status", status).put("ct", contentType)
                     }
                     // Latency = first byte; then read up to
-                    // 512KB to measure real download speed, so
+                    // 256KB to measure real download speed, so
                     // ranking can pick least-buffering, not just
                     // fastest-answering (KING 2026-12-21).
                     var firstByteMs = -1L
                     var firstByteNs = 0L
                     var bytes = 0L
                     var looksHtml = false
-                    conn.inputStream.use { input ->
+                    response.body?.byteStream()?.use { input ->
                         val buf = ByteArray(32768)
                         while (bytes < 262144L) {
                             val n = input.read(buf)
@@ -630,9 +720,9 @@ class MainActivity : AppCompatActivity() {
                         .put("ms", if (firstByteMs >= 0L) firstByteMs else totalMs)
                         .put("kbps", kbps).put("size", totalSize)
                         .put("status", status).put("ct", contentType)
-                } finally {
-                    try { conn.disconnect() } catch (_: Throwable) {}
                 }
+                val next = redirectTo ?: break
+                current = next
             }
         } catch (_: Throwable) {
         }
@@ -688,6 +778,144 @@ class MainActivity : AppCompatActivity() {
         }.apply { isDaemon = true; start() }
     }
 
+    // JS fetch through the app DNS system (KING 2026-12-23):
+    // WebView fetch resolves with system/carrier DNS, so
+    // Stremio addon + TMDB/Cinemeta metadata hosts the
+    // carrier intercepts died even after CS3 moved to DoH.
+    // dns-fetch.js routes every http(s) fetch here; OkHttp
+    // resolves through the picked unfiltered DoH provider.
+    // Text/JSON only (every app fetch is JSON), body capped,
+    // URLs never logged (metadata URLs carry the TMDB key).
+    private fun httpFetch(requestId: String, json: String) {
+        fun reply(out: JSONObject) {
+            httpFetchCalls.remove(requestId)
+            runOnUiThread {
+                if (::webView.isInitialized && !homeRendererDead) {
+                    webView.evaluateJavascript(
+                        "window.__httpFetchResult&&window.__httpFetchResult(" +
+                            JSONObject.quote(requestId) + "," +
+                            JSONObject.quote(out.toString()) + ")",
+                        null,
+                    )
+                }
+            }
+        }
+        val req = runCatching { JSONObject(json) }.getOrNull()
+        val url = req?.optString("url", "").orEmpty().trim()
+        if (req == null ||
+            (!url.startsWith("http://", true) && !url.startsWith("https://", true))
+        ) {
+            reply(JSONObject().put("error", "bad url"))
+            return
+        }
+        val method = req.optString("method", "GET").uppercase(Locale.ROOT)
+            .ifBlank { "GET" }
+        val timeoutMs = req.optLong("timeoutMs", 30_000L)
+            .coerceIn(1_000L, 60_000L)
+        val builder = okhttp3.Request.Builder().url(url)
+        val headers = req.optJSONObject("headers")
+        if (headers != null) {
+            val keys = headers.keys()
+            while (keys.hasNext()) {
+                val k = keys.next().replace("\r", "").replace("\n", "").trim()
+                val v = headers.optString(k, "")
+                    .replace("\r", "").replace("\n", "").trim()
+                if (k.isNotBlank() && v.isNotBlank() &&
+                    k.lowercase(Locale.ROOT) !in
+                    setOf("host", "content-length", "connection", "transfer-encoding")
+                ) {
+                    runCatching { builder.header(k, v) }
+                }
+            }
+        }
+        // fetch cache:'no-store' (addon JSON) must stay fresh:
+        // bypass the shared OkHttp cache for those calls.
+        val cacheMode = req.optString("cache", "")
+        if (cacheMode in setOf("no-store", "no-cache", "reload")) {
+            builder.header("Cache-Control", "no-cache")
+        }
+        val bodyText = req.optString("body", "")
+        val requestBody = if (method in setOf("POST", "PUT", "PATCH")) {
+            var contentType: String? = null
+            if (headers != null) {
+                val keys = headers.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    if (k.equals("Content-Type", true)) {
+                        contentType = headers.optString(k, "")
+                    }
+                }
+            }
+            bodyText.toRequestBody(
+                contentType?.takeIf { it.isNotBlank() }?.toMediaTypeOrNull(),
+            )
+        } else {
+            null
+        }
+        builder.method(method, requestBody)
+        val client = DnsSettings.client(this).newBuilder()
+            .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .build()
+        val call = client.newCall(builder.build())
+        httpFetchCalls[requestId] = call
+        call.enqueue(object : okhttp3.Callback {
+            override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
+                reply(JSONObject().put("error", e.message ?: "network"))
+            }
+
+            override fun onResponse(
+                call: okhttp3.Call,
+                response: okhttp3.Response,
+            ) {
+                response.use {
+                    val bytes = try {
+                        val stream = it.body?.byteStream()
+                        if (stream == null) {
+                            ByteArray(0)
+                        } else {
+                            val out = java.io.ByteArrayOutputStream()
+                            val buf = ByteArray(32768)
+                            var total = 0
+                            while (true) {
+                                val n = stream.read(buf)
+                                if (n <= 0) break
+                                total += n
+                                if (total > 8 * 1024 * 1024) {
+                                    reply(JSONObject().put("error", "too large"))
+                                    return
+                                }
+                                out.write(buf, 0, n)
+                            }
+                            out.toByteArray()
+                        }
+                    } catch (e: Throwable) {
+                        reply(JSONObject().put("error", e.message ?: "read"))
+                        return
+                    }
+                    val charset = it.body?.contentType()?.charset()
+                        ?: Charsets.UTF_8
+                    val outHeaders = JSONObject()
+                    for (name in it.headers.names()) {
+                        it.header(name)?.let { v ->
+                            outHeaders.put(name.lowercase(Locale.ROOT), v)
+                        }
+                    }
+                    if (!outHeaders.has("content-length")) {
+                        outHeaders.put("content-length", bytes.size.toString())
+                    }
+                    reply(
+                        JSONObject()
+                            .put("status", it.code)
+                            .put("headers", outHeaders)
+                            .put("body", String(bytes, charset)),
+                    )
+                }
+            }
+        })
+    }
+
     inner class Bridge {
 
         // CS3 repo/plugin state is also saved natively: if the WebView
@@ -721,6 +949,31 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun probeLinks(requestId: String, json: String) {
             this@MainActivity.probeLinks(requestId, json)
+        }
+
+        @JavascriptInterface
+        fun httpFetch(requestId: String, json: String) {
+            this@MainActivity.httpFetch(requestId, json)
+        }
+
+        @JavascriptInterface
+        fun cancelHttpFetch(requestId: String) {
+            httpFetchCalls.remove(requestId)?.cancel()
+        }
+
+        // DNS system (KING 2026-12-23): Settings picker reads
+        // the unfiltered provider list from native (single
+        // source) and a pick applies live everywhere -- CS3
+        // client rebuilt here, JS fetch/probe/images read the
+        // pick per call, no restart.
+        @JavascriptInterface
+        fun getDnsOptions(): String = DnsSettings.optionsJson(this@MainActivity)
+
+        @JavascriptInterface
+        fun setDnsProvider(id: String): Boolean {
+            val ok = DnsSettings.set(this@MainActivity, id)
+            if (ok) Cs3Host.refreshDns(this@MainActivity)
+            return ok
         }
 
         @JavascriptInterface

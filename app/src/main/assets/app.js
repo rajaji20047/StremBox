@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '2.1.6'; } catch (_) { return '2.1.6'; }
+  try { return native?.getAppVersion?.() || '2.1.7'; } catch (_) { return '2.1.7'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -4355,6 +4355,55 @@ function decoderSubText() {
   return S.hwDecodeMpv !== false ? 'Decoder · Auto' : 'Decoder · SW';
 }
 
+// DNS system (KING 2026-12-23): one pick drives CS3
+// plugins, Stremio addons, TMDB/Cinemeta metadata, repo
+// downloads, link probing and poster images. The list
+// lives in native (unfiltered DoH providers only, so the
+// carrier intercept that blocks catalog/link hosts is
+// bypassed); JS only renders it.
+function dnsOptions() {
+  try {
+    const data = JSON.parse(native?.getDnsOptions?.() || '{}');
+    if (Array.isArray(data.providers) && data.providers.length) return data;
+  } catch (_) {}
+  return { current: 'cloudflare', providers: [{ id: 'cloudflare', name: 'Cloudflare', sub: '1.1.1.1', selected: true }] };
+}
+function dnsSubText() {
+  const data = dnsOptions();
+  const cur = data.providers.find((x) => x.id === data.current) || data.providers[0];
+  return cur ? `${cur.name} · ${cur.sub}` : 'Cloudflare';
+}
+function openDnsPicker() {
+  const data = dnsOptions();
+  const rows = data.providers.map((x) => `
+      <button type="button" class="setting" data-dns-pick="${html(x.id)}" role="radio" aria-checked="${x.id === data.current}">
+        <span class="flex">${html(x.name)}<small>${html(x.sub)}</small></span>
+        ${x.id === data.current ? icon('tick', 20) : ''}
+      </button>`).join('');
+  const layer = openSheet('DNS', `
+    <p style="color:var(--dim);margin:0 0 12px;font-size:13px;line-height:1.5;">Unfiltered DNS over HTTPS for the whole app — CS3 plugins, Stremio addons and metadata. Use it when catalogs or links do not load on your network.</p>
+    <div class="group">${rows}</div>`);
+  $$('[data-dns-pick]', layer).forEach((el) => {
+    el.addEventListener('click', () => {
+      const id = el.dataset.dnsPick;
+      let ok = false;
+      try { ok = !!native?.setDnsProvider?.(id); } catch (_) {}
+      if (!ok) { notify('Could not change DNS'); return; }
+      const picked = dnsOptions().providers.find((x) => x.id === id);
+      const sub = $('#dnsSub');
+      if (sub) sub.textContent = dnsSubText();
+      pop();
+      notify(`DNS · ${picked ? picked.name : id}`);
+      // Live adapt, no restart: stale blocked/empty caches
+      // go, home refills through the refresh path on the
+      // new DNS right away.
+      try { Stremio.clearCaches(); } catch (_) {}
+      try { Cs3.clearCaches(); } catch (_) {}
+      loadHomeCatalogs(true);
+    });
+  });
+}
+
 function openSettings() {
   // If decoder pick changed in player, sync Settings switch.
   try {
@@ -4381,6 +4430,11 @@ function openSettings() {
         <span class="flex">MPV hardware decoding<small id="hwMpvSub">${decoderSubText()}</small></span>
         <i class="switch${S.hwDecodeMpv !== false ? ' yes' : ''}"></i>
       </button>
+    </div>
+
+    <h2 class="sub">Network</h2>
+    <div class="group">
+      ${btn('dnsSettings', 'DNS', icon('link', 22) + `<span class="flex">DNS<small id="dnsSub">${html(dnsSubText())}</small></span>` + icon('right', 16), 'setting')}
     </div>
 
     <h2 class="sub">Diagnostic</h2>
@@ -4921,6 +4975,9 @@ document.addEventListener('click', async (e) => {
       break;
     case 'playerLogs':
       openPlayerLogs();
+      break;
+    case 'dnsSettings':
+      openDnsPicker();
       break;
     case 'clearCache':
       Stremio.clearCaches();

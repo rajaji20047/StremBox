@@ -42,8 +42,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.lang.ref.WeakReference
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.zip.ZipFile
@@ -106,6 +104,19 @@ object Cs3Host {
     // run in the player process on its own client, untouched.
     fun cancelNetwork() {
         runCatching { app.baseClient.dispatcher.cancelAll() }
+    }
+
+    // DNS pick changed in Settings (KING 2026-12-23): the
+    // NiceHttp client holds its Dns from build time, so
+    // rebuild it live -- no app restart, the next catalog/
+    // link fetch already resolves through the new provider.
+    // In-flight calls on the old client are cancelled; they
+    // were resolving through the old DNS anyway.
+    fun refreshDns(ctx: Context) {
+        if (!hostReady) return
+        runCatching { app.baseClient.dispatcher.cancelAll() }
+        runCatching { app.initClient(ctx.applicationContext) }
+            .onFailure { PlayerLogs.log("CS3", "dns refresh fail: " + it.message) }
     }
 
     fun attach(activity: Activity) {
@@ -203,21 +214,24 @@ object Cs3Host {
         val tmp = File(dest.parentFile, dest.name + ".tmp")
         val bak = File(dest.parentFile, dest.name + ".bak")
         tmp.delete()
-        val conn = URL(url).openConnection() as HttpURLConnection
-        conn.connectTimeout = 20000
-        conn.readTimeout = 60000
-        conn.instanceFollowRedirects = true
-        conn.setRequestProperty(
-            "User-Agent",
-            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36",
-        )
-        conn.setRequestProperty("Accept", "*/*")
-        try {
-            val code = conn.responseCode
-            require(code in 200..299) { "Download failed HTTP $code" }
-            conn.inputStream.use { input -> tmp.outputStream().use { input.copyTo(it) } }
-        } finally {
-            conn.disconnect()
+        // Plugin download through the app DNS system too: a
+        // blocked repo host must resolve like catalogs do.
+        val client = DnsSettings.client(ctx).newBuilder()
+            .connectTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+        val request = okhttp3.Request.Builder()
+            .url(url)
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36",
+            )
+            .header("Accept", "*/*")
+            .build()
+        client.newCall(request).execute().use { response ->
+            require(response.isSuccessful) { "Download failed HTTP ${response.code}" }
+            val body = response.body ?: error("Download failed: empty body")
+            body.byteStream().use { input -> tmp.outputStream().use { input.copyTo(it) } }
         }
         // .cs3 = zip: manifest.json + classes.dex are both required,
         // and pluginClassName must not be empty. A bad file must not kill

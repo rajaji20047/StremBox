@@ -15,8 +15,7 @@ import androidx.core.content.ContextCompat
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
+import java.util.concurrent.TimeUnit
 
 // Background release check (KING 2026-12-22): notify with a
 // poster when a new movie/series is released.
@@ -74,11 +73,18 @@ class ReleaseWorker(
         }
     } catch (_: Throwable) { "" }
 
+    // Through the app DNS system (KING 2026-12-23), like
+    // every other TMDB/metadata call.
     private fun fetchJson(url: String): JSONObject? = try {
-        val conn = URL(url).openConnection() as HttpURLConnection
-        conn.connectTimeout = 10000
-        conn.readTimeout = 10000
-        JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+        val client = DnsSettings.client(applicationContext).newBuilder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .build()
+        val request = okhttp3.Request.Builder().url(url).build()
+        client.newCall(request).execute().use { response ->
+            val text = response.body?.string().orEmpty()
+            if (text.isBlank()) null else JSONObject(text)
+        }
     } catch (_: Throwable) { null }
 
     private fun notifyRelease(title: String, posterPath: String) {
@@ -109,11 +115,18 @@ class ReleaseWorker(
             .setAutoCancel(true)
         if (posterPath.isNotBlank()) {
             try {
-                val conn = URL("https://image.tmdb.org/t/p/w500$posterPath")
-                    .openConnection() as HttpURLConnection
-                conn.connectTimeout = 8000
-                conn.readTimeout = 8000
-                val bmp = BitmapFactory.decodeStream(conn.inputStream)
+                val client = DnsSettings.client(applicationContext).newBuilder()
+                    .connectTimeout(8, TimeUnit.SECONDS)
+                    .readTimeout(8, TimeUnit.SECONDS)
+                    .build()
+                val request = okhttp3.Request.Builder()
+                    .url("https://image.tmdb.org/t/p/w500$posterPath")
+                    .build()
+                val bmp = client.newCall(request).execute().use { response ->
+                    response.body?.byteStream()?.let {
+                        BitmapFactory.decodeStream(it)
+                    }
+                }
                 if (bmp != null) {
                     builder.setLargeIcon(bmp)
                         .setStyle(NotificationCompat.BigPictureStyle().bigPicture(bmp))
