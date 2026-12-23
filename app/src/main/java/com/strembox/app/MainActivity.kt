@@ -38,6 +38,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
     private var resumed = false
     private var homeRendererDead = false
+    private var playerLaunching = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -263,6 +264,22 @@ class MainActivity : AppCompatActivity() {
                 (webView.parent as? android.view.ViewGroup)
                     ?.removeView(webView)
             } catch (_: Throwable) {}
+            if (playerLaunching) {
+                // Detach was not enough: gfx stayed 96-110MB
+                // through playback and the vendor killer
+                // still landed at PSS 252-315MB with avail
+                // ~2GB (KING log 2026-12-23 19:31/19:37,
+                // two oom_kills). Destroy the home WebView
+                // outright while the player is up -- its
+                // tiles/textures are the biggest pool we can
+                // shed -- and recreate on return through
+                // the same path as a dead renderer; state
+                // returns from localStorage and the native
+                // CS3 backup, rows repaint from cache.
+                playerLaunching = false
+                homeRendererDead = true
+                try { webView.destroy() } catch (_: Throwable) {}
+            }
         }
         super.onPause()
     }
@@ -687,6 +704,7 @@ class MainActivity : AppCompatActivity() {
                 webView.evaluateJavascript(
                     "window.onPlayerOpen&&window.onPlayerOpen()", null,
                 )
+                playerLaunching = true
                 startActivity(intent)
             }
         }

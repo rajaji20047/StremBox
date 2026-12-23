@@ -1311,8 +1311,13 @@ class PlayerActivity : AppCompatActivity() {
         m.setOptionString("cache", "yes")
         m.setOptionString("cache-secs", "30")
         m.setOptionString("demuxer-readahead-secs", "30")
-        m.setOptionString("demuxer-max-bytes", "12MiB")
-        m.setOptionString("demuxer-max-back-bytes", "2MiB")
+        // Seventh/eighth kills (19:31/19:37 log): HEVC
+        // 1920x960 jumped PSS 244->306MB in 3s and died
+        // at 315MB despite the shed; a second kill landed
+        // at a 252MB sample during seek bursts. Ceiling
+        // starts lower so the start/seek peak is smaller.
+        m.setOptionString("demuxer-max-bytes", "8MiB")
+        m.setOptionString("demuxer-max-back-bytes", "1MiB")
         m.setOptionString("user-agent", DEFAULT_UA)
         // Zoom must not move subtitle position.
         m.setOptionString("sub-use-margins", "yes")
@@ -1709,8 +1714,8 @@ class PlayerActivity : AppCompatActivity() {
                             // Shed may have shrunk the ceilings on
                             // the previous title; a fresh load
                             // starts from the normal bank again.
-                            m.setPropertyString("demuxer-max-bytes", "12MiB")
-                            m.setPropertyString("demuxer-max-back-bytes", "2MiB")
+                            m.setPropertyString("demuxer-max-bytes", "8MiB")
+                            m.setPropertyString("demuxer-max-back-bytes", "1MiB")
                             plog("loadfile source=${PlayerLogs.safeUrl(u)} startSec=$startSec subs=off")
                             mpvStartTimeApplied = startSec > 0.0
                             if (startSec > 0.0) {
@@ -2400,7 +2405,7 @@ class PlayerActivity : AppCompatActivity() {
                     // the six kills, so waiting for the
                     // system is waiting too long.
                     val memIntervalMs =
-                        if (now - playbackStartedAtMs < 90_000L) 3_000L else 20_000L
+                        if (now - playbackStartedAtMs < 90_000L) 3_000L else 5_000L
                     if (hasReportedStart && now - lastMemLogAtMs >= memIntervalMs) {
                         lastMemLogAtMs = now
                         // cacheAheadSec, not cacheSec:
@@ -2437,8 +2442,8 @@ class PlayerActivity : AppCompatActivity() {
                                 "cacheAheadSec=$aheadSec " +
                                 "video=${mpvDisplayW}x${mpvDisplayH}",
                         )
-                        if (pssMb >= 285 && mpvActive &&
-                            now - lastMemShedAtMs >= 60_000L
+                        if (pssMb >= 260 && mpvActive &&
+                            now - lastMemShedAtMs >= 30_000L
                         ) {
                             lastMemShedAtMs = now
                             plog("memory shed pssMb=$pssMb")
@@ -2453,7 +2458,7 @@ class PlayerActivity : AppCompatActivity() {
                             // and saved a stale resume. Shrinking
                             // the ceilings lets the bank drain as
                             // playback consumes it, no seek.
-                            val ceil = if (pssMb >= 310) "6MiB" else "8MiB"
+                            val ceil = if (pssMb >= 285) "4MiB" else "6MiB"
                             mpvExec { m ->
                                 try {
                                     m.setPropertyString("demuxer-max-bytes", ceil)
