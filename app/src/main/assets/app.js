@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '2.0.5'; } catch (_) { return '2.0.5'; }
+  try { return native?.getAppVersion?.() || '2.0.6'; } catch (_) { return '2.0.6'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -1538,7 +1538,14 @@ let homeLoadGen = 0;
 // return via onAppResume.
 let playerOpen = false;
 let catalogDeferred = false;
-window.onPlayerOpen = () => { playerOpen = true; };
+window.onPlayerOpen = () => {
+  playerOpen = true;
+  // Shed home in-memory caches before the playback peak,
+  // not only on a trim callback that never arrived before
+  // any of the oom_kills (KING 2026-12-23): painted rows
+  // stay, caches refill from disk/network on return.
+  try { window.onTrimMemory && window.onTrimMemory(); } catch (_) {}
+};
 window.onTrimMemory = () => {
   // Shed re-fetchable in-memory state under memory
   // pressure; painted rows stay, caches refill on use.

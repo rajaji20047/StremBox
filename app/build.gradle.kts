@@ -12,9 +12,9 @@ android {
     defaultConfig {
         applicationId = "com.strembox.app"
         minSdk = 26
-        targetSdk = 35
-        versionCode = 74
-        versionName = "2.0.5"
+        targetSdk = 36
+        versionCode = 75
+        versionName = "2.0.6"
         // TMDB key from GitHub secret, XOR-obfuscated at build
         // time so it is not a plain string in the APK (KING
         // 2026-12-22); empty in local builds.
@@ -119,7 +119,7 @@ dependencies {
     implementation("org.jsoup:jsoup:1.22.1")
     implementation("org.jetbrains.kotlinx:kotlinx-datetime:0.8.0")
     implementation("com.github.Blatzar:NiceHttp:0.4.18")
-    implementation("org.conscrypt:conscrypt-android:2.5.2") // 2.5.3 crashes (upstream note)
+    implementation("org.conscrypt:conscrypt-android:2.7.0") // 16 KB page aligned; 2.5.2 was 4 KB only and fails to load on Android 17 16 KB devices
     implementation("me.xdrop:fuzzywuzzy:1.4.0")
     implementation("org.mozilla:rhino:1.8.1")
     implementation("com.uwetrottmann.tmdb2:tmdb-java:2.13.0")

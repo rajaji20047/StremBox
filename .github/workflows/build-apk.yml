@@ -55,6 +55,29 @@ jobs:
           cp app/build/outputs/apk/release/app-armeabi-v7a-release.apk dist/StremBox-armeabi-v7a.apk
           ls -lh dist/
 
+      - name: Verify 16 KB native alignment (arm64)
+        run: |
+          python3 - <<'PY'
+          import struct, sys, zipfile
+          z = zipfile.ZipFile('dist/StremBox-arm64-v8a.apk')
+          bad = []
+          for n in z.namelist():
+              if not n.endswith('.so'):
+                  continue
+              d = z.read(n)
+              phoff = struct.unpack('<Q', d[32:40])[0]
+              entsize, num = struct.unpack('<HH', d[54:58])
+              for k in range(num):
+                  off = phoff + k * entsize
+                  if struct.unpack('<I', d[off:off+4])[0] == 1:
+                      if struct.unpack('<Q', d[off+48:off+56])[0] < 16384:
+                          bad.append(n)
+          if bad:
+              print('Not 16 KB aligned:', sorted(set(bad)))
+              sys.exit(1)
+          print('All arm64 native libs 16 KB aligned')
+          PY
+
       - name: Publish release directly
         env:
           GH_TOKEN: ${{ github.token }}

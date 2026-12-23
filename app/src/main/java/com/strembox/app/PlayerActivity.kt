@@ -192,6 +192,7 @@ class PlayerActivity : AppCompatActivity() {
     @Volatile private var mpvVideoFps = 0.0
     private var lastTickSendAtMs = 0L
     private var lastMemLogAtMs = 0L
+    private var lastMemShedAtMs = 0L
     private lateinit var backCallback: OnBackPressedCallback
     @Volatile private var destroyed = false
 
@@ -1170,6 +1171,28 @@ class PlayerActivity : AppCompatActivity() {
         m.setOptionString("cache-dir", cacheDir.path)
         m.setOptionString("vo", "gpu-next")
         m.setOptionString("profile", "fast")
+        // Explicit cheap scalers + no peak/tone passes:
+        // gfx is the biggest pool at every kill (88MB
+        // before the first frame at the sixth, KING
+        // 2026-12-23 16:51 log), and libplacebo allocates
+        // an FBO per intermediate pass. Bilinear
+        // everywhere, no correct/sigmoid/linear scaling
+        // passes, no deband, no HDR peak detection and
+        // clip tone mapping keep the pass count at the
+        // minimum; SDR content is unaffected, manual
+        // 4K HDR may clip highlights -- a kill
+        // mid-playback is worse.
+        m.setOptionString("scale", "bilinear")
+        m.setOptionString("cscale", "bilinear")
+        m.setOptionString("dscale", "bilinear")
+        m.setOptionString("correct-downscaling", "no")
+        m.setOptionString("sigmoid-upscaling", "no")
+        m.setOptionString("linear-downscaling", "no")
+        m.setOptionString("deband", "no")
+        val peak = m.setOptionString("hdr-compute-peak", "no")
+        if (peak != 0) plog("hdr-compute-peak option rejected rc=$peak")
+        val tone = m.setOptionString("tone-mapping", "clip")
+        if (tone != 0) plog("tone-mapping option rejected rc=$tone")
         // One frame in flight instead of the default three:
         // each swapchain frame is a full-screen texture held
         // in RAM/GPU memory during the OOM peak. gfx was
@@ -2325,11 +2348,26 @@ class PlayerActivity : AppCompatActivity() {
                     // Save resume point every 5s while playing, so a crash
                     // or force-stop does not lose the whole session.
                     val now = System.currentTimeMillis()
-                    // Memory evidence every 20s: if the
-                    // low-memory killer takes the process
-                    // again, Player Logs shows how big it had
-                    // grown instead of another guess.
-                    if (hasReportedStart && now - lastMemLogAtMs >= 20_000L) {
+                    // Memory evidence + self-shed: sixth
+                    // oom_kill (KING 2026-12-23 16:51 log)
+                    // landed ~10s after the first frame with
+                    // the last sample at PSS 222MB (gfx 88,
+                    // native 41, avail 1386MB) -- the 20s
+                    // cadence never saw the peak: cache caps
+                    // filling, codec buffers and libplacebo
+                    // FBOs all allocate in that first window.
+                    // Sample every 3s for the first 90s, then
+                    // 20s; and shed before the killer does:
+                    // at PSS >= 285MB drop the demuxer bank,
+                    // overlay cache and poster (re-buffer
+                    // beats process death), at >= 310MB also
+                    // shrink the cache ceiling live. Trim
+                    // callbacks never arrived before any of
+                    // the six kills, so waiting for the
+                    // system is waiting too long.
+                    val memIntervalMs =
+                        if (now - playbackStartedAtMs < 90_000L) 3_000L else 20_000L
+                    if (hasReportedStart && now - lastMemLogAtMs >= memIntervalMs) {
                         lastMemLogAtMs = now
                         // cacheAheadSec, not cacheSec:
                         // demuxer-cache-time is an absolute
@@ -2351,17 +2389,40 @@ class PlayerActivity : AppCompatActivity() {
                         am.getMemoryInfo(sys)
                         val aheadSec = ((mpvCacheTimeMs - lastPositionMs) / 1000)
                             .coerceAtLeast(0)
+                        val pssMb = mi.totalPss / 1024
                         plog(
-                            "memory pssMb=${mi.totalPss / 1024} " +
+                            "memory pssMb=$pssMb " +
                                 "gfxMb=${mb("summary.graphics")} " +
                                 "nativeMb=${mb("summary.native-heap")} " +
                                 "javaMb=${mb("summary.java-heap")} " +
+                                "codeMb=${mb("summary.code")} " +
+                                "systemMb=${mb("summary.system")} " +
                                 "availMb=${sys.availMem / 1048576} " +
                                 "lowMem=${sys.lowMemory} " +
                                 "hwdec=${mpvHwdecCurrent ?: "-"} " +
                                 "cacheAheadSec=$aheadSec " +
                                 "video=${mpvDisplayW}x${mpvDisplayH}",
                         )
+                        if (pssMb >= 285 && mpvActive &&
+                            now - lastMemShedAtMs >= 20_000L
+                        ) {
+                            lastMemShedAtMs = now
+                            plog("memory shed pssMb=$pssMb")
+                            if (::overlay.isInitialized) {
+                                try { overlay.clearCache(false) } catch (_: Throwable) {}
+                            }
+                            if (realFrameShown) clearPosterBitmap()
+                            val shrink = pssMb >= 310
+                            mpvExec { m ->
+                                try { m.command(arrayOf("drop-buffers")) } catch (_: Throwable) {}
+                                if (shrink) {
+                                    try {
+                                        m.setPropertyString("demuxer-max-bytes", "6MiB")
+                                        m.setPropertyString("demuxer-max-back-bytes", "1MiB")
+                                    } catch (_: Throwable) {}
+                                }
+                            }
+                        }
                     }
                     if (hasReportedStart && !userPaused && lastPositionMs > 3000L &&
                         now - lastProgressSaveAtMs >= 5_000L

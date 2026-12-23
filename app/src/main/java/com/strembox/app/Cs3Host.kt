@@ -248,6 +248,9 @@ object Cs3Host {
     private fun loadPluginLocked(ctx: Context, id: String, name: String, url: String?): Loaded {
         val file = fileFor(ctx, id)
         require(file.isFile) { "Plugin not installed" }
+        // Android 14+ dynamic dex and Android 17 native libs
+        // must be read-only; older installs may still be writable.
+        if (file.canWrite()) file.setReadOnly()
         var hasResources = false
         val manifest = ZipFile(file).use { zip ->
             val entry = zip.getEntry("manifest.json") ?: error("No manifest.json")
@@ -340,11 +343,15 @@ object Cs3Host {
                         // Cold plugin load copied every .so again;
                         // same-size file already there is enough.
                         if (!(out.isFile && e.size > 0 && out.length() == e.size)) {
+                            out.setWritable(true)
                             zip.getInputStream(e).use { input ->
                                 out.outputStream().use { input.copyTo(it) }
                             }
                         }
                         out.setExecutable(true, false)
+                        // Android 17: System.load of a writable
+                        // .so fails; plugin libs stay read-only.
+                        out.setReadOnly()
                         found = true
                     }
                 }
