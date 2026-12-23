@@ -158,6 +158,9 @@ abstract class AuthRepo(open val api: AuthAPI) {
         }.onFailure { logError(it) }.getOrDefault(false)
 
     companion object {
+        @JvmField
+        val `$stable`: Int = 0
+
         private val oauthPayload: MutableMap<String, String?> = mutableMapOf()
     }
 }

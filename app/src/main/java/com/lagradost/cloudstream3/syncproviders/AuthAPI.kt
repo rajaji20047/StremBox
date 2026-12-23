@@ -142,6 +142,9 @@ abstract class AuthAPI {
     )
 
     companion object {
+        @JvmField
+        val `$stable`: Int = 0
+
         @Deprecated("Use APIHolder.unixTime instead")
         val unixTime: Long
             get() = APIHolder.unixTime

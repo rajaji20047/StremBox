@@ -29,6 +29,7 @@ import com.lagradost.cloudstream3.plugins.PluginData
 import com.lagradost.cloudstream3.plugins.PluginManager
 import com.lagradost.cloudstream3.utils.extractorApis
 import dalvik.system.DexClassLoader
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -598,6 +599,7 @@ object Cs3Host {
         val found = mutableListOf<JSONObject>()
         val subs = mutableListOf<JSONObject>()
         var partial = false
+        var loadError: String? = null
         // Full fetch (KING 2026-12-23: links were incomplete
         // and loading ended early): loadLinks runs to its own
         // end; only the provider deadline cuts it, and links
@@ -606,7 +608,7 @@ object Cs3Host {
             val deadlineMs = (api.loadLinksTimeoutMs ?: 60000L).coerceIn(20000L, 90000L)
             val startedAt = System.currentTimeMillis()
             val job = launch {
-                runCatching {
+                try {
                     api.loadLinks(req.getString("data"), false,
                         { sub ->
                             synchronized(subs) {
@@ -648,6 +650,13 @@ object Cs3Host {
                                 }
                             }
                         })
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    // Failure must not read as genuinely no links:
+                    // log it, and report error when nothing came.
+                    loadError = e.message ?: e.javaClass.simpleName
+                    PlayerLogs.log("CS3", "links " + api.name + " error " + loadError)
                 }
             }
             while (job.isActive) {
@@ -666,8 +675,11 @@ object Cs3Host {
             if (partial) " partial" else "")
         val sarr = JSONArray()
         synchronized(subs) { subs.forEach { sarr.put(it) } }
+        if (arr.length() == 0 && loadError != null) {
+            return JSONObject().put("ok", false).put("error", loadError)
+        }
         return JSONObject().put("ok", true).put("links", arr)
-            .put("subs", sarr).put("partial", partial)
+            .put("subs", sarr).put("partial", partial || loadError != null)
     }
 
     private fun openSettings(activity: Activity, req: JSONObject): JSONObject {

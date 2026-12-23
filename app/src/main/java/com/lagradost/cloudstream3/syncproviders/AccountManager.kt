@@ -22,6 +22,9 @@ import com.lagradost.cloudstream3.utils.videoskip.AnimeSkipAuth
  */
 abstract class AccountManager {
     companion object {
+        @JvmField
+        val `$stable`: Int = 0
+
         const val NONE_ID: Int = -1
 
         val malApi: MALApi = MALApi()

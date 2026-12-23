@@ -63,6 +63,11 @@ abstract class SyncAPI : AuthAPI() {
     ) : SearchResponse
 
     abstract class AbstractSyncStatus {
+        companion object {
+            @JvmField
+            val `$stable`: Int = 0
+        }
+
         abstract var status: SyncWatchType
         abstract var score: Score?
         abstract var watchedEpisodes: Int?

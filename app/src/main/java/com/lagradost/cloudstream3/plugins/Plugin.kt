@@ -19,4 +19,11 @@ abstract class Plugin : BasePlugin() {
 
     var resources: Resources? = null
     var openSettings: ((Context) -> Unit)? = null
+
+    companion object {
+        // Compose-compiled plugins read this synthetic field from the
+        // superclass when their own stability mask is initialised.
+        @JvmField
+        val `$stable`: Int = 0
+    }
 }

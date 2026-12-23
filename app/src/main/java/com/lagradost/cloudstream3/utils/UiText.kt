@@ -4,6 +4,11 @@ import androidx.annotation.StringRes
 
 /** Text holder ABI used by sync provider library pages. */
 sealed class UiText {
+    companion object {
+        @JvmField
+        val `$stable`: Int = 0
+    }
+
     data class DynamicString(val text: String) : UiText()
 
     class StringResource(

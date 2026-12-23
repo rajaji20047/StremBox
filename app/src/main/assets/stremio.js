@@ -138,7 +138,7 @@ const Stremio = (() => {
       ok = true;
     } else if (resource === 'stream') {
       // Some minimal manifests omit resources array; only allow if they don't explicitly forbid type
-      ok = !Array.isArray(res);
+      ok = !Array.isArray(res) || res.length === 0;
     }
 
     if (!ok) return false;
@@ -1455,10 +1455,11 @@ const Stremio = (() => {
     const base = addonBaseUrl(addon.baseUrl || addon.url);
     const ids = buildStreamIdCandidates(type, stremioId, fallbackImdbId);
     const urls = [];
+    // Literal ids first (primary, then IMDb fallback), encoded
+    // spellings after: a slow empty primary must not burn the
+    // deadline before the fallback id is ever queried.
+    for (const sid of ids) urls.push(`${base}/stream/${type}/${sid}.json`);
     for (const sid of ids) {
-      // Standard Stremio protocol uses literal ':' (e.g. /stream/series/tt0944947:1:1.json)
-      urls.push(`${base}/stream/${type}/${sid}.json`);
-      // Fallback for addons/proxies expecting URL-encoded '%3A'
       if (sid.includes(':')) {
         urls.push(`${base}/stream/${type}/${encodeURIComponent(sid)}.json`);
       }
@@ -1467,6 +1468,7 @@ const Stremio = (() => {
   }
 
   const streamInflight = new Map();
+  const streamFetchGen = new Map();
   async function fetchStreamsFromAddon(addon, type, stremioId, opts = {}) {
     const force = !!opts.force;
     const signal = opts.signal || null;
@@ -1498,6 +1500,20 @@ const Stremio = (() => {
         })]);
       }
     }
+    const gen = (streamFetchGen.get(cacheKey) || 0) + 1;
+    streamFetchGen.set(cacheKey, gen);
+    const writeCache = (streams, error) => {
+      // Only the latest fetch writes, and an empty/error result
+      // never overwrites links already cached: a slow old task
+      // finishing last used to poison the cache (links one tap,
+      // cached error the next).
+      if (streamFetchGen.get(cacheKey) !== gen) return;
+      const prev = streamCache.get(cacheKey);
+      if (!streams.length && prev?.streams.length &&
+          Date.now() - prev.at < STREAM_CACHE_TTL_MS) return;
+      cacheSet(streamCache, cacheKey,
+        { at: Date.now(), streams, error }, 60);
+    };
     const task = (async () => {
       const urls = buildStreamUrlCandidates(addon, type, stremioId, fallbackImdb);
       let lastErr = null;
@@ -1514,10 +1530,14 @@ const Stremio = (() => {
             { retries: i === 0 ? 1 : 0, deadlineAt: startedAt + 35000 });
           const rawList = Array.isArray(data?.streams) ? data.streams : [];
           const clean = rawList.map(sanitizeStream).filter(Boolean);
-          if (clean.length || i === urls.length - 1) {
-            cacheSet(streamCache, cacheKey,
-              { at: Date.now(), streams: clean, error: '' }, 60);
+          if (clean.length) {
+            writeCache(clean, '');
             return { addonName: addon.name, streams: clean, cached: false };
+          }
+          if (i === urls.length - 1) {
+            // Empty success is not cached: the next tap retries
+            // instead of serving a stuck empty box.
+            return { addonName: addon.name, streams: [], cached: false };
           }
           // Empty: try the encoded/fallback id variant.
         } catch (e) {
@@ -1526,18 +1546,25 @@ const Stremio = (() => {
           // first variant 404s/403s/5xxs; the deadline above
           // bounds the total wait. A timeout burned the
           // budget already, so it does not retry variants.
-          if (e?.name === 'AbortError' || e?.status === 429) break;
+          if (e?.status === 429) break;
+          // Timeout on one id spelling: the next variant may
+          // still answer inside the remaining deadline.
         }
       }
       const err = lastErr || new Error(`${addon.name}: No streams`);
-      cacheSet(streamCache, cacheKey,
-        { at: Date.now(), streams: [], error: err.message }, 60);
+      writeCache([], err.message);
+      // A failed refetch serves the still-fresh cached links
+      // instead of throwing them away.
+      const prev = streamCache.get(cacheKey);
+      if (prev?.streams.length && Date.now() - prev.at < STREAM_CACHE_TTL_MS) {
+        return { addonName: addon.name, streams: prev.streams, cached: true };
+      }
       throw err;
     })();
-    if (!force) {
-      streamInflight.set(cacheKey, task);
-      task.finally(() => streamInflight.delete(cacheKey)).catch(() => {});
-    }
+    streamInflight.set(cacheKey, task);
+    task.finally(() => {
+      if (streamInflight.get(cacheKey) === task) streamInflight.delete(cacheKey);
+    }).catch(() => {});
     if (!signal) return task;
     return Promise.race([task, new Promise((_, rej) => {
       if (signal.aborted) rej(new DOMException('Aborted', 'AbortError'));

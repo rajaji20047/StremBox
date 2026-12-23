@@ -12,6 +12,11 @@ abstract class VideoClickAction {
     var sourcePlugin: String? = null
 
     open fun shouldShow(context: Context, episode: Any): Boolean = false
+
+    companion object {
+        @JvmField
+        val `$stable`: Int = 0
+    }
 }
 
 object VideoClickActionHolder {

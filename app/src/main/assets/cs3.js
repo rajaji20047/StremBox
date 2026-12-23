@@ -49,6 +49,7 @@ const Cs3 = (() => {
   }
   const linksCache = new Map();
   const linksInflight = new Map();
+  const linksFetchGen = new Map();
   const searchCache = new Map();
   window.__cs3Result = (id, json) => {
     const p = pending.get(id);
@@ -540,7 +541,57 @@ const Cs3 = (() => {
       // An incomplete search (a provider timed out/failed)
       // is never cached (KING 2026-12-23): caching it hid
       // that plugin's cross links for 60s and loading ended
-      // with links missing. Next fetch searches again.
+      // with links missing. Next fetch searches again. Empty
+      // search is not cached either: one empty answer hid
+      // cross links for 60s after the site recovered.
+      if (incomplete || !items.length) {
+        if (searchCache.get(cacheKey)?.promise === task) searchCache.delete(cacheKey);
+      } else {
+        if (searchCache.size > 40) searchCache.delete(searchCache.keys().next().value);
+        searchCache.set(cacheKey, { at: Date.now(), items });
+      }
+      return items;
+    })();
+    searchCache.set(cacheKey, { at: 0, promise: task });
+    task.catch(() => searchCache.delete(cacheKey));
+    return task;
+  }
+
+  // Home top-corner search (KING 2026-12-23): only the CS3
+  // plugin active on home, and only its picked provider when
+  // one is picked. No other plugin, no Stremio addon results.
+  async function searchActive(query) {
+    const p = activePlugin();
+    if (!p) return [];
+    const want = activeProvider();
+    const sig = p.id + '|' + want + '|' +
+      (p.disabledProviders || []).join(',');
+    const cacheKey = 'active|' + sig + '|' +
+      String(query || '').trim().toLowerCase();
+    const hit = searchCache.get(cacheKey);
+    if (hit && Date.now() - hit.at < 60000) return hit.items;
+    if (hit?.promise) return hit.promise;
+    const task = (async () => {
+      let incomplete = false;
+      const providers = await providersOf(p, true)
+        .catch(() => { incomplete = true; return []; });
+      if (!providers.length) incomplete = true;
+      const eligible = providers.filter((x) =>
+        providerOn(p, x.name) && (!want || x.name === want));
+      const all = (await Promise.all(eligible.map((prov) =>
+        call({ op: 'search', id: p.id, name: p.name, provider: prov.name, query }, 95000)
+          .then((r) => {
+            if (!r.ok) { incomplete = true; return []; }
+            return cleanItems(r.items);
+          })
+          .catch(() => { incomplete = true; return []; })))).flat();
+      const seen = new Set();
+      const items = all.filter((m) => {
+        const k = m.type + ':' + m.id;
+        if (seen.has(k)) return false;
+        seen.add(k);
+        return true;
+      });
       if (incomplete) {
         if (searchCache.get(cacheKey)?.promise === task) searchCache.delete(cacheKey);
       } else {
@@ -833,14 +884,24 @@ const Cs3 = (() => {
     }
     // Double tap / picker+play share one native loadLinks.
     if (!force && linksInflight.has(cacheKey)) return linksInflight.get(cacheKey);
-    const task = linkEntriesOnce(plugin, provider, data, title, playKey, cacheKey);
-    if (!force) {
-      linksInflight.set(cacheKey, task);
-      task.finally(() => linksInflight.delete(cacheKey)).catch(() => {});
-    }
+    const gen = (linksFetchGen.get(cacheKey) || 0) + 1;
+    linksFetchGen.set(cacheKey, gen);
+    const task = (async () => {
+      try {
+        return await linkEntriesOnce(plugin, provider, data, title, playKey, cacheKey, gen);
+      } catch (e) {
+        // One retry: a transient extractor/site failure used to
+        // read as genuinely no links until the next tap.
+        return linkEntriesOnce(plugin, provider, data, title, playKey, cacheKey, gen);
+      }
+    })();
+    linksInflight.set(cacheKey, task);
+    task.finally(() => {
+      if (linksInflight.get(cacheKey) === task) linksInflight.delete(cacheKey);
+    }).catch(() => {});
     return task;
   }
-  async function linkEntriesOnce(plugin, provider, data, title, playKey, cacheKey) {
+  async function linkEntriesOnce(plugin, provider, data, title, playKey, cacheKey, gen) {
     const r = await call({ op: 'links', id: plugin.id, name: plugin.name, provider, data }, 180000);
     if (!r.ok) throw new Error(r.error || 'No links');
     const epMatch = String(playKey || '').match(/\|s(\d+)e(\d+)$/i);
@@ -927,7 +988,7 @@ const Cs3 = (() => {
     // Partial (early-return/timeout) results are not cached:
     // the slow extractor's remaining links must not stay
     // hidden for 90s.
-    if (entries.length && !r.partial) {
+    if (entries.length && !r.partial && linksFetchGen.get(cacheKey) === gen) {
       if (linksCache.size > 60) linksCache.delete(linksCache.keys().next().value);
       linksCache.set(cacheKey, { at: Date.now(), entries });
     }
@@ -1089,7 +1150,7 @@ const Cs3 = (() => {
 
   return {
     call, state, installed, activePlugin, addRepo, refreshRepos, removeRepo, pluginRepos,
-    installPlugin, removePlugin, homeRows, homeRowPage, searchAll,
+    installPlugin, removePlugin, homeRows, homeRowPage, searchAll, searchActive,
     loadDetail, linkEntries, mergedEntries, crossEntries, getCrossLaunch, toItem, cleanItems, clearCaches, trimMemory, providersOf, providersFresh, warmSwitch, cachedHomeRows, providerEnabled, activeProvider,
   };
 })();
@@ -1382,8 +1443,8 @@ async function cs3Play(detail, data, title, playKey, manual, refreshDetail = nul
       while (!fetchDone) {
         if (hasPickable()) {
           if (!firstPickableAt) firstPickableAt = Date.now();
-          if (Date.now() - firstPickableAt >= 3500) return;
-          if (Date.now() - startedAt >= 12000) return;
+          if (Date.now() - firstPickableAt >= 5000) return;
+          if (Date.now() - startedAt >= 18000) return;
         }
         await new Promise((r) => setTimeout(r, 200));
       }

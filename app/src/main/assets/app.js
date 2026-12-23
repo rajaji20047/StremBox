@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '2.0.7'; } catch (_) { return '2.0.7'; }
+  try { return native?.getAppVersion?.() || '2.0.8'; } catch (_) { return '2.0.8'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -157,6 +157,12 @@ let heroIdx = 0;
 let heroIntroShown = false; // enhanced poster reveal: first app open only
 let heroTimer = null;
 let searchTimer = null;
+let homeCs3SearchTimer = null;
+let homeCs3SearchGen = 0;
+let homeCs3SearchKey = '';
+let homeCs3Query = '';
+let homeCs3ResultsHtml = '';
+let homeCs3ResultsOpen = false;
 let toastTimer = null;
 let streamChoices = [];
 let progressMap = {};
@@ -332,6 +338,7 @@ function rememberItem(m) {
     logo: m.logo || prevItem.logo || '',
     releaseInfo: m.releaseInfo || (m.year ? String(m.year) : '') || prevItem.releaseInfo || '',
     imdbRating: m.imdbRating || prevItem.imdbRating || '',
+    imdbId: m.imdbId || prevItem.imdbId || '',
     genres: Array.isArray(m.genres) && m.genres.length
       ? m.genres.slice(0, 4) : (prevItem.genres || []),
     description: m.description
@@ -1423,8 +1430,181 @@ function updateHomeRowsInPlace() {
   syncHeroInPlace(chips);
   chips.outerHTML = homeChipsHtml();
   syncHomeRowsInPlace();
+  syncHomeCs3SearchBar();
   enrichHeroLogos();
   return true;
+}
+
+// Home top-corner search (KING 2026-12-23): searches only
+// the CS3 plugin active on home (its picked provider when
+// one is picked) — never other plugins or Stremio addons.
+function homeCs3SearchTarget() {
+  if (typeof Cs3 === 'undefined' || !Cs3.activePlugin) {
+    return { plugin: null, provider: '', key: '', label: 'CS3' };
+  }
+  const plugin = Cs3.activePlugin();
+  const provider = Cs3.activeProvider ? Cs3.activeProvider() : '';
+  return {
+    plugin,
+    provider,
+    key: plugin ? plugin.id + '|' + provider : '',
+    label: provider || plugin?.name || 'CS3',
+  };
+}
+function homeCs3SearchHtml() {
+  const t = homeCs3SearchTarget();
+  if (t.key !== homeCs3SearchKey) {
+    homeCs3Query = '';
+    homeCs3ResultsHtml = '';
+    homeCs3ResultsOpen = false;
+    homeCs3SearchGen++;
+    clearTimeout(homeCs3SearchTimer);
+  }
+  homeCs3SearchKey = t.key;
+  const label = t.plugin ? `Search ${t.label}` : 'Search CS3';
+  return `<div class="homeCs3Search">
+      ${icon('search', 16)}
+      <input id="homeCs3SearchInput" type="search" value="${html(homeCs3Query)}"
+        placeholder="${html(label)}" aria-label="${html(label)}"
+        title="${html(label)}" autocomplete="off" ${t.plugin ? '' : 'disabled'} />
+      <button type="button" id="homeCs3SearchClear" aria-label="Clear"
+        ${homeCs3Query ? '' : 'hidden'}>${icon('close', 14)}</button>
+    </div>`;
+}
+function paintHomeCs3Results(htmlText, open = true) {
+  homeCs3ResultsHtml = htmlText;
+  homeCs3ResultsOpen = !!open;
+  const panel = $('#homeCs3Results');
+  if (!panel) return;
+  panel.innerHTML = htmlText;
+  panel.hidden = !open;
+}
+function closeHomeCs3Results() {
+  homeCs3ResultsOpen = false;
+  const panel = $('#homeCs3Results');
+  if (panel) panel.hidden = true;
+}
+function syncHomeCs3SearchBar() {
+  const t = homeCs3SearchTarget();
+  const input = $('#homeCs3SearchInput');
+  if (t.key !== homeCs3SearchKey) {
+    // Active plugin/provider changed: old query and results
+    // belong to the previous catalog, never carry them over.
+    homeCs3SearchKey = t.key;
+    homeCs3Query = '';
+    homeCs3ResultsHtml = '';
+    homeCs3SearchGen++;
+    clearTimeout(homeCs3SearchTimer);
+    closeHomeCs3Results();
+    if (input) input.value = '';
+    const clr = $('#homeCs3SearchClear');
+    if (clr) clr.hidden = true;
+  }
+  if (!input) return;
+  const label = t.plugin ? `Search ${t.label}` : 'Search CS3';
+  input.placeholder = label;
+  input.title = label;
+  input.setAttribute('aria-label', label);
+  input.disabled = !t.plugin;
+}
+async function runHomeCs3Search(query, gen) {
+  const t = homeCs3SearchTarget();
+  if (!t.plugin) {
+    paintHomeCs3Results('<p class="homeCs3Msg">No CS3 plugin active on home.</p>');
+    return;
+  }
+  paintHomeCs3Results(
+    `<div class="streamLoading">${spin}<small>Searching ${html(t.label)}…</small></div>`);
+  try {
+    const items = await Cs3.searchActive(query);
+    if (gen !== homeCs3SearchGen || tab !== 'home' ||
+        homeCs3Query.trim() !== query ||
+        homeCs3SearchTarget().key !== t.key) return;
+    const norm = (x) => String(x || '').toLowerCase()
+      .replace(/[^a-z0-9]+/g, ' ').trim();
+    const q = norm(query);
+    const ranked = (items || []).map((m, i) => {
+      const name = norm(m.name);
+      const rank = name === q ? 0 : name.startsWith(q) ? 1
+        : name.includes(q) ? 2 : 3;
+      return { m, rank, i };
+    });
+    const all = dedupeSearchItems(ranked)
+      .sort((a, b) => a.rank - b.rank);
+    if (!all.length) {
+      paintHomeCs3Results(
+        `<p class="homeCs3Msg">No results in ${html(t.label)} for "${html(query)}".</p>`);
+      return;
+    }
+    paintHomeCs3Results(
+      `<div class="homeCs3Head">${html(t.label)} results</div>` +
+      `<div class="grid">${all.map(({ m }) => posterCard(m)).join('')}</div>`);
+  } catch (_) {
+    if (gen !== homeCs3SearchGen || tab !== 'home') return;
+    paintHomeCs3Results(
+      `<p class="homeCs3Msg">Search failed in ${html(t.label)}. Try again.</p>`);
+  }
+}
+function wireHomeCs3Search(restoreFocus = false, selStart = null, selEnd = null) {
+  const input = $('#homeCs3SearchInput');
+  const clr = $('#homeCs3SearchClear');
+  const panel = $('#homeCs3Results');
+  const view = $('#main .view.scroll');
+  const bar = $('#main .bar.home');
+  if (!input || !clr || !panel) return;
+  const queue = () => {
+    const q = input.value.trim();
+    homeCs3Query = input.value;
+    clr.hidden = !input.value;
+    const gen = ++homeCs3SearchGen;
+    clearTimeout(homeCs3SearchTimer);
+    if (!q) { closeHomeCs3Results(); return; }
+    if (q.length < 2) {
+      paintHomeCs3Results('<p class="homeCs3Msg">Type at least 2 letters.</p>');
+      return;
+    }
+    homeCs3SearchTimer = setTimeout(() => runHomeCs3Search(q, gen), 340);
+  };
+  input.addEventListener('input', queue);
+  input.addEventListener('focus', () => {
+    bar?.classList.remove('away');
+    if (homeCs3Query.trim() && homeCs3ResultsHtml) {
+      paintHomeCs3Results(homeCs3ResultsHtml, true);
+    }
+  });
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      input.value = '';
+      queue();
+      input.blur();
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      clearTimeout(homeCs3SearchTimer);
+      const q = input.value.trim();
+      if (q.length >= 2) runHomeCs3Search(q, ++homeCs3SearchGen);
+    }
+  });
+  clr.addEventListener('click', () => {
+    input.value = '';
+    queue();
+    input.focus();
+  });
+  panel.addEventListener('click', (e) => {
+    if (e.target.closest('[data-do="detail"]')) closeHomeCs3Results();
+  });
+  view?.addEventListener('click', (e) => {
+    if (!e.target.closest('.homeCs3Search, #homeCs3Results')) {
+      closeHomeCs3Results();
+    }
+  });
+  if (restoreFocus && !input.disabled) {
+    input.focus({ preventScroll: true });
+    try {
+      input.setSelectionRange(
+        selStart == null ? input.value.length : selStart,
+        selEnd == null ? input.value.length : selEnd);
+    } catch (_) {}
+  }
 }
 
 function renderHomeShell(loading = false) {
@@ -1449,12 +1629,19 @@ function renderHomeShell(loading = false) {
     const rail = sec.querySelector('.rail');
     if (rail && rail.scrollLeft > 0) prevRails.set(sec.dataset.rowKey, rail.scrollLeft);
   });
+  const prevSearch = $('#homeCs3SearchInput');
+  const searchWasFocused = !!prevSearch &&
+    document.activeElement === prevSearch;
+  const searchSelStart = searchWasFocused ? prevSearch.selectionStart : null;
+  const searchSelEnd = searchWasFocused ? prevSearch.selectionEnd : null;
   const prevHero = !loading ? $('#main .heroWrap') : null;
   const prevHeroSig = prevHero ? prevHero.dataset.sig || '' : '';
   $('#main').innerHTML = `<div class="view scroll">
     <header class="bar home">
       ${btn('refreshHome', 'StremBox Home', '<img class="brand" alt="StremBox" src="brand.webp" style="height:30px;width:auto;">')}
+      ${homeCs3SearchHtml()}
     </header>
+    <div id="homeCs3Results" class="homeCs3Results" ${homeCs3ResultsOpen ? '' : 'hidden'}>${homeCs3ResultsHtml}</div>
     ${bodyHtml}
     <div style="height:calc(var(--dock) + 28px)"></div>
   </div>`;
@@ -1477,6 +1664,7 @@ function renderHomeShell(loading = false) {
       if (rail && left) rail.scrollLeft = left;
     });
   }
+  wireHomeCs3Search(searchWasFocused, searchSelStart, searchSelEnd);
   startHeroRotation();
   enrichHeroLogos();
   // Top logo bar scrolls away on scroll down, returns on
@@ -1491,7 +1679,10 @@ function renderHomeShell(loading = false) {
       barRaf = requestAnimationFrame(() => {
         barRaf = 0;
         const y = scroller.scrollTop;
-        if (y > 90 && y > lastY + 4) bar.classList.add('away');
+        if (document.activeElement?.id === 'homeCs3SearchInput' ||
+            homeCs3ResultsOpen) {
+          bar.classList.remove('away');
+        } else if (y > 90 && y > lastY + 4) bar.classList.add('away');
         else if (y < lastY - 4 || y <= 90) bar.classList.remove('away');
         bar.classList.toggle('floating', y > 40);
         lastY = y;
@@ -1792,6 +1983,7 @@ async function loadHomeCatalogsInner(force, gen) {
 // frame the sheet closes; fresh rows swap in behind, and
 // only if they actually differ from what is already shown.
 async function switchCs3Home() {
+  syncHomeCs3SearchBar();
   const wasHome = tab === 'home';
   tab = 'home';
   if (!wasHome) renderDock();
@@ -2386,7 +2578,7 @@ function renderEpisodes(layer, meta, selectedSeason = null) {
     const epKey = `${baseKey}|${ep.id}`;
     const isLast = !!(lastEpId && ep.id === lastEpId);
     const label = `${meta.name} · S${curSeason} E${eNum}`;
-    return `<button type="button" class="epRow${isLast ? ' lastEp' : ''}" data-do="playEp" data-key="${html(epKey)}" data-title="${html(label)}" data-imdb="${html(meta.id)}" data-ep="${html(ep.id)}">
+    return `<button type="button" class="epRow${isLast ? ' lastEp' : ''}" data-do="playEp" data-key="${html(epKey)}" data-title="${html(label)}" data-imdb="${html(meta.imdbId || meta.id)}" data-ep="${html(ep.id)}">
       ${thumb ? `<img class="epThumb" loading="lazy" decoding="async" data-img-kind="bg" ${epImdb ? `data-imdb="${html(epImdb)}"` : ''}${imgFbAttr(epFb)} alt="" src="${html(thumb)}">` : '<div class="epThumb"></div>'}
       <div class="epMeta">
         <strong><span class="epTitle">${eNum}. ${html(title)}</span>${isLast ? '<span class="epLastTag">Last played</span>' : ''}</strong>
@@ -2778,7 +2970,7 @@ async function openEntriesPicker(displayTitle, playKey, fetchEntries) {
         streamChoices = dedupeEntries([...streamChoices, ...(fresh || [])]);
         paint();
       });
-      if (gen !== loadGen) return;
+      if (gen !== loadGen || !sheetLayer.isConnected) return;
       streamChoices = dedupeEntries(entries || []);
     } catch (e) {
       if (gen !== loadGen) return;
@@ -2928,9 +3120,15 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   // window for better links has passed: waiting for every addon
   // meant one slow addon (18s timeout + retry) held playback
   // hostage even with a good link already found.
+  const epReq0 = playKeyEpisode(playKey);
   const hasPickable = () => entries.some((e) => {
     const st = e.stream;
     if (!st.url || !/^https?:\/\//i.test(st.url) || isLandingPageUrl(st.url)) return false;
+    // Wrong-episode/CAM links must not start the grace clock:
+    // pick would filter them out and open the picker while the
+    // right links were still fetching.
+    if (epReq0 && episodeMismatch(st, epReq0.season, epReq0.episode)) return false;
+    if (isCamStream(st)) return false;
     return true;
   });
   await Promise.race([
@@ -2943,8 +3141,8 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
           // CS3 cross links (search+load+links) take longer than
           // addons; picking at 3.5s cut them out of auto-play
           // (details/hero/CW/episode). Wait for CS3, capped 12s.
-          if (cs3Done && Date.now() - firstPickableAt >= 3500) return;
-          if (Date.now() - startedAt >= 12000) return;
+          if (cs3Done && Date.now() - firstPickableAt >= 5000) return;
+          if (Date.now() - startedAt >= 18000) return;
         }
         await new Promise((r) => setTimeout(r, 200));
       }
@@ -2968,15 +3166,26 @@ async function pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, o
   const isResume = !!(progressMap[playKey] && progressMap[playKey].p > 0.01);
   const epReq = playKeyEpisode(playKey);
   entries = dedupeEntries(entries);
-  let candidates = entries
+  const playable = entries
     .map((e, i) => ({ e, i, score: autoPlayScore(e.stream) }))
     .filter(({ e }) => {
       const st = e.stream;
-      if (!st.url || !/^https?:\/\//i.test(st.url) || isLandingPageUrl(st.url)) return false;
-      // Wrong episode never plays, however fast it answers.
-      if (epReq && episodeMismatch(st, epReq.season, epReq.episode)) return false;
-      return true;
+      return st.url && /^https?:\/\//i.test(st.url) && !isLandingPageUrl(st.url);
     });
+  let candidates = playable.filter(({ e }) =>
+    // Wrong episode never plays, however fast it answers.
+    !(epReq && episodeMismatch(e.stream, epReq.season, epReq.episode)));
+  if (!candidates.length && playable.length && epReq) {
+    // Every link labelled another episode (season-pack streams
+    // all carry S01E01): same-season links are the pack, keep
+    // those instead of a dead No playable link.
+    candidates = playable.filter(({ e }) => {
+      const txt = [e.stream.name, e.stream.title, e.stream.description,
+        e.stream.behaviorHints?.filename].filter(Boolean).join(' ');
+      const m = txt.match(/\bs(\d{1,2})[ ._-]?e\d{1,3}\b/i);
+      return m && Number(m[1]) === epReq.season;
+    });
+  }
   // CAM only when nothing else exists, however fast it answers.
   if (candidates.some(({ e }) => !isCamStream(e.stream))) {
     candidates = candidates.filter(({ e }) => !isCamStream(e.stream));
@@ -3169,12 +3378,12 @@ async function playTitleAction(key, manual) {
   if (item.type === 'series') {
     const ep = await resolveSeriesEpisode(item).catch(() => null);
     if (!ep) { openDetail(key); return; }
-    if (manual) openStreamPicker('series', ep.epId, ep.label, ep.playKey, item.id);
-    else autoPlay('series', ep.epId, ep.label, ep.playKey, item.id);
+    if (manual) openStreamPicker('series', ep.epId, ep.label, ep.playKey, item.imdbId || item.id);
+    else autoPlay('series', ep.epId, ep.label, ep.playKey, item.imdbId || item.id);
   } else if (manual) {
-    openStreamPicker('movie', item.id, item.name, key, item.id);
+    openStreamPicker('movie', item.id, item.name, key, item.imdbId || item.id);
   } else {
-    autoPlay('movie', item.id, item.name, key, item.id);
+    autoPlay('movie', item.id, item.name, key, item.imdbId || item.id);
   }
 }
 
@@ -3584,11 +3793,6 @@ function openSettings() {
         <span class="flex">MPV hardware decoding<small id="hwMpvSub">${decoderSubText()}</small></span>
         <i class="switch${S.hwDecodeMpv !== false ? ' yes' : ''}"></i>
       </button>
-    </div>
-
-    <h2 class="sub">Diagnostic</h2>
-    <div class="group">
-      ${btn('playerLogs', 'Player Logs', icon('rows', 22) + '<span class="flex">Player Logs<small>Playback, buffering, error, reconnect and exit logs. Share as .txt or copy.</small></span>' + icon('right', 16), 'setting')}
     </div>
 
     <h2 class="sub">Browsing</h2>
