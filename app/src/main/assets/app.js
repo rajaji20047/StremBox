@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '2.0.2'; } catch (_) { return '2.0.2'; }
+  try { return native?.getAppVersion?.() || '2.0.3'; } catch (_) { return '2.0.3'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -154,6 +154,7 @@ let catalogRefreshing = false; // catalog refresh in flight: refresh button spin
 const seriesEpisodesMap = new Map(); // 'series:<id>' -> { seriesId, seriesName, background, videos }
 let heroItems = [];
 let heroIdx = 0;
+let heroIntroShown = false; // enhanced poster reveal: first app open only
 let heroTimer = null;
 let searchTimer = null;
 let toastTimer = null;
@@ -811,7 +812,9 @@ function renderHeroHtml() {
     ? `<div class="heroDotsFixed">${slides.map((_, i) => `<button type="button" data-hero-dot="${i}" class="${i === cur ? 'on' : ''}" aria-label="Slide ${i + 1}"></button>`).join('')}</div>`
     : '';
 
-  return `<div class="heroWrap"><div class="heroTrack" id="heroTrack">${loopHtml}</div>${dots}</div>`;
+  const intro = !heroIntroShown;
+  heroIntroShown = true;
+  return `<div class="heroWrap${intro ? ' heroIntro' : ''}"><div class="heroTrack" id="heroTrack">${loopHtml}</div>${dots}</div>`;
 }
 
 function wireHeroCarousel() {

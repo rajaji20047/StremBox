@@ -36,6 +36,8 @@ import java.util.concurrent.TimeUnit
 class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
+    private var resumed = false
+    private var homeRendererDead = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -184,10 +186,18 @@ class MainActivity : AppCompatActivity() {
                                     ?.removeView(dead)
                                 dead.destroy()
                             } catch (_: Throwable) {}
-                            if (webView === dead) {
+                            if (webView !== dead) return@post
+                            if (resumed) {
                                 webView = createWebView()
                                 setContentView(webView)
                                 webView.loadUrl("file:///android_asset/index.html")
+                            } else {
+                                // Player is on top (the memory
+                                // peak): do not reload the whole
+                                // home page in the background and
+                                // re-spend the memory the kill
+                                // just freed. Recreate on return.
+                                homeRendererDead = true
                             }
                         }
                         return true
@@ -198,14 +208,43 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        resumed = true
+        if (homeRendererDead) {
+            homeRendererDead = false
+            webView = createWebView()
+            setContentView(webView)
+            webView.loadUrl("file:///android_asset/index.html")
+            return
+        }
         if (::webView.isInitialized) {
+            setRendererBound(true)
             webView.onResume()
             webView.evaluateJavascript("window.onAppResume&&window.onAppResume()", null)
         }
     }
 
+    // While the player is on top, the home renderer (hundreds
+    // of decoded posters) is the expendable process: waive
+    // its priority so LMK takes it before the foreground
+    // player process (third oom_kill, KING 2026-12-23: main
+    // PSS stable 271-286MB, renderer/GPU memory is not in
+    // that number). Bound again when home is visible.
+    private fun setRendererBound(bound: Boolean) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        if (!::webView.isInitialized || homeRendererDead) return
+        try {
+            webView.setRendererPriorityPolicy(
+                if (bound) WebView.RENDERER_PRIORITY_BOUND
+                else WebView.RENDERER_PRIORITY_WAIVED,
+                true,
+            )
+        } catch (_: Throwable) {}
+    }
+
     override fun onPause() {
-        if (::webView.isInitialized) {
+        resumed = false
+        if (::webView.isInitialized && !homeRendererDead) {
+            setRendererBound(false)
             webView.onPause()
             // Player on top = memory peak: drop the WebView
             // HTTP cache from RAM (disk cache stays, posters
@@ -221,7 +260,7 @@ class MainActivity : AppCompatActivity() {
         // re-fetched before the low-memory killer takes the
         // whole process mid-playback (OOM kill, KING
         // 2026-12-23). JS drops its in-memory caches too.
-        if (level >= TRIM_MEMORY_RUNNING_LOW && ::webView.isInitialized) {
+        if (level >= TRIM_MEMORY_RUNNING_MODERATE && ::webView.isInitialized && !homeRendererDead) {
             PlayerLogs.log("APP", "trim memory level=$level")
             try { webView.clearCache(false) } catch (_: Throwable) {}
             webView.evaluateJavascript(
@@ -231,8 +270,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        if (::webView.isInitialized) {
-            webView.destroy()
+        if (::webView.isInitialized && !homeRendererDead) {
+            try { webView.destroy() } catch (_: Throwable) {}
         }
         super.onDestroy()
     }

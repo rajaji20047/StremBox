@@ -743,13 +743,49 @@
    Transform/opacity/filter only; reduced-motion rules in
    design.css still switch all of it off. */
 
-/* Hero billboard: artwork settles from a slow zoom, the
-   title logo grows in, tags and actions follow in order. */
-@keyframes billboardSettle {
-  from { transform: scale(1.07); }
-  to { transform: scale(1); }
+/* Hero billboard: title logo grows in, tags and actions
+   follow in order. First app open gets an enhanced poster
+   reveal (KING 2026-12-23): the poster fades in over the
+   opaque banner, a light sheen sweeps across, the shade
+   deepens, then logo/tags/actions stagger in behind it.
+   No scale/transform on the poster bitmap at all — the old
+   4.5s zoom-settle resampled the full-width artwork against
+   the fixed shade edge, the same crack/seam risk as the
+   details poster. The sheen is a gradient overlay moving
+   on its own layer; the artwork never moves. */
+@keyframes heroPosterIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
-.banner .cover { animation: billboardSettle 4.5s var(--ease-out) backwards; }
+@keyframes heroSheen {
+  from { transform: translateX(-110%); }
+  to { transform: translateX(110%); }
+}
+@keyframes heroShadeIn {
+  from { opacity: 0.35; }
+  to { opacity: 1; }
+}
+.heroIntro .banner:first-child .cover {
+  animation: heroPosterIn 1000ms ease-out backwards;
+}
+.heroIntro .banner:first-child::after {
+  content: '';
+  position: absolute; inset: 0; z-index: 1;
+  pointer-events: none;
+  background: linear-gradient(105deg, transparent 35%,
+    rgba(255,255,255,0.14) 50%, transparent 65%);
+  transform: translateX(110%);
+  animation: heroSheen 1500ms ease-out 150ms backwards;
+}
+.heroIntro .banner:first-child .shade {
+  animation: heroShadeIn 1100ms ease-out backwards;
+}
+.heroIntro .banner:first-child .stremHeroLogo,
+.heroIntro .banner:first-child .stremHeroTitle {
+  animation-delay: 300ms;
+}
+.heroIntro .banner:first-child .tags { animation-delay: 480ms; }
+.heroIntro .banner:first-child .actions { animation-delay: 580ms; }
 @keyframes logoGrow {
   from { opacity: 0; transform: translateY(14px) scale(0.92); }
   to { opacity: 1; transform: none; }
@@ -769,7 +805,7 @@
    move in the first frames, then crept, which read as a
    jump-then-drift from the poster tap. */
 @keyframes detailIn {
-  from { transform: translate3d(0, 18px, 0) scale(0.985); }
+  from { transform: translate3d(0, 18px, 0); }
   to { transform: none; }
 }
 .layer.detail {
@@ -778,23 +814,21 @@
   will-change: transform;
   backface-visibility: hidden;
 }
-/* Artwork settle starts as the layer lands, not during it:
-   two nested transforms resampling one full-width bitmap
-   at once is what made the open stutter on mid phones.
-   The artwork box must clip: unclipped, the scaled poster
-   spilled past the box bottom while the vignette gradient
-   ended at the box edge, leaving a hard crack/seam line
-   across the poster that shrank as the settle ran
-   (KING 2026-12-23). */
+/* Poster loading animation is fade-only (KING 2026-12-23:
+   change it, the cracking line stayed). No scale/transform
+   on the artwork at all: resampling the full-width bitmap
+   against the fixed vignette edge is what drew the hard
+   crack/seam line across the poster. The layer rise above
+   is translate-only for the same reason. The fade runs
+   over the opaque artwork box, so no page behind can
+   ghost through. */
 .artTop { overflow: hidden; }
-@keyframes detailArtSettle {
-  from { transform: translate3d(0, 0, 0) scale(1.05); }
-  to { transform: translate3d(0, 0, 0) scale(1); }
+@keyframes detailArtFade {
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 .artTop > img:first-child {
-  animation: detailArtSettle 900ms var(--ease-out) 160ms backwards;
-  will-change: transform;
-  backface-visibility: hidden;
+  animation: detailArtFade 650ms ease-out backwards;
 }
 .dtLogo, .dtTitle { animation: logoGrow 500ms var(--ease-out) 40ms backwards; }
 .dtMetaLine { animation: heroTextIn 420ms var(--ease-out) 110ms backwards; }
@@ -832,7 +866,7 @@
 .layer.detail.closing {
   animation: none;
   transition: transform 260ms cubic-bezier(0.4, 0, 0.7, 0.4), opacity 240ms ease;
-  transform: translate3d(0, 18px, 0) scale(0.985);
+  transform: translate3d(0, 18px, 0);
   opacity: 0;
   pointer-events: none;
 }

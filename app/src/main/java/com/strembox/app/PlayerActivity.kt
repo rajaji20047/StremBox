@@ -1144,6 +1144,19 @@ class PlayerActivity : AppCompatActivity() {
         // on mediacodec-copy, where every queued frame is a
         // full RAM copy).
         m.setOptionString("vd-lavc-threads", "2")
+        // Decoded-frame queue caps: mpv defaults hold up to
+        // 50 samples / 2GiB / 10s of decoded frames between
+        // decoder and VO. With mediacodec-copy every queued
+        // frame is a full RAM copy (720p ~1.4MB, 1080p
+        // ~3MB), so the queue alone can hold 70-150MB that
+        // no cache cap touches -- third OOM kill (KING
+        // 2026-12-23 log: PSS stable 271-286MB, cache caps
+        // already 32+8MiB, still oom_kill). 8 samples is
+        // ~0.3s at 24fps, plenty for display-vdrop pacing.
+        val vdq = m.setOptionString("vd-queue-max-samples", "8")
+        m.setOptionString("vd-queue-max-bytes", "24MiB")
+        m.setOptionString("vd-queue-max-secs", "2")
+        if (vdq != 0) plog("vd-queue option rejected rc=$vdq")
         // Smooth playback (KING 2026-12-23), normal-player
         // settings only: display-vdrop paces frames to the
         // display (drop/repeat) instead of audio-clock judder;
@@ -2124,10 +2137,36 @@ class PlayerActivity : AppCompatActivity() {
                     // grown instead of another guess.
                     if (hasReportedStart && now - lastMemLogAtMs >= 20_000L) {
                         lastMemLogAtMs = now
-                        val pssKb = android.os.Debug.getPss()
+                        // cacheAheadSec, not cacheSec:
+                        // demuxer-cache-time is an absolute
+                        // timestamp, so the old log read
+                        // position+30 (2706 at pos 2676s) and
+                        // looked like a runaway cache. Breakdown
+                        // + system avail/lowMemory: PSS alone
+                        // was stable 271-286MB at the third
+                        // oom_kill, so the next log must show
+                        // which pool (graphics/native/java) and
+                        // how much system memory was left.
+                        val mi = android.os.Debug.MemoryInfo()
+                        android.os.Debug.getMemoryInfo(mi)
+                        val st = mi.memoryStats
+                        fun mb(k: String) = (st[k]?.toLongOrNull() ?: 0L) / 1024
+                        val am = getSystemService(android.content.Context.ACTIVITY_SERVICE)
+                            as android.app.ActivityManager
+                        val sys = android.app.ActivityManager.MemoryInfo()
+                        am.getMemoryInfo(sys)
+                        val aheadSec = ((mpvCacheTimeMs - lastPositionMs) / 1000)
+                            .coerceAtLeast(0)
                         plog(
-                            "memory pssMb=${pssKb / 1024} hwdec=${mpvHwdecCurrent ?: "-"} " +
-                                "cacheSec=${mpvCacheTimeMs / 1000} video=${mpvDisplayW}x${mpvDisplayH}",
+                            "memory pssMb=${mi.totalPss / 1024} " +
+                                "gfxMb=${mb("summary.graphics")} " +
+                                "nativeMb=${mb("summary.native-heap")} " +
+                                "javaMb=${mb("summary.java-heap")} " +
+                                "availMb=${sys.availMem / 1048576} " +
+                                "lowMem=${sys.lowMemory} " +
+                                "hwdec=${mpvHwdecCurrent ?: "-"} " +
+                                "cacheAheadSec=$aheadSec " +
+                                "video=${mpvDisplayW}x${mpvDisplayH}",
                         )
                     }
                     if (hasReportedStart && !userPaused && lastPositionMs > 3000L &&
@@ -2526,14 +2565,18 @@ class PlayerActivity : AppCompatActivity() {
         // Critical: drop the demuxer bank before the
         // low-memory killer takes the whole process; play
         // re-buffers from the network instead of dying.
-        if (level >= TRIM_MEMORY_RUNNING_LOW) {
+        if (level >= TRIM_MEMORY_RUNNING_MODERATE) {
             plog("trim memory level=$level pssMb=${android.os.Debug.getPss() / 1024}")
             if (::overlay.isInitialized) {
                 try { overlay.clearCache(false) } catch (_: Throwable) {}
             }
             if (realFrameShown) clearPosterBitmap()
         }
-        if (level >= TRIM_MEMORY_RUNNING_CRITICAL && mpvActive) {
+        // Drop the bank at RUNNING_LOW, not CRITICAL: at
+        // the third kill no trim callback arrived before
+        // LMK at all, so waiting for critical is waiting
+        // too long. Re-buffer beats process death.
+        if (level >= TRIM_MEMORY_RUNNING_LOW && mpvActive) {
             mpvExec { m ->
                 try { m.command(arrayOf("drop-buffers")) } catch (_: Throwable) {}
             }
