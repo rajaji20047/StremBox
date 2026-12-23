@@ -871,29 +871,61 @@
   pointer-events: none;
 }
 
-/* Home top-corner CS3 search (KING 2026-12-23): compact pill
-   at the right end of the home bar; results drop below it.
-   Only the active CS3 plugin/provider is searched. */
+/* Home top-corner CS3 search (KING 2026-12-23): only a round
+   search button at the right end of the home bar; tapping it
+   expands the input pill, results drop below it. Only the
+   active CS3 plugin/provider is searched. */
 .bar.home .homeCs3Search {
   margin-left: auto;
-  flex: 0 1 188px;
-  min-width: 118px;
-  height: 34px;
+  flex: 0 0 38px;
+  width: 38px;
+  height: 38px;
   display: flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
-  padding: 0 6px 0 10px;
+  padding: 0;
   border-radius: 999px;
   background: rgba(255,255,255,.10);
   border: 1px solid rgba(255,255,255,.16);
   box-shadow: inset 0 1px 0 rgba(255,255,255,.14);
   color: #fff;
+  overflow: hidden;
+  transition: flex-basis 220ms var(--ease-out), width 220ms var(--ease-out),
+    background 180ms ease, border-color 180ms ease;
+}
+.bar.home .homeCs3Search.open {
+  flex: 0 1 188px;
+  width: 188px;
+  height: 36px;
+  justify-content: flex-start;
+  padding: 0 6px 0 8px;
 }
 .bar.home .homeCs3Search:focus-within {
   background: rgba(255,255,255,.16);
   border-color: rgba(255,255,255,.34);
 }
-.bar.home .homeCs3Search svg { flex: none; opacity: .72; }
+.bar.home .homeCs3Search svg { flex: none; opacity: .82; }
+.bar.home .homeCs3Search #homeCs3SearchOpen {
+  flex: none;
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  color: #fff;
+}
+.bar.home .homeCs3Search.open #homeCs3SearchOpen { width: 22px; height: 36px; }
+.bar.home .homeCs3Search.open #homeCs3SearchOpen svg {
+  width: 16px;
+  height: 16px;
+  opacity: .72;
+}
+.bar.home .homeCs3Search #homeCs3SearchOpen:disabled { opacity: .45; }
+.bar.home .homeCs3Search:not(.open) input,
+.bar.home .homeCs3Search:not(.open) #homeCs3SearchClear { display: none; }
 .bar.home .homeCs3Search input {
   flex: 1;
   min-width: 0;
@@ -910,7 +942,7 @@
   text-overflow: ellipsis;
 }
 .bar.home .homeCs3Search input:disabled { opacity: .45; }
-.bar.home .homeCs3Search button {
+.bar.home .homeCs3Search #homeCs3SearchClear {
   flex: none;
   width: 24px;
   height: 24px;
@@ -955,5 +987,5 @@
 }
 .homeCs3Results .grid { padding: 0; }
 @media (max-width: 380px) {
-  .bar.home .homeCs3Search { flex-basis: 150px; min-width: 104px; }
+  .bar.home .homeCs3Search.open { flex-basis: 150px; width: 150px; }
 }

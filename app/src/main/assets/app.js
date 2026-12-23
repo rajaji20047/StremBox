@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '2.0.8'; } catch (_) { return '2.0.8'; }
+  try { return native?.getAppVersion?.() || '2.0.9'; } catch (_) { return '2.0.9'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -163,6 +163,7 @@ let homeCs3SearchKey = '';
 let homeCs3Query = '';
 let homeCs3ResultsHtml = '';
 let homeCs3ResultsOpen = false;
+let homeCs3SearchOpen = false; // collapsed round button until tapped
 let toastTimer = null;
 let streamChoices = [];
 let progressMap = {};
@@ -1435,9 +1436,11 @@ function updateHomeRowsInPlace() {
   return true;
 }
 
-// Home top-corner search (KING 2026-12-23): searches only
-// the CS3 plugin active on home (its picked provider when
-// one is picked) — never other plugins or Stremio addons.
+// Home top-corner search (KING 2026-12-23): only a round
+// search button sits in the corner; tapping it expands the
+// input. Searches only the CS3 plugin active on home (its
+// picked provider when one is picked) — never other plugins
+// or Stremio addons.
 function homeCs3SearchTarget() {
   if (typeof Cs3 === 'undefined' || !Cs3.activePlugin) {
     return { plugin: null, provider: '', key: '', label: 'CS3' };
@@ -1457,18 +1460,19 @@ function homeCs3SearchHtml() {
     homeCs3Query = '';
     homeCs3ResultsHtml = '';
     homeCs3ResultsOpen = false;
+    homeCs3SearchOpen = false;
     homeCs3SearchGen++;
     clearTimeout(homeCs3SearchTimer);
   }
   homeCs3SearchKey = t.key;
   const label = t.plugin ? `Search ${t.label}` : 'Search CS3';
-  return `<div class="homeCs3Search">
-      ${icon('search', 16)}
+  return `<div class="homeCs3Search${homeCs3SearchOpen ? ' open' : ''}">
+      <button type="button" id="homeCs3SearchOpen" aria-label="${html(label)}"
+        title="${html(label)}" ${t.plugin ? '' : 'disabled'}>${icon('search', 18)}</button>
       <input id="homeCs3SearchInput" type="search" value="${html(homeCs3Query)}"
         placeholder="${html(label)}" aria-label="${html(label)}"
         title="${html(label)}" autocomplete="off" ${t.plugin ? '' : 'disabled'} />
-      <button type="button" id="homeCs3SearchClear" aria-label="Clear"
-        ${homeCs3Query ? '' : 'hidden'}>${icon('close', 14)}</button>
+      <button type="button" id="homeCs3SearchClear" aria-label="Clear">${icon('close', 14)}</button>
     </div>`;
 }
 function paintHomeCs3Results(htmlText, open = true) {
@@ -1484,6 +1488,11 @@ function closeHomeCs3Results() {
   const panel = $('#homeCs3Results');
   if (panel) panel.hidden = true;
 }
+function collapseHomeCs3Search() {
+  homeCs3SearchOpen = false;
+  closeHomeCs3Results();
+  $('.homeCs3Search')?.classList.remove('open');
+}
 function syncHomeCs3SearchBar() {
   const t = homeCs3SearchTarget();
   const input = $('#homeCs3SearchInput');
@@ -1495,10 +1504,8 @@ function syncHomeCs3SearchBar() {
     homeCs3ResultsHtml = '';
     homeCs3SearchGen++;
     clearTimeout(homeCs3SearchTimer);
-    closeHomeCs3Results();
+    collapseHomeCs3Search();
     if (input) input.value = '';
-    const clr = $('#homeCs3SearchClear');
-    if (clr) clr.hidden = true;
   }
   if (!input) return;
   const label = t.plugin ? `Search ${t.label}` : 'Search CS3';
@@ -1506,6 +1513,12 @@ function syncHomeCs3SearchBar() {
   input.title = label;
   input.setAttribute('aria-label', label);
   input.disabled = !t.plugin;
+  const openBtn = $('#homeCs3SearchOpen');
+  if (openBtn) {
+    openBtn.title = label;
+    openBtn.setAttribute('aria-label', label);
+    openBtn.disabled = !t.plugin;
+  }
 }
 async function runHomeCs3Search(query, gen) {
   const t = homeCs3SearchTarget();
@@ -1548,14 +1561,24 @@ async function runHomeCs3Search(query, gen) {
 function wireHomeCs3Search(restoreFocus = false, selStart = null, selEnd = null) {
   const input = $('#homeCs3SearchInput');
   const clr = $('#homeCs3SearchClear');
+  const openBtn = $('#homeCs3SearchOpen');
   const panel = $('#homeCs3Results');
   const view = $('#main .view.scroll');
   const bar = $('#main .bar.home');
-  if (!input || !clr || !panel) return;
+  if (!input || !clr || !openBtn || !panel) return;
+  openBtn.addEventListener('click', () => {
+    if (openBtn.disabled) return;
+    homeCs3SearchOpen = true;
+    $('.homeCs3Search')?.classList.add('open');
+    bar?.classList.remove('away');
+    input.focus({ preventScroll: true });
+    if (homeCs3Query.trim() && homeCs3ResultsHtml) {
+      paintHomeCs3Results(homeCs3ResultsHtml, true);
+    }
+  });
   const queue = () => {
     const q = input.value.trim();
     homeCs3Query = input.value;
-    clr.hidden = !input.value;
     const gen = ++homeCs3SearchGen;
     clearTimeout(homeCs3SearchTimer);
     if (!q) { closeHomeCs3Results(); return; }
@@ -1576,6 +1599,7 @@ function wireHomeCs3Search(restoreFocus = false, selStart = null, selEnd = null)
     if (e.key === 'Escape') {
       input.value = '';
       queue();
+      collapseHomeCs3Search();
       input.blur();
     } else if (e.key === 'Enter') {
       e.preventDefault();
@@ -1585,16 +1609,22 @@ function wireHomeCs3Search(restoreFocus = false, selStart = null, selEnd = null)
     }
   });
   clr.addEventListener('click', () => {
+    if (!input.value) {
+      // X on an empty input closes back to the round button.
+      collapseHomeCs3Search();
+      input.blur();
+      return;
+    }
     input.value = '';
     queue();
     input.focus();
   });
   panel.addEventListener('click', (e) => {
-    if (e.target.closest('[data-do="detail"]')) closeHomeCs3Results();
+    if (e.target.closest('[data-do="detail"]')) collapseHomeCs3Search();
   });
   view?.addEventListener('click', (e) => {
     if (!e.target.closest('.homeCs3Search, #homeCs3Results')) {
-      closeHomeCs3Results();
+      collapseHomeCs3Search();
     }
   });
   if (restoreFocus && !input.disabled) {
@@ -1680,7 +1710,7 @@ function renderHomeShell(loading = false) {
         barRaf = 0;
         const y = scroller.scrollTop;
         if (document.activeElement?.id === 'homeCs3SearchInput' ||
-            homeCs3ResultsOpen) {
+            homeCs3SearchOpen || homeCs3ResultsOpen) {
           bar.classList.remove('away');
         } else if (y > 90 && y > lastY + 4) bar.classList.add('away');
         else if (y < lastY - 4 || y <= 90) bar.classList.remove('away');
@@ -3793,6 +3823,11 @@ function openSettings() {
         <span class="flex">MPV hardware decoding<small id="hwMpvSub">${decoderSubText()}</small></span>
         <i class="switch${S.hwDecodeMpv !== false ? ' yes' : ''}"></i>
       </button>
+    </div>
+
+    <h2 class="sub">Diagnostic</h2>
+    <div class="group">
+      ${btn('playerLogs', 'Player Logs', icon('rows', 22) + '<span class="flex">Player Logs<small>Playback, buffering, error, reconnect and exit logs. Share as .txt or copy.</small></span>' + icon('right', 16), 'setting')}
     </div>
 
     <h2 class="sub">Browsing</h2>
