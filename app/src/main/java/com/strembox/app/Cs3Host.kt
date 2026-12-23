@@ -51,7 +51,16 @@ import java.util.zip.ZipFile
 // themselves; nothing is bundled. The plugin .cs3 file lives in the
 // app's private folder and is loaded with DexClassLoader.
 object Cs3Host {
-    private val io = Executors.newCachedThreadPool { r -> Thread(r, "cs3").apply { isDaemon = true } }
+    // Bounded pool: a cached pool grows a thread per queued
+    // op, and every plugin scrape holds its page/DOM in
+    // memory -- during playback that stack of catalog/link
+    // scrapes is memory the player needs (OOM kill, KING
+    // 2026-12-23). Four concurrent ops is plenty; the rest
+    // queue. Coroutine work inside an op runs on its own
+    // dispatchers, so this cannot deadlock an op.
+    private val io = Executors.newFixedThreadPool(4) { r ->
+        Thread(r, "cs3").apply { isDaemon = true }
+    }
     private val loaded = linkedMapOf<String, Loaded>()
     private val loadLocks = ConcurrentHashMap<String, Any>()
     private var hostReady = false

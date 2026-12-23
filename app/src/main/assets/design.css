@@ -2080,12 +2080,9 @@ button[data-do='resume']:active {
   color: #c6c5ca;
   margin-top: 4px;
 }
-/* Give the browser fixed layout bounds for off-screen poster rows.
-   Scroll containers keep their natural height even before images decode. */
-.view.scroll .row {
-  content-visibility: auto;
-  contain-intrinsic-block-size: auto 300px;
-}
+/* Home rows keep their natural height at all times. A reserved
+   intrinsic size that differs from the real row height made
+   rows jump and overlap while scrolling (KING 2026-12-23). */
 .rail,
 .strip,
 .banners {

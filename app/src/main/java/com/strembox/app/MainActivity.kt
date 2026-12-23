@@ -207,8 +207,27 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         if (::webView.isInitialized) {
             webView.onPause()
+            // Player on top = memory peak: drop the WebView
+            // HTTP cache from RAM (disk cache stays, posters
+            // reload from it on return).
+            try { webView.clearCache(false) } catch (_: Throwable) {}
         }
         super.onPause()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        // System says memory is tight: shed what can be
+        // re-fetched before the low-memory killer takes the
+        // whole process mid-playback (OOM kill, KING
+        // 2026-12-23). JS drops its in-memory caches too.
+        if (level >= TRIM_MEMORY_RUNNING_LOW && ::webView.isInitialized) {
+            PlayerLogs.log("APP", "trim memory level=$level")
+            try { webView.clearCache(false) } catch (_: Throwable) {}
+            webView.evaluateJavascript(
+                "window.onTrimMemory&&window.onTrimMemory()", null,
+            )
+        }
     }
 
     override fun onDestroy() {
@@ -608,6 +627,14 @@ class MainActivity : AppCompatActivity() {
                     if (headersJson.isNotBlank()) putExtra(PlayerActivity.EXTRA_HEADERS, headersJson)
                     if (epToken.isNotBlank()) putExtra(PlayerActivity.EXTRA_EPISODES_TOKEN, epToken)
                 }
+                // Playback is the memory peak (OOM kill,
+                // KING 2026-12-23): home background work
+                // (catalog refresh, metadata prefetch, logo
+                // retries) stops while the player is open;
+                // onAppResume restarts what was deferred.
+                webView.evaluateJavascript(
+                    "window.onPlayerOpen&&window.onPlayerOpen()", null,
+                )
                 startActivity(intent)
             }
         }

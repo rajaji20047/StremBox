@@ -13,8 +13,8 @@ android {
         applicationId = "com.strembox.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 68
-        versionName = "1.9.9"
+        versionCode = 69
+        versionName = "2.0.0"
         // TMDB key from GitHub secret, XOR-obfuscated at build
         // time so it is not a plain string in the APK (KING
         // 2026-12-22); empty in local builds.

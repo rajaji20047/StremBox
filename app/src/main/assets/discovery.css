@@ -26,11 +26,6 @@
 }
 .rowTitle .i-love { color: #fff; }
 .rowTitle .i-right { color:#b2b2b7; width:16px; }
-#rails .rail.love,
-#rails .rail.arrivals {
-  content-visibility: auto;
-  contain-intrinsic-block-size: auto calc(var(--poster) * 1.5);
-}
 .newRibbon {
   position: absolute;
   inset: auto 50% 0 auto;
@@ -701,8 +696,12 @@
 .strip > *:nth-child(7), .grid > *:nth-child(7) { animation-delay: 80ms; }
 .strip > *:nth-child(8), .grid > *:nth-child(8) { animation-delay: 90ms; }
 
-/* Off-screen rows skip rendering until scrolled near. */
-.row { content-visibility: auto; contain-intrinsic-size: auto 250px; }
+/* No content-visibility on home rows: the reserved size never
+   matched the real row height (portrait/wide/ranking rows all
+   differ), so every row shrank as it rendered during scroll and
+   the rows below jumped up over each other (KING 2026-12-23).
+   Cards have fixed aspect-ratio and lazy images, so layout is
+   stable without it. */
 
 /* Hero: logo/title fade in, dots stretch smoothly. */
 .logotype, .heroInfo h1 { animation: heroTextIn 520ms var(--ease-out) both; }
@@ -766,9 +765,11 @@
 
 /* Detail page expands up like a preview opening; artwork
    settles, logo grows, info lines rise in order. */
+/* Transform only: fading the whole opaque layer lets the
+   page behind ghost through the poster and text. */
 @keyframes detailIn {
-  from { opacity: 0.6; transform: translate3d(0, 26px, 0) scale(0.98); }
-  to { opacity: 1; transform: none; }
+  from { transform: translate3d(0, 26px, 0) scale(0.98); }
+  to { transform: none; }
 }
 .layer.detail { animation: detailIn 430ms var(--ease-out) both; transform-origin: 50% 100%; }
 .artTop > img { animation: billboardSettle 1100ms var(--ease-out) both; }

@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '1.9.9'; } catch (_) { return '1.9.9'; }
+  try { return native?.getAppVersion?.() || '2.0.0'; } catch (_) { return '2.0.0'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -1424,7 +1424,23 @@ function filterCs3HomeRows(cs3Rows) {
 }
 
 let homeLoadGen = 0;
+// Playback is the memory peak (OOM kill, KING 2026-12-23,
+// exit reason=2): while the player is open, home does no
+// background fetching -- catalog refresh, metadata
+// prefetch and CS3 catalog scrapes (714 items a pass, per
+// log, during playback) all wait. Deferred work runs on
+// return via onAppResume.
+let playerOpen = false;
+let catalogDeferred = false;
+window.onPlayerOpen = () => { playerOpen = true; };
+window.onTrimMemory = () => {
+  // Shed re-fetchable in-memory state under memory
+  // pressure; painted rows stay, caches refill on use.
+  try { Stremio.trimMemory && Stremio.trimMemory(); } catch (_) {}
+  try { Cs3.trimMemory && Cs3.trimMemory(); } catch (_) {}
+};
 async function loadHomeCatalogs(force = false) {
+  if (playerOpen) { catalogDeferred = true; return; }
   // Only the newest load publishes rows; an old load
   // arriving late won't push duplicate/stale rows.
   const gen = ++homeLoadGen;
@@ -1614,7 +1630,7 @@ async function loadHomeCatalogsInner(force, gen) {
     };
     const pump = () => {
       while (running < 4 && queue.length) {
-        if (gen !== homeLoadGen) { queue.length = 0; return; }
+        if (gen !== homeLoadGen || playerOpen) { queue.length = 0; return; }
         const { m, warmDetail } = queue.shift();
         running++;
         const pfYear = Number(m.year) || Number(String(m.releaseInfo || '').slice(0, 4)) || Stremio.yearHint(m.name);
@@ -4130,8 +4146,13 @@ window.onAppResume = () => {
   // Returning from minimize shouldn't reload everything
   // (KING 2026-12-22): current screen stays, only progress
   // refreshes quietly.
+  playerOpen = false;
   refreshProgress();
   refreshLastLinks();
+  if (catalogDeferred) {
+    catalogDeferred = false;
+    loadHomeCatalogs(false);
+  }
 };
 
 // Boot. Home paints first, dock with it (KING 2026-12-23):

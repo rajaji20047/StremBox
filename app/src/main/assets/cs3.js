@@ -89,6 +89,13 @@ const Cs3 = (() => {
   // entry; picking one makes the home catalog that provider's
   // alone. '' = never picked, legacy all-providers home.
   const activeProvider = () => state().activeProvider || '';
+  // Memory pressure (OOM kill, KING 2026-12-23): drop the
+  // big in-memory row/search/link caches; the disk detail
+  // cache stays so details still open fast on return.
+  function trimMemory() {
+    homeRowsMemory.clear();
+    searchCache.clear(); linksCache.clear(); crossLaunch.clear();
+  }
   function clearCaches() {
     detailCacheGen++;
     providersFreshAt.clear();
@@ -1064,7 +1071,7 @@ const Cs3 = (() => {
   return {
     call, state, installed, activePlugin, addRepo, refreshRepos, removeRepo, pluginRepos,
     installPlugin, removePlugin, homeRows, homeRowPage, searchAll,
-    loadDetail, linkEntries, mergedEntries, crossEntries, getCrossLaunch, toItem, cleanItems, clearCaches, providersOf, providersFresh, warmSwitch, cachedHomeRows, providerEnabled, activeProvider,
+    loadDetail, linkEntries, mergedEntries, crossEntries, getCrossLaunch, toItem, cleanItems, clearCaches, trimMemory, providersOf, providersFresh, warmSwitch, cachedHomeRows, providerEnabled, activeProvider,
   };
 })();
 

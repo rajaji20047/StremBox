@@ -1633,6 +1633,9 @@ const Stremio = (() => {
     buildMagnet,
     streamFormatBadges,
     clearCaches,
+    // Memory pressure (OOM kill, KING 2026-12-23): same
+    // shed as clearCaches; everything refills on use.
+    trimMemory: clearCaches,
     tmdbTest,
     tmdbMeta,
   };

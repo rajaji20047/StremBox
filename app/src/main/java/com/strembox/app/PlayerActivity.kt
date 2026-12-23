@@ -179,6 +179,7 @@ class PlayerActivity : AppCompatActivity() {
     // the content instead of juddering against it.
     @Volatile private var mpvVideoFps = 0.0
     private var lastTickSendAtMs = 0L
+    private var lastMemLogAtMs = 0L
     private lateinit var backCallback: OnBackPressedCallback
     @Volatile private var destroyed = false
 
@@ -1132,21 +1133,23 @@ class PlayerActivity : AppCompatActivity() {
         m.setOptionString("hr-seek", "yes")
         m.setOptionString("hr-seek-framedrop", "yes")
         m.setOptionString("framedrop", "decoder+vo")
-        m.setOptionString("vd-lavc-threads", "0")
+        // Decoder threads capped: 0 = one thread per core,
+        // every thread holds frame buffers; in SW decode of
+        // 4K that is a memory peak of its own (OOM kill,
+        // KING 2026-12-23, exit reason=2 oom_kill).
+        m.setOptionString("vd-lavc-threads", "4")
         // Smooth playback (KING 2026-12-23), normal-player
         // settings only: display-vdrop paces frames to the
         // display (drop/repeat) instead of audio-clock judder;
         // interpolation stays OFF (expensive, stutters on
-        // phone GPU). Direct rendering avoids a frame copy in
-        // SW / hwdec-copy. Every codec may try hardware in
-        // Auto. Bigger network reads + audio buffer ride out
-        // small network dips without a stall.
+        // phone GPU). Direct rendering (vd-lavc-dr) and
+        // hwdec-codecs=all were dropped after the OOM kill:
+        // dr holds extra frame buffers with mediacodec-copy
+        // (the hwdec this phone actually lands on, per log),
+        // and codecs=all defeats auto-safe's safe list.
         m.setOptionString("video-sync", "display-vdrop")
         m.setOptionString("interpolation", "no")
-        m.setOptionString("vd-lavc-dr", "yes")
-        m.setOptionString("ad-lavc-threads", "0")
-        m.setOptionString("hwdec-codecs", "all")
-        m.setOptionString("stream-buffer-size", "1MiB")
+        m.setOptionString("stream-buffer-size", "512KiB")
         m.setOptionString("audio-buffer", "0.4")
         m.setOptionString("demuxer-seekable-cache", "yes")
         m.setOptionString("msg-level", "all=warn")
@@ -1158,14 +1161,19 @@ class PlayerActivity : AppCompatActivity() {
         m.setOptionString("demuxer-lavf-o", "protocol_whitelist=[file,crypto,data,http,https,tcp,tls,rtsp,udp]")
         m.setOptionString("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5")
         // KING 2026-12-21: MPV keeps 30s ahead cache.
-        // cache-secs is the target; byte cap raised so a high
-        // bitrate file can actually hold 30s. No cache-pause:
-        // play does not wait for the full bank.
+        // cache-secs stays the 30s target; the byte caps are
+        // the memory ceiling and came down after the OOM
+        // kill (KING 2026-12-23, exit reason=2 oom_kill):
+        // 192+32MiB of demuxer cache on top of two WebViews,
+        // CS3 catalogs and mediacodec-copy frames is what
+        // the low-memory killer took. 64MiB still holds 30s
+        // of a ~17Mbps stream, past the 3GB pick cap. No
+        // cache-pause: play does not wait for the full bank.
         m.setOptionString("cache", "yes")
         m.setOptionString("cache-secs", "30")
         m.setOptionString("demuxer-readahead-secs", "30")
-        m.setOptionString("demuxer-max-bytes", "192MiB")
-        m.setOptionString("demuxer-max-back-bytes", "32MiB")
+        m.setOptionString("demuxer-max-bytes", "64MiB")
+        m.setOptionString("demuxer-max-back-bytes", "16MiB")
         m.setOptionString("user-agent", DEFAULT_UA)
         // Zoom must not move subtitle position.
         m.setOptionString("sub-use-margins", "yes")
@@ -2100,6 +2108,15 @@ class PlayerActivity : AppCompatActivity() {
                     // Save resume point every 5s while playing, so a crash
                     // or force-stop does not lose the whole session.
                     val now = System.currentTimeMillis()
+                    // Memory evidence once a minute: if the
+                    // low-memory killer takes the process
+                    // again, Player Logs shows how big it had
+                    // grown instead of another guess.
+                    if (hasReportedStart && now - lastMemLogAtMs >= 60_000L) {
+                        lastMemLogAtMs = now
+                        val pssKb = android.os.Debug.getPss()
+                        plog("memory pssMb=${pssKb / 1024} hwdec=${mpvHwdecCurrent ?: "-"}")
+                    }
                     if (hasReportedStart && !userPaused && lastPositionMs > 3000L &&
                         now - lastProgressSaveAtMs >= 5_000L
                     ) {
