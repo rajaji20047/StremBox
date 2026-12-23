@@ -516,6 +516,7 @@ class MainActivity : AppCompatActivity() {
             episodesJson: String,
             poster: String,
             headersJson: String,
+            logo: String,
         ) {
             if (url.isBlank()) return
             val scheme = Uri.parse(url.trim()).scheme?.lowercase()
@@ -542,6 +543,7 @@ class MainActivity : AppCompatActivity() {
                     putExtra(PlayerActivity.EXTRA_SOURCES, sourcesJson)
                     putExtra(PlayerActivity.EXTRA_IMDB, imdbId)
                     putExtra(PlayerActivity.EXTRA_POSTER, poster)
+                    putExtra(PlayerActivity.EXTRA_LOGO, logo)
                     putExtra(PlayerActivity.EXTRA_RESUME_MS, resumeMs)
                     if (headersJson.isNotBlank()) putExtra(PlayerActivity.EXTRA_HEADERS, headersJson)
                     if (epToken.isNotBlank()) putExtra(PlayerActivity.EXTRA_EPISODES_TOKEN, epToken)

@@ -14,16 +14,24 @@ const Cs3 = (() => {
   let seq = 0;
   const pending = new Map();
   const detailCache = new Map();
+  let detailCacheGen = 0;
+  const detailLoadGen = new Map();
   // Detail cache survives restart (KING 2026-12-23 CS3 details
   // slow): reopening a title paints episodes/description from
   // disk at once, fresh plugin load refreshes behind. Without
   // this every restart paid the full native load again.
-  const DETAIL_CACHE_KEY = 'strembox_cs3_detail_cache';
+  const DETAIL_CACHE_KEY = 'strembox_cs3_detail_cache_v2';
   let detailPersistTimer = 0;
   try {
     const savedDetails = JSON.parse(localStorage.getItem(DETAIL_CACHE_KEY) || '{}');
-    for (const [k, v] of Object.entries(savedDetails)) {
-      if (v && v.ok) detailCache.set(k, v);
+    const entries = savedDetails && typeof savedDetails === 'object'
+      ? Object.entries(savedDetails).slice(-40) : [];
+    for (const [k, v] of entries) {
+      if (v && v.ok && v.name) {
+        if (!Array.isArray(v.episodes)) v.episodes = [];
+        if (!Array.isArray(v.recommendations)) v.recommendations = [];
+        detailCache.set(k, v);
+      }
     }
   } catch (_) {}
   function persistDetailCache() {
@@ -82,7 +90,9 @@ const Cs3 = (() => {
   // alone. '' = never picked, legacy all-providers home.
   const activeProvider = () => state().activeProvider || '';
   function clearCaches() {
+    detailCacheGen++;
     detailCache.clear(); linksCache.clear(); detailInflight.clear();
+    detailMetaSubs.clear();
     searchCache.clear(); crossLaunch.clear();
     try { localStorage.removeItem(DETAIL_CACHE_KEY); } catch (_) {}
   }
@@ -188,6 +198,8 @@ const Cs3 = (() => {
       poster: m.poster || '',
       background: m.poster || '',
       genres: Array.isArray(m.genres) ? m.genres : [],
+      year: Number(m.year) || 0,
+      releaseInfo: m.year ? String(m.year) : '',
       cs3Plugin: m.cs3Plugin,
       cs3Provider: m.cs3Provider,
       cs3Url: m.url,
@@ -380,9 +392,9 @@ const Cs3 = (() => {
   // title/year/type (like Stremio details); episodes/sources stay
   // CS3's own. If no match, plugin data goes into the UI as-is.
   function yearFrom(item, detail) {
-    const y = Number(detail?.year) ||
-      Number(String(item?.name || '').match(/\b(19|20)\d{2}\b/)?.[0]) ||
-      Number(String(detail?.name || '').match(/\b(19|20)\d{2}\b/)?.[0]) || 0;
+    const y = Number(detail?.year) || Number(item?.year) ||
+      Number(String(item?.releaseInfo || '').slice(0, 4)) ||
+      Stremio.yearHint(detail?.name) || Stremio.yearHint(item?.name) || 0;
     return y > 1900 ? y : 0;
   }
   const detailInflight = new Map();
@@ -395,35 +407,65 @@ const Cs3 = (() => {
     detailMetaSubs.get(cacheKey)?.forEach((fn) => { try { fn(meta); } catch (_) {} });
   }
   function loadDetail(item, force = false, onMeta = null) {
-    if (onMeta) {
-      const ck = item.type + ':' + item.id;
-      if (!detailMetaSubs.has(ck)) detailMetaSubs.set(ck, new Set());
-      detailMetaSubs.get(ck).add(onMeta);
-    }
     const cacheKey = item.type + ':' + item.id;
+    if (onMeta) {
+      if (!detailMetaSubs.has(cacheKey)) {
+        // Cap subscribers: every details open used to retain
+        // its layer closure forever in a long session.
+        while (detailMetaSubs.size >= 40) {
+          detailMetaSubs.delete(detailMetaSubs.keys().next().value);
+        }
+        detailMetaSubs.set(cacheKey, new Set());
+      }
+      const subs = detailMetaSubs.get(cacheKey);
+      while (subs.size >= 4 && !subs.has(onMeta)) subs.delete(subs.values().next().value);
+      subs.add(onMeta);
+    }
+    // Cached detail must obey the same plugin/provider gate
+    // as a fresh load: an off provider stays off everywhere.
+    const plugin = installed().find((x) => x.id === item.cs3Plugin);
+    if (!plugin) return Promise.reject(new Error('Plugin not installed'));
+    if (!providerOn(plugin, item.cs3Provider)) {
+      return Promise.reject(new Error('Provider is off'));
+    }
     const cachedDetail = detailCache.get(cacheKey);
     if (!force && cachedDetail && Date.now() - (cachedDetail._cachedAt || 0) < 15 * 60 * 1000) {
       return Promise.resolve(cachedDetail);
     }
+    const startLoad = () => {
+      const gen = (detailLoadGen.get(cacheKey) || 0) + 1;
+      detailLoadGen.set(cacheKey, gen);
+      return loadDetailOnce(item, cacheKey, gen);
+    };
     if (!force && cachedDetail) {
       // Stale-while-revalidate: paint now, refresh behind; the
       // open page re-applies when metaReady/metaPromise land.
       if (!detailInflight.has(cacheKey)) {
-        const p = loadDetailOnce(item, cacheKey)
+        const syncFresh = (fresh) => {
+          // A fresh load whose match has not landed yet must
+          // not erase the logo/art already known.
+          const keepLogo = cachedDetail.logo;
+          const keepBg = cachedDetail.background;
+          Object.assign(cachedDetail, fresh);
+          if (!cachedDetail.logo && keepLogo) cachedDetail.logo = keepLogo;
+          if (!cachedDetail.background && keepBg) cachedDetail.background = keepBg;
+          cachedDetail.metaReady = fresh.metaReady;
+          return cachedDetail;
+        };
+        const p = startLoad()
           .then((fresh) => {
-            // A fresh load whose match has not landed yet must
-            // not erase the logo/art already known.
-            const keepLogo = cachedDetail.logo;
-            const keepBg = cachedDetail.background;
-            Object.assign(cachedDetail, fresh);
-            if (!cachedDetail.logo && keepLogo) cachedDetail.logo = keepLogo;
-            if (!cachedDetail.background && keepBg) cachedDetail.background = keepBg;
-            cachedDetail.metaReady = fresh.metaReady;
-            cachedDetail.metaPromise = fresh.metaPromise;
-            return cachedDetail;
+            syncFresh(fresh);
+            // Late metadata mutates the fresh object, not this
+            // cached copy: sync again when it lands or the
+            // logo/rating never reaches the open page/cache.
+            return Promise.resolve(fresh.metaPromise)
+              .then(() => { syncFresh(fresh); persistDetailCache(); return cachedDetail; })
+              .catch(() => cachedDetail);
           })
           .catch(() => cachedDetail)
-          .finally(() => detailInflight.delete(cacheKey));
+          .finally(() => {
+            if (detailInflight.get(cacheKey) === p) detailInflight.delete(cacheKey);
+          });
         detailInflight.set(cacheKey, p);
         cachedDetail.metaPromise = p;
         cachedDetail.metaReady = p;
@@ -433,11 +475,14 @@ const Cs3 = (() => {
     // Prefetch + tap share one native load; two parallel plugin
     // loads on the same site made details crawl.
     if (!force && detailInflight.has(cacheKey)) return detailInflight.get(cacheKey);
-    const p = loadDetailOnce(item, cacheKey).finally(() => detailInflight.delete(cacheKey));
+    const p = startLoad().finally(() => {
+      if (detailInflight.get(cacheKey) === p) detailInflight.delete(cacheKey);
+    });
     detailInflight.set(cacheKey, p);
     return p;
   }
-  async function loadDetailOnce(item, cacheKey) {
+  async function loadDetailOnce(item, cacheKey, loadGen = 0) {
+    const cacheGenAtStart = detailCacheGen;
     // Exact plugin + provider gate: falling back to the active
     // plugin fetched another provider's detail under this name,
     // and an off provider must stay off everywhere.
@@ -463,9 +508,10 @@ const Cs3 = (() => {
     const matchOpts = { strict: true, year: yearFrom(item, null), onPartial };
     // Some providers carry the IMDb id in the title URL; that
     // id is authoritative, no title match needed at all.
-    const ttInUrl = String(item.cs3Url || '').match(/\btt\d{7,8}\b/)?.[0] || '';
+    const ttInUrl = String(item.cs3Url || '').match(/\btt\d{7,10}\b/)?.[0] || '';
     const metaPromise = (ttInUrl
-      ? Stremio.fetchMeta(addons, item.type, ttInUrl, item.name)
+      ? Stremio.fetchMeta(addons, item.type, ttInUrl, item.name,
+          { ...matchOpts, authoritativeId: true })
       : Stremio.fetchMeta(addons, item.type, item.id, item.name, matchOpts))
       .catch(() => null);
     const r = await call({ op: 'load', id: p.id, name: p.name, provider: item.cs3Provider, url: item.cs3Url });
@@ -509,7 +555,8 @@ const Cs3 = (() => {
       }
       if (!r.plot && meta.description) r.plot = meta.description;
       if (!r.year && meta.releaseInfo) r.year = Number(String(meta.releaseInfo).slice(0, 4)) || 0;
-      const metaGenres = meta.genres?.length ? meta.genres : meta.genre;
+      const rawGenres = meta.genres?.length ? meta.genres : meta.genre;
+      const metaGenres = Array.isArray(rawGenres) ? rawGenres : (rawGenres ? [rawGenres] : []);
       if (!r.tags?.length && metaGenres?.length) r.tags = metaGenres;
       r.rating = meta.imdbRating || r.rating || '';
       r.runtime = meta.runtime || r.runtime || '';
@@ -543,11 +590,24 @@ const Cs3 = (() => {
       // the catalog type can be wrong; the detail knows both.
       const detailType = r.episodes?.length ? 'series' : (r.type || item.type);
       const detailYear = yearFrom(item, r);
-      if (!meta && r.name && !ttInUrl &&
+      if (meta && meta.type && meta.type !== detailType && !ttInUrl) {
+        // Catalog type was wrong and the parallel match attached
+        // a same-name title of the other type. Clear the early
+        // paint and rematch as the type the detail proves.
+        notifyDetailMeta(cacheKey, { _clearMeta: true });
+        meta = await Stremio.fetchMeta(addons, detailType, item.id, r.name || item.name,
+          { strict: true, year: detailYear, onPartial }).catch(() => null);
+      } else if (r.name && !ttInUrl &&
+          (!meta || !meta.imdbId ||
+           (detailType === 'series' && !meta.videos?.length)) &&
           (r.name !== item.name || detailYear !== matchOpts.year ||
            detailType !== item.type)) {
-        meta = await Stremio.fetchMeta(addons, detailType, item.id, r.name,
+        // Catalog match landed but without an IMDb id (cross
+        // links) or episodes: the detail's own name/year/type
+        // gets one strict retry before settling for incomplete.
+        const retry = await Stremio.fetchMeta(addons, detailType, item.id, r.name,
           { strict: true, year: detailYear, onPartial }).catch(() => null);
+        if (retry && (!meta || retry.imdbId || retry.videos?.length)) meta = retry;
       }
       applyMeta(meta, r);
       persistDetailCache();
@@ -559,10 +619,16 @@ const Cs3 = (() => {
     // No fixed wait for the match: plugin data renders at
     // once, meta merges in through metaReady/metaPromise.
     // (The old 250ms race taxed every details open.)
-    if (detailCache.size > 60) detailCache.delete(detailCache.keys().next().value);
     r._cachedAt = Date.now();
-    detailCache.set(cacheKey, r);
-    persistDetailCache();
+    // An older parallel load finishing last must not overwrite
+    // a newer load's cached detail.
+    if (detailLoadGen.get(cacheKey) === loadGen && cacheGenAtStart === detailCacheGen) {
+      if (detailCache.size > 60 && !detailCache.has(cacheKey)) {
+        detailCache.delete(detailCache.keys().next().value);
+      }
+      detailCache.set(cacheKey, r);
+      persistDetailCache();
+    }
     return r;
   }
 
@@ -1205,7 +1271,7 @@ async function openCs3Detail(key) {
   // when the metadata is already on the phone.
   try {
     const cm = Stremio.cachedMeta(item.type, item.id, item.name,
-      { strict: true, year: Number(String(item.name || '').match(/\b(19|20)\d{2}\b/)?.[0]) || 0 });
+      { strict: true, year: Number(item.year) || Stremio.yearHint(item.name) });
     if (cm) {
       currentMeta = {
         ...currentMeta,
@@ -1290,6 +1356,22 @@ async function openCs3Detail(key) {
   // the load was slow/failed).
   const paintMetaEarly = (meta) => {
     if (!layer.isConnected || !meta) return;
+    if (meta._clearMeta) {
+      // Wrong-type early match was overturned: drop its art/
+      // logo/meta back to the plugin item before rematching.
+      currentMeta = cs3DetailMeta(item, null);
+      const bg0 = $('.artTop > img:first-child', layer);
+      if (bg0 && currentMeta.background) bg0.src = currentMeta.background;
+      const tw0 = $('.dtTitleWrap', layer);
+      if (tw0) tw0.innerHTML = `<h1 class="dtTitle">${html(item.name)}</h1>`;
+      const ml0 = $('#dtMetaLine', layer);
+      if (ml0) ml0.innerHTML = formatMetaRow(currentMeta);
+      const desc0 = $('#dtDesc', layer);
+      if (desc0) desc0.textContent = currentMeta.description || 'Loading details…';
+      const credits0 = $('#dtCreditsBox', layer);
+      if (credits0) credits0.innerHTML = '';
+      return;
+    }
     const imdbId = meta.imdbId || (/^tt\d+$/.test(String(meta.id)) ? String(meta.id) : currentMeta.imdbId);
     currentMeta = {
       ...currentMeta,

@@ -738,6 +738,17 @@
       body.show #buffer {
         top: 49.4%;
       }
+      /* Title logo instead of the app logo while loading
+         (KING 2026-12-23): wide wordmark over the blurred
+         poster, same breathing. App logo stays when the
+         title has none or it fails to load. */
+      #buffer.titleLogo,
+      body.show #buffer.titleLogo {
+        width: min(46vw, 340px);
+        height: 110px;
+        margin: -55px 0 0 calc(min(46vw, 340px) * -0.5);
+        filter: drop-shadow(0 2px 14px rgba(0, 0, 0, 0.55));
+      }
       @media (max-width: 700px) {
         #picker {
           width: 84%;
@@ -1333,6 +1344,16 @@
       #modal #options .ccFooter #apply:disabled { opacity: 0.45 !important; }
       #modal #options .ccFooter #cancel { background: rgba(255,255,255,0.1) !important; }
 
+      /* Speed/Episodes are wide panes, but the header with
+         the close button must stay: hiding it left those
+         panels with no visible way to close. The subtitle
+         pane keeps its own header/footer instead. */
+      #modal.speedPane #picker > header,
+      #modal.episodePane #picker > header { display: flex !important; }
+      /* Skip Intro/Credits must not sit over an open panel
+         or bypass the locked screen. */
+      #modal:not([hidden]) ~ #skipBtn,
+      body.locked #skipBtn { display: none !important; }
       /* Center controls: clean plain icons, no rounded pill */
       #center button {
         border-radius: 0 !important;
@@ -1543,6 +1564,7 @@
       }
       function toggleLock(on) {
         locked = on;
+        send('lock', on ? 1 : 0);
         document.body.classList.remove('prompt');
         document.body.classList.toggle('locked', on);
         $('unlock').hidden = true;
@@ -1659,6 +1681,18 @@
         const n=parseInt(hex.slice(1),16);
         return 'rgba('+(n>>16)+','+((n>>8)&255)+','+(n&255)+','+opacity+')';
       }
+      // Appearance must reach the native renderer too: mpv
+      // draws the embedded subtitles, #words only draws
+      // external ones, so a JS-only style was a dead panel
+      // for embedded tracks.
+      function sendSubStyle(){
+        send('subSize', look.size);
+        send('subColor', parseInt(look.color.slice(1), 16));
+        send('subOpacity', look.opacity);
+        send('subBox', parseInt(look.box.slice(1), 16));
+        send('subAlpha', look.alpha);
+        send('subEdge', look.edge === 'Outline' ? 2 : look.edge === 'Shadow' ? 1 : 0);
+      }
       function styleCue(){
         for(const el of [$('words'),$('previewText')]){
           if(!el)continue;
@@ -1688,7 +1722,7 @@
           const line=make('div','styleLine',null,options);
           line.setAttribute('role','group');line.setAttribute('aria-label',title);
           optionsList.forEach(([value,name])=>{
-            const b=action('',name,line,()=>{look[key]=value;paintLook();});
+            const b=action('',name,line,()=>{look[key]=value;paintLook();sendSubStyle();});
             fields.push({name:key,value,b});
           });
         }
@@ -1698,7 +1732,7 @@
         setting('box','Background',[['#000000','Black'],['#282c35','Slate'],['#153351','Navy'],['#ffffff','White']]);
         setting('alpha','Background opacity',[[0,'Off'],[.25,'25%'],[.5,'50%'],[.75,'75%'],[1,'100%']]);
         setting('edge','Edge style',[['None','None'],['Shadow','Shadow'],['Outline','Outline']]);
-        action('resetLook','Reset appearance',options,()=>{Object.assign(look,standardLook);paintLook();});
+        action('resetLook','Reset appearance',options,()=>{Object.assign(look,standardLook);paintLook();sendSubStyle();});
         paintLook();
       }
       function tick() {
@@ -1779,6 +1813,8 @@
         }
         if (!state.d && data.lost) return;
         const first = !state.d;
+        if (Number.isInteger(data.sourceIndex) && data.sourceIndex >= 0)
+          window._streamSrcIdx = data.sourceIndex;
         sourcePacket=data;
         state=Object.assign({},data);
         rememberLevels(data);
@@ -1809,6 +1845,30 @@
         }
         refreshMenu();
         tick();
+      }
+      // Loading shows the title logo when there is one,
+      // breathing over the blurred poster; otherwise the
+      // app logo. Swap only after the image really loads,
+      // so a dead logo URL never leaves a blank gap.
+      let titleLogoUrl = '';
+      function applyTitleLogo(url) {
+        const el = $('buffer');
+        const clean = typeof url === 'string' && /^https?:\/\//i.test(url) ? url : '';
+        if (clean === titleLogoUrl && (clean || !el.classList.contains('titleLogo'))) return;
+        titleLogoUrl = clean;
+        el.classList.remove('titleLogo');
+        el.style.backgroundImage = '';
+        if (!clean) return;
+        const probe = new Image();
+        probe.onload = guard(() => {
+          if (titleLogoUrl !== clean) return;
+          el.style.backgroundImage = 'url("' + clean.replace(/"/g, '%22') + '")';
+          el.classList.add('titleLogo');
+        }, true);
+        probe.onerror = guard(() => {
+          if (titleLogoUrl === clean) titleLogoUrl = '';
+        }, true);
+        probe.src = clean;
       }
       function setup(cfg) {
         buffering(true);
@@ -1854,9 +1914,18 @@
           .filter((x) => x >= 0)
           .sort((a, b) => a - b);
         document.body.classList.toggle('reduce', !!cfg.reduce);
-        $('brightness').value = clamp(cfg.brightness || 72, 3, 100);
+        applyTitleLogo(cfg.logo);
+        sendSubStyle();
+        $('brightness').value = clamp(cfg.brightness || Number($('brightness').value) || 72, 3, 100);
         paint($('brightness'));
         starting(true);
+        // starting() clears state; seed the button labels it
+        // would otherwise guess (decoder pick, format) so the
+        // first paint never shows a wrong label.
+        if (cfg.decoderPick) state.decoderPick = cfg.decoderPick;
+        if (cfg.decoderMode) state.decoderMode = cfg.decoderMode;
+        if (Number.isInteger(cfg.formatMode)) state.formatMode = cfg.formatMode;
+        syncActions();
       }
       function enableTransport(enabled) {
         document.body.classList.toggle('starting', !enabled);
@@ -2053,25 +2122,6 @@
         speedPending = 0,
         speedSent = 0;
       const activeName = (items) => (items || []).filter((t) => t.on).map((t) => t.name)[0] || '';
-      function nextButton(name, caption, value, iconName, go) {
-        const b = document.createElement('button');
-        b.id = name;
-        b.className = 'setting';
-        b.innerHTML = icon(iconName);
-        const text = document.createElement('span');
-        text.textContent = caption;
-        b.appendChild(text);
-        const detail = document.createElement('small');
-        detail.textContent = value;
-        b.appendChild(detail);
-        if (go) {
-          b.insertAdjacentHTML('beforeend', icon('chev'));
-          b.lastChild.classList.add('chev');
-          b.onclick = guard(go);
-        } else b.disabled = true;
-        $('options').appendChild(b);
-        return b;
-      }
       // Only offer choices that can be applied and observed for this video.
       // A reported pixel height by itself is not a quality selector.
       let pending = {}, rejected = {};
@@ -2118,13 +2168,17 @@
           label('quality',labelQuality,'format');
         // Quality option in the nav only when the stream
         // really offers variants (HLS/DASH), KING 2026-12-23.
+        // Like the format button, the text is the current
+        // position itself: Auto, or the height playing.
         const qBtn = $('qualityOpt');
         if (qBtn) {
           qBtn.hidden = !hasQuality();
           if (!qBtn.hidden) {
-            const cur = state.height ? Math.round(state.height) + 'p' : '';
-            const qLabel = cur ? 'Quality ' + cur : 'Quality';
+            const picked = available('quality').find((row) => row && row.on);
+            const qLabel = picked && picked.name ? picked.name
+              : state.height ? Math.round(state.height) + 'p' : 'Quality';
             if (qBtn.textContent !== qLabel) label('qualityOpt', qLabel, 'quality');
+            qBtn.setAttribute('aria-label', 'Quality ' + qLabel);
           }
         }
         $('tempo').hidden=!staging&&!hasSpeed();
@@ -2229,7 +2283,7 @@
             // An unavailable subtitle or timing control is independent of video quality.
             rejected[kind] = true;
             delete pending[kind];
-            feedback(({ subs: 'Subtitles', delay: 'Subtitle timing' })[kind] + ' unavailable for this video');
+            feedback(({ subs: 'Subtitles', delay: 'Subtitle timing', audio: 'Audio' })[kind] + ' unavailable for this video');
           }
         }
       }
@@ -2247,14 +2301,12 @@
           s.timing && [s.timing.min, s.timing.max, s.timing.step],
         ]);
       }
-      const formats=['Original','Zoom to fill','Stretch','16:9','4:3'];
       function openPanel(id, from = '', fresh = true) {
         const scroll = !fresh ? $('options').scrollTop : 0;
         if(id==='timing'&&!hasTiming()) {id='tracks';from='';}
         if((id==='speed'&&!hasSpeed()) || (id==='resolution'&&!videoAction()) ||
             (id==='tracks'&&!trackLabel()) || (id==='audio'&&!available('audio').length) || (id==='sources'&&!(window._streamSources&&window._streamSources.length)))return closeMenu();
         const title = {
-          format:'Zoom / Aspect',
           sources:'Sources',
           audio:'Audio & language',
           tracks: trackLabel(),
@@ -2300,15 +2352,10 @@
               again.onclick=guard(()=>send('discover'));
             }
           }
-          if(state.canFit||state.nativeVideo){
-            nextButton('frameMode','Image format',formats[state.formatMode||0],'format',()=>openPanel('format','resolution'));
-          }
           if(state.nativeVideo&&!prefs.local){
             const change=row('Switch to web playback',false,()=>send('web'));change.className='route';
           }
           if(fresh&&!state.checking&&(state.hasMenu||hadLevels&&!hasQuality()))send('discover');
-        } else if (id==='format'){
-          formats.forEach((name,i)=>row(name,(state.formatMode||0)===i,()=>send('format',i)));
         } else if (id==='sources'){
           (window._streamSources||[]).forEach((srcRow,i)=>{
             const title = String(srcRow[0] || ('Source '+(i+1)));
@@ -2745,11 +2792,6 @@
         if(seasons.length===1)pick.disabled=true;
         else pick.insertAdjacentHTML('beforeend',icon('chev'));
         const gallery=make('div','gallery',null,host);
-        if('IntersectionObserver' in window)observer=new IntersectionObserver(items=>{
-          for(const item of items)if(item.isIntersecting&&observer){
-            observer.unobserve(item.target);send('art',Number(item.target.dataset.index));
-          }
-        },{root:gallery,rootMargin:'0px 12%'});
         const scrolled=[];
         list.forEach((entry,i)=>{
           if(entry[0]!==season)return;
@@ -2762,7 +2804,10 @@
           card.setAttribute('aria-label',title+(i===idx?', current episode':''));
           const scene=make('span','scene',null,card);
           const img=make('img','',null,scene);img.alt='';img.id='episode-image-'+i;
-          if(entry[7]&&/^https?:\/\//i.test(entry[7])){
+          const thumbUrl = entry[7] && /^https?:\/\//i.test(entry[7]) ? entry[7]
+            : (() => { const m = String(entry[6] || '').match(/\b(tt\d{5,10})\b/i);
+                return m ? 'https://images.metahub.space/background/medium/' + m[1].toLowerCase() + '/img' : ''; })();
+          if(thumbUrl){
             img.onload=()=>img.classList.add('live');
             img.onerror=()=>{
               if(img.dataset.fb)return;
@@ -2772,7 +2817,7 @@
             };
             img.loading='lazy';
             img.decoding='async';
-            img.src=entry[7];
+            img.src=thumbUrl;
           }
           if(i!==idx)make('i','',null,scene).innerHTML=icon('play');
           const pct=i===idx&&state.d?current()*100/state.d:entry[5]||0;
@@ -2782,12 +2827,12 @@
             new Date(entry[3]+'T12:00:00').toLocaleDateString('en',{year:'numeric',month:'short',day:'numeric'}):'';
           make('small','',i===idx?'Now playing':pct>=95?'Watched':pct>0?Math.floor(pct)+'% watched':air||'Episode '+entry[1],card);
           if(entry[4])make('span','description',entry[4],card);
-          if(observer&&!(entry[7]&&/^https?:\/\//i.test(entry[7])))observer.observe(card);
           scrolled.push(card);
         });
         const currentCard=gallery.querySelector('.on');
         if(currentCard&&scrolled.length)gallery.scrollLeft=Math.max(0,currentCard.offsetLeft-scrolled[0].offsetLeft);
-        if(!observer)scrolled.forEach(el=>{const e=list[Number(el.dataset.index)];if(e&&!(e[7]&&/^https?:\/\//i.test(e[7]))&&el.offsetLeft-gallery.scrollLeft<innerWidth)send('art',Number(el.dataset.index));});
+        // No native art command exists; a card with no thumb
+        // URL and no IMDb id simply keeps its placeholder.
       }
       function back() {
         if(locked)toggleLock(false);
@@ -2879,7 +2924,7 @@
             openPanel('audio');
             break;
           case 'retryStream':
-            if ((waiting || !state.d) && !prefs.local) {
+            if (waiting || !state.d) {
               $('retryStream').hidden = true;
               send('reconnect');
             }
@@ -3004,6 +3049,7 @@
       }));
       setInterval(guard(tick, true), 100);
       let startOffer=0,waitTimer=0,offerTimer=0,waiting=false;
+      let reloadOfferTimer=0;
       let lastReload=-Infinity,waitStart=0,lastGrowth=0,highWater=0;
       let bufferOffTimer=0,bufferOnTimer=0,bufferWant=false;
       function buffering(on) {
@@ -3015,6 +3061,15 @@
         clearTimeout(bufferOffTimer);
         clearTimeout(bufferOnTimer);
         if(on){
+          // The Reload button existed but nothing ever showed
+          // it: offer it only after a long stall, so normal
+          // buffering stays clean.
+          clearTimeout(reloadOfferTimer);
+          reloadOfferTimer=setTimeout(guard(()=>{
+            reloadOfferTimer=0;
+            if(bufferWant && !locked && $('modal').hidden)
+              $('retryStream').hidden=false;
+          }, true),12000);
           bufferOnTimer=setTimeout(guard(()=>{
             bufferOnTimer=0;
             document.body.classList.add('buffering');
@@ -3022,9 +3077,11 @@
             $('buffer').classList.remove('leaving');
             $('buffer').hidden=false;
             requestAnimationFrame(()=>requestAnimationFrame(()=>$('buffer').classList.add('on')));
-            $('retryStream').hidden=true;
           }, true),250);
         }else{
+          clearTimeout(reloadOfferTimer);
+          reloadOfferTimer=0;
+          $('retryStream').hidden=true;
           // Play resumed: fade the logo out right away over
           // the moving frame, then hide it.
           document.body.classList.remove('buffering');

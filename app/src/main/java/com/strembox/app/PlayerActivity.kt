@@ -1,9 +1,14 @@
 package com.strembox.app
 
+import android.animation.ValueAnimator
 import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.drawable.BitmapDrawable
 import android.content.pm.ActivityInfo
 import android.media.AudioAttributes as AndroidAudioAttributes
 import android.media.AudioFocusRequest
@@ -56,6 +61,7 @@ class PlayerActivity : AppCompatActivity() {
         const val EXTRA_SOURCES = "sources"
         const val EXTRA_IMDB = "imdb"
         const val EXTRA_POSTER = "poster"
+        const val EXTRA_LOGO = "logo"
         const val EXTRA_HEADERS = "headers"
         const val EXTRA_EPISODES_TOKEN = "episodes_token"
         const val EXTRA_RESUME_MS = "resume_ms"
@@ -90,10 +96,18 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var freezeView: ImageView
     private lateinit var overlay: WebView
 
-    // Loading backdrop only: no freeze frame / poster swap
-    // (KING 2026-12-23, default loading like Stremio).
+    // Loading starting frame (KING 2026-12-23): blurred
+    // poster + breathing logo before the first real frame,
+    // plain dark + logo when there is no poster. Once a
+    // real frame has shown, loading sits on that frame and
+    // the poster never comes back.
     private var lastKnownVideoRatio = 0f
     private var realFrameShown = false
+    private var posterBitmap: Bitmap? = null
+    private var posterBitmapUrl = ""
+    private var posterLoadGen = 0
+    private var freezeFading = false
+    private var posterFadeAnimator: ValueAnimator? = null
     // Last surface size sent to mpv: re-sending the same size
     // reconfigures the VO and the frame jumps (KING 2026-12-23).
     @Volatile private var lastSurfaceSize = ""
@@ -108,6 +122,7 @@ class PlayerActivity : AppCompatActivity() {
     private var sourcesJson = "[]"
     private var imdbId = ""
     private var streamPoster = ""
+    private var streamLogo = ""
     private var streamHeadersJson = ""
     private var seriesId = ""
     private var seriesName = ""
@@ -146,6 +161,19 @@ class PlayerActivity : AppCompatActivity() {
     private var hasReportedStart = false
     private var pendingResumeMs = 0L
     private var panelOpen = false
+    private var screenLocked = false
+    // Subtitle timing/appearance from the player panels: the
+    // Timing button never showed (no timing in state) and
+    // Appearance only styled external cues, so both were
+    // dead for embedded tracks. Native owns the values and
+    // applies them to mpv.
+    private var subDelaySec = 0.0
+    private var subStyleSize = 1.0
+    private var subStyleColor = 0xFFFFFF
+    private var subStyleOpacity = 1.0
+    private var subStyleBox = 0x000000
+    private var subStyleAlpha = 0.0
+    private var subStyleEdge = 1
     // Smooth playback (KING 2026-12-23): video fps drives the
     // surface frame-rate hint so the display refresh matches
     // the content instead of juddering against it.
@@ -278,6 +306,7 @@ class PlayerActivity : AppCompatActivity() {
         sourcesJson = intent.getStringExtra(EXTRA_SOURCES).orEmpty().ifBlank { "[]" }
         imdbId = intent.getStringExtra(EXTRA_IMDB).orEmpty()
         streamPoster = intent.getStringExtra(EXTRA_POSTER).orEmpty()
+        streamLogo = intent.getStringExtra(EXTRA_LOGO).orEmpty()
         streamHeadersJson = intent.getStringExtra(EXTRA_HEADERS).orEmpty()
         parseEpisodesData(getLaunchEpisodes(intent.getStringExtra(EXTRA_EPISODES_TOKEN).orEmpty()))
 
@@ -314,7 +343,7 @@ class PlayerActivity : AppCompatActivity() {
         backCallback = object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 try {
-                    if (overlayReady && panelOpen) {
+                    if (overlayReady && (panelOpen || screenLocked)) {
                         evalJs("UI.back&&UI.back()")
                     } else {
                         plog("system back")
@@ -461,9 +490,10 @@ class PlayerActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 Gravity.CENTER,
             )
-            // Exact box is set by applyFreezeAspect(); the bitmap
-            // must fill that box, never re-fit inside the screen.
-            scaleType = ImageView.ScaleType.FIT_XY
+            // Blurred poster fills the screen, cropped like a
+            // backdrop; the dark background stays behind it for
+            // the no-poster case and the fade-in.
+            scaleType = ImageView.ScaleType.CENTER_CROP
             setBackgroundColor(Color.BLACK)
             visibility = View.GONE
         }
@@ -692,7 +722,7 @@ class PlayerActivity : AppCompatActivity() {
         playbackGeneration++
         captureCurrentPosition()
         // Exact stuck frame before the surface is torn down, so the
-        // switch/reconnect loading sits on it, not poster/black.
+        // switch/reconnect loading sits on it, not black.
         captureFreezeNow()
         // Keep the last frame up so a source/episode switch or reconnect
         // never flashes black. No-op before the first frame and in
@@ -962,10 +992,29 @@ class PlayerActivity : AppCompatActivity() {
         val speed = currentSpeed.toDouble()
         val isMuted = muted
         val boost = mpvSurroundBoost
+        val delay = subDelaySec
+        val subSize = subStyleSize
+        val subColor = subStyleColor
+        val subOpacity = subStyleOpacity
+        val subBox = subStyleBox
+        val subAlpha = subStyleAlpha
+        val subEdge = subStyleEdge
         mpvExec { m ->
             m.setPropertyDouble("speed", speed)
             m.setPropertyDouble("volume", if (boost) 170.0 else 130.0)
             m.setPropertyBoolean("mute", isMuted)
+            m.setPropertyDouble("sub-delay", delay)
+            m.setPropertyDouble("sub-font-size", 55.0 * subSize)
+            m.setPropertyString(
+                "sub-color",
+                String.format(Locale.US, "#%02X%06X", (subOpacity * 255).toInt().coerceIn(0, 255), subColor),
+            )
+            m.setPropertyString(
+                "sub-back-color",
+                String.format(Locale.US, "#%02X%06X", (subAlpha * 255).toInt().coerceIn(0, 255), subBox),
+            )
+            m.setPropertyDouble("sub-border-size", if (subEdge == 2) 2.5 else 0.0)
+            m.setPropertyDouble("sub-shadow-offset", if (subEdge == 1) 1.0 else 0.0)
             // As soon as the file loads, enforce the pause state (KING 2026-12-22:
             // play did not happen on manual source change).
             m.setPropertyBoolean("pause", userPaused)
@@ -1728,26 +1777,47 @@ class PlayerActivity : AppCompatActivity() {
         return super.onKeyDown(keyCode, event)
     }
 
-    // Loading backdrop: plain dark, default like Stremio.
-    // No freeze frame / poster swap (KING 2026-12-23).
+    // Loading starting frame (KING 2026-12-23): before the
+    // first real frame, a blurred poster (poster quality is
+    // low, so blur is what makes it look right) with the
+    // breathing logo over it; no poster = plain dark + logo.
+    // The poster fades in over the dark backdrop and fades
+    // out over the first real frame, so neither swap flashes.
+    // Once a real frame has shown, loading sits on that
+    // frame itself and the poster never comes back.
     private fun showFreezeFrame() {
         if (destroyed || !::freezeView.isInitialized) return
         if (isInPictureInPictureMode) {
-            freezeView.visibility = View.GONE
+            forceHideFreezeFrame()
             return
         }
-        // Loading sits on the frame as it is (KING
-        // 2026-12-23): once a real frame has shown, nothing
-        // covers it -- the breathing logo overlays the stuck
-        // frame itself, no dark swap, no flash. The plain
-        // dark backdrop is only for before the first frame,
-        // when there is no frame to sit on.
         if (realFrameShown) {
-            freezeView.visibility = View.GONE
+            fadeOutFreezeFrame()
             return
         }
-        freezeView.setImageDrawable(null)
+        freezeView.animate().cancel()
+        freezeFading = false
+        freezeView.alpha = 1f
         freezeView.setBackgroundColor(0xFF101820.toInt())
+        val bmp = posterBitmap
+        if (bmp != null && !bmp.isRecycled) {
+            if (freezeView.tag != posterBitmapUrl) {
+                freezeView.tag = posterBitmapUrl
+                val drawable = BitmapDrawable(resources, bmp)
+                drawable.alpha = 0
+                freezeView.setImageDrawable(drawable)
+                posterFadeAnimator?.cancel()
+                posterFadeAnimator = ValueAnimator.ofInt(0, 255).apply {
+                    duration = 320L
+                    addUpdateListener { drawable.alpha = it.animatedValue as Int }
+                    start()
+                }
+            }
+        } else if (freezeView.tag != null) {
+            posterFadeAnimator?.cancel()
+            freezeView.tag = null
+            freezeView.setImageDrawable(null)
+        }
         val lp = freezeView.layoutParams as? FrameLayout.LayoutParams
         if (lp != null && (lp.width != FrameLayout.LayoutParams.MATCH_PARENT ||
                 lp.height != FrameLayout.LayoutParams.MATCH_PARENT)) {
@@ -1759,8 +1829,48 @@ class PlayerActivity : AppCompatActivity() {
         freezeView.visibility = View.VISIBLE
     }
 
+    private fun fadeOutFreezeFrame() {
+        if (!::freezeView.isInitialized) return
+        if (freezeView.visibility != View.VISIBLE || freezeFading) return
+        freezeFading = true
+        posterFadeAnimator?.cancel()
+        freezeView.animate().cancel()
+        freezeView.animate()
+            .alpha(0f)
+            .setDuration(340L)
+            .withEndAction {
+                // A cancelled fade (episode switch mid-fade)
+                // must not hide the backdrop show() just put up.
+                if (freezeFading) {
+                    freezeFading = false
+                    freezeView.visibility = View.GONE
+                    freezeView.alpha = 1f
+                }
+            }
+            .start()
+    }
+
+    private fun forceHideFreezeFrame() {
+        if (!::freezeView.isInitialized) return
+        posterFadeAnimator?.cancel()
+        freezeView.animate().cancel()
+        freezeFading = false
+        freezeView.alpha = 1f
+        freezeView.visibility = View.GONE
+    }
+
     private fun hideFreezeFrame() {
-        if (::freezeView.isInitialized) freezeView.visibility = View.GONE
+        if (!::freezeView.isInitialized) return
+        if (destroyed || isInPictureInPictureMode) {
+            forceHideFreezeFrame()
+            return
+        }
+        // Before the first frame the poster/dark backdrop is
+        // the starting frame: pausing or a seek landing must
+        // not strip it to black. It only leaves, fading,
+        // once a real frame is on screen.
+        if (!realFrameShown) return
+        fadeOutFreezeFrame()
     }
 
     private fun syncFreezeFrame() {
@@ -1770,18 +1880,21 @@ class PlayerActivity : AppCompatActivity() {
 
 
     private fun applyFreezeAspect() {
-        // No freeze bitmap any more: nothing to lay out.
+        // Poster backdrop is CENTER_CROP full screen: no
+        // aspect layout to apply.
     }
 
 
     private fun onRealFrameShown() {
         realFrameShown = true
-        syncFreezeFrame()
+        // Fade the blurred poster out over the real frame,
+        // even if buffering continues on that frame.
+        fadeOutFreezeFrame()
     }
 
     private fun captureFreezeNow() {
-        // Freeze-frame capture is off (KING 2026-12-23):
-        // loading is the plain default backdrop, no flash.
+        // Freeze-frame capture stays off (KING 2026-12-23):
+        // loading sits on the frame as it is, no flash.
     }
 
     private fun maybeCaptureFreezeFrame() {
@@ -1793,7 +1906,156 @@ class PlayerActivity : AppCompatActivity() {
         url: String = streamPoster,
         replaceExisting: Boolean = false,
     ) {
-        // Poster-as-loading-frame is off (KING 2026-12-23).
+        val clean = url.trim()
+        if (clean.isBlank() ||
+            !(clean.startsWith("http://", true) || clean.startsWith("https://", true))
+        ) {
+            if (replaceExisting) clearPosterBitmap()
+            syncFreezeFrame()
+            return
+        }
+        if (clean == posterBitmapUrl && posterBitmap != null) {
+            syncFreezeFrame()
+            return
+        }
+        // A different title/episode must not keep showing the
+        // old poster while the new one loads: dark + logo
+        // until it lands, then it fades in.
+        clearPosterBitmap()
+        val gen = ++posterLoadGen
+        syncFreezeFrame()
+        Thread {
+            val bmp = runCatching { fetchBlurredPoster(clean) }.getOrNull()
+            handler.post {
+                if (destroyed || gen != posterLoadGen) {
+                    bmp?.recycle()
+                    return@post
+                }
+                if (bmp != null) {
+                    posterBitmap = bmp
+                    posterBitmapUrl = clean
+                    if (::freezeView.isInitialized) freezeView.tag = null
+                }
+                syncFreezeFrame()
+            }
+        }.apply { isDaemon = true; start() }
+    }
+
+    private fun clearPosterBitmap() {
+        posterLoadGen++
+        posterFadeAnimator?.cancel()
+        if (::freezeView.isInitialized) {
+            freezeView.tag = null
+            freezeView.setImageDrawable(null)
+        }
+        posterBitmap?.recycle()
+        posterBitmap = null
+        posterBitmapUrl = ""
+    }
+
+    // Download, shrink hard and box-blur: the small bitmap
+    // scaled back up full screen is the blur, and poster
+    // quality stops mattering. A dark wash keeps the logo
+    // and controls readable over it.
+    private fun fetchBlurredPoster(url: String): Bitmap? {
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 5_000
+            readTimeout = 5_000
+            instanceFollowRedirects = true
+            setRequestProperty("User-Agent", DEFAULT_UA)
+        }
+        try {
+            if (conn.responseCode !in 200..299) return null
+            val bytes = conn.inputStream.use { input ->
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(16 * 1024)
+                var total = 0
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    total += n
+                    if (total > 4 * 1024 * 1024) return null
+                    out.write(buf, 0, n)
+                }
+                out.toByteArray()
+            }
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            var sample = 1
+            while (bounds.outWidth / (sample * 2) >= 128 &&
+                bounds.outHeight / (sample * 2) >= 72
+            ) sample *= 2
+            val decoded = BitmapFactory.decodeByteArray(
+                bytes, 0, bytes.size,
+                BitmapFactory.Options().apply { inSampleSize = sample },
+            ) ?: return null
+            val smallW = 72
+            val smallH = max(24, (72f * decoded.height / decoded.width).roundToInt())
+                .coerceAtMost(160)
+            val small = Bitmap.createScaledBitmap(decoded, smallW, smallH, true)
+            if (small !== decoded) decoded.recycle()
+            val blurred = boxBlur(small, radius = 3, passes = 2)
+            if (blurred !== small) small.recycle()
+            val out = blurred.copy(Bitmap.Config.ARGB_8888, true) ?: return blurred
+            if (out !== blurred) blurred.recycle()
+            Canvas(out).drawColor(Color.argb(96, 0, 0, 0))
+            return out
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun boxBlur(src: Bitmap, radius: Int, passes: Int): Bitmap {
+        var current = src.copy(Bitmap.Config.ARGB_8888, true) ?: return src
+        val w = current.width
+        val h = current.height
+        if (w <= 2 || h <= 2) return current
+        val pixels = IntArray(w * h)
+        val tmp = IntArray(w * h)
+        repeat(passes) {
+            current.getPixels(pixels, 0, w, 0, 0, w, h)
+            // Horizontal pass.
+            for (y in 0 until h) {
+                var r = 0; var g = 0; var b = 0; var count = 0
+                for (x in -radius until w) {
+                    val addX = x + radius
+                    if (addX in 0 until w) {
+                        val c = pixels[y * w + addX]
+                        r += Color.red(c); g += Color.green(c); b += Color.blue(c); count++
+                    }
+                    val subX = x - radius - 1
+                    if (subX in 0 until w) {
+                        val c = pixels[y * w + subX]
+                        r -= Color.red(c); g -= Color.green(c); b -= Color.blue(c); count--
+                    }
+                    if (x in 0 until w && count > 0) {
+                        tmp[y * w + x] = Color.rgb(r / count, g / count, b / count)
+                    }
+                }
+            }
+            // Vertical pass.
+            for (x in 0 until w) {
+                var r = 0; var g = 0; var b = 0; var count = 0
+                for (y in -radius until h) {
+                    val addY = y + radius
+                    if (addY in 0 until h) {
+                        val c = tmp[addY * w + x]
+                        r += Color.red(c); g += Color.green(c); b += Color.blue(c); count++
+                    }
+                    val subY = y - radius - 1
+                    if (subY in 0 until h) {
+                        val c = tmp[subY * w + x]
+                        r -= Color.red(c); g -= Color.green(c); b -= Color.blue(c); count--
+                    }
+                    if (y in 0 until h && count > 0) {
+                        pixels[y * w + x] = Color.rgb(r / count, g / count, b / count)
+                    }
+                }
+            }
+            current.setPixels(pixels, 0, w, 0, 0, w, h)
+        }
+        return current
     }
 
     private fun startTicker() {
@@ -2043,6 +2305,12 @@ class PlayerActivity : AppCompatActivity() {
                 JSONObject().put("label", label).put("target", target)
             })
             .put("nativeVideo", true)
+            .put(
+                "timing",
+                JSONObject().put("min", -30).put("max", 30)
+                    .put("step", 0.5).put("value", subDelaySec),
+            )
+            .put("sourceIndex", activeSourceIndex())
         evalJs("UI.update($obj)")
     }
 
@@ -2069,6 +2337,19 @@ class PlayerActivity : AppCompatActivity() {
             .replace("\\", " ").replace("'", " ").replace("\n", " ").take(120)
         evalJs("window._showToast&&window._showToast('Error: $safe', 2600)")
         try { sendState() } catch (_: Throwable) {}
+    }
+
+    private fun activeSourceIndex(): Int {
+        return try {
+            val arr = JSONArray(sourcesJson)
+            for (i in 0 until arr.length()) {
+                val r = arr.optJSONArray(i) ?: continue
+                if (r.optString(2) == streamUrl) return i
+            }
+            -1
+        } catch (_: Throwable) {
+            -1
+        }
     }
 
     private fun activeSourceLabel(): String {
@@ -2198,7 +2479,15 @@ class PlayerActivity : AppCompatActivity() {
         abandonAudioFocus()
         plog("onDestroy finishing=$isFinishing")
         destroyed = true
-        if (::freezeView.isInitialized) freezeView.setImageDrawable(null)
+        posterLoadGen++
+        posterFadeAnimator?.cancel()
+        if (::freezeView.isInitialized) {
+            freezeView.animate().cancel()
+            freezeView.setImageDrawable(null)
+        }
+        posterBitmap?.recycle()
+        posterBitmap = null
+        posterBitmapUrl = ""
         episodeFetchGen++
         tickRunnable?.let { handler.removeCallbacks(it) }
         stopPlayback()
@@ -2235,6 +2524,7 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun buildSetupConfig(): JSONObject = JSONObject()
         .put("title", streamTitle)
+        .put("logo", streamLogo)
         .put("android", true)
         .put("local", true)
         .put("managed", episodesArray.length() > 0)
@@ -2245,6 +2535,29 @@ class PlayerActivity : AppCompatActivity() {
         .put("s", curSeason)
         .put("e", curEpisode)
         .put("episodes", episodesArray)
+        .put("decoderPick", PlayerPrefs.getDecoderMode(this))
+        .put(
+            "decoderMode",
+            when (mpvHwdecCurrent?.lowercase()) {
+                "mediacodec" -> "HW+"
+                "mediacodec-copy" -> "HW"
+                "no" -> "SW"
+                else -> if (PlayerPrefs.getHwDecodeMpv(this)) "HW" else "SW"
+            },
+        )
+        .put("formatMode", formatMode)
+        .put(
+            "brightness",
+            window.attributes.screenBrightness
+                .takeIf { it >= 0f }?.let { (it * 100).toInt().coerceIn(3, 100) }
+                ?: runCatching {
+                    val sys = android.provider.Settings.System.getInt(
+                        contentResolver,
+                        android.provider.Settings.System.SCREEN_BRIGHTNESS,
+                    )
+                    (sys * 100 / 255).coerceIn(3, 100)
+                }.getOrDefault(0),
+        )
 
     private fun parseEpisodesData(raw: String) {
         if (raw.isBlank()) return
@@ -2306,6 +2619,46 @@ class PlayerActivity : AppCompatActivity() {
 
             "menu" -> {
                 panelOpen = value >= 0.5
+            }
+
+            "lock" -> {
+                screenLocked = value >= 0.5
+            }
+
+            "delay" -> {
+                subDelaySec = value.coerceIn(-30.0, 30.0)
+                applyLivePreferences()
+                sendState()
+            }
+
+            "subSize" -> {
+                subStyleSize = value.coerceIn(0.5, 2.0)
+                applyLivePreferences()
+            }
+
+            "subColor" -> {
+                subStyleColor = value.toInt() and 0xFFFFFF
+                applyLivePreferences()
+            }
+
+            "subOpacity" -> {
+                subStyleOpacity = value.coerceIn(0.0, 1.0)
+                applyLivePreferences()
+            }
+
+            "subBox" -> {
+                subStyleBox = value.toInt() and 0xFFFFFF
+                applyLivePreferences()
+            }
+
+            "subAlpha" -> {
+                subStyleAlpha = value.coerceIn(0.0, 1.0)
+                applyLivePreferences()
+            }
+
+            "subEdge" -> {
+                subStyleEdge = value.roundToInt().coerceIn(0, 2)
+                applyLivePreferences()
             }
 
             "play" -> {
@@ -2396,6 +2749,14 @@ class PlayerActivity : AppCompatActivity() {
                     evalJs("UI.update(${getSystemVolumePct()})")
                 } else {
                     setSystemVolumePct(v)
+                    // Slider to zero is mute: without this the
+                    // next state packet flipped the mute icon
+                    // back to sound while volume stayed at 0.
+                    if (v <= 0 && !muted) {
+                        muted = true
+                        applyLivePreferences()
+                        sendState()
+                    }
                     // Raising the slider unmutes playback too;
                     // before, system volume rose but muted
                     // playback stayed silent.

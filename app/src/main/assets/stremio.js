@@ -54,16 +54,34 @@ const Stremio = (() => {
   let savedMetaTimer = 0;
   function loadSavedMeta() {
     if (savedMetaCache) return savedMetaCache;
-    try { savedMetaCache = JSON.parse(localStorage.getItem('strembox_meta_cache') || '{}') || {}; }
-    catch (_) { savedMetaCache = {}; }
+    try {
+      const parsed = JSON.parse(localStorage.getItem('strembox_meta_cache') || '{}');
+      savedMetaCache = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? parsed : {};
+      // strict2 entries predate conflict/year scoring and may
+      // hold a wrong or incomplete match: drop them once.
+      Object.keys(savedMetaCache).forEach((k) => {
+        if (k.includes(':strict2:')) delete savedMetaCache[k];
+      });
+    } catch (_) { savedMetaCache = {}; }
     return savedMetaCache;
   }
   function persistSavedMeta() {
     clearTimeout(savedMetaTimer);
     savedMetaTimer = setTimeout(() => {
-      try { localStorage.setItem('strembox_meta_cache', JSON.stringify(loadSavedMeta())); } catch (_) {}
+      const saved = loadSavedMeta();
+      try {
+        localStorage.setItem('strembox_meta_cache', JSON.stringify(saved));
+      } catch (_) {
+        // Quota full must not silently lose every later save:
+        // drop the oldest half and retry once.
+        const keys = Object.keys(saved);
+        keys.slice(0, Math.ceil(keys.length / 2)).forEach((k) => delete saved[k]);
+        try { localStorage.setItem('strembox_meta_cache', JSON.stringify(saved)); } catch (_) {}
+      }
     }, 800);
   }
+  let metaCacheGen = 0;
 
   function normalizeAddonUrl(raw) {
     let u = String(raw || '').trim();
@@ -314,23 +332,43 @@ const Stremio = (() => {
     // Secret-only key, hardened in native (KING 2026-12-22).
     try { return String(window.Native?.getTmdbKey?.() || '').trim(); } catch (_) { return ''; }
   }
-  async function tmdbFetch(path) {
+  async function tmdbFetch(path, net = null) {
     const key = tmdbKey();
-    if (!key) return null;
+    if (!key) { if (net) net.unavailable = true; return null; }
     const isV4 = key.length > 60 || key.startsWith('eyJ');
     const url = `https://api.themoviedb.org/3${path}${path.includes('?') ? '&' : '?'}language=en-US` +
       (isV4 ? '' : `&api_key=${encodeURIComponent(key)}`);
-    const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), 6000);
-    try {
-      const res = await fetch(url, {
-        signal: ac.signal,
-        headers: isV4 ? { Authorization: `Bearer ${key}`, accept: 'application/json' }
-                      : { accept: 'application/json' },
-      });
-      if (!res.ok) return null;
-      return await res.json();
-    } catch (_) { return null; } finally { clearTimeout(timer); }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), 6000);
+      const started = Date.now();
+      try {
+        const res = await fetch(url, {
+          signal: ac.signal,
+          headers: isV4 ? { Authorization: `Bearer ${key}`, accept: 'application/json' }
+                        : { accept: 'application/json' },
+        });
+        if (!res.ok) {
+          const transient = res.status === 408 || res.status === 429 ||
+            (res.status >= 500 && res.status <= 504);
+          if (transient && attempt === 0) { await sleep(450); continue; }
+          if (net) {
+            if (transient) net.failed = true;
+            else net.unavailable = true;
+          }
+          return null;
+        }
+        return await res.json();
+      } catch (_) {
+        // A full timeout already burned its budget; retrying it
+        // only doubles the wait. Quick network/parse failures
+        // get one retry so a blip is not a 10-minute miss.
+        if (attempt === 0 && Date.now() - started < 2500) { await sleep(350); continue; }
+        if (net) net.failed = true;
+        return null;
+      } finally { clearTimeout(timer); }
+    }
+    return null;
   }
   async function tmdbTest(key) {
     const k = String(key || '').trim();
@@ -359,9 +397,41 @@ const Stremio = (() => {
   }
   // Accents fold (Amelie == Amélie) and non-Latin titles keep
   // their letters instead of normalising to an empty string.
-  const normTitle = (x) => String(x || '').toLowerCase()
-    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
-    .replace(/&/g, ' and ').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  // Leading article and sequel-number spelling are not identity:
+  // "The Family Man" == "Family Man", "Chapter II" == "Chapter 2".
+  const NUMBER_WORDS = {
+    one: '1', two: '2', three: '3', four: '4', five: '5',
+    six: '6', seven: '7', eight: '8', nine: '9', ten: '10',
+    ii: '2', iii: '3', iv: '4', vi: '6', vii: '7', viii: '8', ix: '9',
+  };
+  const normTitle = (x) => {
+    let out = String(x || '').toLowerCase()
+      .replace(/ß/g, 'ss').replace(/æ/g, 'ae').replace(/œ/g, 'oe')
+      .replace(/ø/g, 'o').replace(/đ/g, 'd').replace(/ł/g, 'l')
+      .replace(/þ/g, 'th')
+      .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+      .replace(/&/g, ' and ').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+    out = out.split(' ').map((w) => NUMBER_WORDS[w] || w).join(' ');
+    const stripped = out.replace(/^(the|a|an)\s+/, '');
+    return stripped || out;
+  };
+  // Release-year hint from a provider title. A year inside the
+  // title itself ("1917", "2001: A Space Odyssey (1968)") must
+  // not become the release year and poison the match.
+  function yearHint(name) {
+    const text = String(name || '');
+    const paren = [...text.matchAll(/\((19|20)\d{2}\)/g)];
+    if (paren.length) return Number(paren[paren.length - 1][0].slice(1, 5));
+    const years = [...text.matchAll(/\b(19|20)\d{2}\b/g)];
+    if (!years.length) return 0;
+    if (years.length > 1) return Number(years[years.length - 1][0]);
+    const only = years[0];
+    if (only.index === 0) {
+      const rest = cleanTitleHint(text.slice(only[0].length));
+      if (rest.split(' ').filter(Boolean).length > 1) return 0;
+    }
+    return Number(only[0]);
+  }
   function yearOk(candidateYear, wantYear) {
     if (!wantYear) return true;
     const y = Number(String(candidateYear || '').slice(0, 4));
@@ -371,87 +441,162 @@ const Stremio = (() => {
   // plus a subtitle ("Pushpa 2" -> "Pushpa 2: The Rule") — the
   // prefix form only counts with a matching year, so a same-name
   // different-year title never attaches.
-  function titleMatch(candidate, cleanHint, candidateYear, wantYear) {
-    const a = normTitle(candidate);
+  function matchInfo(names, cleanHint, candidateYear, wantYear) {
     const b = normTitle(cleanHint);
-    if (!a || !b) return false;
-    if (a === b) return true;
-    if (!wantYear || !yearOk(candidateYear, wantYear)) return false;
-    const short = a.length < b.length ? a : b;
-    const long = a.length < b.length ? b : a;
-    return short.length >= 6 && long.startsWith(short + ' ');
+    if (!b) return null;
+    const y = Number(String(candidateYear || '').slice(0, 4)) || 0;
+    const yearDiff = wantYear && y ? Math.abs(y - Number(wantYear)) : null;
+    let best = null;
+    for (const name of [].concat(names || [])) {
+      const a = normTitle(name);
+      if (!a) continue;
+      let info = null;
+      if (a === b) {
+        info = { exact: true, prefix: false, score: 100 };
+      } else if (wantYear && yearDiff !== null && yearDiff <= 1) {
+        const short = a.length < b.length ? a : b;
+        const long = a.length < b.length ? b : a;
+        if (short.length >= 6 && long.startsWith(short + ' ')) {
+          const extraWords = long.slice(short.length + 1).split(' ').length;
+          info = {
+            exact: false, prefix: true,
+            score: 65 - Math.min(20, extraWords * 4 + (long.length - short.length) / 12),
+          };
+        }
+      }
+      if (!info) continue;
+      info.yearDiff = yearDiff;
+      info.yearExact = !!wantYear && yearDiff === 0;
+      info.yearOk = !wantYear || (yearDiff !== null && yearDiff <= 1);
+      if (wantYear) {
+        info.score += yearDiff === 0 ? 30 : yearDiff === 1 ? 22
+          : yearDiff === null ? -5 : -45;
+      }
+      if (!best || info.score > best.score) best = info;
+    }
+    return best;
+  }
+  function titleMatch(candidate, cleanHint, candidateYear, wantYear) {
+    return !!matchInfo(candidate, cleanHint, candidateYear, wantYear);
+  }
+  // Pick the strict candidate by score, not API order. An exact
+  // title from the wrong year must not beat a subtitle title
+  // from the right year; a wrong-year exact title is only a
+  // relaxed fallback when it is the sole exact title found.
+  function pickStrictCandidate(candidates, cleanHint, wantYear, namesOf, yearOf, tieOf) {
+    const scored = [];
+    for (const c of candidates || []) {
+      const info = matchInfo(namesOf(c), cleanHint, yearOf(c), wantYear);
+      if (!info) continue;
+      scored.push({ c, info, tie: Number(tieOf?.(c)) || 0 });
+    }
+    const eligible = scored.filter((x) => x.info.yearOk)
+      .sort((a, b) => (b.info.score + b.tie) - (a.info.score + a.tie));
+    if (eligible.length) {
+      const hit = eligible[0].c;
+      hit._matchExact = eligible[0].info.exact;
+      hit._matchYearExact = eligible[0].info.yearExact;
+      hit._yearRelaxed = false;
+      return hit;
+    }
+    const relaxed = scored.filter((x) => x.info.exact);
+    if (relaxed.length === 1) {
+      const hit = relaxed[0].c;
+      hit._matchExact = true;
+      hit._matchYearExact = false;
+      hit._yearRelaxed = true;
+      return hit;
+    }
+    return null;
   }
 
   async function tmdbMeta(type, id, nameHint, opts = {}) {
-    if (!tmdbKey()) return null;
+    const net = opts._net || null;
+    if (!tmdbKey()) { if (net) net.unavailable = true; return null; }
     const kind = type === 'series' ? 'tv' : 'movie';
     let tmdbId = null;
     let searchHit = null;
     let yearRelaxed = false;
     const m = String(id).match(/^tmdb:(\d+)$/i) || String(id).match(/^(\d+)$/);
-    if (m) tmdbId = m[1];
+    if (m && !opts.strict) tmdbId = m[1];
     if (!tmdbId && /^tt\d+$/.test(String(id))) {
-      const found = await tmdbFetch(`/find/${id}?external_source=imdb_id`);
+      const found = await tmdbFetch(`/find/${id}?external_source=imdb_id`, net);
+      // Strict: never fall back to the other type. Movie and TV
+      // ids are separate namespaces, so reusing the other
+      // type's numeric id fetched an unrelated title.
       const hit = (kind === 'tv' ? found?.tv_results : found?.movie_results)?.[0] ||
-        found?.movie_results?.[0] || found?.tv_results?.[0];
-      if (hit) tmdbId = hit.id;
+        (opts.strict ? null : (found?.movie_results?.[0] || found?.tv_results?.[0]));
+      if (hit) { tmdbId = hit.id; searchHit = hit; }
     }
     if (!tmdbId && nameHint) {
       const clean = cleanTitleHint(nameHint);
       const norm = normTitle;
-      // Strict (CS3): only that type, exact title, year check.
-      // Loose (addon): old way, try the other type too.
-      const kinds = opts.strict ? [kind] : [kind, kind === 'tv' ? 'movie' : 'tv'];
       const yearQ = opts.year
         ? (kind === 'tv' ? `&first_air_date_year=${opts.year}` : `&year=${opts.year}`) : '';
-      const searches = await Promise.all(kinds.map((k) =>
-        tmdbFetch(`/search/${k}?query=${encodeURIComponent(clean)}${opts.strict ? yearQ : ''}`).catch(() => null)));
-      const pickStrict = (results, target = clean) => {
-        const yr = (r) => r.release_date || r.first_air_date;
-        const exact = results.filter((r) =>
-          norm(r.title || r.name) === norm(target) ||
-          norm(r.original_title || r.original_name) === norm(target));
-        const byYear = exact.find((r) => yearOk(yr(r), opts.year));
-        if (byYear) return byYear;
-        // One exact title only: the hint year is a season or
-        // re-release year (series especially), not a different
-        // title. Several exact titles still need the year.
-        if (exact.length === 1) { yearRelaxed = true; return exact[0]; }
-        if (exact.length > 1) return null;
-        return results.find((r) =>
-          titleMatch(r.title || r.name, target, yr(r), opts.year) ||
-          titleMatch(r.original_title || r.original_name, target, yr(r), opts.year)) || null;
+      const tieOf = (r) => Math.min(10,
+        Math.log10((Number(r.vote_count) || 0) + 1) * 2 +
+        Math.min(3, (Number(r.popularity) || 0) / 100));
+      const pickStrict = (results, target = clean) => pickStrictCandidate(
+        results, target, opts.year,
+        (r) => [r.title || r.name, r.original_title || r.original_name],
+        (r) => r.release_date || r.first_air_date, tieOf);
+      // Exact titles can sit past page 1 for common names, and
+      // a "unique" wrong-year exact title on page 1 is not
+      // unique until later pages are checked. Fetch up to
+      // page 3 only when page 1 has no solid match.
+      const searchStrict = async (target, useYear) => {
+        const base = `/search/${kind}?query=${encodeURIComponent(target)}${useYear ? yearQ : ''}`;
+        const first = await tmdbFetch(base, net);
+        let results = Array.isArray(first?.results) ? first.results : [];
+        let hit = pickStrict(results, target);
+        const totalPages = Number(first?.total_pages) || 1;
+        if ((!hit || hit._yearRelaxed) && totalPages > 1) {
+          const pages = [];
+          for (let pg = 2; pg <= Math.min(3, totalPages); pg++) pages.push(pg);
+          const more = await Promise.all(pages.map((pg) =>
+            tmdbFetch(`${base}&page=${pg}`, net)));
+          const seen = new Set(results.map((r) => r.id));
+          for (const found of more) {
+            for (const r of found?.results || []) {
+              if (!seen.has(r.id)) { seen.add(r.id); results.push(r); }
+            }
+          }
+          hit = pickStrict(results, target);
+        }
+        return hit;
       };
-      for (const found of searches) {
-        const results = found?.results || [];
-        const exact = results.filter((r) =>
-          norm(r.title || r.name) === norm(clean) ||
-          norm(r.original_title || r.original_name) === norm(clean));
-        const hit = opts.strict
-          ? pickStrict(results)
-          : (exact[0] || results.find((r) => norm(r.title || r.name).startsWith(norm(clean))));
-        if (hit) { tmdbId = hit.id; searchHit = hit; break; }
-      }
-      // If year filter finds nothing, retry without it (TMDB
-      // year is sometimes off, series hint year is season year).
-      if (!tmdbId && opts.strict && opts.year) {
-        const found = await tmdbFetch(`/search/${kind}?query=${encodeURIComponent(clean)}`).catch(() => null);
-        const hit = pickStrict(found?.results || []);
-        if (hit) { tmdbId = hit.id; searchHit = hit; }
-      }
-      // Subtitle / leading-The variants: "Pushpa 2: The Rule"
-      // is filed as "Pushpa 2" by some providers and the other
-      // way round; "The Family Man" drops its The. Retry with
-      // the short form, same strict year/exact rules.
-      if (!tmdbId && opts.strict) {
-        const alts = [...new Set([
-          clean.split(':')[0].trim(),
-          clean.replace(/^the\s+/i, '').trim(),
-        ])].filter((a) => a && a !== clean && a.length >= 3);
-        for (const alt of alts) {
-          const found = await tmdbFetch(
-            `/search/${kind}?query=${encodeURIComponent(alt)}${yearQ}`).catch(() => null);
-          const hit = pickStrict(found?.results || [], alt);
+      if (opts.strict) {
+        let hit = await searchStrict(clean, true);
+        // Year filter can miss (season/re-release year): retry
+        // unfiltered, same scoring rules.
+        if ((!hit || hit._yearRelaxed) && opts.year) {
+          hit = await searchStrict(clean, false) || hit;
+        }
+        if (!hit || hit._yearRelaxed) {
+          const alts = [...new Set([
+            clean.split(':')[0].trim(),
+            clean.replace(/^the\s+/i, '').trim(),
+            clean.split(':')[0].replace(/^the\s+/i, '').trim(),
+          ])].filter((a) => a && a !== clean && a.length >= 3);
+          for (const alt of alts) {
+            const altHit = await searchStrict(alt, true) ||
+              (opts.year ? await searchStrict(alt, false) : null);
+            if (altHit && (!hit || !altHit._yearRelaxed)) { hit = altHit; break; }
+          }
+        }
+        if (hit) { tmdbId = hit.id; searchHit = hit; yearRelaxed = !!hit._yearRelaxed; }
+      } else {
+        const kinds = [kind, kind === 'tv' ? 'movie' : 'tv'];
+        const searches = await Promise.all(kinds.map((k) =>
+          tmdbFetch(`/search/${k}?query=${encodeURIComponent(clean)}`, net)));
+        for (const found of searches) {
+          const results = found?.results || [];
+          const exact = results.filter((r) =>
+            norm(r.title || r.name) === norm(clean) ||
+            norm(r.original_title || r.original_name) === norm(clean))
+            .sort((a, b) => tieOf(b) - tieOf(a));
+          const hit = exact[0] ||
+            results.find((r) => norm(r.title || r.name).startsWith(norm(clean)));
           if (hit) { tmdbId = hit.id; searchHit = hit; break; }
         }
       }
@@ -475,11 +620,48 @@ const Stremio = (() => {
           releaseInfo: String(searchHit.release_date || searchHit.first_air_date || '').slice(0, 4),
           runtime: '', genres: [], cast: [], director: [],
           imdbId: '', _yearRelaxed: yearRelaxed,
+          _matchExact: !!searchHit._matchExact,
+          _matchYearExact: !!searchHit._matchYearExact,
         });
       } catch (_) {}
     }
-    const d = await tmdbFetch(`/${kind}/${tmdbId}?append_to_response=images,credits,external_ids&include_image_language=en,hi,null`);
-    if (!d) return null;
+    const d = await tmdbFetch(
+      `/${kind}/${tmdbId}?append_to_response=images,credits,external_ids&include_image_language=en,hi,null`, net);
+    if (!d) {
+      // Detail round trip failed but the search hit is already
+      // a validated match: keep its art/rating as an incomplete
+      // result instead of throwing the match away. It is not
+      // persisted forever, so a later open can complete it.
+      if (opts.strict && searchHit) {
+        const img0 = (path, size) => (path ? `https://image.tmdb.org/t/p/${size}${path}` : '');
+        return {
+          id: String(id), type,
+          name: searchHit.title || searchHit.name || nameHint || '',
+          altName: searchHit.original_title || searchHit.original_name || '',
+          poster: img0(searchHit.poster_path, 'w500'),
+          background: img0(searchHit.backdrop_path, 'w1280'),
+          logo: '', description: searchHit.overview || '',
+          imdbRating: searchHit.vote_average ? searchHit.vote_average.toFixed(1) : '',
+          releaseInfo: String(searchHit.release_date || searchHit.first_air_date || '').slice(0, 4),
+          runtime: '', genres: [], cast: [], director: [], writer: [], country: '',
+          imdbId: /^tt\d+$/.test(String(id)) ? String(id) : '',
+          _yearRelaxed: yearRelaxed, _incomplete: true,
+          _matchExact: !!searchHit._matchExact,
+          _matchYearExact: !!searchHit._matchYearExact,
+        };
+      }
+      return null;
+    }
+    // Validate the detail itself, not just the search row: a
+    // wrong-type/wrong-id lookup must never attach.
+    if (/^tt\d+$/.test(String(id)) && d.external_ids?.imdb_id &&
+        d.external_ids.imdb_id !== String(id)) return null;
+    if (opts.strict && nameHint && !opts.authoritativeId) {
+      const info = matchInfo(
+        [d.title || d.name, d.original_title || d.original_name],
+        cleanTitleHint(nameHint), d.release_date || d.first_air_date, opts.year);
+      if (!info || (opts.year && !info.yearOk && !yearRelaxed)) return null;
+    }
     const img = (p, size) => (p ? `https://image.tmdb.org/t/p/${size}${p}` : '');
     // Best-voted art wins, not whichever the API lists first:
     // en logo first, then hi, then language-neutral.
@@ -526,6 +708,8 @@ const Stremio = (() => {
       // trailer list must not block the episode list.
       imdbId: d.external_ids?.imdb_id || (/^tt\d+$/.test(String(id)) ? String(id) : ''),
       _yearRelaxed: yearRelaxed,
+      _matchExact: searchHit ? !!searchHit._matchExact : !!opts.authoritativeId,
+      _matchYearExact: searchHit ? !!searchHit._matchYearExact : false,
     };
   }
 
@@ -534,8 +718,24 @@ const Stremio = (() => {
     // retry uses a different name/year and must not read the
     // catalog attempt's cached miss.
     return opts.strict
-      ? `${type}:${id}:strict2:${cleanTitleHint(nameHint).toLowerCase()}:${opts.year || ''}`
+      ? `${type}:${id}:strict3:${cleanTitleHint(nameHint).toLowerCase()}:${opts.year || ''}`
       : `${type}:${id}:v2`;
+  }
+  // A cached/fetched strict match must still prove itself:
+  // right type, title and year (or an authoritative IMDb id).
+  // Corrupt or stale entries are evicted instead of painting
+  // a wrong title forever.
+  function validStrictMeta(m, type, id, nameHint, opts = {}) {
+    if (!m || typeof m !== 'object' || !m.name) return false;
+    if (m.type && m.type !== type) return false;
+    const imdb = m.imdbId || (/^tt\d+$/.test(String(m.id)) ? String(m.id) : '');
+    if (opts.authoritativeId && /^tt\d+$/.test(String(id))) {
+      return imdb === String(id);
+    }
+    const clean = cleanTitleHint(nameHint);
+    if (!clean) return false;
+    const info = matchInfo([m.name, m.altName], clean, m.releaseInfo, opts.year);
+    return !!info && (info.yearOk || m._yearRelaxed);
   }
   // Sync cached metadata for the first details paint: no
   // waiting for the native plugin load when a match is
@@ -543,8 +743,20 @@ const Stremio = (() => {
   function cachedMeta(type, id, nameHint, opts = {}) {
     const cacheKey = metaCacheKey(type, id, nameHint, opts);
     const hit = metaCache.get(cacheKey);
-    if (hit?.data) return hit.data;
-    return loadSavedMeta()[cacheKey] || null;
+    if (hit?.data && (!hit.expiresAt || Date.now() < hit.expiresAt)) {
+      if (!opts.strict || validStrictMeta(hit.data, type, id, nameHint, opts)) {
+        return hit.data;
+      }
+      metaCache.delete(cacheKey);
+    }
+    const saved = loadSavedMeta()[cacheKey] || null;
+    if (saved && opts.strict && !validStrictMeta(saved, type, id, nameHint, opts)) {
+      const all = loadSavedMeta();
+      delete all[cacheKey];
+      persistSavedMeta();
+      return null;
+    }
+    return saved;
   }
   async function fetchMeta(addons, type, id, nameHint, opts = {}) {
     const cacheKey = metaCacheKey(type, id, nameHint, opts);
@@ -564,46 +776,87 @@ const Stremio = (() => {
       onPartial: (meta) => { subs.forEach((fn) => { try { fn(meta); } catch (_) {} }); },
     };
     const task = fetchMetaOnce(addons, type, id, nameHint, wrapped, cacheKey)
-      .finally(() => metaInflight.delete(cacheKey));
+      .finally(() => {
+        if (metaInflight.get(cacheKey)?.task === task) metaInflight.delete(cacheKey);
+      });
     metaInflight.set(cacheKey, { task, subs });
     return task;
   }
   async function fetchMetaOnce(addons, type, id, nameHint, opts, cacheKey) {
+    const gen = metaCacheGen;
     const hit = metaCache.get(cacheKey);
-    // Positive hit: forever. Miss: 10 minutes, so a title
-    // with no match does not refetch on every open.
-    if (hit && (hit.data || Date.now() - hit.at < 10 * 60 * 1000)) return hit.data;
+    // Complete positive hit: forever. Incomplete/transient
+    // results carry an expiry so a later open can finish them
+    // instead of being stuck with half metadata forever.
+    if (hit && (!hit.expiresAt || Date.now() < hit.expiresAt)) {
+      if (!hit.data || !opts.strict ||
+          validStrictMeta(hit.data, type, id, nameHint, opts)) return hit.data;
+      metaCache.delete(cacheKey);
+    }
     // Once fetched, never background-refetch (KING 2026-12-22):
     // persistent cache survives app restart.
     try {
       const saved = loadSavedMeta();
       if (saved[cacheKey]) {
-        cacheSet(metaCache, cacheKey, { at: Date.now(), data: saved[cacheKey] }, 60);
-        return saved[cacheKey];
+        if (!opts.strict || validStrictMeta(saved[cacheKey], type, id, nameHint, opts)) {
+          cacheSet(metaCache, cacheKey, { at: Date.now(), data: saved[cacheKey] }, 60);
+          return saved[cacheKey];
+        }
+        delete saved[cacheKey];
+        persistSavedMeta();
       }
     } catch (_) {}
 
-    // Sequential rule (KING 2026-12-22): if TMDB hits, skip
-    // the rest; else IMDb, then addons. Series episodes
-    // aren't on TMDB, they come from IMDb/addon.
+    const tmdbNet = {};
+    const imdbNet = {};
+    const stripInternal = (out) => {
+      const cleanOut = { ...out };
+      delete cleanOut._incomplete;
+      delete cleanOut._matchExact;
+      delete cleanOut._matchYearExact;
+      delete cleanOut._conflict;
+      return cleanOut;
+    };
     const saveMeta = (out) => {
-      cacheSet(metaCache, cacheKey, { at: Date.now(), data: out }, 60);
+      const cleanOut = stripInternal(out);
+      if (gen !== metaCacheGen) return cleanOut;
+      cacheSet(metaCache, cacheKey, { at: Date.now(), data: cleanOut }, 60);
       try {
         const saved = loadSavedMeta();
-        saved[cacheKey] = out;
+        saved[cacheKey] = cleanOut;
         const keys = Object.keys(saved);
         while (keys.length > 300) delete saved[keys.shift()];
         persistSavedMeta();
       } catch (_) {}
+      return cleanOut;
+    };
+    const saveIncomplete = (out) => {
+      if (gen === metaCacheGen) {
+        cacheSet(metaCache, cacheKey, {
+          at: Date.now(), data: out, expiresAt: Date.now() + 30 * 60 * 1000,
+        }, 60);
+      }
       return out;
+    };
+    const noteImdbFailure = (e) => {
+      const status = Number(e?.status) || 0;
+      if (!status || status === 408 || status === 429 || status >= 500) {
+        imdbNet.failed = true;
+      }
     };
     const imdbFetch = async () => {
       if (/^tt\d+$/.test(String(id))) {
         try {
           const d = await fetchJson(
-            `https://v3-cinemeta.strem.io/meta/${encodeURIComponent(type)}/${id}.json`, 6000, { retries: 0 });
-          if (d?.meta && d.meta.id) return d.meta;
-        } catch (_) {}
+            `https://v3-cinemeta.strem.io/meta/${encodeURIComponent(type)}/${id}.json`,
+            6000, { retries: 1 });
+          const meta = d?.meta;
+          if (meta && String(meta.id) === String(id) &&
+              (!meta.type || meta.type === type)) {
+            meta._matchExact = true;
+            return meta;
+          }
+        } catch (e) { noteImdbFailure(e); }
         return null;
       }
       if (!nameHint) return null;
@@ -612,36 +865,64 @@ const Stremio = (() => {
       const types = opts.strict ? [type]
         : (type === 'series' ? ['series', 'movie'] : ['movie', 'series']);
       for (const t of types) {
+        let hitM = null;
         try {
           const found = await fetchJson(
-            `https://v3-cinemeta.strem.io/catalog/${t}/top/search=${encodeURIComponent(clean)}.json`, 6000, { retries: 0 });
-          const metas = Array.isArray(found?.metas) ? found.metas : [];
-          let relaxed = false;
-          let hitM;
+            `https://v3-cinemeta.strem.io/catalog/${t}/top/search=${encodeURIComponent(clean)}.json`,
+            6000, { retries: 1 });
+          const metas = (Array.isArray(found?.metas) ? found.metas : [])
+            .filter((m) => m && /^tt\d+$/.test(String(m.id)) &&
+              (!m.type || m.type === t));
           if (opts.strict) {
-            const exact = metas.filter((m) => norm(m.name) === norm(clean));
-            hitM = exact.find((m) => yearOk(m.releaseInfo, opts.year));
-            if (!hitM && exact.length === 1) { hitM = exact[0]; relaxed = true; }
-            if (!hitM && !exact.length) {
-              hitM = metas.find((m) => titleMatch(m.name, clean, m.releaseInfo, opts.year));
-            }
+            hitM = pickStrictCandidate(
+              metas, clean, opts.year, (m) => [m.name],
+              (m) => m.releaseInfo,
+              (m) => Math.min(3, (Number(m.imdbRating) || 0) / 3));
           } else {
             hitM = metas.find((m) => norm(m.name) === norm(clean)) ||
               metas.find((m) => norm(m.name).startsWith(norm(clean)));
           }
-          if (!hitM || !/^tt\d+$/.test(String(hitM.id))) continue;
+          if (!hitM) continue;
           // Catalog hit already has art/logo/rating: paint it
           // now, full meta (cast/episodes) follows behind.
-          if (opts.strict && opts.onPartial) {
-            try { opts.onPartial({ ...hitM, imdbId: String(hitM.id) }); } catch (_) {}
+          if (opts.strict) {
+            try {
+              gatedPartial({
+                ...hitM, imdbId: String(hitM.id),
+                _matchExact: !!hitM._matchExact,
+                _matchYearExact: !!hitM._matchYearExact,
+                _yearRelaxed: !!hitM._yearRelaxed,
+              });
+            } catch (_) {}
           }
           const d = await fetchJson(
-            `https://v3-cinemeta.strem.io/meta/${t}/${hitM.id}.json`, 6000, { retries: 0 });
-          if (d?.meta && d.meta.id) {
-            if (relaxed) d.meta._yearRelaxed = true;
-            return d.meta;
+            `https://v3-cinemeta.strem.io/meta/${t}/${hitM.id}.json`,
+            6000, { retries: 1 });
+          const meta = d?.meta;
+          if (meta && String(meta.id) === String(hitM.id) &&
+              (!meta.type || meta.type === t)) {
+            meta._yearRelaxed = !!hitM._yearRelaxed;
+            meta._matchExact = !!hitM._matchExact;
+            meta._matchYearExact = !!hitM._matchYearExact;
+            return meta;
           }
-        } catch (_) {}
+          // Returned meta is a different title/type: reject it
+          // outright instead of attaching it under this name.
+          if (meta) return null;
+        } catch (e) {
+          noteImdbFailure(e);
+          // Search hit was validated; only the detail round
+          // trip failed. Keep the catalog art/rating as an
+          // incomplete result rather than losing the match.
+          if (hitM) {
+            return {
+              ...hitM, imdbId: String(hitM.id), _incomplete: true,
+              _matchExact: !!hitM._matchExact,
+              _matchYearExact: !!hitM._matchYearExact,
+              _yearRelaxed: !!hitM._yearRelaxed,
+            };
+          }
+        }
       }
       return null;
     };
@@ -673,30 +954,57 @@ const Stremio = (() => {
     // Promise.all waited for the slowest addon. Now first
     // hit wins, TMDB gets an 800ms head-start grace.
     const tagged = (p, k) => p.then((v) => ({ k, v })).catch(() => ({ k, v: null }));
-    const pTmdb = tagged(tmdbMeta(type, id, nameHint, opts), 'tmdb');
+    // Low-confidence partials (subtitle prefix or relaxed
+    // year) are held until both sources settle: painting a
+    // maybe-wrong title first and flipping it later is worse
+    // than waiting for agreement. Exact title + exact year
+    // (or no year hint) paints at once.
+    const highConfidence = (m) => !!m && !m._yearRelaxed &&
+      (m._matchExact || opts.authoritativeId) &&
+      (!opts.year || m._matchYearExact);
+    const gatedPartial = (m) => {
+      if (opts.strict && !highConfidence(m)) return;
+      if (opts.onPartial) { try { opts.onPartial(m); } catch (_) {} }
+    };
+    const pTmdb = tagged(tmdbMeta(type, id, nameHint,
+      { ...opts, _net: tmdbNet, onPartial: gatedPartial }), 'tmdb');
     const pImdb = tagged(imdbFetch(), 'imdb');
     const pAddon = tagged(addonFetch(), 'addon');
     if (opts.strict) {
-      // CS3 strict match, progressive (KING 2026-12-23 late
-      // metadata): Promise.all waited for the slower source,
-      // so a fast TMDB reply still painted late behind a slow
-      // Cinemeta search+meta chain. Now the first valid source
-      // paints at once through onPartial; the other merges in
-      // behind it. Merge order stays: TMDB art/cast first,
-      // Cinemeta fills logo, IMDb id, real IMDb rating and
-      // series episodes. Neither source is thrown away.
-      const clean = cleanTitleHint(nameHint);
-      const okMeta = (m) => !!m &&
-        (titleMatch(m.name, clean, m.releaseInfo, opts.year) ||
-         titleMatch(m.altName, clean, m.releaseInfo, opts.year)) &&
-        (yearOk(m.releaseInfo, opts.year) || m._yearRelaxed);
+      // CS3 strict match, progressive: first valid source
+      // paints at once, the other merges behind it. If the
+      // two sources disagree on the IMDb id, one of them
+      // matched the wrong title — never merge across that
+      // conflict; the higher-confidence match wins whole.
+      const okMeta = (m) => validStrictMeta(m, type, id, nameHint, opts);
+      const imdbOf = (m) => m?.imdbId ||
+        (/^tt\d+$/.test(String(m?.id)) ? String(m.id) : '');
+      const confidence = (m) => {
+        if (!m) return -1;
+        const info = matchInfo([m.name, m.altName],
+          cleanTitleHint(nameHint), m.releaseInfo, opts.year);
+        let score = info ? info.score : 0;
+        if (m._matchExact) score += 5;
+        if (m._yearRelaxed) score -= 25;
+        if (imdbOf(m)) score += 4;
+        if (type === 'series' && m.videos?.length) score += 4;
+        if (m._incomplete) score -= 3;
+        return score;
+      };
+      const asList = (v) => (Array.isArray(v) ? v : (v ? [v] : []));
       const mergeStrict = (tmdb, imdbMeta) => {
         if (!tmdb && !imdbMeta) return null;
-        if (!tmdb) return imdbMeta;
-        if (!imdbMeta) return tmdb;
+        if (!tmdb) return { ...imdbMeta, imdbId: imdbOf(imdbMeta) };
+        if (!imdbMeta) return { ...tmdb, imdbId: imdbOf(tmdb) };
+        const tmdbImdb = imdbOf(tmdb);
+        const cineImdb = imdbOf(imdbMeta);
+        if (tmdbImdb && cineImdb && tmdbImdb !== cineImdb) {
+          const winner = confidence(tmdb) > confidence(imdbMeta)
+            ? tmdb : imdbMeta;
+          return { ...winner, imdbId: imdbOf(winner), _conflict: true };
+        }
         const out = { ...tmdb };
-        out.imdbId = tmdb.imdbId ||
-          (/^tt\d+$/.test(String(imdbMeta.id)) ? String(imdbMeta.id) : '');
+        out.imdbId = tmdbImdb || cineImdb;
         out.logo = tmdb.logo || imdbMeta.logo ||
           (out.imdbId ? `https://images.metahub.space/logo/medium/${out.imdbId}/img` : '');
         out.background = tmdb.background || imdbMeta.background || '';
@@ -704,10 +1012,11 @@ const Stremio = (() => {
         out.description = tmdb.description || imdbMeta.description || '';
         if (imdbMeta.imdbRating) out.imdbRating = imdbMeta.imdbRating;
         out.runtime = tmdb.runtime || imdbMeta.runtime || '';
-        const union = (...lists) => [...new Set(lists.flatMap((l) => l || []).filter(Boolean))];
+        const union = (...lists) => [...new Set(
+          lists.flatMap((l) => asList(l)).filter(Boolean))];
         out.genres = union(tmdb.genres, imdbMeta.genres, imdbMeta.genre);
-        out.cast = (tmdb.cast?.length || 0) >= (imdbMeta.cast?.length || 0)
-          ? (tmdb.cast || []) : imdbMeta.cast;
+        out.cast = asList(tmdb.cast).length >= asList(imdbMeta.cast).length
+          ? asList(tmdb.cast) : asList(imdbMeta.cast);
         out.director = union(tmdb.director, imdbMeta.director);
         out.writer = union(tmdb.writer, imdbMeta.writer);
         out.country = tmdb.country || imdbMeta.country || '';
@@ -715,12 +1024,21 @@ const Stremio = (() => {
           out.description = imdbMeta.description;
         out.altName = tmdb.altName || imdbMeta.altName || '';
         if (type === 'series' && imdbMeta.videos?.length) out.videos = imdbMeta.videos;
+        out._incomplete = !!(tmdb._incomplete || imdbMeta._incomplete);
+        out._matchExact = !!(tmdb._matchExact || imdbMeta._matchExact);
+        out._matchYearExact = !!(tmdb._matchYearExact || imdbMeta._matchYearExact);
+        out._yearRelaxed = !!(tmdb._yearRelaxed && imdbMeta._yearRelaxed);
         return out;
       };
       let tmdb = null; let imdbMeta = null;
       let tmdbDone = false; let imdbDone = false;
       const emitPartial = () => {
         if (tmdbDone && imdbDone) return;
+        // One source in, other pending: only a high-confidence
+        // match paints early; a conflict can still overturn it.
+        const only = tmdb && !imdbMeta ? tmdb
+          : (imdbMeta && !tmdb ? imdbMeta : null);
+        if (only && !highConfidence(only)) return;
         const m = mergeStrict(tmdb, imdbMeta);
         if (m && opts.onPartial) { try { opts.onPartial(m); } catch (_) {} }
       };
@@ -729,11 +1047,23 @@ const Stremio = (() => {
         pImdb.then((r) => { imdbMeta = okMeta(r.v) ? r.v : null; imdbDone = true; emitPartial(); }),
       ]);
       const out = mergeStrict(tmdb, imdbMeta);
+      const sourceFailed = !!(tmdbNet.failed || imdbNet.failed);
       if (!out) {
-        cacheSet(metaCache, cacheKey, { at: Date.now(), data: null }, 60);
+        // A network blip is not a definitive no-match: retry
+        // soon instead of hiding metadata for 10 minutes.
+        if (gen === metaCacheGen) {
+          cacheSet(metaCache, cacheKey, {
+            at: Date.now(), data: null,
+            expiresAt: Date.now() + (sourceFailed ? 45 * 1000 : 10 * 60 * 1000),
+          }, 60);
+        }
         return null;
       }
-      return saveMeta(out);
+      const incomplete = out._incomplete ||
+        (sourceFailed && (!imdbOf(out) ||
+          (type === 'series' && !out.videos?.length) ||
+          (!out.logo && !out.background && !out.poster)));
+      return incomplete ? saveIncomplete(out) : saveMeta(out);
     }
     let tmdb = null; let imdbMeta = null; let meta = null;
     // Recheck 2026-12-22: even if first reply is null (addon
@@ -981,6 +1311,7 @@ const Stremio = (() => {
   }
 
   function clearCaches() {
+    metaCacheGen++;
     catalogCache.clear();
     metaCache.clear();
     metaInflight.clear();
@@ -1004,6 +1335,7 @@ const Stremio = (() => {
     fetchCatalog,
     fetchMeta,
     cachedMeta,
+    yearHint,
     fetchStreamsFromAddon,
     buildMagnet,
     streamFormatBadges,

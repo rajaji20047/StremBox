@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '1.9.5'; } catch (_) { return '1.9.5'; }
+  try { return native?.getAppVersion?.() || '1.9.6'; } catch (_) { return '1.9.6'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -662,7 +662,7 @@ function enrichHeroLogos() {
   for (const m of heroItems) {
     if (m.logo) continue;
     const k = itemKey(m);
-    const pfYear = Number(String(m.name || '').match(/\b(19|20)\d{2}\b/)?.[0]) || 0;
+    const pfYear = Number(m.year) || Number(String(m.releaseInfo || '').slice(0, 4)) || Stremio.yearHint(m.name);
     const opts = m.cs3Plugin ? { strict: true, year: pfYear } : undefined;
     const apply = (meta) => {
       if (!meta?.logo) return;
@@ -691,7 +691,13 @@ function enrichHeroLogos() {
     if (heroLogoTried.has(k)) continue;
     heroLogoTried.add(k);
     Stremio.fetchMeta(addons, m.type || 'movie', m.id, m.name, opts)
-      .then(apply).catch(() => {});
+      .then((meta) => {
+        apply(meta);
+        // Transient/incomplete miss must not block the logo
+        // for the whole session; cached meta prevents refetch
+        // storms until its expiry.
+        if (!meta?.logo) heroLogoTried.delete(k);
+      }).catch(() => { heroLogoTried.delete(k); });
   }
 }
 
@@ -1435,7 +1441,7 @@ async function loadHomeCatalogs(force = false) {
         if (gen !== homeLoadGen) { queue.length = 0; return; }
         const { m, warmDetail } = queue.shift();
         running++;
-        const pfYear = Number(String(m.name || '').match(/\b(19|20)\d{2}\b/)?.[0]) || 0;
+        const pfYear = Number(m.year) || Number(String(m.releaseInfo || '').slice(0, 4)) || Stremio.yearHint(m.name);
         const metaP = Stremio.fetchMeta(S.addons.filter((a) => a.enabled !== false), m.type || 'movie', m.id, m.name,
           m.cs3Plugin ? { strict: true, year: pfYear } : undefined).catch(() => null);
         // Hero logo lands as soon as its meta does.
@@ -2876,6 +2882,11 @@ function launchStream(idx) {
   const item = getItem(baseKey);
   const prevProg = progressMap[entry.playKey] || {};
   const poster = item?.background || item?.poster || prevProg.poster || '';
+  // Title logo rides to the player loading screen; IMDb id
+  // alone can still fetch one from the logo CDN, and the
+  // player falls back to the app logo if it does not load.
+  const titleLogo = item?.logo ||
+    (/^tt\d+$/.test(entry.imdbId || '') ? `https://images.metahub.space/logo/medium/${entry.imdbId}/img` : '');
   if (item && item.id) {
     rememberItem(item);
   }
@@ -2906,7 +2917,7 @@ function launchStream(idx) {
   if (native?.playStream) {
     // Last link is recorded natively only when a source
     // actually starts, so a dead pick is not remembered.
-    native.playStream(entry.playKey, !isDirect, targetUrl, entry.displayTitle, JSON.stringify(directRows), entry.imdbId || '', episodesJson, poster, headersJson);
+    native.playStream(entry.playKey, !isDirect, targetUrl, entry.displayTitle, JSON.stringify(directRows), entry.imdbId || '', episodesJson, poster, headersJson, titleLogo);
   } else {
     window.open(targetUrl, '_blank', 'noopener,noreferrer');
   }

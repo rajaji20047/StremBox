@@ -8,6 +8,7 @@ import android.content.res.Resources
 import com.lagradost.api.setContext
 import com.lagradost.cloudstream3.APIHolder
 import com.lagradost.cloudstream3.AnimeLoadResponse
+import com.lagradost.cloudstream3.AnimeSearchResponse
 import com.lagradost.cloudstream3.CloudStreamApp
 import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.LiveStreamLoadResponse
@@ -15,8 +16,10 @@ import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.MainPageRequest
 import com.lagradost.cloudstream3.MovieLoadResponse
+import com.lagradost.cloudstream3.MovieSearchResponse
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.TvSeriesLoadResponse
+import com.lagradost.cloudstream3.TvSeriesSearchResponse
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.network.initClient
@@ -379,6 +382,14 @@ object Cs3Host {
             .put("url", m.url)
             .put("poster", m.posterUrl ?: "")
             .put("type", typeName(m.type))
+            // Catalog year is the strongest match signal; dropping
+            // it forced metadata matching to guess from the title.
+            .put("year", when (m) {
+                is MovieSearchResponse -> m.year ?: 0
+                is TvSeriesSearchResponse -> m.year ?: 0
+                is AnimeSearchResponse -> m.year ?: 0
+                else -> 0
+            })
             .put("cs3Plugin", pluginId)
             .put("cs3Provider", provider)
 
