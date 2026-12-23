@@ -415,7 +415,12 @@ object Cs3Host {
             // blocked/empty from the site (upstream sequentialMainPage
             // rule); capped parallel on the rest. After the overall deadline,
             // whatever rows have arrived are the ones that will be used.
+            // Overall deadline is hard: JS waits 120s, so the
+            // native side must finish inside 100s whatever the
+            // per-section timeouts add up to.
             val deadline = System.currentTimeMillis() + 100000L
+            fun remainingMs(): Long =
+                (deadline - System.currentTimeMillis()).coerceAtLeast(1L)
             val responses = runBlocking {
                 if (api.sequentialMainPage) {
                     val out = mutableListOf<Pair<*, com.lagradost.cloudstream3.HomePageResponse?>>()
@@ -424,7 +429,9 @@ object Cs3Host {
                         val request = if (data == null) MainPageRequest("", "", false)
                             else MainPageRequest(data.name, data.data, data.horizontalImages)
                         val resp = runCatching {
-                            withTimeout(sectionTimeout) { api.getMainPage(page, request) }
+                            withTimeout(minOf(sectionTimeout, remainingMs())) {
+                                api.getMainPage(page, request)
+                            }
                         }.onFailure {
                             PlayerLogs.log("CS3", "mainPage section fail " +
                                 api.name + ": " + (it.message ?: it.javaClass.simpleName))
@@ -432,30 +439,47 @@ object Cs3Host {
                         out.add(data to resp)
                         val delayMs = if (page > 1) api.sequentialMainPageScrollDelay
                             else api.sequentialMainPageDelay
-                        if (delayMs > 0) kotlinx.coroutines.delay(delayMs)
+                        if (delayMs > 0) {
+                            kotlinx.coroutines.delay(minOf(delayMs, remainingMs()))
+                        }
                     }
                     out
                 } else {
-                    coroutineScope {
-                        val gate = kotlinx.coroutines.sync.Semaphore(4)
-                        targets.map { data ->
-                            async {
-                                gate.acquire()
-                                try {
-                                    val request = if (data == null) MainPageRequest("", "", false)
-                                        else MainPageRequest(data.name, data.data, data.horizontalImages)
-                                    data to runCatching {
-                                        withTimeout(sectionTimeout) { api.getMainPage(page, request) }
-                                    }.onFailure {
-                                        PlayerLogs.log("CS3", "mainPage section fail " +
-                                            api.name + ": " + (it.message ?: it.javaClass.simpleName))
-                                    }.getOrNull()
-                                } finally {
-                                    gate.release()
+                    // Sections that have not landed by the deadline
+                    // are dropped; landed rows still return.
+                    val done = java.util.Collections.synchronizedList(
+                        mutableListOf<Pair<*, com.lagradost.cloudstream3.HomePageResponse?>>(),
+                    )
+                    withTimeoutOrNull(remainingMs()) {
+                        coroutineScope {
+                            val gate = kotlinx.coroutines.sync.Semaphore(4)
+                            targets.map { data ->
+                                async {
+                                    gate.acquire()
+                                    try {
+                                        val request = if (data == null) {
+                                            MainPageRequest("", "", false)
+                                        } else {
+                                            MainPageRequest(data.name, data.data, data.horizontalImages)
+                                        }
+                                        val pair = data to runCatching {
+                                            withTimeout(minOf(sectionTimeout, remainingMs())) {
+                                                api.getMainPage(page, request)
+                                            }
+                                        }.onFailure {
+                                            PlayerLogs.log("CS3", "mainPage section fail " +
+                                                api.name + ": " + (it.message ?: it.javaClass.simpleName))
+                                        }.getOrNull()
+                                        done.add(pair)
+                                        pair
+                                    } finally {
+                                        gate.release()
+                                    }
                                 }
-                            }
-                        }.awaitAll()
+                            }.awaitAll()
+                        }
                     }
+                    synchronized(done) { done.toList() }
                 }
             }
             var itemCount = 0
@@ -554,12 +578,12 @@ object Cs3Host {
 
     // Synchronous links for the player episode switch
     // (the same path as the addon episode fetch).
-    fun fetchLinks(ctx: Context, pluginId: String, pluginName: String, provider: String, data: String): JSONArray {
+    fun fetchLinks(ctx: Context, pluginId: String, pluginName: String, provider: String, data: String): JSONObject {
         prepare(ctx)
         val req = JSONObject()
             .put("id", pluginId).put("name", pluginName)
             .put("provider", provider).put("data", data)
-        return links(ctx, req).optJSONArray("links") ?: JSONArray()
+        return links(ctx, req)
     }
 
     private fun links(ctx: Context, req: JSONObject): JSONObject {
@@ -586,8 +610,20 @@ object Cs3Host {
                             val u = link.url.trim()
                             if (u.startsWith("http://") || u.startsWith("https://")) {
                                 synchronized(found) {
-                                    if (found.none { it.optString("url") == u }) {
-                                        found.add(JSONObject()
+                                    val newHeaders = JSONObject(
+                                        runCatching { link.getAllHeaders() }
+                                            .getOrDefault(link.headers ?: emptyMap())
+                                    )
+                                    val existingIdx = found.indexOfFirst {
+                                        it.optString("url") == u
+                                    }
+                                    val existingHeaders = if (existingIdx >= 0) {
+                                        found[existingIdx].optJSONObject("headers")?.length() ?: 0
+                                    } else {
+                                        -1
+                                    }
+                                    if (existingIdx < 0 || newHeaders.length() > existingHeaders) {
+                                        val row = JSONObject()
                                             .put("name", link.name)
                                             .put("source", link.source)
                                             .put("url", u)
@@ -598,10 +634,9 @@ object Cs3Host {
                                                 link.isDash -> "dash"
                                                 else -> "video"
                                             })
-                                            .put("headers", JSONObject(
-                                                runCatching { link.getAllHeaders() }
-                                                    .getOrDefault(link.headers ?: emptyMap())
-                                            )))
+                                            .put("headers", newHeaders)
+                                        if (existingIdx < 0) found.add(row)
+                                        else found[existingIdx] = row
                                     }
                                 }
                             }

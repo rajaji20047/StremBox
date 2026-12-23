@@ -217,6 +217,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (::webView.isInitialized) {
+            if (webView.parent == null) setContentView(webView)
             setRendererBound(true)
             webView.onResume()
             webView.evaluateJavascript("window.onAppResume&&window.onAppResume()", null)
@@ -250,6 +251,18 @@ class MainActivity : AppCompatActivity() {
             // HTTP cache from RAM (disk cache stays, posters
             // reload from it on return).
             try { webView.clearCache(false) } catch (_: Throwable) {}
+            // Detach from the window while covered: gfx was
+            // 126MB of the 358MB PSS at the fourth oom_kill
+            // (KING 2026-12-23 16:01 log, avail 1909MB,
+            // lowMem=false -- vendor per-app cap). The home
+            // page's GPU tiles/textures are the part of gfx
+            // we can shed without losing page state; the
+            // WebView object and its JS survive detached and
+            // reattach on return.
+            try {
+                (webView.parent as? android.view.ViewGroup)
+                    ?.removeView(webView)
+            } catch (_: Throwable) {}
         }
         super.onPause()
     }

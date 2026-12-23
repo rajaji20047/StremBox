@@ -202,10 +202,15 @@ const Stremio = (() => {
 
     const task = (async () => {
       let lastErr = null;
+      // Retry budget lives inside the deadline: a retry after
+      // a slow failure must not double the total wait.
+      const deadlineAt = opts.deadlineAt || (Date.now() + timeoutMs);
       for (let attempt = 0; attempt <= retries; attempt++) {
         if (outerSignal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        const remaining = deadlineAt - Date.now();
+        if (attempt > 0 && remaining < 1200) break;
         try {
-          return await fetchJsonOnce(url, timeoutMs, outerSignal);
+          return await fetchJsonOnce(url, Math.max(1, Math.min(timeoutMs, remaining)), outerSignal);
         } catch (e) {
           lastErr = e;
           if (outerSignal?.aborted) throw e;
@@ -216,7 +221,10 @@ const Stremio = (() => {
           // means back off: retrying either only makes Play slower.
           const noRetry = e?.name === 'AbortError' || e?.status === 429;
           if (nonRetry || badJson || noRetry || attempt >= retries) break;
-          await sleep(350 * (attempt + 1));
+          const backoff = Math.min(350 * (attempt + 1),
+            Math.max(0, deadlineAt - Date.now() - 1200));
+          if (backoff <= 0) break;
+          await sleep(backoff);
         }
       }
       throw lastErr || new Error('Network error');
@@ -1503,7 +1511,7 @@ const Stremio = (() => {
         if (remaining < 1500) break;
         try {
           const data = await fetchJson(urls[i], Math.min(25000, remaining),
-            { retries: i === 0 ? 1 : 0 });
+            { retries: i === 0 ? 1 : 0, deadlineAt: startedAt + 35000 });
           const rawList = Array.isArray(data?.streams) ? data.streams : [];
           const clean = rawList.map(sanitizeStream).filter(Boolean);
           if (clean.length || i === urls.length - 1) {

@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '2.0.3'; } catch (_) { return '2.0.3'; }
+  try { return native?.getAppVersion?.() || '2.0.4'; } catch (_) { return '2.0.4'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -320,20 +320,25 @@ function rememberItem(m) {
   const k = itemKey(m);
   const hadKey = k in S.metaMap;
   const prevItem = S.metaMap[k] || {};
+  // A thin catalog card re-render must not erase rich detail
+  // metadata already remembered (genres/rating/desc/CS3 ids):
+  // every field falls back to the previous copy.
   S.metaMap[k] = {
     id: m.id,
-    type: m.type || 'movie',
-    name: m.name || m.id,
+    type: m.type || prevItem.type || 'movie',
+    name: (m.name && m.name !== m.id) ? m.name : (prevItem.name || m.name || m.id),
     poster: m.poster || prevItem.poster || '',
     background: m.background || prevItem.background || '',
     logo: m.logo || prevItem.logo || '',
-    releaseInfo: m.releaseInfo || (m.year ? String(m.year) : ''),
-    imdbRating: m.imdbRating || '',
-    genres: Array.isArray(m.genres) ? m.genres.slice(0, 4) : [],
-    description: m.description ? String(m.description).slice(0, 320) : '',
-    cs3Plugin: m.cs3Plugin || '',
-    cs3Provider: m.cs3Provider || '',
-    cs3Url: m.cs3Url || '',
+    releaseInfo: m.releaseInfo || (m.year ? String(m.year) : '') || prevItem.releaseInfo || '',
+    imdbRating: m.imdbRating || prevItem.imdbRating || '',
+    genres: Array.isArray(m.genres) && m.genres.length
+      ? m.genres.slice(0, 4) : (prevItem.genres || []),
+    description: m.description
+      ? String(m.description).slice(0, 320) : (prevItem.description || ''),
+    cs3Plugin: m.cs3Plugin || prevItem.cs3Plugin || '',
+    cs3Provider: m.cs3Provider || prevItem.cs3Provider || '',
+    cs3Url: m.cs3Url || prevItem.cs3Url || '',
   };
   // Keep cache bounded; prune check only when a new key grows it,
   // not on every card render.
@@ -486,6 +491,16 @@ document.addEventListener('error', (ev) => {
       h.className = 'dtTitle';
       h.textContent = title;
       img.replaceWith(h);
+    } else if (title && img.classList.contains('stremHeroLogo')) {
+      const h = document.createElement('h2');
+      h.className = 'stremHeroTitle';
+      h.textContent = title;
+      img.replaceWith(h);
+    } else if (title && img.classList.contains('wideLogo')) {
+      const sp = document.createElement('span');
+      sp.className = 'wideTitle';
+      sp.textContent = title;
+      img.replaceWith(sp);
     } else {
       img.classList.add('imgDead');
     }
@@ -544,7 +559,7 @@ function wideCard(m, eager = false) {
   const { src: imgSrc, imdb, fallbacks } = resolveInitialImg(m.background, m.poster, `${m.id || ''} ${m.imdb_id || ''}`, 'bg');
   const ratingBadge = m.imdbRating ? `<span class="wideMeta">★ ${html(m.imdbRating)}</span>` : '';
   const titleEl = m.logo
-    ? `<img class="wideLogo" alt="${html(m.name)}" loading="lazy" decoding="async" data-img-kind="logo" src="${html(m.logo)}">`
+    ? `<img class="wideLogo" alt="${html(m.name)}" data-title="${html(m.name)}" loading="lazy" decoding="async" data-img-kind="logo" src="${html(m.logo)}">`
     : `<span class="wideTitle">${html(m.name)}</span>`;
   return btn(
     'detail',
@@ -785,12 +800,19 @@ function renderHeroHtml() {
     const tags = Array.isArray(m.genres) && m.genres.length
       ? m.genres.slice(0, 3)
       : [m.type === 'series' ? 'Series' : 'Movie', m.releaseInfo || ''].filter(Boolean);
+    // Only current slide and its neighbours load eagerly;
+    // the rest stay lazy so 12 full covers do not decode at
+    // once on home paint (memory peak).
+    const curSlide = ((heroIdx % slides.length) + slides.length) % slides.length;
+    const dist = Math.min(Math.abs(i - curSlide), slides.length - Math.abs(i - curSlide));
+    const coverLoad = dist === 0 ? 'fetchpriority="high"'
+      : dist === 1 ? 'loading="eager" fetchpriority="low"' : 'loading="lazy" fetchpriority="low"';
     const titleEl = m.logo
-      ? `<img class="stremHeroLogo" alt="${html(m.name)}" decoding="async" data-img-kind="logo" src="${html(m.logo)}" ${i > 0 ? 'loading="lazy"' : ''}>`
+      ? `<img class="stremHeroLogo" alt="${html(m.name)}" data-title="${html(m.name)}" decoding="async" data-img-kind="logo" src="${html(m.logo)}" ${dist > 1 ? 'loading="lazy"' : ''}>`
       : `<h2 class="stremHeroTitle">${html(m.name)}</h2>`;
     const saved = isSaved(k);
     return `<article class="banner" data-id="${html(k)}">
-      ${cover ? `<img class="cover" alt="" decoding="async" data-img-kind="bg" ${imdb ? `data-imdb="${html(imdb)}"` : ''}${imgFbAttr(fallbacks)} src="${html(cover)}" ${i === 0 ? 'fetchpriority="high"' : 'loading="eager" fetchpriority="low"'}>` : ''}
+      ${cover ? `<img class="cover" alt="" decoding="async" data-img-kind="bg" ${imdb ? `data-imdb="${html(imdb)}"` : ''}${imgFbAttr(fallbacks)} src="${html(cover)}" ${coverLoad}>` : ''}
       <div class="shade"></div>
       ${btn('detail', m.name, '', 'heroOpen', k)}
       <div class="heroInfo">
@@ -829,15 +851,26 @@ function wireHeroCarousel() {
   if (track.dataset.wired) { track._resetAuto?.(); return; }
   track.dataset.wired = '1';
 
-  // Preload+decode all hero posters in the background: no
-  // flash/jump when a slide arrives (KING 2026-12-23).
-  track.querySelectorAll('img.cover').forEach((img, i) => {
-    if (!img.src) return;
-    const pre = new Image();
-    pre.decoding = 'async';
-    pre.src = img.src;
-    if (pre.decode) pre.decode().catch(() => {});
-  });
+  // Preload+decode only current+-1 covers: decoding all 12
+  // full-size covers at once was a home memory peak. The
+  // neighbour set moves with the slide (promote below).
+  const promoteNeighbours = (idx) => {
+    const kids = track.children;
+    for (let i = 0; i < kids.length; i++) {
+      const pos = i % slidesCount;
+      const d = Math.min(Math.abs(pos - idx), slidesCount - Math.abs(pos - idx));
+      if (d > 1) continue;
+      const img = kids[i].querySelector('img.cover');
+      if (!img || !img.src || img.dataset.promoted) continue;
+      img.dataset.promoted = '1';
+      img.loading = 'eager';
+      const pre = new Image();
+      pre.decoding = 'async';
+      pre.src = img.src;
+      if (pre.decode) pre.decode().catch(() => {});
+    }
+  };
+  promoteNeighbours(heroIdx);
 
   let touching = false;
   let animating = false;
@@ -847,6 +880,7 @@ function wireHeroCarousel() {
   const syncDots = (idx) => {
     heroIdx = ((idx % slidesCount) + slidesCount) % slidesCount;
     dots.forEach((d, i) => d.classList.toggle('on', i === heroIdx));
+    promoteNeighbours(heroIdx);
   };
 
   const snapTo = (pos) => {
@@ -1010,7 +1044,8 @@ function renderContinueRow() {
       pk,
     )}<button type="button" class="cwRemove" data-do="cwRemove" data-key="${html(pk)}" aria-label="Remove ${html(e.title)} from Continue Watching">${icon('close', 15)}</button></div>`;
   }).join('');
-  return `<section class="row"><h2 class="rowTitle">Continue Watching</h2><div class="rail land">${cards}</div></section>`;
+  const cwSig = entries.map(([pk, v]) => pk + ':' + Math.round((Number(v.p) || 0) * 100)).join('|');
+  return `<section class="row" data-row-key="__cw" data-row-sig="${html(cwSig)}"><h2 class="rowTitle">Continue Watching</h2><div class="rail land">${cards}</div></section>`;
 }
 
 function playContinue(pk, manual = false) {
@@ -1292,7 +1327,8 @@ function homeRowHtml(r, idx) {
   const cardsHtml = isLand
     ? r.items.slice(0, 16).map((m, i) => wideCard(m, idx === 0 && i < 4)).join('')
     : r.items.slice(0, isRank ? 10 : 20).map((m, i) => posterCard(m, isRank ? i + 1 : 0, idx === 0 && i < 6)).join('');
-  return `<section class="row">
+  const rowSig = idx + '|' + r.title + '|' + r.items.slice(0, 20).map((m) => itemKey(m)).join('|');
+  return `<section class="row" data-row-key="${html(r.key)}" data-row-sig="${html(rowSig)}">
     <h2>${btn('openCatalog', label, html(r.title) + `<span class="rowHeadMeta">${html(r.type === 'series' ? 'Series' : 'Movies')} · ${html(r.addonName)}</span>` + icon('right', 18), 'rowTitle', r.key)}</h2>
     <div class="rail ${railCls}">${cardsHtml}</div>
   </section>`;
@@ -1333,6 +1369,52 @@ function syncHeroInPlace(chips) {
   }
 }
 
+// Swap home rows section by section: a section whose items
+// did not change keeps its live DOM node (posters do not
+// blink/re-decode on every partial publish), and a changed
+// section keeps its rail scroll position.
+function syncHomeRowsInPlace() {
+  const wrap = $('#homeRowsWrap');
+  if (!wrap) return false;
+  if (!homeRows.length) { wrap.innerHTML = homeRowsHtml(); return true; }
+  const desiredHtml = [renderContinueRow(), ...homeRows.map(homeRowHtml)]
+    .filter(Boolean);
+  const tpl = document.createElement('template');
+  tpl.innerHTML = desiredHtml.join('');
+  const desired = [...tpl.content.querySelectorAll('section.row')];
+  const existing = new Map();
+  wrap.querySelectorAll('section.row[data-row-key]').forEach((sec) => {
+    if (!existing.has(sec.dataset.rowKey)) existing.set(sec.dataset.rowKey, sec);
+  });
+  const keep = new Set();
+  for (const sec of desired) {
+    const key = sec.dataset.rowKey || '';
+    const old = existing.get(key);
+    if (old && old.dataset.rowSig === sec.dataset.rowSig) {
+      keep.add(old);
+      wrap.appendChild(old); // move into order, node untouched
+    } else {
+      if (old) {
+        const oldRail = old.querySelector('.rail');
+        const newRail = sec.querySelector('.rail');
+        if (oldRail && newRail && oldRail.scrollLeft > 0) {
+          newRail.dataset.restoreScroll = String(oldRail.scrollLeft);
+        }
+        old.remove();
+      }
+      keep.add(sec);
+      wrap.appendChild(sec);
+      const rail = sec.querySelector('.rail[data-restore-scroll]');
+      if (rail) {
+        rail.scrollLeft = Number(rail.dataset.restoreScroll) || 0;
+        rail.removeAttribute('data-restore-scroll');
+      }
+    }
+  }
+  [...wrap.children].forEach((el) => { if (!keep.has(el)) el.remove(); });
+  return true;
+}
+
 function updateHomeRowsInPlace() {
   if (tab !== 'home') return false;
   const wrap = $('#homeRowsWrap');
@@ -1340,7 +1422,7 @@ function updateHomeRowsInPlace() {
   if (!wrap || !chips) return false;
   syncHeroInPlace(chips);
   chips.outerHTML = homeChipsHtml();
-  wrap.innerHTML = homeRowsHtml();
+  syncHomeRowsInPlace();
   enrichHeroLogos();
   return true;
 }
@@ -1362,6 +1444,11 @@ function renderHomeShell(loading = false) {
   // restore scroll position after the swap.
   const prevScroller = $('#main .view.scroll');
   const prevScroll = prevScroller ? prevScroller.scrollTop : 0;
+  const prevRails = new Map();
+  $$('#homeRowsWrap section.row[data-row-key]').forEach((sec) => {
+    const rail = sec.querySelector('.rail');
+    if (rail && rail.scrollLeft > 0) prevRails.set(sec.dataset.rowKey, rail.scrollLeft);
+  });
   const prevHero = !loading ? $('#main .heroWrap') : null;
   const prevHeroSig = prevHero ? prevHero.dataset.sig || '' : '';
   $('#main').innerHTML = `<div class="view scroll">
@@ -1382,6 +1469,13 @@ function renderHomeShell(loading = false) {
   if (prevScroll > 0) {
     const sc = $('#main .view.scroll');
     if (sc) sc.scrollTop = prevScroll;
+  }
+  if (prevRails.size) {
+    $$('#homeRowsWrap section.row[data-row-key]').forEach((sec) => {
+      const rail = sec.querySelector('.rail');
+      const left = prevRails.get(sec.dataset.rowKey);
+      if (rail && left) rail.scrollLeft = left;
+    });
   }
   startHeroRotation();
   enrichHeroLogos();
@@ -1420,7 +1514,11 @@ function filterCs3HomeRows(cs3Rows) {
       if (mode) items = items.filter((m) => m.type === mode);
       if (selectedGenre) {
         const gLow = selectedGenre.toLowerCase();
-        items = items.filter((m) => Array.isArray(m.genres) && m.genres.some((g) => String(g).toLowerCase() === gLow));
+        // CS3 catalog items often carry no genre list at all;
+        // unknown genre is not a mismatch — dropping those
+        // emptied every CS3 row on a genre pick.
+        items = items.filter((m) => !Array.isArray(m.genres) || !m.genres.length ||
+          m.genres.some((g) => String(g).toLowerCase() === gLow));
       }
       return { ...r, items };
     })
@@ -1520,7 +1618,7 @@ async function loadHomeCatalogsInner(force, gen) {
       localStorage.setItem('strembox_home_cache', JSON.stringify(stremioPart.slice(0, 14)));
     } catch (_) {}
     setHeroFromRows(homeRows);
-    if (tab === 'home') renderHomeShell(false);
+    if (tab === 'home' && !updateHomeRowsInPlace()) renderHomeShell(false);
   };
   // Merge fast-arriving catalogs into one render, at most
   // ~2 paints/sec while loading; first row still shows fast.
@@ -1723,12 +1821,7 @@ async function switchCs3Home() {
         !wrap.querySelector('.mid')) {
       syncHeroInPlace(chips);
       chips.outerHTML = homeChipsHtml();
-      wrap.querySelectorAll('section.row').forEach((sec) => {
-        const k = sec.querySelector('[data-do="openCatalog"]')?.dataset.key || '';
-        if (k.startsWith('cs3:')) sec.remove();
-      });
-      wrap.insertAdjacentHTML('beforeend',
-        visible.map((r, i) => homeRowHtml(r, stremioRows.length + i)).join(''));
+      syncHomeRowsInPlace();
       enrichHeroLogos();
     } else if (!updateHomeRowsInPlace()) {
       renderHomeShell(false);
@@ -1917,34 +2010,52 @@ async function runSearch(query) {
     save();
   }
   box.innerHTML = `<div class="streamLoading">${spin}<small>Searching "${html(query)}"…</small></div>`;
-  const results = await Promise.allSettled([
-    ...targets.map(({ addon, cat }) => Stremio.fetchCatalog(addon, cat.type, cat.id, { search: query }, true).then((items) => ({ addon, cat, items }))),
-    Cs3.searchAll(query).then((items) => ({ addon: { name: 'CS3' }, cat: {}, items })),
-  ]);
-  if ($('#searchInput')?.value.trim() !== query) return;
-
   // Movies + series combined, only titles matching the typed
-  // text, best match first (KING 2026-12-22).
+  // text, best match first (KING 2026-12-22). Partial paint:
+  // each source paints as it lands; a slow CS3/addon search
+  // must not hold back results already in.
   const norm = (x) => String(x || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
   const q = norm(query);
   const words = q.split(' ').filter(Boolean);
   const found = [];
-  for (const r of results) {
-    if (r.status !== 'fulfilled') continue;
-    for (const m of r.value.items) {
+  let pending = targets.length + 1;
+  let lastSig = '';
+  const paint = () => {
+    if ($('#searchInput')?.value.trim() !== query || !box.isConnected) return;
+    const all = dedupeSearchItems(found);
+    all.sort((a, b) => a.rank - b.rank);
+    const sig = pending + '|' + all.map(({ m }) => itemKey(m)).join('|');
+    if (sig === lastSig) return;
+    lastSig = sig;
+    if (!all.length) {
+      box.innerHTML = pending > 0
+        ? `<div class="streamLoading">${spin}<small>Searching "${html(query)}"…</small></div>`
+        : `<p style="color:var(--dim);text-align:center;padding:40px 0;">No results found for "${html(query)}".</p>`;
+      return;
+    }
+    box.innerHTML = `<div class="grid">${all.map(({ m }) => posterCard(m)).join('')}</div>` +
+      (pending > 0
+        ? `<div class="streamLoading">${spin}<small>Searching more…</small></div>` : '');
+  };
+  const addItems = (items) => {
+    for (const m of items || []) {
       const name = norm(m.name);
       if (!words.every((w) => name.includes(w))) continue;
       const rank = name === q ? 0 : name.startsWith(q) ? 1 : name.includes(q) ? 2 : 3;
       found.push({ m, rank });
     }
-  }
-  const all = dedupeSearchItems(found);
-  if (!all.length) {
-    box.innerHTML = `<p style="color:var(--dim);text-align:center;padding:40px 0;">No results found for "${html(query)}".</p>`;
-    return;
-  }
-  all.sort((a, b) => a.rank - b.rank);
-  box.innerHTML = `<div class="grid">${all.map(({ m }) => posterCard(m)).join('')}</div>`;
+  };
+  await Promise.allSettled([
+    ...targets.map(({ addon, cat }) => Stremio.fetchCatalog(addon, cat.type, cat.id, { search: query }, true)
+      .then((items) => { addItems(items); })
+      .catch(() => {})
+      .finally(() => { pending--; paint(); })),
+    Cs3.searchAll(query)
+      .then((items) => { addItems(items); })
+      .catch(() => {})
+      .finally(() => { pending--; paint(); }),
+  ]);
+  paint();
 }
 
 // ---------------------------------------------------------------------------
@@ -2008,10 +2119,28 @@ function renderDetailTab(layer, meta, activeTab) {
   $$('.dtTabBtn', layer).forEach((b) => b.classList.toggle('on', b.dataset.dtab === activeTab));
   const pane = $('#dtTabPane', layer);
   if (!pane) return;
+  // Same pane content: do not rebuild (episode thumbs and
+  // scroll flickered when meta landed with identical data).
+  const sig = activeTab + '|' + (meta._pending ? 'pending' : '') + '|' +
+    (activeTab === 'episodes'
+      ? (meta.videos || []).map((v) => v.id).join(',')
+      : activeTab === 'similar'
+        ? (meta.recommendations || []).map((m) => itemKey(m)).join(',') +
+          '|' + (meta.genres || []).join(',') + '|' + homeRows.length
+        : [meta.releaseInfo, meta.runtime, meta.imdbRating,
+           (meta.cast || []).join(','), (meta.director || []).join(',')].join('|'));
+  if (layer._dtTabSig === sig && pane.innerHTML) return;
+  layer._dtTabSig = sig;
   if (activeTab === 'episodes') {
-    pane.innerHTML = '<div id="dtEpisodes"></div>';
-    if (Array.isArray(meta.videos) && meta.videos.length) renderEpisodes(layer, meta);
-    else pane.innerHTML = '<p style="color:var(--dim);padding:16px 0;">No episodes found from installed meta addons.</p>';
+    if (Array.isArray(meta.videos) && meta.videos.length) {
+      pane.innerHTML = '<div id="dtEpisodes"></div>';
+      renderEpisodes(layer, meta);
+    } else if (meta._pending) {
+      // Meta still loading: "No episodes" here was wrong.
+      pane.innerHTML = `<div class="streamLoading">${spin}<small>Loading episodes…</small></div>`;
+    } else {
+      pane.innerHTML = '<p style="color:var(--dim);padding:16px 0;">No episodes found from installed meta addons.</p>';
+    }
   } else if (activeTab === 'similar') {
     const sims = Array.isArray(meta.recommendations) && meta.recommendations.length
       ? meta.recommendations : getSimilarItems(meta);
@@ -2036,7 +2165,19 @@ function renderDetailTab(layer, meta, activeTab) {
   }
 }
 
+let lastDetailOpen = { key: '', at: 0 };
+function detailAlreadyOpen(key) {
+  // Double tap stacked two detail layers for one title.
+  const top = topLayer();
+  if (top && top.classList.contains('detail') && top.dataset.detailKey === key) return true;
+  const now = Date.now();
+  if (lastDetailOpen.key === key && now - lastDetailOpen.at < 700) return true;
+  lastDetailOpen = { key, at: now };
+  return false;
+}
+
 async function openDetail(key) {
+  if (detailAlreadyOpen(key)) return;
   const base = getItem(key);
   if (!base) return;
   if (base.cs3Plugin) { openCs3Detail(key); return; }
@@ -2053,7 +2194,7 @@ async function openDetail(key) {
   const watched = isWatched(key);
   const isSeries = type === 'series';
   const initialTab = isSeries ? 'episodes' : 'similar';
-  let currentMeta = Object.assign({}, base);
+  let currentMeta = Object.assign({}, base, { _pending: true });
 
   const genreText = Array.isArray(base.genres) && base.genres.length
     ? base.genres.slice(0, 4).map(html).join(' &bull; ')
@@ -2061,6 +2202,7 @@ async function openDetail(key) {
 
   const layer = document.createElement('section');
   layer.className = 'layer detail';
+  layer.dataset.detailKey = key;
   layer.innerHTML = `<div class="dtFloating">
       ${tool('back', 'closeLayer', 'Back', '', 'dtBack', 24)}
     </div>
@@ -2123,8 +2265,11 @@ async function openDetail(key) {
   if (!layer.isConnected) return;
   if (!meta) {
     // No meta anywhere: stop the loading text, keep catalog data.
+    currentMeta._pending = false;
     const d0 = $('#dtDesc', layer);
     if (d0 && !base.description) d0.textContent = 'Details not available for this title yet.';
+    renderDetailTab(layer, currentMeta,
+      $('.dtTabBtn.on', layer)?.dataset.dtab || initialTab);
     return;
   }
   rememberItem(meta);
@@ -2156,22 +2301,25 @@ async function openDetail(key) {
   }
   applyLogo(meta);
   const ml = $('#dtMetaLine', layer);
-  if (ml) ml.innerHTML = formatMetaRow(meta);
+  if (ml && ml.innerHTML !== formatMetaRow(meta)) ml.innerHTML = formatMetaRow(meta);
   const gt = $('#dtGenreText', layer);
   if (gt && Array.isArray(meta.genres) && meta.genres.length) {
-    gt.innerHTML = meta.genres.slice(0, 4).map(html).join(' &bull; ');
+    const gHtml = meta.genres.slice(0, 4).map(html).join(' &bull; ');
+    if (gt.innerHTML !== gHtml) gt.innerHTML = gHtml;
   }
   const descEl = $('#dtDesc', layer);
-  if (descEl) descEl.textContent = meta.description || base.description || 'No description available.';
+  const descText = meta.description || base.description || 'No description available.';
+  if (descEl && descEl.textContent !== descText) descEl.textContent = descText;
 
   const credits = $('#dtCreditsBox', layer);
   if (credits) {
     const cast = Array.isArray(meta.cast) ? meta.cast.slice(0, 6).join(', ') : '';
     const dirs = Array.isArray(meta.director) ? meta.director.slice(0, 3).join(', ') : '';
-    credits.innerHTML = [
+    const creditsHtml = [
       cast ? `<div class="dtCredits"><b>Cast</b>${html(cast)}</div>` : '',
       dirs ? `<div class="dtCredits"><b>Directed by</b>${html(dirs)}</div>` : '',
     ].join('');
+    if (credits.innerHTML !== creditsHtml) credits.innerHTML = creditsHtml;
   }
 
   const curTab = $('.dtTabBtn.on', layer)?.dataset.dtab || initialTab;
@@ -2234,7 +2382,7 @@ function renderEpisodes(layer, meta, selectedSeason = null) {
     return `<button type="button" class="epRow${isLast ? ' lastEp' : ''}" data-do="playEp" data-key="${html(epKey)}" data-title="${html(label)}" data-imdb="${html(meta.id)}" data-ep="${html(ep.id)}">
       ${thumb ? `<img class="epThumb" loading="lazy" decoding="async" data-img-kind="bg" ${epImdb ? `data-imdb="${html(epImdb)}"` : ''}${imgFbAttr(epFb)} alt="" src="${html(thumb)}">` : '<div class="epThumb"></div>'}
       <div class="epMeta">
-        <strong>${eNum}. ${html(title)}${isLast ? ' <span class="epLastTag">Last played</span>' : ''}</strong>
+        <strong><span class="epTitle">${eNum}. ${html(title)}</span>${isLast ? '<span class="epLastTag">Last played</span>' : ''}</strong>
         ${ep.overview ? `<small>${html(ep.overview)}</small>` : ''}
       </div>
       <span class="epPlay">${icon('play', 16, true)}</span>
@@ -2340,7 +2488,8 @@ function dedupeEntries(entries) {
   const richness = (e) => {
     const st = e.stream || {};
     let n = 0;
-    if (Object.keys(st.behaviorHints?.proxyHeaders?.request || {}).length) n += 4;
+    n += Math.min(4, Object.keys(st.behaviorHints?.proxyHeaders?.request || {}).length) * 2;
+    if (Array.isArray(st.subtitles) && st.subtitles.length) n += 1;
     if (Number(st.behaviorHints?.videoSize) > 0) n += 2;
     if (st.behaviorHints?.filename) n += 1;
     if (e.cs3) n += 1;
@@ -2451,13 +2600,30 @@ function isSlowConnection() {
   return typeof c.downlink === 'number' && c.downlink > 0 && c.downlink < 2;
 }
 
+// Auto-pick cap: never above the display, never above
+// 1080p. 4K stays a manual link-box pick; auto only takes
+// it when nothing at/under the cap exists.
+function autoHeightCap() {
+  const dpr = window.devicePixelRatio || 1;
+  const shortSide = Math.min(screen.width || 0, screen.height || 0) * dpr;
+  return shortSide > 0 ? Math.min(1080, Math.round(shortSide)) : 1080;
+}
+function streamHeight(s) {
+  const txt = [s.name, s.title, s.description, s.behaviorHints?.filename]
+    .filter(Boolean).join(' ');
+  if (/\b(2160p|4k|uhd)\b/i.test(txt)) return 2160;
+  const m = txt.match(/\b(1440|1080|720|576|480|360)p\b/i);
+  return m ? Number(m[1]) : 0;
+}
 function autoPlayScore(s) {
   const txt = [s.name, s.title, s.description, s.behaviorHints?.filename].filter(Boolean).join(' ');
+  const h = streamHeight(s);
+  const overCap = h > autoHeightCap();
   if (isSlowConnection()) {
     // Slow mobile data: smaller file first so it can actually stream;
     // Hindi preference stays on top, CAM stays out.
     let score = -(streamSizeBytes(s) / (1024 * 1024 * 1024)) * 4;
-    if (/\b(2160p|4k)\b/i.test(txt)) score -= 10;
+    if (overCap) score -= 60;
     else if (/\b1080p\b/i.test(txt)) score += 4;
     else if (/\b720p\b/i.test(txt)) score += 10;
     if (/\b(hindi|hin|dual[- .]?audio|multi[- .]?audio)\b/i.test(txt)) score += 15;
@@ -2465,7 +2631,7 @@ function autoPlayScore(s) {
     return score;
   }
   let score = streamSizeBytes(s) / (1024 * 1024 * 1024); // bigger within the cap = better bitrate
-  if (/\b(2160p|4k)\b/i.test(txt)) score += 30;
+  if (overCap) score -= 60;
   else if (/\b1080p\b/i.test(txt)) score += 20;
   else if (/\b720p\b/i.test(txt)) score += 10;
   if (/\b(hindi|hin|dual[- .]?audio|multi[- .]?audio)\b/i.test(txt)) score += 15;
@@ -2715,11 +2881,10 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   const cs3Job = Cs3.installed().length ? (async () => {
     const addCross = (list) => {
       if (ctrl.signal.aborted) return;
+      // No first-wins dedupe here: pickFastest dedupes with
+      // the headers copy winning.
       for (const e of list || []) {
-        const dk = streamDedupKey(e.stream);
-        if (!dk || seen.has(dk)) continue;
-        seen.add(dk);
-        entries.push(e);
+        if (streamDedupKey(e.stream)) entries.push(e);
       }
     };
     try {
@@ -2742,10 +2907,9 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
       });
       if (!ctrl.signal.aborted) {
         for (const st of r.streams) {
-          const dk = streamDedupKey(st);
-          if (!dk || seen.has(dk)) continue;
-          seen.add(dk);
-          entries.push({ stream: st, addonName: r.addonName, playKey, displayTitle, imdbId });
+          if (streamDedupKey(st)) {
+            entries.push({ stream: st, addonName: r.addonName, playKey, displayTitle, imdbId });
+          }
         }
       }
     } catch (_) { /* one addon failing must not block auto play */ }
@@ -2810,6 +2974,16 @@ async function pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, o
   if (candidates.some(({ e }) => !isCamStream(e.stream))) {
     candidates = candidates.filter(({ e }) => !isCamStream(e.stream));
   }
+  // Over-cap (4K) only when nothing at/under the cap exists;
+  // resume last link exempt like the size cap below.
+  const heightCap = autoHeightCap();
+  const overHeight = candidates.filter(({ e }) =>
+    streamHeight(e.stream) > heightCap && e.stream.url !== lastUrl);
+  if (overHeight.length && overHeight.length < candidates.length) {
+    candidates = candidates.filter((c) => !overHeight.includes(c));
+  } else {
+    overHeight.length = 0;
+  }
   // Play button: 3 GB superfast limit (KING 2026-12-22).
   // Known-size files over 3 GB are out; unknown size stays.
   // Nothing under the cap: smallest known file wins.
@@ -2862,12 +3036,15 @@ async function pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, o
   // Continue Watching / resume: the last used link plays
   // first, no fastest-link race (KING 2026-12-22).
   if (isResume && lastCandidate) {
-    streamChoices = [
+    const resumeTail = entries.filter((e) => e !== lastCandidate.e &&
+      !byScore.some((c) => c.e === e) &&
+      !(epReq && episodeMismatch(e.stream, epReq.season, epReq.episode)));
+    streamChoices = dedupeEntries([
       lastCandidate.e,
       ...byScore.filter((c) => c !== lastCandidate).map(({ e }) => e),
-      ...entries.filter((e) => e !== lastCandidate.e &&
-        !byScore.some((c) => c.e === e)),
-    ];
+      ...resumeTail.filter((e) => !isCamStream(e.stream)),
+      ...resumeTail.filter((e) => isCamStream(e.stream)),
+    ]);
       launchStream(0);
     return;
   }
@@ -2930,14 +3107,20 @@ async function pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, o
   const orderedSet = new Set(ordered);
   const probeFailed = probeSet.filter((c) => !latencyByIndex.has(c.i) && !orderedSet.has(c));
   const unprobed = byScore.filter((c) => !probeSet.includes(c) && !orderedSet.has(c));
+  // Player source tail: wrong-episode links never enter the
+  // list at all, CAM sits at the very end.
   const tail = entries.filter((e) => !candidates.some((c) => c.e === e) &&
-    !overCap.some((c) => c.e === e));
+    !overCap.some((c) => c.e === e) &&
+    !overHeight.some((c) => c.e === e) &&
+    !(epReq && episodeMismatch(e.stream, epReq.season, epReq.episode)));
   streamChoices = dedupeEntries([
     ...ordered.map(({ e }) => e),
     ...unprobed.map(({ e }) => e),
     ...probeFailed.map(({ e }) => e),
     ...overCap.map(({ e }) => e),
-    ...tail,
+    ...overHeight.map(({ e }) => e),
+    ...tail.filter((e) => !isCamStream(e.stream)),
+    ...tail.filter((e) => isCamStream(e.stream)),
   ]);
   await Promise.race([
     metaPromise,
@@ -3145,15 +3328,11 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
     const cs3Job = Cs3.installed().length ? (async () => {
       const addCross = (list) => {
         if (ctrl.signal.aborted || activeStreamAbort !== ctrl) return;
-        let added = false;
-        for (const e of list || []) {
-          const dk = streamDedupKey(e.stream);
-          if (!dk || seenKeys.has(dk)) continue;
-          seenKeys.add(dk);
-          streamChoices.push(e);
-          added = true;
-        }
-        if (added) paintSheet();
+        const fresh = (list || []).filter((e) => streamDedupKey(e.stream));
+        if (!fresh.length) return;
+        // Headers copy wins over a bare duplicate.
+        streamChoices = dedupeEntries([...streamChoices, ...fresh]);
+        paintSheet();
       };
       try {
         const cross = await Cs3.crossEntries({
@@ -3173,12 +3352,9 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
             imdbId,
           });
           if (!ctrl.signal.aborted && activeStreamAbort === ctrl) {
-            for (const s of r.streams) {
-              const dk = streamDedupKey(s);
-              if (!dk || seenKeys.has(dk)) continue;
-              seenKeys.add(dk);
-              streamChoices.push({ stream: s, addonName: r.addonName, playKey, displayTitle, imdbId });
-            }
+            const fresh = r.streams.filter((s) => streamDedupKey(s))
+              .map((s) => ({ stream: s, addonName: r.addonName, playKey, displayTitle, imdbId }));
+            if (fresh.length) streamChoices = dedupeEntries([...streamChoices, ...fresh]);
           }
         } catch (e) {
           if (!ctrl.signal.aborted) {
@@ -3221,13 +3397,16 @@ function launchStream(idx) {
   const isDirect = !!s.url && /^(https?|rtsp):\/\//i.test(s.url) && !isLandingPageUrl(s.url);
   const directRows = [];
   if (isDirect) {
-    const seenUrls = new Set();
-    for (const e of streamChoices) {
+    // Player source list rules, whatever path built the list:
+    // wrong episode out, CAM at the tail, headers copy wins.
+    const epReq = playKeyEpisode(entry.playKey);
+    const orderedChoices = dedupeEntries(streamChoices)
+      .filter((e) => e === entry ||
+        !(epReq && episodeMismatch(e.stream, epReq.season, epReq.episode)));
+    const camTail = orderedChoices.filter((e) => e !== entry && isCamStream(e.stream));
+    const mainChoices = orderedChoices.filter((e) => !camTail.includes(e));
+    for (const e of [...mainChoices, ...camTail]) {
       if (!e.stream?.url || !/^(https?|rtsp):\/\//i.test(e.stream.url) || isLandingPageUrl(e.stream.url)) continue;
-      // Same link from two addons (HdHub + 4KHDHub) must not be
-      // retried again and again when it dies (KING 2026-12-22).
-      if (seenUrls.has(e.stream.url)) continue;
-      seenUrls.add(e.stream.url);
       const lbl = String(e.stream.name || e.addonName || 'Source').replace(/\s+/g, ' ').trim().slice(0, 300);
       const sub = String(e.stream.title || e.stream.description || e.addonName || '').replace(/\s+/g, ' ').trim().slice(0, 500);
       const hdrs = e.stream.behaviorHints?.proxyHeaders?.request;
@@ -3235,9 +3414,16 @@ function launchStream(idx) {
       // same Stremio/CloudStream label as the link box
       // (KING 2026-12-23). Headers stay at index 4 (null when
       // none), origin at index 5.
+      // External subtitles ride at index 6 so the player can
+      // offer them in the subtitle panel (CS3 subs included).
+      const subs = (Array.isArray(e.stream.subtitles) ? e.stream.subtitles : [])
+        .filter((x) => x && /^https?:\/\//i.test(x.url || ''))
+        .slice(0, 20)
+        .map((x) => ({ lang: String(x.lang || x.name || 'Subtitle'), url: x.url }));
       const row = [lbl, sub, e.stream.url, e === entry ? 1 : 0,
         (hdrs && typeof hdrs === 'object' && Object.keys(hdrs).length) ? hdrs : null,
-        e.cs3 ? 'CloudStream' : 'Stremio'];
+        e.cs3 ? 'CloudStream' : 'Stremio',
+        subs.length ? subs : null];
       directRows.push(row);
       if (directRows.length >= 60) break;
     }

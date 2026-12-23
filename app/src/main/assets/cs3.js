@@ -495,7 +495,7 @@ const Cs3 = (() => {
     const p = installed().find((x) => x.id === row.cs3Plugin) || activePlugin();
     if (!p || !providerOn(p, row.cs3Provider)) return [];
     const r = await call(
-      { op: 'mainPage', id: p.id, name: p.name, provider: row.cs3Provider, page }, 60000);
+      { op: 'mainPage', id: p.id, name: p.name, provider: row.cs3Provider, page }, 120000);
     if (!r.ok) return [];
     const match = (r.rows || []).find((x) => x.title === row.cs3RowTitle) || (r.rows || [])[0];
     return match ? cleanItems(match.items) : [];
@@ -822,7 +822,9 @@ const Cs3 = (() => {
   async function linkEntries(plugin, provider, data, title, playKey, force = false) {
     if (!plugin) throw new Error('Plugin not installed');
     if (!providerOn(plugin, provider)) return [];
-    const cacheKey = plugin.id + '|' + provider + '|' + data;
+    // playKey in the key: episode filtering and entry stamps
+    // differ per episode, a shared cache served wrong ones.
+    const cacheKey = plugin.id + '|' + provider + '|' + data + '|' + (playKey || '');
     if (!force && linksCache.has(cacheKey)) {
       const hit = linksCache.get(cacheKey);
       // Clone: cross-link code stamps title/playKey on entries,
@@ -842,10 +844,16 @@ const Cs3 = (() => {
     const r = await call({ op: 'links', id: plugin.id, name: plugin.name, provider, data }, 180000);
     if (!r.ok) throw new Error(r.error || 'No links');
     const epMatch = String(playKey || '').match(/\|s(\d+)e(\d+)$/i);
-    const seen = new Set();
+    const byUrl = new Map();
     const entries = [];
+    // CS3 subtitles from loadLinks: attach to every entry so
+    // they reach the player's subtitle panel.
+    const cs3Subs = (Array.isArray(r.subs) ? r.subs : [])
+      .filter((x) => x && /^https?:\/\//i.test(x.url || ''))
+      .slice(0, 20)
+      .map((x) => ({ lang: String(x.lang || 'Subtitle'), url: x.url }));
     for (const l of r.links || []) {
-      if (!l.url || seen.has(l.url)) continue;
+      if (!l.url) continue;
       const text = [l.name, l.source].filter(Boolean).join(' ');
       if (epMatch) {
         const wantS = Number(epMatch[1]); const wantE = Number(epMatch[2]);
@@ -859,7 +867,6 @@ const Cs3 = (() => {
           if (m && (Number(m[1]) !== wantS || Number(m[2]) !== wantE)) continue;
         }
       }
-      seen.add(l.url);
       // No repeated name in the detail below (KING 2026-12-23):
       // only the part not already in the name above.
       const linkName = l.name || l.source || provider;
@@ -884,11 +891,12 @@ const Cs3 = (() => {
       const sizeM = text.match(/(\d+(?:\.\d+)?)\s*(GiB|GB|MiB|MB)\b/i);
       const videoSize = sizeM
         ? Math.round(parseFloat(sizeM[1]) * (/g/i.test(sizeM[2]) ? 1073741824 : 1048576)) : 0;
-      entries.push({
+      const entry = {
         stream: {
           url: l.url,
           name: linkName,
           title: detail,
+          ...(cs3Subs.length ? { subtitles: cs3Subs } : {}),
           behaviorHints: {
             ...(videoSize ? { videoSize } : {}),
             proxyHeaders: { request: reqHeaders },
@@ -901,7 +909,18 @@ const Cs3 = (() => {
         playKey,
         imdbId: '',
         cs3: { pluginId: plugin.id, pluginName: plugin.name, provider },
-      });
+      };
+      // Same URL twice: the copy with headers (then quality)
+      // wins, not whichever arrived first.
+      const richness = Object.keys(reqHeaders).length * 2 + (Number(l.quality) || 0) / 10000;
+      const oldEntry = byUrl.get(l.url);
+      if (!oldEntry) {
+        byUrl.set(l.url, { entry, richness });
+        entries.push(entry);
+      } else if (richness > oldEntry.richness) {
+        entries[entries.indexOf(oldEntry.entry)] = entry;
+        byUrl.set(l.url, { entry, richness });
+      }
     }
     // Empty results are not cached: the next attempt tries again,
     // dead/empty will not stay stuck for 90s.
@@ -1320,10 +1339,21 @@ async function openCs3Switch() {
 // --- CS3 play: same rules as addons ---
 // Tap = direct fastest play (no link box), long press/manual
 // = link box. CW/resume = last link first, outside the cap.
-async function cs3Play(detail, data, title, playKey, manual) {
+async function cs3Play(detail, data, title, playKey, manual, refreshDetail = null) {
+  let curDetail = detail;
+  let curData = data;
+  const fetchEntries = async (force, onPartial) => {
+    // Refresh must reload the detail too: links fetched from
+    // a stale detail's episode data stay stale however often
+    // the link box refreshes.
+    if (force && refreshDetail) {
+      const fresh = await refreshDetail().catch(() => null);
+      if (fresh && fresh.detail) { curDetail = fresh.detail; curData = fresh.data; }
+    }
+    return Cs3.mergedEntries(curDetail, curData, title, playKey, force, onPartial);
+  };
   if (manual) {
-    await openEntriesPicker(title, playKey, (force, onPartial) =>
-      Cs3.mergedEntries(detail, data, title, playKey, force, onPartial));
+    await openEntriesPicker(title, playKey, fetchEntries);
     return;
   }
   if (streamSheetOpen() || $('.layer.playLoading')) return;
@@ -1371,8 +1401,7 @@ async function cs3Play(detail, data, title, playKey, manual) {
     return;
   }
   await pickFastestAndLaunch(entries, sheetLayer, playKey, Promise.resolve(), () =>
-    openEntriesPicker(title, playKey, (force, onPartial) =>
-      Cs3.mergedEntries(detail, data, title, playKey, force, onPartial)));
+    openEntriesPicker(title, playKey, fetchEntries));
 }
 
 function cs3EpisodeId(e) { return 's' + (e.season || 1) + 'e' + (e.episode || 0); }
@@ -1430,9 +1459,19 @@ async function playTitleCs3(key, manual) {
     const ep = sorted.find((e) => cs3EpisodeId(e) === lastEpId) ||
       sorted.find((e) => (e.season || 1) > 0) || sorted[0];
     const title = detail.name + ' · S' + (ep.season || 1) + ' E' + (ep.episode || 0);
-    await cs3Play(detail, ep.data, title, baseKey + '|' + cs3EpisodeId(ep), manual);
+    const epId = cs3EpisodeId(ep);
+    await cs3Play(detail, ep.data, title, baseKey + '|' + epId, manual, async () => {
+      const fresh = await Cs3.loadDetail(item, true);
+      rememberCs3Episodes(item, fresh);
+      const fep = (fresh.episodes || []).find((e) => cs3EpisodeId(e) === epId);
+      return fep ? { detail: fresh, data: fep.data } : null;
+    });
   } else {
-    await cs3Play(detail, detail.data, detail.name, key, manual);
+    await cs3Play(detail, detail.data, detail.name, key, manual, async () => {
+      const fresh = await Cs3.loadDetail(item, true);
+      rememberCs3Episodes(item, fresh);
+      return { detail: fresh, data: fresh.data };
+    });
   }
 }
 
@@ -1450,9 +1489,18 @@ async function playContinueCs3(pk, manual) {
     const epId = pk.split('|')[1];
     const ep = detail.episodes.find((e) => cs3EpisodeId(e) === epId) || detail.episodes[0];
     const title = v.title || (detail.name + ' · S' + (ep.season || 1) + ' E' + (ep.episode || 0));
-    await cs3Play(detail, ep.data, title, pk, manual);
+    await cs3Play(detail, ep.data, title, pk, manual, async () => {
+      const fresh = await Cs3.loadDetail(item, true);
+      rememberCs3Episodes(item, fresh);
+      const fep = (fresh.episodes || []).find((e) => cs3EpisodeId(e) === epId);
+      return fep ? { detail: fresh, data: fep.data } : null;
+    });
   } else {
-    await cs3Play(detail, detail.data, v.title || detail.name, pk, manual);
+    await cs3Play(detail, detail.data, v.title || detail.name, pk, manual, async () => {
+      const fresh = await Cs3.loadDetail(item, true);
+      rememberCs3Episodes(item, fresh);
+      return { detail: fresh, data: fresh.data };
+    });
   }
 }
 
@@ -1505,7 +1553,12 @@ async function playCs3EpisodeByKey(epKey, manual) {
   const ep = (detail.episodes || []).find((e) => cs3EpisodeId(e) === epId);
   if (!ep) { notify('Episode not found'); return; }
   const title = detail.name + ' · S' + (ep.season || 1) + ' E' + (ep.episode || 0);
-  await cs3Play(detail, ep.data, title, epKey, manual);
+  await cs3Play(detail, ep.data, title, epKey, manual, async () => {
+    const fresh = await Cs3.loadDetail(item, true);
+    rememberCs3Episodes(item, fresh);
+    const fep = (fresh.episodes || []).find((e) => cs3EpisodeId(e) === epId);
+    return fep ? { detail: fresh, data: fep.data } : null;
+  });
 }
 
 async function openCs3Detail(key) {
@@ -1519,7 +1572,7 @@ async function openCs3Detail(key) {
   const saved = isSaved(key);
   const liked = isLiked(key);
   const watched = isWatched(key);
-  let currentMeta = cs3DetailMeta(item, null);
+  let currentMeta = Object.assign(cs3DetailMeta(item, null), { _pending: true });
   // Cached match paints in the first frame: logo/background/
   // rating/cast must not wait for the native plugin load
   // when the metadata is already on the phone.
@@ -1556,6 +1609,7 @@ async function openCs3Detail(key) {
 
   const layer = document.createElement('section');
   layer.className = 'layer detail';
+  layer.dataset.detailKey = key;
   layer.innerHTML = `<div class="dtFloating">
       ${tool('back', 'closeLayer', 'Back', '', 'dtBack', 24)}
     </div>
@@ -1591,6 +1645,9 @@ async function openCs3Detail(key) {
   const renderTabs = () => {
     const tabs = $('#dtTabs', layer);
     if (!tabs) return;
+    const tabSig = (isSeries ? 's' : 'm') + activeTab;
+    if (tabs.dataset.sig === tabSig && tabs.innerHTML) return;
+    tabs.dataset.sig = tabSig;
     tabs.innerHTML = `
       ${isSeries ? `<button type="button" class="dtTabBtn${activeTab === 'episodes' ? ' on' : ''}" data-dtab="episodes">Episodes</button>` : ''}
       <button type="button" class="dtTabBtn${activeTab === 'similar' ? ' on' : ''}" data-dtab="similar">More Like This</button>
@@ -1687,8 +1744,10 @@ async function openCs3Detail(key) {
   try { detail = await Cs3.loadDetail(item, false, paintMetaEarly); }
   catch (e) {
     if (!layer.isConnected) return;
+    currentMeta._pending = false;
     const d0 = $('#dtDesc', layer);
     if (d0) d0.textContent = e.message || 'Details not available for this title yet.';
+    renderDetailTab(layer, currentMeta, activeTab);
     return;
   }
   if (!layer.isConnected) return;
@@ -1741,21 +1800,24 @@ async function openCs3Detail(key) {
     if (t) t.textContent = currentMeta.name;
   }
   const ml = $('#dtMetaLine', layer);
-  if (ml) ml.innerHTML = formatMetaRow(currentMeta);
+  if (ml && ml.innerHTML !== formatMetaRow(currentMeta)) ml.innerHTML = formatMetaRow(currentMeta);
   const gt = $('#dtGenreText', layer);
   if (gt && currentMeta.genres.length) {
-    gt.innerHTML = currentMeta.genres.slice(0, 4).map(html).join(' &bull; ');
+    const gHtml = currentMeta.genres.slice(0, 4).map(html).join(' &bull; ');
+    if (gt.innerHTML !== gHtml) gt.innerHTML = gHtml;
   }
   const descEl = $('#dtDesc', layer);
-  if (descEl) descEl.textContent = currentMeta.description || 'No description available.';
+  const descText = currentMeta.description || 'No description available.';
+  if (descEl && descEl.textContent !== descText) descEl.textContent = descText;
   const credits = $('#dtCreditsBox', layer);
   if (credits) {
     const cast = currentMeta.cast.slice(0, 6).join(', ');
     const dirs = currentMeta.director.slice(0, 3).join(', ');
-    credits.innerHTML = [
+    const creditsHtml = [
       cast ? `<div class="dtCredits"><b>Cast</b>${html(cast)}</div>` : '',
       dirs ? `<div class="dtCredits"><b>Directed by</b>${html(dirs)}</div>` : '',
     ].join('');
+    if (credits.innerHTML !== creditsHtml) credits.innerHTML = creditsHtml;
   }
   renderTabs();
   renderDetailTab(layer, currentMeta, activeTab);

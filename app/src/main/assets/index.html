@@ -627,11 +627,12 @@
       .epRow { display: flex; align-items: center; gap: 12px; width: 100%; padding: 11px 0; border-bottom: 1px solid rgba(255,255,255,.07); text-align: left; }
       .epThumb { width: 112px; height: 64px; border-radius: 8px; object-fit: cover; background: #1a1a1f; flex-shrink: 0; }
       .epMeta { flex: 1; min-width: 0; }
-      .epMeta strong { display: block; font-size: 14px; font-weight: 700; color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .epMeta strong { display: flex; align-items: center; gap: 5px; font-size: 14px; font-weight: 700; color: #fff; }
+      .epTitle { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
       .epMeta small { display: block; font-size: 12px; color: var(--dim); margin-top: 3px; line-height: 1.32; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
       .epPlay { width: 34px; height: 34px; border-radius: 99px; background: rgba(255,255,255,.12); color: #fff; display: grid; place-items: center; flex-shrink: 0; }
       .epRow.lastEp { background: rgba(255,255,255,.05); border-radius: 10px; padding: 11px 8px; }
-      .epLastTag { font-size: 9.5px; font-weight: 760; letter-spacing: .3px; padding: 2px 6px; border-radius: 4px; background: rgba(229,9,20,.82); color: #fff; margin-left: 6px; vertical-align: middle; text-transform: uppercase; }
+      .epLastTag { display: inline-flex; align-items: center; flex: none; font-size: 7.5px; font-weight: 760; letter-spacing: .2px; line-height: 1; padding: 2.5px 5px 2.5px 6px; border-radius: 99px; background: rgba(229,9,20,.82); color: #fff; text-transform: uppercase; white-space: nowrap; }
 
       /* ===== Catalog Manager ===== */
       .catCard {

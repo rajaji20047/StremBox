@@ -145,6 +145,18 @@ class PlayerActivity : AppCompatActivity() {
     private val triedSourceUrls = mutableSetOf<String>()
     private var triedZeroRestart = false
     @Volatile private var userPaused = false
+    // Paused by a transient audio-focus loss (call/other app):
+    // resume on gain, unlike a user pause.
+    @Volatile private var focusPaused = false
+    @Volatile private var lastPosAdvanceAtMs = 0L
+    @Volatile private var watchdogGen = -1
+    private var failedEpisodeIdx = -1
+    // sendState source lookup cache: parsing sourcesJson on
+    // every 500ms tick was pure churn.
+    private var cachedSourcesRef: String? = null
+    private var cachedSourceUrl: String? = null
+    private var cachedSourceIndex = -1
+    private var cachedSourceLabel = ""
     private var wasPlayingBeforePause = false
     private var lastProgressSaveAtMs = 0L
     private var mpvRetryCount = 0
@@ -416,6 +428,10 @@ class PlayerActivity : AppCompatActivity() {
                     }
                     override fun surfaceDestroyed(holder: SurfaceHolder) {
                         mpvSurfaceReady = false
+                        // Detach resets the sent size: a recreated
+                        // surface at the same size still needs
+                        // android-surface-size resent.
+                        lastSurfaceSize = ""
                         mpvExec { m ->
                             if (mpvSurfaceAttached) {
                                 mpvSurfaceAttached = false
@@ -663,28 +679,55 @@ class PlayerActivity : AppCompatActivity() {
     // Other apps (YouTube etc.) must stop when StremBox plays
     // (KING 2026-12-22): request audio focus on every start.
     private fun requestAudioFocus() {
-        // Reuse the same request (KING 2026-12-22): on every start a
-        // new request sent LOSS to the old one, and the listener
-        // paused playback -- that is why auto play did not happen
-        // on source change, in every player.
-        if (audioFocusRequest != null) return
+        // Same request object reused (KING 2026-12-22): a new
+        // request sent LOSS to the old one and paused playback
+        // on source change. But re-request with that same
+        // object on every play: after another app took focus,
+        // the stale object alone never won it back.
         try {
             val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            val attrs = AndroidAudioAttributes.Builder()
-                .setUsage(AndroidAudioAttributes.USAGE_MEDIA)
-                .setContentType(AndroidAudioAttributes.CONTENT_TYPE_MOVIE)
-                .build()
-            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                .setAudioAttributes(attrs)
-                .setOnAudioFocusChangeListener { change ->
-                    if (change == AudioManager.AUDIOFOCUS_LOSS ||
-                        change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
-                    ) {
-                        handler.post { if (!userPaused) handleCommand("pause", 0.0) }
+            var req = audioFocusRequest
+            if (req == null) {
+                val attrs = AndroidAudioAttributes.Builder()
+                    .setUsage(AndroidAudioAttributes.USAGE_MEDIA)
+                    .setContentType(AndroidAudioAttributes.CONTENT_TYPE_MOVIE)
+                    .build()
+                req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(attrs)
+                    .setOnAudioFocusChangeListener { change ->
+                        handler.post {
+                            when (change) {
+                                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+                                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                                    if (!userPaused && mpvActive) {
+                                        focusPaused = true
+                                        mpvExec { it.setPropertyBoolean("pause", true) }
+                                        evalJs("UI.buffering(false)")
+                                        sendState()
+                                    }
+                                }
+                                AudioManager.AUDIOFOCUS_LOSS -> {
+                                    if (!userPaused && mpvActive) {
+                                        focusPaused = false
+                                        userPaused = true
+                                        mpvExec { it.setPropertyBoolean("pause", true) }
+                                        evalJs("UI.buffering(false)")
+                                        sendState()
+                                    }
+                                }
+                                AudioManager.AUDIOFOCUS_GAIN -> {
+                                    if (focusPaused && !userPaused && mpvActive) {
+                                        focusPaused = false
+                                        mpvExec { it.setPropertyBoolean("pause", false) }
+                                        sendState()
+                                    }
+                                }
+                            }
+                        }
                     }
-                }
-                .build()
-            audioFocusRequest = req
+                    .build()
+                audioFocusRequest = req
+            }
             am.requestAudioFocus(req)
         } catch (_: Throwable) {}
     }
@@ -731,6 +774,7 @@ class PlayerActivity : AppCompatActivity() {
         chapters = emptyList()
         playbackStopped = false
         playbackStartedAtMs = System.currentTimeMillis()
+        lastPosAdvanceAtMs = playbackStartedAtMs
         plog(
             "start gen=$gen sameLive=$sameLive " +
                 "seekMs=$safeSeek paused=$userPaused source=${PlayerLogs.safeUrl(streamUrl)}",
@@ -766,6 +810,7 @@ class PlayerActivity : AppCompatActivity() {
             // Stop, vo=null + force-window=no, detach once. The
             // MPV instance itself stays alive for the next load
             // (idle=yes) and is only destroyed in onDestroy.
+            lastSurfaceSize = ""
             mpvExec { m ->
                 m.command(arrayOf("stop"))
                 if (mpvSurfaceAttached) {
@@ -1153,8 +1198,8 @@ class PlayerActivity : AppCompatActivity() {
         // 2026-12-23 log: PSS stable 271-286MB, cache caps
         // already 32+8MiB, still oom_kill). 8 samples is
         // ~0.3s at 24fps, plenty for display-vdrop pacing.
-        val vdq = m.setOptionString("vd-queue-max-samples", "8")
-        m.setOptionString("vd-queue-max-bytes", "24MiB")
+        val vdq = m.setOptionString("vd-queue-max-samples", "6")
+        m.setOptionString("vd-queue-max-bytes", "12MiB")
         m.setOptionString("vd-queue-max-secs", "2")
         if (vdq != 0) plog("vd-queue option rejected rc=$vdq")
         // Smooth playback (KING 2026-12-23), normal-player
@@ -1179,6 +1224,13 @@ class PlayerActivity : AppCompatActivity() {
         // never open at all.
         m.setOptionString("demuxer-lavf-o", "protocol_whitelist=[file,crypto,data,http,https,tcp,tls,rtsp,udp]")
         m.setOptionString("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5")
+        // A dead host must fail into source fallback, not hang
+        // the loading ring forever (watchdog is the backstop).
+        m.setOptionString("network-timeout", "20")
+        // HLS Auto cap: variant selection stays at/under
+        // ~1080p bitrate; a manual quality pick loads that
+        // variant playlist directly and is not capped.
+        m.setOptionString("hls-bitrate", "10000000")
         // KING 2026-12-21: MPV keeps 30s ahead cache.
         // cache-secs stays the 30s target; the byte caps are
         // the memory ceiling. 192+32MiB was OOM-killed, then
@@ -1192,11 +1244,18 @@ class PlayerActivity : AppCompatActivity() {
         // the 3GB pick cap for a typical episode/movie; a
         // fatter stream just banks fewer seconds. No
         // cache-pause: play does not wait for the full bank.
+        // Fourth kill (KING 2026-12-23 16:01 log): PSS
+        // 358MB (gfx 126, native 104) killed with avail
+        // 1909MB and lowMem=false -- this phone's vendor
+        // killer caps the app itself near ~350MB, system
+        // headroom does not save it. Peak must sit well
+        // under that: demuxer ceiling 16+4MiB (still ~15s
+        // of an 8.5Mbps stream banked), frame queue 12MiB.
         m.setOptionString("cache", "yes")
         m.setOptionString("cache-secs", "30")
         m.setOptionString("demuxer-readahead-secs", "30")
-        m.setOptionString("demuxer-max-bytes", "32MiB")
-        m.setOptionString("demuxer-max-back-bytes", "8MiB")
+        m.setOptionString("demuxer-max-bytes", "16MiB")
+        m.setOptionString("demuxer-max-back-bytes", "4MiB")
         m.setOptionString("user-agent", DEFAULT_UA)
         // Zoom must not move subtitle position.
         m.setOptionString("sub-use-margins", "yes")
@@ -1308,9 +1367,10 @@ class PlayerActivity : AppCompatActivity() {
                                 t to at
                             }
                         } catch (_: Throwable) { emptyList() }
+                        addExternalSubsLocked(m)
                         var tracks = readMpvTracksLocked(m)
                         tracks = applyAudioChoiceLocked(m, tracks.first) to tracks.second
-                        val video = readMpvVideoTracksLocked(m)
+                        val video = capAutoVideoLocked(m, readMpvVideoTracksLocked(m))
                         mpvSurroundBoost = mpvSurroundBoostLocked(m)
                         // Re-apply the user's subtitle pick (label
                         // match, unique only); no pick = stays off.
@@ -1369,7 +1429,7 @@ class PlayerActivity : AppCompatActivity() {
                         if (durSec2 > 0.0) lastDurationMs = (durSec2 * 1000.0).toLong()
                         var tracks = readMpvTracksLocked(m)
                         tracks = applyAudioChoiceLocked(m, tracks.first) to tracks.second
-                        val video = readMpvVideoTracksLocked(m)
+                        val video = capAutoVideoLocked(m, readMpvVideoTracksLocked(m))
                         mpvSurroundBoost = mpvSurroundBoostLocked(m)
                         handler.post {
                             if (destroyed || !mpvActive || gen != playbackGeneration) return@post
@@ -1456,7 +1516,11 @@ class PlayerActivity : AppCompatActivity() {
             if (destroyed || !mpvActive || mpvActiveGen != playbackGeneration) return
             when (property) {
                 "time-pos" -> if (value >= 0.0 && mpvFileLoaded) {
-                    lastPositionMs = (value * 1000.0).toLong()
+                    val newPosMs = (value * 1000.0).toLong()
+                    if (newPosMs > lastPositionMs + 250L) {
+                        lastPosAdvanceAtMs = System.currentTimeMillis()
+                    }
+                    lastPositionMs = newPosMs
                     if (mpvRetryCount > 0 && mpvRetryAtPosMs >= 0L &&
                         lastPositionMs > mpvRetryAtPosMs + 30_000L
                     ) {
@@ -1688,6 +1752,10 @@ class PlayerActivity : AppCompatActivity() {
         } else {
             null
         }
+        // Manual pick exists but its label is duplicated on
+        // this source: keep whatever is selected instead of
+        // letting Hindi auto-select override the user's pick.
+        if (wanted != null && manual == null) return audio
         fun hindiScore(t: MpvTrackChoice): Int = when {
             t.lang.lowercase(Locale.ROOT) in setOf("hi", "hin", "hindi") -> 2
             Regex("(?i)\\b(hindi|hin)\\b").containsMatchIn(t.title) -> 1
@@ -1727,18 +1795,91 @@ class PlayerActivity : AppCompatActivity() {
         return video to auto
     }
 
+    // Auto quality cap for multi-track (DASH) streams: vid
+    // auto picks the tallest track (4K decode on a 1080p
+    // phone). Cap at display/1080p; a manual pick (vid id)
+    // is never touched.
+    @Volatile private var cachedHeightCap = 0
+    private fun autoHeightCap(): Int {
+        if (cachedHeightCap > 0) return cachedHeightCap
+        val dm = resources.displayMetrics
+        val shortSide = min(dm.widthPixels, dm.heightPixels)
+        cachedHeightCap = if (shortSide > 0) min(1080, shortSide) else 1080
+        return cachedHeightCap
+    }
+
+    private fun capAutoVideoLocked(
+        m: MPVLib,
+        video: Pair<List<MpvTrackChoice>, Boolean>,
+    ): Pair<List<MpvTrackChoice>, Boolean> {
+        if (!video.second) return video
+        val cap = autoHeightCap()
+        val selected = video.first.firstOrNull { it.selected } ?: return video
+        if (selected.height <= cap) return video
+        val pick = video.first.filter { it.height in 1..cap }
+            .maxByOrNull { it.height } ?: return video
+        m.setPropertyInt("vid", pick.id)
+        plog("quality auto-cap ${selected.height}p -> ${pick.height}p cap=$cap")
+        return video.first.map { it.copy(selected = it.id == pick.id) } to true
+    }
+
+    // External subtitles (CS3/addon) for the active source,
+    // row index 6: added cached (not selected — subtitles
+    // stay OFF until a panel pick), then they show in the
+    // subtitle panel like embedded tracks.
+    private fun addExternalSubsLocked(m: MPVLib) {
+        try {
+            val arr = JSONArray(sourcesJson)
+            var subs: JSONArray? = null
+            for (i in 0 until arr.length()) {
+                val r = arr.optJSONArray(i) ?: continue
+                if (r.optString(2) == streamUrl) {
+                    subs = r.optJSONArray(6)
+                    break
+                }
+            }
+            if (subs == null) return
+            val seen = HashSet<String>()
+            var added = 0
+            for (i in 0 until subs.length()) {
+                if (added >= 20) break
+                val o = subs.optJSONObject(i) ?: continue
+                val url = o.optString("url").trim()
+                if (!(url.startsWith("http://") || url.startsWith("https://"))) continue
+                if (!seen.add(url)) continue
+                val lang = o.optString("lang").ifBlank { "Subtitle" }
+                m.command(arrayOf("sub-add", url, "cached", lang, lang))
+                added++
+            }
+            if (added > 0) plog("external subs added=$added")
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun refreshMpvTracks() {
         if (!mpvActive) return
         val gen = playbackGeneration
         mpvExec { m ->
             var tracks = readMpvTracksLocked(m)
             tracks = applyAudioChoiceLocked(m, tracks.first) to tracks.second
-            val video = readMpvVideoTracksLocked(m)
+            val video = capAutoVideoLocked(m, readMpvVideoTracksLocked(m))
             mpvSurroundBoost = mpvSurroundBoostLocked(m)
             // Late tracks must not auto-turn subtitles on.
             if (subChoiceLabel == null && tracks.second.any { it.selected }) {
                 m.setPropertyString("sid", "no")
                 tracks = tracks.first to tracks.second.map { it.copy(selected = false) }
+            }
+            // A subtitle pick re-applies only on a unique label;
+            // duplicates keep the current selection untouched.
+            val wantedSub = subChoiceLabel
+            if (wantedSub != null && tracks.second.none { it.selected }) {
+                val matches = tracks.second.filter { it.label == wantedSub }
+                if (matches.size == 1) {
+                    m.setPropertyInt("sid", matches[0].id)
+                    tracks = tracks.first to tracks.second.map {
+                        it.copy(selected = it.id == matches[0].id)
+                    }
+                }
             }
             handler.post {
                 if (!destroyed && gen == playbackGeneration) {
@@ -2122,11 +2263,36 @@ class PlayerActivity : AppCompatActivity() {
                 }
                 if (!destroyed && overlayReady) {
                     val nowMs = System.currentTimeMillis()
+                    // Chapters only need the 1s cadence (skip
+                    // pill); fast cadence for them churned
+                    // sendState twice a second all movie long.
                     val fastCadence = panelOpen || userPaused ||
-                        isBuffering || !hasReportedStart || chapters.isNotEmpty()
+                        isBuffering || !hasReportedStart
                     if (fastCadence || nowMs - lastTickSendAtMs >= 1_000L) {
                         lastTickSendAtMs = nowMs
                         sendState()
+                    }
+                    // Loading watchdog: no first frame in 40s, or
+                    // buffering with no position advance for 45s,
+                    // falls into the same reconnect/next-source
+                    // path as a stream error instead of hanging.
+                    if (mpvActive && !playbackStopped && !userPaused &&
+                        !focusPaused && watchdogGen != playbackGeneration
+                    ) {
+                        val noFrame = !mpvFirstFrameRendered &&
+                            nowMs - playbackStartedAtMs > 40_000L
+                        val stalled = hasReportedStart && isBuffering &&
+                            lastPosAdvanceAtMs > 0L &&
+                            nowMs - lastPosAdvanceAtMs > 45_000L
+                        if (noFrame || stalled) {
+                            watchdogGen = playbackGeneration
+                            plog("watchdog fallback noFrame=$noFrame stalled=$stalled")
+                            // No frame at all: next source first,
+                            // reconnecting the same dead load last.
+                            if (!(noFrame && tryNextSource(lastPositionMs, playbackGeneration))) {
+                                handleStreamEnd(playbackGeneration, false, true)
+                            }
+                        }
                     }
                     // Save resume point every 5s while playing, so a crash
                     // or force-stop does not lose the whole session.
@@ -2344,7 +2510,7 @@ class PlayerActivity : AppCompatActivity() {
         if (!overlayReady) return
         val posMs = max(0L, lastPositionMs)
         val durMs = max(0L, lastDurationMs)
-        val paused = userPaused
+        val paused = userPaused || focusPaused
         if (posMs > 0) lastPositionMs = posMs
         if (durMs > 0) lastDurationMs = durMs
 
@@ -2406,6 +2572,7 @@ class PlayerActivity : AppCompatActivity() {
                 JSONObject().put("min", -30).put("max", 30)
                     .put("step", 0.5).put("value", subDelaySec),
             )
+            .put("started", mpvFirstFrameRendered)
             .put("sourceIndex", activeSourceIndex())
         evalJs("UI.update($obj)")
     }
@@ -2435,30 +2602,34 @@ class PlayerActivity : AppCompatActivity() {
         try { sendState() } catch (_: Throwable) {}
     }
 
-    private fun activeSourceIndex(): Int {
-        return try {
+    private fun refreshSourceCache() {
+        if (cachedSourcesRef === sourcesJson && cachedSourceUrl === streamUrl) return
+        cachedSourcesRef = sourcesJson
+        cachedSourceUrl = streamUrl
+        cachedSourceIndex = -1
+        cachedSourceLabel = ""
+        try {
             val arr = JSONArray(sourcesJson)
             for (i in 0 until arr.length()) {
                 val r = arr.optJSONArray(i) ?: continue
-                if (r.optString(2) == streamUrl) return i
+                if (r.optString(2) == streamUrl) {
+                    cachedSourceIndex = i
+                    cachedSourceLabel = r.optString(0)
+                    break
+                }
             }
-            -1
         } catch (_: Throwable) {
-            -1
         }
     }
 
+    private fun activeSourceIndex(): Int {
+        refreshSourceCache()
+        return cachedSourceIndex
+    }
+
     private fun activeSourceLabel(): String {
-        return try {
-            val arr = JSONArray(sourcesJson)
-            for (i in 0 until arr.length()) {
-                val r = arr.optJSONArray(i) ?: continue
-                if (r.optString(2) == streamUrl) return r.optString(0)
-            }
-            ""
-        } catch (_: Throwable) {
-            ""
-        }
+        refreshSourceCache()
+        return cachedSourceLabel
     }
 
     private fun markActiveSourceInJson(activeUrl: String) {
@@ -2787,6 +2958,14 @@ class PlayerActivity : AppCompatActivity() {
 
             "play" -> {
                 plog("user play stopped=$playbackStopped")
+                requestAudioFocus()
+                focusPaused = false
+                if (failedEpisodeIdx >= 0) {
+                    val retryEp = failedEpisodeIdx
+                    failedEpisodeIdx = -1
+                    switchEpisode(retryEp)
+                    return
+                }
                 if (playbackStopped) {
                     userPaused = false
                     triedSourceUrls.clear()
@@ -2806,6 +2985,7 @@ class PlayerActivity : AppCompatActivity() {
             "pause" -> {
                 plog("user pause")
                 captureFreezeNow()
+                focusPaused = false
                 userPaused = true
                 saveCurrentProgress()
                 evalJs("UI.buffering(false)")
@@ -2942,6 +3122,13 @@ class PlayerActivity : AppCompatActivity() {
 
             "reconnect", "refresh" -> {
                 plog("user reconnect/refresh")
+                requestAudioFocus()
+                if (failedEpisodeIdx >= 0) {
+                    val retryEp = failedEpisodeIdx
+                    failedEpisodeIdx = -1
+                    switchEpisode(retryEp)
+                    return
+                }
                 val resume = captureCurrentPosition()
                 triedSourceUrls.clear()
                 triedSourceUrls.add(streamUrl)
@@ -3022,12 +3209,18 @@ class PlayerActivity : AppCompatActivity() {
 
         plog("episode switch S$nextSeason E$nextEp")
         saveCurrentProgress()
+        failedEpisodeIdx = -1
 
         val reqGen = ++episodeFetchGen
-        stopPlayback()
+        // Fetch time purana frame/poster rakho: pause the old
+        // episode in place instead of stopping (stop tore the
+        // surface down to black for the whole fetch).
+        userPaused = true
+        if (mpvActive) mpvExec { it.setPropertyBoolean("pause", true) }
         isBuffering = true
-        evalJs("UI.buffering(true)")
         showFreezeFrame()
+        sendState()
+        evalJs("UI.buffering(true)")
         evalJs("window._showToast&&window._showToast('Loading S$nextSeason E$nextEp…', 2500)")
 
         val addonsSnapshot = JSONArray(streamAddons.toString())
@@ -3055,17 +3248,18 @@ class PlayerActivity : AppCompatActivity() {
                 val rows = cs3Rows
                 if (epData.isNotBlank()) {
                     runCatching {
-                        val links = Cs3Host.fetchLinks(
+                        val linksResult = Cs3Host.fetchLinks(
                             this, cs3.optString("pluginId"), cs3.optString("pluginName"),
                             cs3.optString("provider"), epData,
                         )
-                        val seen = HashSet<String>()
+                        val links = linksResult.optJSONArray("links") ?: JSONArray()
+                        val cs3Subs = linksResult.optJSONArray("subs")
                         for (j in 0 until links.length()) {
                             val l = links.optJSONObject(j) ?: continue
                             val directUrl = l.optString("url", "").trim()
                             if ((!directUrl.startsWith("http://") &&
                                     !directUrl.startsWith("https://")) ||
-                                isLandingPageUrl(directUrl) || !seen.add(directUrl)
+                                isLandingPageUrl(directUrl)
                             ) continue
                             // Mismatch episode links out (the same rule as the
                             // addon/CS3 link box).
@@ -3091,6 +3285,10 @@ class PlayerActivity : AppCompatActivity() {
                             // label (KING 2026-12-23).
                             srcRow.put(if (hdrs.length() > 0) hdrs else JSONObject.NULL)
                             srcRow.put("CloudStream")
+                            srcRow.put(
+                                if (cs3Subs != null && cs3Subs.length() > 0) cs3Subs
+                                else JSONObject.NULL,
+                            )
                             synchronized(rows) { rows.add(srcRow) }
                             if (rows.size >= 60) break
                         }
@@ -3160,6 +3358,11 @@ class PlayerActivity : AppCompatActivity() {
                                     else JSONObject.NULL,
                                 )
                                 srcRow.put("Stremio")
+                                val stSubs = st.optJSONArray("subtitles")
+                                srcRow.put(
+                                    if (stSubs != null && stSubs.length() > 0) stSubs
+                                    else JSONObject.NULL,
+                                )
                                 rows.add(srcRow)
                             }
                             if (rows.isNotEmpty()) break
@@ -3188,18 +3391,34 @@ class PlayerActivity : AppCompatActivity() {
             val mergedRows = mutableListOf<JSONArray>()
             synchronized(cs3Rows) { mergedRows.addAll(cs3Rows) }
             for (rows in perAddon) if (rows != null) mergedRows.addAll(rows)
-            // Same rules as JS auto-pick: CAM last, 3GB cap
-            // (remembered link exempt), quality/Hindi/size score.
+            // Same rules as JS auto-pick: CAM last, over-height
+            // (4K) after capped quality, 3GB cap (remembered
+            // link exempt), quality/Hindi/size score. Duplicate
+            // URL: the headers copy wins.
             val capBytes = 3L * 1024 * 1024 * 1024
-            mergedRows.sortWith(compareBy(
+            val heightCap = autoHeightCap()
+            val dedupedRows = LinkedHashMap<String, JSONArray>()
+            for (r in mergedRows) {
+                val u = r.optString(2)
+                val old = dedupedRows[u]
+                val newHdrs = r.optJSONObject(4)?.length() ?: 0
+                val oldHdrs = old?.optJSONObject(4)?.length() ?: -1
+                if (old == null || newHdrs > oldHdrs) dedupedRows[u] = r
+            }
+            val sortedRows = dedupedRows.values.sortedWith(compareBy(
                 { r: JSONArray -> if (isCamRow(r)) 1 else 0 },
+                { r: JSONArray ->
+                    if (sourceHeight(r) > heightCap &&
+                        r.optString(2) != rememberedUrl
+                    ) 1 else 0
+                },
                 { r: JSONArray ->
                     val sz = sourceSizeBytes(r)
                     if (sz > capBytes && r.optString(2) != rememberedUrl) 1 else 0
                 },
                 { r: JSONArray -> -sourceScore(r) },
             ))
-            for (srcRow in mergedRows) {
+            for (srcRow in sortedRows) {
                 val directUrl = srcRow.optString(2)
                 if (!seenUrls.add(directUrl)) continue
                 if (firstUrl.isBlank()) firstUrl = directUrl
@@ -3227,8 +3446,14 @@ class PlayerActivity : AppCompatActivity() {
                     plog("episode switch: no direct streams found S$nextSeason E$nextEp")
                     isBuffering = false
                     playbackStopped = true
+                    // Paused on the old frame + Reload at once;
+                    // Reload/Play retries this episode fetch.
+                    userPaused = true
+                    failedEpisodeIdx = epIdx
                     evalJs("UI.buffering(false)")
                     showFreezeFrame()
+                    sendState()
+                    evalJs("UI.showReload&&UI.showReload()")
                     evalJs("window._showToast&&window._showToast('No direct streams found for S$nextSeason E$nextEp', 2600)")
                     return@post
                 }
@@ -3257,11 +3482,12 @@ class PlayerActivity : AppCompatActivity() {
                 mpvRetryAtPosMs = -1L
                 pendingResumeMs = PlayerPrefs.getPositionMs(this, streamKey)
                 userPaused = false
-                // New episode is a new first load: its poster may
-                // show until its first real frame, then the same
-                // stuck-frame rule takes over.
-                realFrameShown = false
-                loadPosterFreeze(nextThumb, replaceExisting = true)
+                playbackStopped = false
+                // Loading sits on the old frame when one is up;
+                // poster only when no real frame has shown yet.
+                if (!realFrameShown) {
+                    loadPosterFreeze(nextThumb, replaceExisting = true)
+                }
                 val safeEpTitle = nextEpTitle.replace("\\", "").replace("'", "").replace("\n", " ").take(42)
                 evalJs("UI.setup(${buildSetupConfig()})")
                 evalJs("window._showToast&&window._showToast('S$nextSeason E$nextEp · $safeEpTitle', 1800)")
@@ -3281,11 +3507,18 @@ class PlayerActivity : AppCompatActivity() {
         return (n * if (m.groupValues[2].startsWith("g", true)) 1073741824.0 else 1048576.0).toLong()
     }
 
+    private fun sourceHeight(r: JSONArray): Int {
+        val txt = r.optString(0) + " " + r.optString(1)
+        if (Regex("(?i)\\b(2160p|4k|uhd)\\b").containsMatchIn(txt)) return 2160
+        return Regex("(?i)\\b(1440|1080|720|576|480|360)p\\b")
+            .find(txt)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+    }
+
     private fun sourceScore(r: JSONArray): Double {
         val txt = r.optString(0) + " " + r.optString(1)
         var score = sourceSizeBytes(r).toDouble() / 1073741824.0
         score += when {
-            Regex("(?i)\\b(2160p|4k)\\b").containsMatchIn(txt) -> 30.0
+            sourceHeight(r) > autoHeightCap() -> -60.0
             Regex("(?i)\\b1080p\\b").containsMatchIn(txt) -> 20.0
             Regex("(?i)\\b720p\\b").containsMatchIn(txt) -> 10.0
             else -> 0.0

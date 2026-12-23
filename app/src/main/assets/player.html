@@ -1774,7 +1774,7 @@
       // unambiguous labels, once, on this title. Leave resolution adaptive after a stall.
       let carry = null;
       function resumeOptions() {
-        if (!carry || !state.d || state.wait || state.lost) return;
+        if (!carry || (!state.d && !state.started) || state.wait || state.lost) return;
         if (!carry.until) carry.until=performance.now()+12000;
         if (performance.now()>carry.until) {carry=null;return;}
         const c=carry;
@@ -1798,7 +1798,10 @@
             continue;
           }
           const index=items.findIndex(t=>t.name===wanted);
-          if(index<0 || items.filter(t=>t.name===wanted).length!==1)continue;
+          if(index<0)continue;
+          // Duplicate label: ambiguous, drop the carry instead
+          // of overriding whatever track is selected.
+          if(items.filter(t=>t.name===wanted).length!==1){delete c[key];continue;}
           delete c[key];
           if(!items[index].on) send(key,index);
         }
@@ -1825,6 +1828,26 @@
           if (data) {
             if (data.decoderMode) state.decoderMode = data.decoderMode;
             if (data.decoderPick) state.decoderPick = data.decoderPick;
+            if (Array.isArray(data.audio)) state.audio = data.audio;
+            if (Array.isArray(data.subs)) state.subs = data.subs;
+            if (typeof data.paused === 'boolean') {
+              state.paused = data.paused;
+              if (data.paused !== lastPaused) {
+                lastPaused = data.paused;
+                label('play', '', data.paused ? 'play' : 'pause');
+                $('play').setAttribute('aria-label', data.paused ? 'Play' : 'Pause');
+              }
+            }
+            // First frame on a no-duration (live) stream:
+            // transport enables, seek stays disabled until a
+            // duration exists.
+            if (data.started) {
+              state.started = true;
+              clearTimeout(startOffer);
+              $('retryStream').hidden=true;
+              enableTransport(true, false);
+              resumeOptions();
+            }
             // Quality variants can land before duration is
             // known (or on a live stream with none): keep them
             // so the nav button shows instead of being dropped
@@ -1853,7 +1876,7 @@
         if (first) {
           clearTimeout(startOffer);
           $('retryStream').hidden=true;
-          enableTransport(true);
+          enableTransport(true, true);
         }
         resumeOptions();
         confirmChoices();
@@ -1953,10 +1976,12 @@
         if (Number.isInteger(cfg.formatMode)) state.formatMode = cfg.formatMode;
         syncActions();
       }
-      function enableTransport(enabled) {
+      function enableTransport(enabled, seekable = true) {
         document.body.classList.toggle('starting', !enabled);
-        for (const key of ['play', 'prev', 'skip', 'seek', 'lock', 'muteAudio'])
+        for (const key of ['play', 'lock', 'muteAudio'])
           $(key).disabled = !enabled;
+        for (const key of ['prev', 'skip', 'seek'])
+          $(key).disabled = !enabled || !seekable;
       }
       function starting(newTitle=false) {
         if(newTitle){carry=null;lastReload=-Infinity;hadLevels=false;}
@@ -2030,7 +2055,7 @@
       }
       let lastToggle = -1000;
       function toggle() {
-        if (!state.d || performance.now() - lastToggle < 240) return;
+        if ((!state.d && !state.started) || performance.now() - lastToggle < 240) return;
         lastToggle = performance.now();
         // Flip UI at once like normal players; native state confirms.
         state.paused = !state.paused;
@@ -2883,7 +2908,7 @@
           flashLock();
           return;
         }
-        if (!state.d) return;
+        if (!state.d && !state.started) return;
         const now = Date.now(),
           side = event.clientX < innerWidth * 0.34 ? -1 : event.clientX > innerWidth * 0.66 ? 1 : 0;
         if (side && now - lastTap < 300 && side === tap.side) {
@@ -2960,10 +2985,8 @@
             openPanel('audio');
             break;
           case 'retryStream':
-            if (waiting || !state.d) {
-              $('retryStream').hidden = true;
-              send('reconnect');
-            }
+            $('retryStream').hidden = true;
+            send('reconnect');
             break;
           case 'episodes':
             episodes();
@@ -3034,6 +3057,7 @@
         });
       })();
       $('seek').oninput = guard(() => {
+        if (!state.d) return;
         drag = true;
         paint($('seek'));
         clearTimeout(hideTimer);
@@ -3148,8 +3172,14 @@
         pinchD=d;
       }, true),{passive:true});
       document.addEventListener('touchend',guard(e=>{if(e.touches.length<2)pinchD=0;}, true),{passive:true});
+      function showReload() {
+        clearTimeout(reloadOfferTimer);
+        reloadOfferTimer = 0;
+        $('retryStream').hidden = false;
+        show();
+      }
       window.UI = Object.fromEntries(
-        Object.entries({ setup, starting, update, feedback, buffering, sidecars, subtitles, art, back, directory, onlineSubtitle })
+        Object.entries({ setup, starting, update, feedback, buffering, sidecars, subtitles, art, back, directory, onlineSubtitle, showReload })
           .map(([k, v]) => [k, guard(v, true)]),
       );
       send('ready');
