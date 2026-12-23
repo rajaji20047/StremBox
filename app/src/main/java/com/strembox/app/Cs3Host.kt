@@ -116,7 +116,13 @@ object Cs3Host {
     fun call(activity: Activity, requestId: String, json: String, reply: (String, String) -> Unit) {
         io.execute {
             val out = try {
-                handle(activity, JSONObject(json))
+                // Live catalog (KING 2026-12-23): mainPage emits
+                // each section as it lands on this same request
+                // id, marked partial; the return value is still
+                // the complete final reply.
+                handle(activity, JSONObject(json)) { partial ->
+                    reply(requestId, partial.toString())
+                }
             } catch (t: Throwable) {
                 PlayerLogs.log(
                     "CS3",
@@ -131,14 +137,18 @@ object Cs3Host {
         }
     }
 
-    private fun handle(activity: Activity, req: JSONObject): JSONObject {
+    private fun handle(
+        activity: Activity,
+        req: JSONObject,
+        emit: (JSONObject) -> Unit,
+    ): JSONObject {
         val ctx = activity.applicationContext
         prepare(ctx)
         return when (req.optString("op")) {
             "install" -> install(ctx, req)
             "remove" -> remove(ctx, req)
             "providers" -> providers(ctx, req)
-            "mainPage" -> mainPage(ctx, req)
+            "mainPage" -> mainPage(ctx, req, emit)
             "search" -> search(ctx, req)
             "load" -> load(ctx, req)
             "links" -> links(ctx, req)
@@ -410,7 +420,11 @@ object Cs3Host {
             .put("cs3Plugin", pluginId)
             .put("cs3Provider", provider)
 
-    private fun mainPage(ctx: Context, req: JSONObject): JSONObject {
+    private fun mainPage(
+        ctx: Context,
+        req: JSONObject,
+        emit: (JSONObject) -> Unit,
+    ): JSONObject {
         val api = api(ctx, req)
         val page = req.optInt("page", 1)
         val rows = JSONArray()
@@ -429,9 +443,45 @@ object Cs3Host {
             val deadline = System.currentTimeMillis() + 100000L
             fun remainingMs(): Long =
                 (deadline - System.currentTimeMillis()).coerceAtLeast(1L)
-            val responses = runBlocking {
+            var itemCount = 0
+            // Live rows (KING 2026-12-23): a section is converted
+            // and emitted the moment it lands. Waiting for every
+            // section before replying trapped the first rows
+            // behind the slowest section (45-90s timeout each),
+            // so after install/refresh the catalog showed
+            // nothing for a minute or more. The final reply
+            // below still carries the complete set.
+            val emitLock = Any()
+            fun landed(
+                data: com.lagradost.cloudstream3.MainPageData?,
+                resp: com.lagradost.cloudstream3.HomePageResponse?,
+            ) {
+                resp ?: return
+                val chunk = JSONArray()
+                resp.items.forEach { list ->
+                    val items = JSONArray()
+                    list.list.forEach { items.put(itemJson(it, req.getString("id"), api.name)) }
+                    if (items.length() > 0) {
+                        chunk.put(JSONObject()
+                            .put("title", list.name.ifBlank { data?.name ?: api.name })
+                            .put("items", items))
+                    }
+                }
+                if (chunk.length() == 0) return
+                synchronized(emitLock) {
+                    for (i in 0 until chunk.length()) {
+                        val row = chunk.getJSONObject(i)
+                        itemCount += row.getJSONArray("items").length()
+                        rows.put(row)
+                    }
+                    runCatching {
+                        emit(JSONObject().put("ok", true)
+                            .put("partial", true).put("rows", chunk))
+                    }
+                }
+            }
+            runBlocking {
                 if (api.sequentialMainPage) {
-                    val out = mutableListOf<Pair<*, com.lagradost.cloudstream3.HomePageResponse?>>()
                     for (data in targets) {
                         if (System.currentTimeMillis() > deadline) break
                         val request = if (data == null) MainPageRequest("", "", false)
@@ -444,20 +494,17 @@ object Cs3Host {
                             PlayerLogs.log("CS3", "mainPage section fail " +
                                 api.name + ": " + (it.message ?: it.javaClass.simpleName))
                         }.getOrNull()
-                        out.add(data to resp)
+                        landed(data, resp)
                         val delayMs = if (page > 1) api.sequentialMainPageScrollDelay
                             else api.sequentialMainPageDelay
                         if (delayMs > 0) {
                             kotlinx.coroutines.delay(minOf(delayMs, remainingMs()))
                         }
                     }
-                    out
                 } else {
                     // Sections that have not landed by the deadline
-                    // are dropped; landed rows still return.
-                    val done = java.util.Collections.synchronizedList(
-                        mutableListOf<Pair<*, com.lagradost.cloudstream3.HomePageResponse?>>(),
-                    )
+                    // are dropped; landed rows already streamed live
+                    // and still return in the final reply.
                     withTimeoutOrNull(remainingMs()) {
                         coroutineScope {
                             val gate = kotlinx.coroutines.sync.Semaphore(4)
@@ -470,7 +517,7 @@ object Cs3Host {
                                         } else {
                                             MainPageRequest(data.name, data.data, data.horizontalImages)
                                         }
-                                        val pair = data to runCatching {
+                                        val resp = runCatching {
                                             withTimeout(minOf(sectionTimeout, remainingMs())) {
                                                 api.getMainPage(page, request)
                                             }
@@ -478,31 +525,13 @@ object Cs3Host {
                                             PlayerLogs.log("CS3", "mainPage section fail " +
                                                 api.name + ": " + (it.message ?: it.javaClass.simpleName))
                                         }.getOrNull()
-                                        done.add(pair)
-                                        pair
+                                        landed(data, resp)
                                     } finally {
                                         gate.release()
                                     }
                                 }
                             }.awaitAll()
                         }
-                    }
-                    synchronized(done) { done.toList() }
-                }
-            }
-            var itemCount = 0
-            for ((data, resp) in responses) {
-                resp ?: continue
-                resp.items.forEach { list ->
-                    val items = JSONArray()
-                    list.list.forEach { items.put(itemJson(it, req.getString("id"), api.name)) }
-                    if (items.length() > 0) {
-                        itemCount += items.length()
-                        rows.put(JSONObject()
-                            .put("title", list.name.ifBlank {
-                                (data as? com.lagradost.cloudstream3.MainPageData)?.name ?: api.name
-                            })
-                            .put("items", items))
                     }
                 }
             }

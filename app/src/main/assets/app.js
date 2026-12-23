@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '2.1.2'; } catch (_) { return '2.1.2'; }
+  try { return native?.getAppVersion?.() || '2.1.3'; } catch (_) { return '2.1.3'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -514,6 +514,22 @@ document.addEventListener('load', (ev) => {
   const img = ev.target;
   if (img && img.tagName === 'IMG') img.classList.add('imgLoaded');
 }, true);
+// Rebuilt rows/grids recreate every <img> at opacity 0 and
+// the load event fires after paint, so cached posters dipped
+// blank then faded on every re-render. Mark already-complete
+// images in a mutation microtask, before the browser paints.
+new MutationObserver((muts) => {
+  for (const m of muts) {
+    for (const node of m.addedNodes) {
+      if (!node || node.nodeType !== 1) continue;
+      const imgs = node.tagName === 'IMG' ? [node]
+        : node.querySelectorAll ? node.querySelectorAll('img') : [];
+      imgs.forEach((img) => {
+        if (img.complete && img.naturalWidth > 0) img.classList.add('imgLoaded');
+      });
+    }
+  }
+}).observe(document.documentElement, { childList: true, subtree: true });
 
 document.addEventListener('error', (ev) => {
   const img = ev.target;
@@ -1374,8 +1390,8 @@ function homeRowsHtml() {
   if (!homeRows.length) {
     return `<div class="mid" style="padding:90px var(--gap) 40px;text-align:center;">
            ${icon('link', 40)}
-           <h2 style="margin-top:12px;">No catalogs loaded</h2>
-           <p style="color:var(--dim);margin:8px 0 18px;">Add or enable a Stremio catalog addon in Settings to load movies and shows.</p>
+           <h2>No catalogs loaded</h2>
+           <p style="color:var(--dim);margin:-6px 0 6px;">Add or enable a Stremio catalog addon in Settings to load movies and shows.</p>
            ${btn('addons', 'Manage Addons', 'Manage Stremio Addons', 'cta primary')}
          </div>`;
   }
@@ -1438,6 +1454,12 @@ function syncHeroInPlace(chips) {
       const newHero = tpl.content.firstElementChild;
       if (newHero) {
         newHero.dataset.sig = sig;
+        // Replacing a live hero while catalogs stream in must
+        // not replay logo/tags/actions entrances; only the
+        // first hero (after skeleton) gets the intro.
+        if (oldHero && oldHero.querySelector('.banner')) {
+          newHero.classList.add('settled');
+        }
         if (oldHero) oldHero.replaceWith(newHero);
         else chips.before(newHero);
         startHeroRotation();
@@ -1555,12 +1577,18 @@ function homeCs3SearchHtml() {
       <button type="button" id="homeCs3SearchClear" aria-label="Clear">${icon('close', 14)}</button>
     </div>`;
 }
+let homeCs3PaintedHtml = null;
 function paintHomeCs3Results(htmlText, open = true) {
   homeCs3ResultsHtml = htmlText;
   homeCs3ResultsOpen = !!open;
   const panel = $('#homeCs3Results');
   if (!panel) return;
-  panel.innerHTML = htmlText;
+  // Reopening with the same results must not rebuild the
+  // grid (posters blinked on every focus).
+  if (homeCs3PaintedHtml !== htmlText || !panel.innerHTML) {
+    panel.innerHTML = htmlText;
+    homeCs3PaintedHtml = htmlText;
+  }
   panel.hidden = !open;
 }
 function closeHomeCs3Results() {
@@ -1631,7 +1659,7 @@ async function runHomeCs3Search(query, gen) {
     }
     paintHomeCs3Results(
       `<div class="homeCs3Head">${html(t.label)} results</div>` +
-      `<div class="grid">${all.map(({ m }) => posterCard(m)).join('')}</div>`);
+      `<div class="grid noEnter">${all.map(({ m }) => posterCard(m)).join('')}</div>`);
   } catch (_) {
     if (gen !== homeCs3SearchGen || tab !== 'home') return;
     paintHomeCs3Results(
@@ -1719,9 +1747,16 @@ function wireHomeCs3Search(restoreFocus = false, selStart = null, selEnd = null)
 
 function renderHomeShell(loading = false) {
   const bodyHtml = loading
-    ? `<div class="skelHero"><div class="skelHeroBtns"><div></div><div></div></div></div>
+    ? `<div class="heroWrap"><div class="skelHero">
+         <div class="skelHeroInfo"><div class="skelLogo"></div>
+           <div class="skelTags"><i></i><i></i><i></i></div>
+           <div class="skelHeroBtns"><div></div><div></div></div>
+         </div>
+         <div class="skelDots"><i class="on"></i><i></i><i></i><i></i><i></i></div>
+       </div></div>
        ${homeChipsHtml()}
-       <section class="row"><div class="skelTitle"></div><div class="skelRow wide">${'<div class="skelWide"></div>'.repeat(3)}</div></section>
+       <section class="row"><div class="skelTitle"></div><div class="skelRow wide">${'<div class="skelWide"><i></i></div>'.repeat(3)}</div></section>
+       <section class="row"><div class="skelTitle"></div><div class="skelRow">${'<div class="skelCard"></div>'.repeat(5)}</div></section>
        <section class="row"><div class="skelTitle"></div><div class="skelRow">${'<div class="skelCard"></div>'.repeat(5)}</div></section>
        <section class="row"><div class="skelTitle"></div><div class="skelRow">${'<div class="skelCard"></div>'.repeat(5)}</div></section>`
     : (homeRows.length ? renderHeroHtml() : '') +
@@ -1766,6 +1801,10 @@ function renderHomeShell(loading = false) {
       // settled keeps logo/tags/actions still.
       prevHero.classList.add('settled');
       newHero.replaceWith(prevHero);
+    } else if (prevHero && prevHero.querySelector('.banner')) {
+      // Hero set changed on a live home page: swap still,
+      // no entrance replay.
+      newHero.classList.add('settled');
     }
   }
   if (prevScroll > 0) {
@@ -1797,8 +1836,8 @@ function renderHomeShell(loading = false) {
         if (document.activeElement?.id === 'homeCs3SearchInput' ||
             homeCs3SearchOpen || homeCs3ResultsOpen) {
           bar.classList.remove('away');
-        } else if (y > 90 && y > lastY + 4) bar.classList.add('away');
-        else if (y < lastY - 4 || y <= 90) bar.classList.remove('away');
+        } else if (y > 150 && y > lastY + 6) bar.classList.add('away');
+        else if (y < lastY - 8 || y <= 90) bar.classList.remove('away');
         bar.classList.toggle('floating', y > 40);
         lastY = y;
       });
@@ -1895,10 +1934,21 @@ async function loadHomeCatalogsInner(force, gen) {
   // CS3 catalog fetch starts NOW, in parallel with Stremio —
   // it used to start only after every addon catalog settled,
   // so CS3 rows (and the final re-render) landed seconds late.
-  const cs3Promise = hasCs3
-    ? Cs3.homeRows().catch(() => [])
-    : Promise.resolve([]);
   let cs3FreshRows = null;
+  // Declared before the CS3 fetch starts: joining an
+  // in-flight fetch replays streamed rows synchronously.
+  let publishPartial = () => {};
+  const cs3Promise = hasCs3
+    ? Cs3.homeRows((rows) => {
+        // Live CS3 rows (KING 2026-12-23): each catalog
+        // section paints as it lands, install/refresh no
+        // longer waits for the slowest section to show
+        // anything.
+        if (gen !== homeLoadGen) return;
+        cs3FreshRows = rows;
+        publishPartial();
+      }).catch(() => [])
+    : Promise.resolve([]);
   cs3Promise.then((rows) => { cs3FreshRows = rows; publishPartial(); });
 
   // Slow data: render each catalog row as it arrives instead of
@@ -1909,36 +1959,92 @@ async function loadHomeCatalogsInner(force, gen) {
   let lastPublishSig = '';
   const publishPartialNow = () => {
     if (gen !== homeLoadGen) return;
-    // Refresh over a painted home: partial arrivals must not
-    // rebuild the page again and again. Rows collect quietly
-    // behind the spinning refresh button and swap once at the end.
-    if (inPlace) return;
     const stremioPart = partialRows.filter((r) => r && r.items.length);
-    const cs3Part = cs3FreshRows && cs3FreshRows.length
-      ? filterCs3HomeRows(cs3FreshRows)
-      : ((typeof Cs3 !== 'undefined' && Cs3.cachedHomeRows)
-        ? Cs3.cachedHomeRows() : []);
-    const nextRows = [...stremioPart, ...cs3Part];
+    const cs3Part = filterCs3HomeRows(
+      cs3FreshRows && cs3FreshRows.length
+        ? cs3FreshRows
+        : ((typeof Cs3 !== 'undefined' && Cs3.cachedHomeRows)
+          ? Cs3.cachedHomeRows() : []));
+    if (!stremioPart.length && !cs3Part.length) return;
+    // Live merge (KING 2026-12-23): refresh over a painted
+    // home used to collect every row quietly and swap once
+    // at the very end, so after install/refresh nothing
+    // changed on screen until the slowest catalog settled.
+    // Now arrived rows paint at once, merged over the rows
+    // already shown: a row that has not re-arrived yet stays
+    // put (no flicker, no scroll jump), a new row (fresh
+    // install) appears in its group as soon as it lands, and
+    // the final swap below stays authoritative for rows that
+    // truly went away.
+    const mergeGroup = (existing, arrived) => {
+      if (!arrived.length) return existing;
+      const arrivedByKey = new Map(arrived.map((r) => [r.key, r]));
+      const merged = existing.map((r) => arrivedByKey.get(r.key) || r);
+      const seen = new Set(existing.map((r) => r.key));
+      for (const r of arrived) {
+        if (!seen.has(r.key)) merged.push(r);
+      }
+      return merged;
+    };
+    const hadRows = homeRows.length > 0;
+    // A fresh install / provider switch brings a different
+    // plugin/provider than the rows on screen: those old rows
+    // are not "not yet re-arrived", they are gone — replace
+    // the group instead of mixing two catalogs live.
+    // Rows painted under a previous Movies/TV/genre pick are
+    // not "not yet re-arrived" either: filter the existing
+    // set by the current pick before merging, or a mode
+    // switch would show the wrong mode live until the end.
+    const existingStremio = homeRows.filter((r) => !r.cs3)
+      .filter((r) => !mode || r.type === mode || r.type === 'mixed')
+      .filter((r) => !selectedGenre || r.genre === selectedGenre ||
+        (r.items.length && r.items.every((m) =>
+          Array.isArray(m.genres) && m.genres.some((g) =>
+            String(g).toLowerCase() === selectedGenre.toLowerCase()))))
+      .map((r) => (mode && r.type === 'mixed'
+        ? { ...r, items: r.items.filter((m) => m.type === mode) }
+        : r))
+      .filter((r) => r.items.length);
+    let existingCs3 = filterCs3HomeRows(homeRows.filter((r) => r.cs3));
+    if (cs3Part.length && existingCs3.length) {
+      const arrivedOwners = new Set(cs3Part.map((r) =>
+        r.cs3Plugin + '|' + r.cs3Provider));
+      if (!existingCs3.some((r) =>
+        arrivedOwners.has(r.cs3Plugin + '|' + r.cs3Provider))) {
+        existingCs3 = [];
+      }
+    }
+    const nextRows = [
+      ...mergeGroup(existingStremio, stremioPart),
+      ...mergeGroup(existingCs3, cs3Part),
+    ];
     if (!nextRows.length) return;
-    // Same rows as last paint: no full-page rebuild. Rebuilding
-    // hero + every row on each catalog arrival was the home lag.
-    const sig = nextRows.map((r) => r.key + ':' + r.items.length).join('|');
+    // Same rows as last paint: no rebuild. The first item id
+    // is in the sig so a row whose titles changed under the
+    // same count still repaints live.
+    const sig = nextRows.map((r) =>
+      r.key + ':' + r.items.length + ':' + (r.items[0]?.id || '')).join('|');
     if (sig === lastPublishSig) return;
     lastPublishSig = sig;
     lastPublishAt = Date.now();
     homeRows = nextRows;
-    try {
-      localStorage.setItem('strembox_home_cache', JSON.stringify(stremioPart.slice(0, 14)));
-    } catch (_) {}
-    setHeroFromRows(homeRows);
+    if (stremioPart.length) {
+      try {
+        localStorage.setItem('strembox_home_cache', JSON.stringify(stremioPart.slice(0, 14)));
+      } catch (_) {}
+    }
+    // Hero stays put while rows stream in over a painted
+    // home; it recomputes once at the final swap. Only a
+    // first paint (nothing shown yet) sets it live.
+    if (!hadRows) setHeroFromRows(homeRows);
     if (tab === 'home' && !updateHomeRowsInPlace()) renderHomeShell(false);
   };
   // Merge fast-arriving catalogs into one render, at most
-  // ~2 paints/sec while loading; first row still shows fast.
-  const publishPartial = () => {
+  // ~2-3 paints/sec while loading; first row shows at once.
+  publishPartial = () => {
     clearTimeout(publishTimer);
-    const wait = Math.max(120, 500 - (Date.now() - lastPublishAt));
-    publishTimer = setTimeout(publishPartialNow, lastPublishAt ? wait : 120);
+    const wait = Math.max(150, 400 - (Date.now() - lastPublishAt));
+    publishTimer = setTimeout(publishPartialNow, lastPublishAt ? wait : 0);
   };
   const results = await Promise.allSettled(
     entries.map(async ({ addon, cat }, entryIdx) => {
@@ -2112,9 +2218,28 @@ async function switchCs3Home() {
   }
   setCatalogRefreshing(true);
   let paintedSig = '';
-  const paint = (cs3Rows, spin) => {
+  const paint = (cs3Rows, spin, live = false) => {
     if (gen !== homeLoadGen) return;
-    const visible = filterCs3HomeRows(cs3Rows || []);
+    let visible = filterCs3HomeRows(cs3Rows || []);
+    if (live && visible.length) {
+      // A live chunk is a subset of the catalog: merge it
+      // over the same provider's rows already shown (cached
+      // paint) instead of dropping the sections that have
+      // not re-landed yet. The final paint stays whole.
+      const owners = new Set(visible.map((r) =>
+        r.cs3Plugin + '|' + r.cs3Provider));
+      const existing = homeRows.filter((r) => r.cs3 &&
+        owners.has(r.cs3Plugin + '|' + r.cs3Provider));
+      if (existing.length) {
+        const byKey = new Map(visible.map((r) => [r.key, r]));
+        const merged = existing.map((r) => byKey.get(r.key) || r);
+        const seen = new Set(existing.map((r) => r.key));
+        for (const r of visible) {
+          if (!seen.has(r.key)) merged.push(r);
+        }
+        visible = merged;
+      }
+    }
     const sig = visible.map((r) =>
       r.key + ':' + r.items.length + ':' + (r.items[0]?.id || '')).join('|');
     catalogRefreshing = spin;
@@ -2144,7 +2269,11 @@ async function switchCs3Home() {
   if (cached.length) paint(cached, true);
   else if (!$('#homeRowsWrap')) renderHomeShell(false);
   try {
-    const fresh = await Cs3.homeRows();
+    // Live sections paint as they land (KING 2026-12-23),
+    // spin stays on until the complete set arrives.
+    const fresh = await Cs3.homeRows((rows) => {
+      if (gen === homeLoadGen) paint(rows, true, true);
+    });
     if (gen === homeLoadGen) paint(fresh, false);
   } catch (_) {
     if (gen === homeLoadGen) setCatalogRefreshing(false);
@@ -2165,7 +2294,8 @@ function saveSearchHistory(q) {
 }
 function renderSearch() {
   clearInterval(heroTimer);
-  $('#main').innerHTML = `<div class="view scroll">
+  const searchReRender = $('#main .view')?.dataset.view === 'search';
+  $('#main').innerHTML = `<div class="view scroll${searchReRender ? ' noEnter' : ''}" data-view="search">
     <header class="bar"><h1 class="flex">Search</h1>${tool('settings', 'settings', 'Settings')}</header>
     <div class="searchBar">
       ${icon('search', 20)}
@@ -2391,7 +2521,8 @@ function renderLibrary() {
     ? `<h2 class="sub">My List (${S.saved.length})</h2><div class="grid">${S.saved.map((m) => posterCard(m)).join('')}</div>`
     : `<div class="mid" style="padding:70px 0;text-align:center;color:var(--dim);">${icon('list', 38)}<p style="margin-top:10px;">Titles you add to My List appear here.</p></div>`;
 
-  $('#main').innerHTML = `<div class="view scroll">
+  const libReRender = $('#main .view')?.dataset.view === 'mine';
+  $('#main').innerHTML = `<div class="view scroll${libReRender ? ' noEnter' : ''}" data-view="mine">
     <header class="bar"><h1 class="flex">My List</h1>${tool('settings', 'settings', 'Settings')}</header>
     ${cwHtml}
     <div class="pad">${savedHtml}</div>
@@ -2698,7 +2829,8 @@ function renderEpisodes(layer, meta, selectedSeason = null) {
   const prevBar = $('.seasonPills', box);
   const prevScroll = prevBar ? prevBar.scrollLeft : -1;
 
-  box.innerHTML = `${seasonBtns}<div>${list.map((ep) => {
+  const hadEpRows = !!$('.epRow', box);
+  box.innerHTML = `${seasonBtns}<div${hadEpRows ? ' class="noEnter"' : ''}>${list.map((ep) => {
     const eNum = Number(ep.episode ?? ep.number ?? 0);
     const title = ep.title || ep.name || ('Episode ' + eNum);
     const { src: thumb, imdb: epImdb, fallbacks: epFb } = resolveInitialImg(ep.thumbnail, [meta.background, meta.poster], `${meta.id || ''} ${meta.imdbId || ''}`, 'bg');
@@ -4137,6 +4269,15 @@ function renderCatalogManagerList(root) {
     renderCatalogManagerList(root);
     loadHomeCatalogs(reload);
   };
+  // Toggle/layout update in place: rebuilding the whole list
+  // made the switch knob jump instead of slide and flashed
+  // every card. Only reorder rebuilds.
+  const applyInPlace = () => {
+    save();
+    const subEl = $('#catMgrSub');
+    if (subEl) subEl.textContent = catalogSummaryText();
+    loadHomeCatalogs(false);
+  };
 
   $$('[data-cat-toggle]', box).forEach((b) => {
     b.addEventListener('click', () => {
@@ -4146,7 +4287,11 @@ function renderCatalogManagerList(root) {
       if (hs.has(entry.key)) hs.delete(entry.key);
       else hs.add(entry.key);
       S.catalogPrefs.hidden = [...hs];
-      applyUpdate(false);
+      const on = !hs.has(entry.key);
+      b.setAttribute('aria-checked', String(on));
+      $('.switch', b)?.classList.toggle('yes', on);
+      b.closest('.catCard')?.classList.toggle('hiddenCat', !on);
+      applyInPlace();
     });
   });
 
@@ -4180,7 +4325,10 @@ function renderCatalogManagerList(root) {
       if (!S.catalogPrefs.layout) S.catalogPrefs.layout = {};
       if (lay === 'auto') delete S.catalogPrefs.layout[entry.key];
       else S.catalogPrefs.layout[entry.key] = lay;
-      applyUpdate(false);
+      $$('[data-cat-lay]', b.parentElement).forEach((chip) => {
+        chip.classList.toggle('on', chip === b);
+      });
+      applyInPlace();
     });
   });
 }
@@ -4651,7 +4799,8 @@ document.addEventListener('click', async (e) => {
       a.enabled = a.enabled === false;
       save();
       Stremio.clearCaches();
-      renderAddonsList(topLayer());
+      // In place: list rebuild made the switch knob jump.
+      $('.switch', b)?.classList.toggle('yes', a.enabled !== false);
       loadHomeCatalogs(true);
       break;
     }

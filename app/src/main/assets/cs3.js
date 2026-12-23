@@ -54,15 +54,29 @@ const Cs3 = (() => {
   window.__cs3Result = (id, json) => {
     const p = pending.get(id);
     if (!p) return;
+    let v;
+    try { v = JSON.parse(json); } catch (_) { v = { ok: false, error: 'Bad reply' }; }
+    // Live catalog (KING 2026-12-23): native mainPage streams
+    // each section as it lands, marked partial, then sends the
+    // final reply on the same id. A partial never resolves the
+    // call; callers without a partial listener just ignore it
+    // and still get the complete final rows.
+    if (v && v.partial) {
+      if (p.onPartial) { try { p.onPartial(v); } catch (_) {} }
+      return;
+    }
     pending.delete(id);
-    try { p(JSON.parse(json)); } catch (_) { p({ ok: false, error: 'Bad reply' }); }
+    p.resolve(v);
   };
-  function call(req, timeoutMs = 120000) {
+  function call(req, timeoutMs = 120000, onPartial = null) {
     return new Promise((resolve) => {
       if (!native?.cs3Call) { resolve({ ok: false, error: 'CS3 not available' }); return; }
       const id = 'cs3' + (++seq);
       const timer = setTimeout(() => { pending.delete(id); resolve({ ok: false, error: 'Timeout' }); }, timeoutMs);
-      pending.set(id, (v) => { clearTimeout(timer); resolve(v); });
+      pending.set(id, {
+        onPartial,
+        resolve: (v) => { clearTimeout(timer); resolve(v); },
+      });
       native.cs3Call(id, JSON.stringify(req));
     });
   }
@@ -77,11 +91,36 @@ const Cs3 = (() => {
   }
   // Same as addon enabled/disabled: a disabled plugin will not
   // appear anywhere in home/search/sources.
-  const installed = () => state().plugins.filter((p) => p.installed && p.enabled !== false);
+  const normName = (n) => String(n || '').trim().toLowerCase();
+  // Old state can hold the same plugin twice (same repo added
+  // in two URL forms before canonicalising); the switch box
+  // showed both copies (KING 2026-12-23). One id = one plugin.
+  const installed = () => {
+    const seen = new Set();
+    return state().plugins.filter((p) => {
+      if (!p.installed || p.enabled === false || seen.has(p.id)) return false;
+      seen.add(p.id);
+      return true;
+    });
+  };
   // Per-provider switch (KING 2026-12-23): one plugin can carry
   // two providers (Vega = Rog + Vega); off provider appears
-  // nowhere — catalog, search, sources.
-  const providerOn = (p, name) => !(p?.disabledProviders || []).includes(name);
+  // nowhere — catalog, search, sources. Name compare is
+  // trimmed/case-folded so a saved off name always matches.
+  const providerOn = (p, name) =>
+    !(p?.disabledProviders || []).some((n) => normName(n) === normName(name));
+  // Native can hand back the same provider twice; keep one
+  // entry per name, preferring the main-page copy.
+  const dedupeProviders = (list) => {
+    const byName = new Map();
+    for (const x of list || []) {
+      if (!x || !x.name) continue;
+      const k = normName(x.name);
+      const old = byName.get(k);
+      if (!old || (x.hasMainPage && !old.hasMainPage)) byName.set(k, x);
+    }
+    return [...byName.values()];
+  };
   const providerEnabled = (pluginId, name) =>
     providerOn(state().plugins.find((x) => x.id === pluginId), name);
   const activePlugin = () => installed().find((p) => p.id === state().active) || installed()[0] || null;
@@ -99,6 +138,11 @@ const Cs3 = (() => {
   }
   function clearCaches() {
     detailCacheGen++;
+    // A provider/plugin switch mid-fetch must not let the old
+    // fetch be joined by the next home load or write its rows
+    // into the cache over the new pick.
+    homeRowsGen++;
+    homeRowsInflight.clear();
     providersFreshAt.clear();
     homeRowsMemory.clear();
     detailCache.clear(); linksCache.clear(); detailInflight.clear();
@@ -108,22 +152,47 @@ const Cs3 = (() => {
   }
 
   // Repo URL: both plugins.json and repo.json work.
+  // cloudstreamrepo:// links and the refs/heads form of a
+  // raw GitHub URL are the same repo as the plain https form,
+  // so canonicalise before storing or the same repo lands
+  // twice and its plugins point at two repo entries.
+  function canonicalRepoUrl(rawUrl) {
+    let url = String(rawUrl || '').trim()
+      .replace(/^cloudstreamrepo:\/\//i, 'https://');
+    if (url && !/^https?:\/\//i.test(url)) url = 'https://' + url;
+    return url.replace(
+      /^(https:\/\/raw\.githubusercontent\.com\/[^/]+\/[^/]+)\/refs\/heads\//i, '$1/');
+  }
+  async function fetchRepoJson(url) {
+    let lastErr = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await fetch(url, { cache: 'no-store' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return await res.json();
+      } catch (e) { lastErr = e; }
+    }
+    throw lastErr || new Error('Fetch failed');
+  }
   async function fetchRepo(rawUrl) {
-    let url = String(rawUrl || '').trim();
+    const url = canonicalRepoUrl(rawUrl);
     if (!url) throw new Error('Empty URL');
-    if (!/^https?:\/\//i.test(url)) url = 'https://' + url;
-    const res = await fetch(url, { cache: 'no-store' });
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    const data = await res.json();
+    const data = await fetchRepoJson(url);
     if (Array.isArray(data)) return { name: url, plugins: data };
+    if (Array.isArray(data.plugins)) return { name: data.name || url, plugins: data.plugins };
     if (Array.isArray(data.pluginLists)) {
       const all = [];
+      let lastErr = null;
       for (const listUrl of data.pluginLists) {
         try {
-          const r = await fetch(listUrl, { cache: 'no-store' });
-          if (r.ok) { const arr = await r.json(); if (Array.isArray(arr)) all.push(...arr); }
-        } catch (_) {}
+          const arr = await fetchRepoJson(new URL(listUrl, url).href);
+          if (Array.isArray(arr)) all.push(...arr);
+        } catch (e) { lastErr = e; }
       }
+      // A failed plugin list must not save an empty repo that
+      // looks added but never shows plugins; surface the error
+      // so the user can retry (refresh keeps old plugins).
+      if (!all.length) throw lastErr || new Error('Repo has no plugins');
       return { name: data.name || url, plugins: all };
     }
     throw new Error('Invalid repo');
@@ -149,7 +218,7 @@ const Cs3 = (() => {
   }
 
   async function addRepo(rawUrl) {
-    const url = String(rawUrl || '').trim().replace(/^cloudstreamrepo:\/\//i, 'https://');
+    const url = canonicalRepoUrl(rawUrl);
     const repo = await fetchRepo(url);
     const st = state();
     // The same repo will not be added again (addon dedupe rule).
@@ -223,14 +292,30 @@ const Cs3 = (() => {
   }
 
   async function installPlugin(p) {
+    const wasInstalled = !!p.installed;
     const r = await call({ op: 'install', id: p.id, name: p.name, url: p.url });
     if (!r.ok) throw new Error(r.error || 'Install failed');
     p.installed = true;
     if (p.enabled === undefined) p.enabled = true;
-    p.providers = r.providers || [];
+    p.providers = dedupeProviders(r.providers);
     if (p.providers.length) providersFreshAt.set(p.id, Date.now());
     p.installedVersion = p.version;
-    if (!state().active) state().active = p.id;
+    if (!wasInstalled) {
+      // Fresh install becomes the home catalog at once (KING
+      // 2026-12-23: after install the catalog did not come).
+      // Active used to stay on the previous plugin, so the new
+      // plugin's rows never showed until a manual long-press
+      // switch. Pick its first main-page provider too: one
+      // provider fetches far faster than every provider in the
+      // plugin. An update reinstall keeps the user's pick.
+      state().active = p.id;
+      const first = p.providers.find((x) => x.hasMainPage &&
+        providerOn(p, x.name));
+      state().activeProvider = first ? first.name : '';
+      p.enabled = true;
+    } else if (!state().active) {
+      state().active = p.id;
+    }
     save();
     return p;
   }
@@ -302,7 +387,7 @@ const Cs3 = (() => {
     const r = await call({ op: 'providers', id: p.id, name: p.name });
     // A failed fetch must not wipe the saved provider list.
     if (r.ok && r.providers?.length) {
-      p.providers = r.providers;
+      p.providers = dedupeProviders(r.providers);
       providersFreshAt.set(p.id, Date.now());
       save();
     }
@@ -399,7 +484,15 @@ const Cs3 = (() => {
       localStorage.setItem(HOME_CACHE_KEY, JSON.stringify(map));
     } catch (_) {}
   }
-  async function fetchHomeRowsOnce(p) {
+  // Live catalog rows (KING 2026-12-23): native streams each
+  // mainPage section as it lands, so the first rows paint in
+  // seconds instead of waiting for the slowest section /
+  // provider (one section can hold a 45-90s timeout, the
+  // whole fetch up to ~100s, and nothing showed meanwhile).
+  // onRows receives the full row set so far, in provider
+  // order, every time a chunk lands; the final return is the
+  // complete set and stays authoritative.
+  async function fetchHomeRowsOnce(p, onRows = null) {
     // A picked provider already in the saved list needs no
     // native providers call before its catalog fetch; the
     // list refreshes behind. Legacy all-providers home only
@@ -431,64 +524,132 @@ const Cs3 = (() => {
         eligible = [eligible[0]];
       }
     }
+    const toRows = (prov, rawRows) => {
+      const rows = [];
+      for (const row of rawRows || []) {
+        let items = cleanItems(row.items);
+        if (!items.length) items = cleanItems(row.items, true);
+        if (!items.length) continue;
+        const types = new Set(items.map((m) => m.type));
+        const out = {
+          key: 'cs3:' + p.id + ':' + prov.name + ':' + row.title,
+          title: row.title,
+          addonName: prov.name,
+          type: types.size > 1 ? 'mixed' : items[0].type,
+          cs3: true,
+          cs3Plugin: p.id,
+          cs3Provider: prov.name,
+          cs3RowTitle: row.title,
+          cs3Page: 1,
+          hasSkip: true,
+          items,
+        };
+        registerCatalog(out);
+        rows.push(out);
+      }
+      return rows;
+    };
+    // Rows per provider, merged by row key: a partial chunk
+    // adds its sections, the provider's final reply replaces
+    // its set whole (same rows, complete).
+    const byProvider = eligible.map(() => new Map());
+    const emitLive = () => {
+      if (!onRows) return;
+      const all = byProvider.flatMap((m) => [...m.values()]);
+      if (all.length) { try { onRows(all); } catch (_) {} }
+    };
     const perProvider = await Promise.all(eligible
-      .map(async (prov) => {
-        const r = await call({ op: 'mainPage', id: p.id, name: p.name, provider: prov.name, page: 1 }, 120000);
-        if (!r.ok) return [];
-        const rows = [];
-        for (const row of r.rows || []) {
-          let items = cleanItems(row.items);
-          if (!items.length) items = cleanItems(row.items, true);
-          if (!items.length) continue;
-          const types = new Set(items.map((m) => m.type));
-          const out = {
-            key: 'cs3:' + p.id + ':' + prov.name + ':' + row.title,
-            title: row.title,
-            addonName: prov.name,
-            type: types.size > 1 ? 'mixed' : items[0].type,
-            cs3: true,
-            cs3Plugin: p.id,
-            cs3Provider: prov.name,
-            cs3RowTitle: row.title,
-            cs3Page: 1,
-            hasSkip: true,
-            items,
-          };
-          registerCatalog(out);
-          rows.push(out);
+      .map(async (prov, provIdx) => {
+        const r = await call(
+          { op: 'mainPage', id: p.id, name: p.name, provider: prov.name, page: 1 },
+          120000,
+          (partial) => {
+            for (const row of toRows(prov, partial.rows)) {
+              byProvider[provIdx].set(row.key, row);
+            }
+            emitLive();
+          });
+        if (!r.ok) {
+          // Sections that already streamed live are real rows:
+          // a late failure on the tail must not throw away the
+          // catalog the user is already looking at.
+          return [...byProvider[provIdx].values()];
         }
+        const rows = toRows(prov, r.rows);
+        byProvider[provIdx] = new Map(rows.map((row) => [row.key, row]));
+        emitLive();
         return rows;
       }));
     return perProvider.flat();
   }
-  async function homeRows() {
+  // One in-flight home fetch per pick, shared by every caller:
+  // install, refresh tap, logo tap and tab return used to each
+  // queue a fresh native mainPage behind the previous one on
+  // the 4-thread pool, so impatient taps made the catalog
+  // later, not sooner. Joiners replay the rows streamed so
+  // far at once, then follow live like the first caller.
+  const homeRowsInflight = new Map();
+  let homeRowsGen = 0;
+  function homeRows(onRows = null) {
     const p = activePlugin();
-    if (!p) return [];
-    let rows = await fetchHomeRowsOnce(p).catch(() => []);
-    if (!rows.length && cachedHomeRows().length) {
-      // Cached rows paint now; the retry runs behind and only
-      // refreshes the cache — home must not wait a second full
-      // catalog fetch when it already has rows to show.
-      p.providers = [];
-      fetchHomeRowsOnce(p).then((fresh) => {
-        writeHomeCache(fresh, p.id);
-      }).catch(() => {});
-      return cachedHomeRows();
+    if (!p) return Promise.resolve([]);
+    const key = p.id + '|' + activeProvider();
+    const hit = homeRowsInflight.get(key);
+    if (hit) {
+      if (onRows) {
+        hit.listeners.add(onRows);
+        if (hit.rows.length) {
+          try { onRows(hit.rows); } catch (_) {}
+        }
+      }
+      return hit.promise;
     }
-    if (!rows.length) {
-      // If the first load after restart fails/times out, fetch providers
-      // fresh and try once more (the plugin will have loaded by then,
-      // so the second attempt comes faster).
-      p.providers = [];
-      rows = await fetchHomeRowsOnce(p).catch(() => []);
-    }
-    if (rows.length) {
-      writeHomeCache(rows, p.id);
-    } else {
-      rows = cachedHomeRows();
-    }
-    save();
-    return rows;
+    const entry = { listeners: new Set(onRows ? [onRows] : []), rows: [], promise: null };
+    const emit = (rows) => {
+      entry.rows = rows;
+      for (const fn of entry.listeners) {
+        try { fn(rows); } catch (_) {}
+      }
+    };
+    const gen = homeRowsGen;
+    entry.promise = (async () => {
+      const startedAt = Date.now();
+      let rows = await fetchHomeRowsOnce(p, emit).catch(() => []);
+      if (!rows.length && cachedHomeRows().length) {
+        // Cached rows paint now; the retry runs behind and only
+        // refreshes the cache — home must not wait a second full
+        // catalog fetch when it already has rows to show.
+        p.providers = [];
+        fetchHomeRowsOnce(p).then((fresh) => {
+          if (gen === homeRowsGen) writeHomeCache(fresh, p.id);
+        }).catch(() => {});
+        return cachedHomeRows();
+      }
+      if (!rows.length && Date.now() - startedAt < 15000) {
+        // Fast failure (plugin still loading after restart /
+        // fresh install): fetch providers fresh and try once
+        // more, the plugin will have loaded by then. A slow
+        // failure already burned the native deadline; retrying
+        // it doubled the wait to minutes with nothing on
+        // screen, so a slow empty stays empty until the next
+        // refresh instead of fetching again at once.
+        p.providers = [];
+        rows = await fetchHomeRowsOnce(p, emit).catch(() => []);
+      }
+      if (rows.length) {
+        if (gen === homeRowsGen) writeHomeCache(rows, p.id);
+      } else {
+        rows = cachedHomeRows();
+      }
+      save();
+      return rows;
+    })();
+    homeRowsInflight.set(key, entry);
+    const done = () => {
+      if (homeRowsInflight.get(key) === entry) homeRowsInflight.delete(key);
+    };
+    entry.promise.then(done, done);
+    return entry.promise;
   }
 
   // Catalog page Load more: the next page of titles for the same row.
@@ -1151,7 +1312,7 @@ const Cs3 = (() => {
   return {
     call, state, installed, activePlugin, addRepo, refreshRepos, removeRepo, pluginRepos,
     installPlugin, removePlugin, homeRows, homeRowPage, searchAll, searchActive,
-    loadDetail, linkEntries, mergedEntries, crossEntries, getCrossLaunch, toItem, cleanItems, clearCaches, trimMemory, providersOf, providersFresh, warmSwitch, cachedHomeRows, providerEnabled, activeProvider,
+    loadDetail, linkEntries, mergedEntries, crossEntries, getCrossLaunch, toItem, cleanItems, clearCaches, trimMemory, providersOf, providersFresh, warmSwitch, cachedHomeRows, providerEnabled, activeProvider, normName, dedupeProviders, providerOn,
   };
 })();
 
@@ -1347,16 +1508,33 @@ async function openCs3Switch() {
   let lastSig = '';
   const render = () => {
     const entries = [];
+    const seenEntry = new Set();
+    const pushEntry = (p, prov) => {
+      // Same plugin/provider twice (duplicate state copy or a
+      // duplicate provider from native) shows once.
+      const keys = [
+        p.id + '|' + (prov ? Cs3.normName(prov.name) : ''),
+        Cs3.normName(p.name) + '|' + (prov ? Cs3.normName(prov.name) : ''),
+      ];
+      if (keys.some((k) => seenEntry.has(k))) return;
+      keys.forEach((k) => seenEntry.add(k));
+      entries.push({ p, prov });
+    };
     for (const p of plugins) {
-      const enabled = (p.providers || []).filter((x) =>
-        !(p.disabledProviders || []).includes(x.name));
+      const enabled = Cs3.dedupeProviders(p.providers)
+        .filter((x) => Cs3.providerOn(p, x.name));
       // Home catalog comes from main-page providers; a plugin
       // with none still gets its providers listed so the switch
       // never hides a provider the Settings switches show.
       const main = enabled.filter((x) => x.hasMainPage);
       const list = main.length ? main : enabled;
-      if (!list.length) entries.push({ p, prov: null });
-      else for (const prov of list) entries.push({ p, prov });
+      if (list.length) for (const prov of list) pushEntry(p, prov);
+      // Providers known but every one off: no entry at all.
+      // The old fallback pushed the plugin itself, so a fully
+      // disabled plugin still showed (and picking it meant
+      // all providers). Only a plugin whose providers are not
+      // loaded yet keeps a placeholder row.
+      else if (!(p.providers || []).length) pushEntry(p, null);
     }
     const sig = entries.map(({ p, prov }) =>
       p.id + '|' + (prov ? prov.name : '') + '|' +

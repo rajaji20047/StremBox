@@ -3,7 +3,7 @@
   src: url(fonts/Figtree.ttf) format('truetype');
   font-weight: 300 900;
   font-style: normal;
-  font-display: swap;
+  font-display: optional;
 }
 :root {
   color-scheme: dark;
@@ -523,6 +523,7 @@ small,
 }
 .cta {
   height: 44px;
+  padding: 0 22px;
   color: white;
   background: #39393bde;
   border-radius: 6px;
@@ -1626,7 +1627,7 @@ button[data-do='resume']:active {
   height: 18px;
   border-radius: 50%;
   background: white;
-  transition: transform 0.16s;
+  transition: transform 0.2s cubic-bezier(0.22, 0.9, 0.24, 1);
 }
 .switch.yes {
   background: #df0b21;
@@ -2081,10 +2082,7 @@ button[data-do='resume']:active {
 .banners {
   touch-action: pan-x pan-y;
 }
-.rail button:active,
-.grid .poster:active,
-.heroOpen:active,
-.chartGrid .rank:active {
+.heroOpen:active {
   transform: none;
   opacity: 1;
 }

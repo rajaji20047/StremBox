@@ -1961,8 +1961,12 @@
         idx = list.findIndex((x) => Number(x[0]) === cfg.s && Number(x[1]) === cfg.e);
         const ep = idx < 0 ? '' : list[idx][2];
         // Movie/series title always shows (KING 2026-12-21);
-        // series adds S:E after the name, Netflix style.
-        $('caption').textContent = (cfg.title || '') +
+        // series adds S:E after the name. The incoming title
+        // already ends in "· S2 E4", so strip that tail first
+        // or the episode shows twice (KING 2026-12-23).
+        const baseTitle = String(cfg.title || '')
+          .replace(/\s*[·•-]?\s*S\d+\s*[: ]\s*E\d+\s*$/i, '');
+        $('caption').textContent = baseTitle +
           (cfg.s ? '  S' + cfg.s + ':E' + cfg.e + (ep ? ' “' + ep + '”' : '') : '');
         $('episodes').hidden = !list.length || (!!cfg.local && !cfg.managed);
         $('next').hidden = idx < 0 || idx + 1 >= list.length || (!!cfg.local && !cfg.managed);

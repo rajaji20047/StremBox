@@ -371,7 +371,7 @@
       .cwMenuLayer { position: fixed; inset: 0; z-index: 60; overflow: hidden; }
       .cwMenuBg {
         position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover;
-        filter: blur(24px) brightness(.55); transform: scale(1.25);
+        filter: blur(18px) brightness(.55); transform: scale(1.25);
       }
       .cwMenuShade { position: absolute; inset: 0; background: rgba(0,0,0,.45); }
       .cwMenu {
@@ -443,7 +443,7 @@
       }
       .layer.veil {
         position: fixed; inset: 0; z-index: 40;
-        background: rgba(0, 0, 0, 0.64) !important;
+        background: transparent;
         display: flex; align-items: flex-end; justify-content: center;
         padding: 0 !important;
         overflow: hidden;
@@ -520,6 +520,7 @@
         display: flex; align-items: center; gap: 10px;
         background: #19191d; border-radius: 12px; padding: 0 13px; height: 46px;
         margin: 8px var(--gap) 14px; border: 1px solid rgba(255,255,255,.09);
+        transition: border-color .2s ease, background-color .2s ease;
       }
       .searchBar input { flex: 1; min-width: 0; font-size: 15px; color: #fff; user-select: text; -webkit-user-select: text; }
       .searchBar input::placeholder { color: rgba(255,255,255,.45); }
@@ -550,9 +551,6 @@
       .addonBadge.cat { background: #244a9c; }
       .addonBadge.meta { background: #5a3c9e; }
       .addonBadge.sub { background: #1f6b5a; }
-      .skelRow { display: flex; gap: 9px; padding: 0 var(--gap); overflow: hidden; }
-      .skelCard { width: var(--poster); aspect-ratio: 2/3; border-radius: 8px; background: linear-gradient(90deg, #161619 25%, #232328 50%, #161619 75%); animation: skelPulse 1.4s ease-in-out infinite; flex-shrink: 0; }
-
       /* Stream picker refresh */
       .streamRefresh { width: 34px; height: 34px; padding: 0; border-radius: 50%; display: grid; place-items: center; background: #242429; color: #fff; border: 1px solid rgba(255,255,255,.1); flex-shrink: 0; }
       .streamRefresh svg { display: block; }
@@ -679,7 +677,8 @@
       /* No backdrop blur on bar/dock/veil/sheet: blur over
          scrolling content repaints every frame and flickers
          (KING 2026-12-23). Near-opaque fills keep the look. */
-      .layer.veil { background: rgba(0,0,0,.58) !important; }
+      /* Veil shade is discovery.css .layer.veil::before so
+         the sheet itself never fades with the shade. */
       .layer.veil .sheet {
         background: rgba(24,24,28,.94);
         border-top: 1px solid rgba(255,255,255,.16);

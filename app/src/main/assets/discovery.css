@@ -62,8 +62,7 @@
 .discoveryGenres .genreTile::after {
   background: linear-gradient(17deg, #030303ea 0%,#0007 38%,#0000 85%);
 }
-.discoveryGenres .genreTile:active,
-#rails .poster:active, .pilotImage:active { opacity: .8; }
+.discoveryGenres .genreTile:active, .pilotImage:active { opacity: .88; }
 .pilots { gap: 12px; scroll-snap-type: none; }
 .pilot {
   width: clamp(217px, 63vw, 326px);
@@ -575,47 +574,84 @@
 }
 #cs3Repos .cta { display: inline-flex; align-items: center; justify-content: center; }
 
-/* Home skeleton like real home (KING 2026-12-22). */
+/* Home skeleton like real home (KING 2026-12-22, fixed
+   2026-12-23): every block mirrors the real hero/row/card
+   geometry, so nothing jumps when catalogs land. */
 .skelHero {
-  margin: 2px 8px 10px; border-radius: 14px;
+  position: relative; border-radius: 14px; overflow: hidden;
   aspect-ratio: 4 / 5.3; max-height: 72vh; min-height: 290px;
-  background: linear-gradient(100deg,#17171c 40%,#22222a 50%,#17171c 60%);
-  animation: skelPulse 1.4s ease-in-out infinite;
-  display: flex; align-items: flex-end; padding: 16px; box-sizing: border-box;
+  border: 1px solid rgba(255,255,255,.08);
+  background:
+    linear-gradient(180deg, rgba(0,0,0,.06) 0%, rgba(0,0,0,.18) 42%, rgba(7,7,8,.88) 82%, rgba(7,7,8,.98) 100%),
+    #17171c;
+  animation: skelPulse 1.6s ease-in-out infinite;
 }
-.skelHeroBtns { display: flex; gap: 10px; width: 100%; }
+/* Same slot as .banner .heroInfo (bottom 26px, gap 8px). */
+.skelHeroInfo {
+  position: absolute; left: 0; right: 0; bottom: 26px;
+  padding: 0 16px; display: flex; flex-direction: column;
+  align-items: center; gap: 8px;
+}
+.skelLogo {
+  width: min(58%, 240px); height: 54px; border-radius: 10px;
+  background: rgba(255,255,255,.13);
+}
+.skelTags { display: flex; gap: 6px; }
+.skelTags i { height: 12px; border-radius: 99px; background: rgba(255,255,255,.10); }
+.skelTags i:nth-child(1) { width: 52px; }
+.skelTags i:nth-child(2) { width: 38px; }
+.skelTags i:nth-child(3) { width: 64px; }
+/* Same slot as .banner .actions / .cta. */
+.skelHeroBtns { display: flex; gap: 10px; width: 100%; max-width: 360px; margin-top: 2px; }
 .skelHeroBtns div { flex: 1; height: 42px; border-radius: 7px; background: rgba(255,255,255,.14); }
-.skelChip { width: 92px; height: 38px; border-radius: 99px; background: #1c1c22; }
-.skelChip.wide { width: 130px; }
-.skelTitle { width: 170px; height: 24px; border-radius: 6px; background: #1e1e24; margin: 4px 16px 12px; }
-.skelRow { display: flex; gap: 10px; padding: 0 16px; overflow: hidden; }
+.skelHeroBtns div:first-child { background: rgba(255,255,255,.22); }
+/* Same slot as .heroDotsFixed. */
+.skelDots {
+  position: absolute; left: 0; right: 0; bottom: 10px;
+  display: flex; justify-content: center; gap: 6px;
+}
+.skelDots i { width: 6px; height: 6px; border-radius: 99px; background: rgba(255,255,255,.32); }
+.skelDots i.on { width: 16px; background: rgba(223,11,33,.6); }
+/* Same slot as .rowTitle (2px top, 18px/1.2 text, 10px bottom). */
+.skelTitle { width: 170px; height: 22px; border-radius: 6px; background: #1e1e24; margin: 2px var(--gap) 10px; }
+/* Same slot as .rail / .rail.land. */
+.skelRow { display: flex; gap: 9px; padding: 0 var(--gap) 4px; overflow: hidden; }
+.skelRow.wide { gap: 10px; }
+/* Same size as .poster. */
 .skelCard {
-  flex: 0 0 31%; aspect-ratio: 2/3; border-radius: 10px;
-  background: linear-gradient(100deg,#17171c 40%,#22222a 50%,#17171c 60%);
+  flex: 0 0 var(--poster); width: var(--poster);
+  aspect-ratio: 2/3; border-radius: 8px; background: #17171c;
   animation: skelPulse 1.4s ease-in-out infinite;
 }
+/* Same size as .wideCard, with its bottom title line. */
 .skelWide {
-  flex: 0 0 72%; aspect-ratio: 16/9; border-radius: 12px;
-  background: linear-gradient(100deg,#17171c 40%,#22222a 50%,#17171c 60%);
+  position: relative; flex: 0 0 clamp(224px, 64vw, 298px);
+  aspect-ratio: 16/9; border-radius: 10px; background: #17171c;
+  border: 1px solid rgba(255,255,255,.06);
   animation: skelPulse 1.4s ease-in-out infinite;
+}
+.skelWide i {
+  position: absolute; left: 11px; bottom: 9px;
+  width: 46%; height: 13px; border-radius: 4px;
+  background: rgba(255,255,255,.12);
 }
 /* Opacity pulse stays on the compositor; animating
    background-position repainted every skeleton card. */
-@keyframes skelPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.55; } }
+@keyframes skelPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.86; } }
 
 /* Smooth cinematic motion system (KING 2026-12-23).
    Transform/opacity only, so every animation stays on the
    compositor and never reflows the page. */
 :root {
   --ease-out: cubic-bezier(0.22, 0.9, 0.24, 1);
-  --ease-spring: cubic-bezier(0.32, 1.18, 0.36, 1);
+  --ease-spring: cubic-bezier(0.32, 1.08, 0.36, 1);
 }
 
 /* Tab/view switch: gentle fade-rise, no jump. */
 .view { animation: viewIn 260ms var(--ease-out) backwards; }
 @keyframes viewIn {
-  from { transform: translate3d(0, 5px, 0); }
-  to { transform: none; }
+  from { opacity: 0.82; transform: translate3d(0, 6px, 0); }
+  to { opacity: 1; transform: none; }
 }
 
 /* Pages push in from the right, detail layers rise. */
@@ -634,7 +670,15 @@
 
 /* Sheets: shade fades, sheet springs up. The veil itself must
    not slide, or shade and sheet move twice. */
-.layer.veil { animation: fade 220ms ease-out backwards; }
+/* Shade lives on ::before: fading the veil element itself
+   also faded the sheet inside it (double motion + ghost). */
+.layer.veil { animation: none; }
+.layer.veil::before {
+  content: ''; position: absolute; inset: 0;
+  background: rgba(0, 0, 0, 0.58);
+  animation: fade 220ms ease-out backwards;
+  transition: opacity 220ms ease;
+}
 .layer.veil .sheet { animation: sheet 380ms var(--ease-spring) backwards; }
 @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
 
@@ -647,8 +691,9 @@
   opacity: 0;
   pointer-events: none;
 }
-.layer.page.closing { transform: translate3d(7%, 0, 0); }
-.layer.veil.closing { transform: none; }
+.layer.page.closing { transform: translate3d(7%, 0, 0); opacity: 1; }
+.layer.veil.closing { transform: none; opacity: 1; transition: none; }
+.layer.veil.closing::before { opacity: 0; }
 .layer.veil.closing .sheet {
   animation: none;
   transition: transform 260ms cubic-bezier(0.4, 0, 0.7, 0.4);
@@ -664,15 +709,15 @@
 }
 .card:active, .wideCard:active, .cwCard:active,
 .poster:active, .rank:active, .wide:active {
-  transform: scale(0.94);
+  transform: scale(0.965);
   transition-duration: 110ms;
-  transition-delay: 50ms;
+  transition-delay: 55ms;
 }
 .strip .poster, .strip .rank, .strip .wide, .grid .poster {
-  animation: cardIn 200ms var(--ease-out) backwards;
+  animation: cardIn 260ms var(--ease-out) backwards;
 }
 @keyframes cardIn {
-  from { opacity: 0.75; transform: translateY(4px); }
+  from { opacity: 0.55; transform: translateY(8px) scale(0.985); }
   to { opacity: 1; transform: none; }
 }
 .strip > *:nth-child(2), .grid > *:nth-child(2) { animation-delay: 12ms; }
@@ -744,10 +789,6 @@
    the fixed shade edge, the same crack/seam risk as the
    details poster. The sheen is a gradient overlay moving
    on its own layer; the artwork never moves. */
-@keyframes heroPosterIn {
-  from { opacity: 0; }
-  to { opacity: 1; }
-}
 @keyframes heroSheen {
   from { transform: translateX(-110%); }
   to { transform: translateX(110%); }
@@ -756,9 +797,12 @@
   from { opacity: 0.35; }
   to { opacity: 1; }
 }
-.heroIntro .banner:first-child .cover {
-  animation: heroPosterIn 1000ms ease-out backwards;
-}
+/* Cover fades in when it actually loads (timed animation
+   finished before slow art arrived, then it popped in).
+   Cached covers are marked .imgLoaded before paint by JS,
+   so they never dip. */
+.banner .cover { opacity: 0; transition: opacity 420ms ease; }
+.banner .cover.imgLoaded { opacity: 1; }
 .heroIntro .banner:first-child::after {
   content: '';
   position: absolute; inset: 0; z-index: 1;
@@ -813,13 +857,11 @@
    over the opaque artwork box, so no page behind can
    ghost through. */
 .artTop { overflow: hidden; }
-@keyframes detailArtFade {
-  from { opacity: 0; }
-  to { opacity: 1; }
-}
 .artTop > img:first-child {
-  animation: detailArtFade 650ms ease-out backwards;
+  opacity: 0;
+  transition: opacity 450ms ease;
 }
+.artTop > img:first-child.imgLoaded { opacity: 1; }
 .dtLogo, .dtTitle { animation: logoGrow 460ms var(--ease-out) backwards; }
 .dtMetaLine { animation: heroTextIn 420ms var(--ease-out) 110ms backwards; }
 .dtGenreText { animation: heroTextIn 420ms var(--ease-out) 150ms backwards; }
@@ -840,6 +882,7 @@
 .sheetBody > *:nth-child(6), .streamItem:nth-child(6), .epRow:nth-child(6) { animation-delay: 72ms; }
 .sheetBody > *:nth-child(7), .streamItem:nth-child(7), .epRow:nth-child(7) { animation-delay: 72ms; }
 .sheetBody > *:nth-child(8), .streamItem:nth-child(8), .epRow:nth-child(8) { animation-delay: 72ms; }
+.streamItem, .epRow { transition: transform 160ms var(--ease-out); }
 .streamItem:active, .epRow:active { transform: scale(0.985); }
 
 /* Cards: artwork zooms inside the frame on press while the
@@ -848,16 +891,16 @@
   transition: transform 320ms var(--ease-out);
 }
 .poster:active img, .wide:active img, .cwCard:active img, .rank:active img {
-  transform: scale(1.07);
-  transition-delay: 70ms;
+  transform: scale(1.045);
+  transition-delay: 60ms;
 }
 
 /* Detail close must win over the detail entrance animation. */
 .layer.detail.closing {
   animation: none;
-  transition: transform 260ms cubic-bezier(0.4, 0, 0.7, 0.4), opacity 240ms ease;
+  transition: transform 260ms cubic-bezier(0.4, 0, 0.7, 0.4);
   transform: translate3d(0, 18px, 0);
-  opacity: 0;
+  opacity: 1;
   pointer-events: none;
 }
 
@@ -1021,6 +1064,7 @@
    working. */
 .view.noEnter { animation: none; }
 .noEnter .poster, .noEnter .rank, .noEnter .wide,
+.noEnter .wideCard, .noEnter .cwCard,
 .noEnter .streamItem, .noEnter .epRow,
 .noEnter .sheetBody > *, .noEnter .dtTabPane > * {
   animation: none;
@@ -1036,8 +1080,8 @@
 .heroWrap.settled .banner:first-child::after { animation: none; }
 /* A logo swapped in after metadata lands fades gently instead
    of restarting the grow-from-invisible entrance. */
-img.swapLogo { animation: logoSwapIn 260ms ease-out backwards; }
-@keyframes logoSwapIn { from { opacity: 0; } to { opacity: 1; } }
+img.swapLogo { animation: logoSwapIn 200ms ease-out backwards; }
+@keyframes logoSwapIn { from { opacity: 0.15; } to { opacity: 1; } }
 /* Card artwork fades in when it actually loads instead of
    popping in mid-scroll; JS adds .imgLoaded on the load event.
    Hero cover, detail art and logos keep their own entrances. */
@@ -1050,3 +1094,45 @@ img.swapLogo { animation: logoSwapIn 260ms ease-out backwards; }
 .wideCard img[data-img-kind].imgLoaded,
 .cwCard img[data-img-kind].imgLoaded,
 .epThumb[data-img-kind].imgLoaded { opacity: 1; }
+/* Same load fade for artwork that used to pop in: wide-card
+   logo, pilot/genre/box/thumb art, CW menu backdrop and the
+   play-loading poster/logo. JS marks cached images loaded
+   before paint, so only genuinely late art fades. */
+.wideLogo, .pilotImage > img, .genreTile img, .boxArt img,
+.thumb img, .cwMenuBg, .playLoadingPoster, .playLoadingLogo {
+  opacity: 0;
+  transition: opacity 300ms ease;
+}
+.wideLogo.imgLoaded, .pilotImage > img.imgLoaded,
+.genreTile img.imgLoaded, .boxArt img.imgLoaded,
+.thumb img.imgLoaded, .cwMenuBg.imgLoaded,
+.playLoadingPoster.imgLoaded, .playLoadingLogo.imgLoaded { opacity: 1; }
+/* Hero/detail logos: entrance animation first; if the logo
+   file lands after it, fade in instead of popping. */
+.stremHeroLogo, .dtLogo { transition: opacity 260ms ease; }
+.stremHeroLogo:not(.imgLoaded):not(.swapLogo),
+.dtLogo:not(.imgLoaded):not(.swapLogo) { opacity: 0; }
+/* CW menu / play loading: fade in place, never slide the
+   full-screen blurred backdrop (repaint flicker). */
+.layer.cwMenuLayer, .layer.playLoading { animation: fade 240ms ease-out backwards; }
+.cwMenuCard, .cwMenuTitle, .cwMenuType, .cwMenuList {
+  animation: heroTextIn 340ms var(--ease-out) backwards;
+}
+.cwMenuTitle { animation-delay: 50ms; }
+.cwMenuType { animation-delay: 90ms; }
+.cwMenuList { animation-delay: 130ms; }
+.playLoadingInner { animation: heroTextIn 340ms var(--ease-out) backwards; }
+/* Detail tab underline grows in instead of popping. */
+.dtTabBtn.on::before {
+  transform-origin: left center;
+  animation: dtTabIn 240ms var(--ease-out) backwards;
+}
+@keyframes dtTabIn {
+  from { opacity: 0.3; transform: scaleX(0.55); }
+  to { opacity: 1; transform: none; }
+}
+/* Home CS3 search input fades in as the pill expands. */
+.bar.home .homeCs3Search.open input,
+.bar.home .homeCs3Search.open #homeCs3SearchClear {
+  animation: fade 200ms ease-out backwards;
+}
