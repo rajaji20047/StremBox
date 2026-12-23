@@ -17,6 +17,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
+import androidx.activity.BackEventCompat
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
@@ -113,6 +114,45 @@ class MainActivity : AppCompatActivity() {
         onBackPressedDispatcher.addCallback(
             this,
             object : OnBackPressedCallback(true) {
+                // Predictive back (KING 2026-12-23): the gesture
+                // progress used to go nowhere -- the screen sat
+                // still through the whole swipe, then closed in
+                // one jump at commit. Forward start/progress/
+                // cancel into the page so the top layer (or home)
+                // peeks with the finger and either completes or
+                // settles back, like a normal app. Progress is
+                // throttled: a JS eval per touch sample would
+                // jank the very motion it drives.
+                private var lastProgress = -1f
+
+                override fun handleOnBackStarted(backEvent: BackEventCompat) {
+                    lastProgress = 0f
+                    webView.evaluateJavascript(
+                        "window.handleBackGestureStart&&" +
+                            "window.handleBackGestureStart(${backEvent.swipeEdge})",
+                        null,
+                    )
+                }
+
+                override fun handleOnBackProgressed(backEvent: BackEventCompat) {
+                    val p = backEvent.progress
+                    if (kotlin.math.abs(p - lastProgress) < 0.008f && p < 1f) return
+                    lastProgress = p
+                    webView.evaluateJavascript(
+                        "window.handleBackGestureProgress&&" +
+                            "window.handleBackGestureProgress($p,${backEvent.swipeEdge})",
+                        null,
+                    )
+                }
+
+                override fun handleOnBackCancelled() {
+                    lastProgress = -1f
+                    webView.evaluateJavascript(
+                        "window.handleBackGestureCancel&&window.handleBackGestureCancel()",
+                        null,
+                    )
+                }
+
                 override fun handleOnBackPressed() {
                     webView.evaluateJavascript(
                         "(function(){return window.handleAndroidBack?window.handleAndroidBack():false;})()",

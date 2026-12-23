@@ -380,11 +380,17 @@ class PlayerActivity : AppCompatActivity() {
         startPlayback(pendingResumeMs)
         startTicker()
 
-        // Always enabled: with the callback disabled, a system
-        // back / edge-swipe gesture finished the activity with
-        // NO log line at all (auto-close with no evidence,
-        // 2026-12-21). Now every back path logs first.
-        backCallback = object : OnBackPressedCallback(true) {
+        // Predictive back (KING 2026-12-23): an always-enabled
+        // callback blocks the system predictive preview, so the
+        // swipe sat still and the player vanished at commit.
+        // The callback is now enabled only while a panel is
+        // open or the screen is locked (back must close/unlock,
+        // not exit); otherwise the system runs its own smooth
+        // predictive transition to home. Exit still saves:
+        // onPause pauses + saves progress, onStop saves again,
+        // and both log with finishing=true, so the evidence
+        // trail the always-on callback protected stays.
+        backCallback = object : OnBackPressedCallback(false) {
             override fun handleOnBackPressed() {
                 try {
                     if (overlayReady && (panelOpen || screenLocked)) {
@@ -3115,6 +3121,12 @@ class PlayerActivity : AppCompatActivity() {
         )
     }
 
+    private fun updateBackCallback() {
+        if (::backCallback.isInitialized) {
+            backCallback.isEnabled = overlayReady && (panelOpen || screenLocked)
+        }
+    }
+
     private fun saveProgressAndFinish() {
         plog("finish: save progress and close player")
         try { saveCurrentProgress() } catch (t: Throwable) {
@@ -3346,6 +3358,7 @@ class PlayerActivity : AppCompatActivity() {
         when (cmd) {
             "ready" -> {
                 overlayReady = true
+                updateBackCallback()
                 evalJs("UI.setup(${buildSetupConfig()})")
                 evalJs("UI.update(${getSystemVolumePct()})")
                 evalJs("UI.buffering($isBuffering)")
@@ -3371,10 +3384,12 @@ class PlayerActivity : AppCompatActivity() {
 
             "menu" -> {
                 panelOpen = value >= 0.5
+                updateBackCallback()
             }
 
             "lock" -> {
                 screenLocked = value >= 0.5
+                updateBackCallback()
             }
 
             "delay" -> {

@@ -1152,7 +1152,12 @@ const Cs3 = (() => {
       .slice(0, 20)
       .map((x) => ({ lang: String(x.lang || 'Subtitle'), url: x.url }));
     for (const l of r.links || []) {
-      if (!l.url) continue;
+      // Same sanitize as addon streams (stremio.js): only a
+      // real media URL enters the one link system; a relative
+      // or non-http CS3 url used to show as DIRECT and then
+      // die as an external open.
+      l.url = String(l.url || '').trim();
+      if (!/^(https?|rtsp):\/\//i.test(l.url)) continue;
       const text = [l.name, l.source].filter(Boolean).join(' ');
       if (epMatch) {
         const wantS = Number(epMatch[1]); const wantE = Number(epMatch[2]);
@@ -1181,10 +1186,15 @@ const Cs3 = (() => {
       const reqHeaders = {};
       const seenH = new Set();
       for (const [k, v] of Object.entries(l.headers || {})) {
-        const low = String(k).toLowerCase();
-        if (seenH.has(low) || v == null || String(v).trim() === '') continue;
+        const key = String(k).trim();
+        const low = key.toLowerCase();
+        // Hop-by-hop headers out, same as addon sanitize:
+        // a plugin Host/Range header breaks strict hosts and
+        // the player probe exactly like an addon's would.
+        if (!key || seenH.has(low) || v == null || String(v).trim() === '') continue;
+        if (['host', 'range', 'content-length', 'connection', 'transfer-encoding'].includes(low)) continue;
         seenH.add(low);
-        reqHeaders[k] = String(v);
+        reqHeaders[key] = String(v).trim();
       }
       if (l.referer && !seenH.has('referer')) reqHeaders.Referer = l.referer;
       const sizeM = text.match(/(\d+(?:\.\d+)?)\s*(GiB|GB|MiB|MB)\b/i);
@@ -1242,13 +1252,16 @@ const Cs3 = (() => {
   const cleanT = (x) => String(x || '').replace(/\s*·\s*S\d+\s*E\d+.*$/i, '').trim();
 
   // If an IMDb match is found on a CS3 detail, addon streams too.
-  async function addonEntries(detail, title, playKey, force = false, onPartial) {
+  async function addonEntries(detail, title, playKey, force = false, onPartial, onError) {
     const imdb = detail?.imdbId || '';
     if (!/^tt\d+$/.test(imdb)) return [];
     const eps = detail.episodes || [];
     const m = String(playKey || '').match(/\|s(\d+)e(\d+)$/i);
-    const type = eps.length ? 'series' : 'movie';
-    const sid = type === 'series' && m ? `${imdb}:${m[1]}:${m[2]}` : imdb;
+    const type = (eps.length || detail.type === 'series') ? 'series' : 'movie';
+    // Series without an episode id: a bare tt id gets no
+    // streams from any addon, it only burns their timeout.
+    if (type === 'series' && !m) return [];
+    const sid = type === 'series' ? `${imdb}:${m[1]}:${m[2]}` : imdb;
     const eligible = S.addons.filter((a) => Stremio.addonSupports(a, 'stream', type, sid));
     const out = [];
     // Each addon lands on its own: a slow addon never holds
@@ -1264,14 +1277,18 @@ const Cs3 = (() => {
           out.push(...fresh);
           if (onPartial) { try { onPartial(fresh); } catch (_) {} }
         }
-      } catch (_) {}
+      } catch (e) {
+        // Same Failed line the Stremio picker shows: a dead
+        // addon on a CS3 title used to vanish silently.
+        if (onError) { try { onError(e?.message || `${addon.name}: failed`); } catch (_) {} }
+      }
     }));
     return out;
   }
 
   // On a Stremio detail, CS3 links too via strict title match.
   async function crossEntries(opts) {
-    const { type, title, year, season, episode, playKey, displayTitle, imdbId, force, onPartial } = opts || {};
+    const { type, title, year, season, episode, playKey, displayTitle, imdbId, force, onPartial, exclude } = opts || {};
     if (!installed().length || !title) return [];
     const clean = cleanT(title);
     const want = normT(clean);
@@ -1295,6 +1312,12 @@ const Cs3 = (() => {
     // No match cap: every exact-title plugin's links belong
     // in the list (KING 2026-12-23); workers below stay
     // capped at 4 parallel so sites are not hammered.
+    // The title's own plugin+provider already fetched its
+    // links directly; cross search must not fetch it twice.
+    if (exclude) {
+      matches = matches.filter((m) =>
+        !(m.cs3Plugin === exclude.pluginId && m.cs3Provider === exclude.provider));
+    }
     matches = matches
       .sort((a, b) => (b.type === type) - (a.type === type));
     const out = [];
@@ -1349,17 +1372,46 @@ const Cs3 = (() => {
   }
   const getCrossLaunch = (baseKey) => crossLaunch.get(baseKey) || null;
 
-  // CS3 + addon merged; the shared picker/pick will dedupe.
-  async function mergedEntries(detail, data, title, playKey, force = false, onPartial) {
-    // Both sides start together and report as they land:
-    // neither fetch waits for the other (KING 2026-12-23).
+  // One link system both ways (KING 2026-12-23): a Stremio
+  // title gets every addon + every CS3 plugin, so a CS3 title
+  // gets its own plugin + every other CS3 plugin + every
+  // addon. The shared picker/pick will dedupe.
+  async function mergedEntries(detail, data, title, playKey, force = false, onPartial, onError) {
+    // All sides start together and report as they land:
+    // no fetch waits for another (KING 2026-12-23).
     const emit = (fresh) => {
+      // Own-plugin entries carry the IMDb id too, like addon
+      // and cross entries: without it the player logo/id was
+      // empty whenever the own plugin's link won the pick.
+      for (const e of fresh || []) {
+        if (!e.imdbId && detail.imdbId) e.imdbId = detail.imdbId;
+      }
       if (onPartial && fresh && fresh.length) {
         try { onPartial(fresh); } catch (_) {}
       }
     };
+    const fail = (msg) => {
+      if (onError && msg) { try { onError(msg); } catch (_) {} }
+    };
     const cs3P = linkEntries(detail.plugin, detail.provider, data, title, playKey, force)
-      .then((entries) => { emit(entries); return entries; });
+      .then((entries) => { emit(entries); return entries; })
+      .catch((e) => {
+        fail(`${detail.plugin?.name || 'CloudStream'}: ${e?.message || 'No links'}`);
+        throw e;
+      });
+    const mEp = String(playKey || '').match(/\|s(\d+)e(\d+)$/i);
+    const crossP = crossEntries({
+      type: (detail.episodes?.length || detail.type === 'series') ? 'series' : 'movie',
+      title: detail.name || title,
+      year: Number(detail.year) || 0,
+      season: mEp ? Number(mEp[1]) : 0,
+      episode: mEp ? Number(mEp[2]) : 0,
+      playKey, displayTitle: title,
+      imdbId: detail.imdbId || '',
+      force: !!force,
+      onPartial: emit,
+      exclude: { pluginId: detail.plugin?.id, provider: detail.provider },
+    }).catch(() => []);
     // Addon fetch starts the moment the IMDb match lands,
     // in parallel with CS3 — it used to start only after a
     // serial 10s meta wait.
@@ -1375,13 +1427,15 @@ const Cs3 = (() => {
           new Promise((res) => setTimeout(res, 60000)),
         ]);
       }
-      return addonEntries(detail, title, playKey, force, emit);
+      return addonEntries(detail, title, playKey, force, emit, fail);
     })();
-    const [cs3, addon] = await Promise.allSettled([cs3P, addonP]);
+    const [cs3, cross, addon] = await Promise.allSettled([cs3P, crossP, addonP]);
     const out = [
       ...(cs3.status === 'fulfilled' ? cs3.value : []),
+      ...(cross.status === 'fulfilled' ? cross.value : []),
       ...(addon.status === 'fulfilled' ? addon.value : []),
     ];
+    for (const e of out) if (!e.imdbId && detail.imdbId) e.imdbId = detail.imdbId;
     if (!out.length && cs3.status === 'rejected') throw cs3.reason;
     return out;
   }
@@ -1658,7 +1712,7 @@ async function openCs3Switch() {
 async function cs3Play(detail, data, title, playKey, manual, refreshDetail = null) {
   let curDetail = detail;
   let curData = data;
-  const fetchEntries = async (force, onPartial) => {
+  const fetchEntries = async (force, onPartial, onError) => {
     // Refresh must reload the detail too: links fetched from
     // a stale detail's episode data stay stale however often
     // the link box refreshes.
@@ -1666,7 +1720,7 @@ async function cs3Play(detail, data, title, playKey, manual, refreshDetail = nul
       const fresh = await refreshDetail().catch(() => null);
       if (fresh && fresh.detail) { curDetail = fresh.detail; curData = fresh.data; }
     }
-    return Cs3.mergedEntries(curDetail, curData, title, playKey, force, onPartial);
+    return Cs3.mergedEntries(curDetail, curData, title, playKey, force, onPartial, onError);
   };
   if (manual) {
     await openEntriesPicker(title, playKey, fetchEntries);
@@ -1690,10 +1744,23 @@ async function cs3Play(detail, data, title, playKey, manual, refreshDetail = nul
     })
     .catch((e) => { fetchError = e; })
     .finally(() => { fetchDone = true; });
-  const hasPickable = () => entries.some((e) =>
-    e.stream?.url && /^https?:\/\//i.test(e.stream.url) && !isLandingPageUrl(e.stream.url));
+  // Same grace-clock rule as addon auto-play: a wrong-episode
+  // or CAM link must not start the clock, or the pick runs
+  // before the right links land (that fix existed only on
+  // the Stremio side).
+  const epReq = playKeyEpisode(playKey);
+  const hasPickable = () => entries.some((e) => {
+    const st = e.stream;
+    if (!st?.url || !/^https?:\/\//i.test(st.url) || isLandingPageUrl(st.url)) return false;
+    if (epReq && episodeMismatch(st, epReq.season, epReq.episode)) return false;
+    if (isCamStream(st)) return false;
+    return true;
+  });
   await Promise.race([
     merged,
+    // Same 25s ceiling as addon auto-play: a hung side must
+    // not hold the loading screen forever.
+    new Promise((r) => setTimeout(r, 25000)),
     (async () => {
       while (!fetchDone) {
         if (hasPickable()) {

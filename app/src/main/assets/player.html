@@ -1506,6 +1506,7 @@
         points = [],
         locked = false,
         drag = false,
+        seekDragTarget = null,
         touched = false,
         lastTap = 0,
         hideTimer,
@@ -1773,7 +1774,7 @@
       }
       function tick() {
         if (state.d) showCue();
-        if (drag || !state.d || !document.body.classList.contains('show')) return;
+        if (drag || seekDragTarget !== null || !state.d || !document.body.classList.contains('show')) return;
         const x = current();
         $('seek').value = (x * 10000) / state.d;
         paint($('seek'));
@@ -1850,12 +1851,16 @@
             }
             // First frame on a no-duration (live) stream:
             // transport enables, seek stays disabled until a
-            // duration exists.
+            // duration exists. A transient no-duration packet
+            // after a known duration (source switch/reconnect
+            // resets it native-side) must not disable seek:
+            // nothing re-enabled it and the seekbar, prev and
+            // skip stayed dead for the rest of the title.
             if (data.started) {
               state.started = true;
               clearTimeout(startOffer);
               $('retryStream').hidden=true;
-              enableTransport(true, false);
+              enableTransport(true, !!state.d);
               resumeOptions();
             }
             // Quality variants can land before duration is
@@ -1886,6 +1891,12 @@
         if (first) {
           clearTimeout(startOffer);
           $('retryStream').hidden=true;
+          enableTransport(true, true);
+        } else if ($('seek').disabled) {
+          // Duration is back after a switch/reconnect packet
+          // disabled seek; first is false (old duration was
+          // still in state), so re-enable here or seek,
+          // prev and skip stay dead.
           enableTransport(true, true);
         }
         resumeOptions();
@@ -2027,6 +2038,7 @@
         clearTimeout(jumpTimer);clearTimeout(markTimer);clearTimeout(tapTimer);clearTimeout(burst);
         for(const id of ['prev','skip'])$(id).classList.remove('jumping','resting');
         locked = drag = touched = false;
+        seekDragTarget = null;
         state = {};
         sourcePacket=null; choices=[]; importPending=-1;
         if (external && !external.file && !Number.isInteger(external.online)) external=null;
@@ -3075,15 +3087,25 @@
       $('seek').oninput = guard(() => {
         if (!state.d) return;
         drag = true;
+        // Capture the target now: tick() rewrites the slider
+        // value from the playback clock, so reading it back
+        // in onchange after touchend cleared drag could
+        // seek to the current position -- seekbar moved,
+        // nothing seeked.
+        seekDragTarget = (state.d * Number($('seek').value)) / 10000;
         paint($('seek'));
         clearTimeout(hideTimer);
         $('tip').hidden = false;
-        $('tip').textContent = time((state.d * Number($('seek').value)) / 10000);
+        $('tip').textContent = time(seekDragTarget);
       });
       $('seek').onchange = guard(() => {
         drag = false;
         $('tip').hidden = true;
-        seekTo((state.d * Number($('seek').value)) / 10000);
+        const target = seekDragTarget !== null
+          ? seekDragTarget
+          : (state.d * Number($('seek').value)) / 10000;
+        seekDragTarget = null;
+        seekTo(target);
       });
       document.addEventListener(
         'touchstart',
@@ -3097,8 +3119,20 @@
         guard(() => {
           touched = false;
           // A seek drag whose change event never lands must
-          // not leave drag stuck true blocking every hide.
+          // not leave drag stuck true blocking every hide --
+          // and the seek itself must still land, from the
+          // captured drag target.
           drag = false;
+          if (seekDragTarget !== null) {
+            const target = seekDragTarget;
+            setTimeout(guard(() => {
+              if (seekDragTarget === target) {
+                seekDragTarget = null;
+                $('tip').hidden = true;
+                seekTo(target);
+              }
+            }, true), 350);
+          }
           if ($('modal').hidden && document.body.classList.contains('show')) show();
         }, true),
         { passive: true },

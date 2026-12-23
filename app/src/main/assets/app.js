@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '2.1.4'; } catch (_) { return '2.1.4'; }
+  try { return native?.getAppVersion?.() || '2.1.5'; } catch (_) { return '2.1.5'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -272,6 +272,9 @@ function topLayer() {
   return layers ? layers.lastElementChild : null;
 }
 
+let backGesture = null;
+let backGestureRaf = 0;
+
 function pop(immediate = false) {
   const el = topLayer();
   if (!el) return false;
@@ -281,10 +284,87 @@ function pop(immediate = false) {
   }
   // Exit the way it entered: page slides right, sheet drops,
   // layer sinks, all with the shade fading (CSS .closing).
+  // A predictive-back commit continues from the peek position
+  // instead of restarting, and exits fast (KING 2026-12-23).
+  const peeked = backGesture && backGesture.el === el;
+  if (peeked) {
+    const sheet = el.querySelector('.sheet');
+    el.classList.remove('backPeek');
+    el.style.transition = 'transform 170ms cubic-bezier(0.4,0,0.7,0.4), opacity 150ms ease';
+    if (sheet) sheet.style.transition = 'transform 170ms cubic-bezier(0.4,0,0.7,0.4)';
+    void el.offsetWidth;
+    el.style.transform = '';
+    el.style.removeProperty('--backP');
+    if (sheet) sheet.style.transform = '';
+    backGesture = null;
+  }
   el.classList.add('closing');
-  setTimeout(() => el.remove(), 270);
+  setTimeout(() => el.remove(), peeked ? 185 : 205);
   return true;
 }
+
+// Predictive back peek (KING 2026-12-23): native forwards the
+// edge-swipe progress; the top layer follows the finger --
+// page/detail slides toward the swipe edge and shrinks a
+// little, a sheet drops with its shade lifting, home itself
+// shrinks at the root. Cancel settles back, commit hands the
+// current position to pop() above. rAF-coalesced so a burst
+// of progress events paints once per frame.
+function backGestureApply() {
+  backGestureRaf = 0;
+  const g = backGesture;
+  if (!g) return;
+  const p = Math.min(1, Math.max(0, g.progress));
+  const dir = g.edge === 1 ? -1 : 1;
+  if (g.sheet) {
+    g.sheet.style.transform = `translate3d(0, ${(p * 30).toFixed(2)}%, 0)`;
+    g.el.style.setProperty('--backP', p.toFixed(3));
+  } else {
+    const t = `translate3d(${(dir * p * 9).toFixed(2)}%, 0, 0) scale(${(1 - p * 0.045).toFixed(4)})`;
+    g.els.forEach((el) => { el.style.transform = t; });
+  }
+}
+window.handleBackGestureStart = (edge) => {
+  const layer = topLayer();
+  if (layer && !layer.classList.contains('closing')) {
+    const sheet = layer.classList.contains('veil')
+      ? layer.querySelector('.sheet') : null;
+    layer.classList.add('backPeek');
+    backGesture = { el: layer, els: [layer], sheet, edge, progress: 0 };
+  } else {
+    const els = [$('#main'), $('#dock')].filter(Boolean);
+    els.forEach((el) => el.classList.add('backPeek'));
+    backGesture = { el: null, els, sheet: null, edge, progress: 0 };
+  }
+};
+window.handleBackGestureProgress = (progress, edge) => {
+  if (!backGesture) window.handleBackGestureStart(edge);
+  backGesture.progress = progress;
+  backGesture.edge = edge;
+  if (!backGestureRaf) backGestureRaf = requestAnimationFrame(backGestureApply);
+};
+window.handleBackGestureCancel = () => {
+  const g = backGesture;
+  backGesture = null;
+  if (!g) return;
+  const settle = 'transform 180ms cubic-bezier(0.32,0.72,0,1), opacity 180ms ease';
+  g.els.forEach((el) => {
+    el.style.transition = settle;
+    el.style.transform = '';
+    el.style.removeProperty('--backP');
+  });
+  if (g.sheet) {
+    g.sheet.style.transition = settle;
+    g.sheet.style.transform = '';
+  }
+  setTimeout(() => {
+    g.els.forEach((el) => {
+      el.classList.remove('backPeek');
+      el.style.transition = '';
+    });
+    if (g.sheet) g.sheet.style.transition = '';
+  }, 195);
+};
 
 function openPage(title, bodyHtml, cls = '') {
   const layer = document.createElement('section');
@@ -3201,6 +3281,7 @@ async function openEntriesPicker(displayTitle, playKey, fetchEntries) {
   const content = $('#streamContent', sheetLayer);
   let loading = true;
   let errorMsg = '';
+  let errors = [];
   const paint = () => {
     if (!sheetLayer.isConnected || !content) return;
     const refBtn = $('#streamRefreshBtn', sheetLayer);
@@ -3232,22 +3313,36 @@ async function openEntriesPicker(displayTitle, playKey, fetchEntries) {
     const visible = sortPickerEntries(activeFilter
       ? visibleAll.filter(({ e }) => entrySource(e).key === activeFilter)
       : visibleAll, lastUrl);
+    // Same progress/Failed lines as the Stremio picker: one
+    // link box behaviour whichever side the title came from.
+    const progressHtml = loading
+      ? `<div class="streamProgressRow">${spin}<span>Fetching links… ${visibleAll.length} found</span></div>`
+      : '';
+    const warnHtml = errors.length
+      ? `<small class="streamWarn">Failed: ${html(errors.join(' · '))}</small>`
+      : '';
     // Progressive arrivals repaint only when the visible list
     // actually changed; rows already shown never re-animate.
     const sig = [loading ? 1 : 0, activeFilter, errorMsg,
-      visible.map(({ i }) => i).join(',')].join('|');
-    if (content.dataset.sig === sig) return;
+      errors.join(','), visible.map(({ i }) => i).join(',')].join('|');
+    if (content.dataset.sig === sig) {
+      const prog = $('.streamProgressRow span', content);
+      if (prog) prog.textContent = `Fetching links… ${visibleAll.length} found`;
+      return;
+    }
     content.dataset.sig = sig;
     const keepScroll = content.scrollTop;
     if (loading && !visible.length) {
-      content.innerHTML = `<div class="streamLoading">${spin}<small>Fetching links…</small></div>`;
+      content.innerHTML = `${progressHtml}<div class="streamLoading">${spin}<small>Fetching links…</small></div>`;
     } else if (!visible.length) {
       content.innerHTML = `<div class="addonEmpty"><p>No streams found${activeFilter ? ' for ' + html(activeFilter.replace(/^(cs3|addon):/, '')) : ''}.</p>
         ${errorMsg ? `<small class="streamErr">${html(errorMsg)}</small>` : '<small>Try another title or source.</small>'}
-        <div class="streamEmptyActs"><button type="button" class="cta primary full" id="streamRetryBtn">Retry</button></div></div>`;
+        <div class="streamEmptyActs"><button type="button" class="cta primary full" id="streamRetryBtn">Retry</button>
+        ${btn('addons', 'Manage Addons', 'Manage Addons', 'cta full')}
+        ${btn('cs3Plugins', 'CS3 Plugins', 'CS3 Plugins', 'cta full')}</div></div>`;
       $('#streamRetryBtn', content)?.addEventListener('click', () => load(true));
     } else {
-      content.innerHTML = `<div class="streamList${content.dataset.painted ? ' noEnter' : ''}">${visible.map(({ e, i }) => renderStreamCardHtml(e, i, lastUrl)).join('')}</div>`;
+      content.innerHTML = `${progressHtml}${warnHtml}<div class="streamList${content.dataset.painted ? ' noEnter' : ''}">${visible.map(({ e, i }) => renderStreamCardHtml(e, i, lastUrl)).join('')}</div>`;
       content.dataset.painted = '1';
     }
     if (keepScroll > 0) content.scrollTop = keepScroll;
@@ -3257,6 +3352,7 @@ async function openEntriesPicker(displayTitle, playKey, fetchEntries) {
     const gen = ++loadGen;
     loading = true;
     errorMsg = '';
+    errors = [];
     streamChoices = [];
     paint();
     try {
@@ -3267,6 +3363,9 @@ async function openEntriesPicker(displayTitle, playKey, fetchEntries) {
         if (gen !== loadGen || !sheetLayer.isConnected) return;
         streamChoices = dedupeEntries([...streamChoices, ...(fresh || [])]);
         paint();
+      }, (msg) => {
+        if (gen !== loadGen || !sheetLayer.isConnected) return;
+        if (msg && !errors.includes(msg)) { errors.push(msg); paint(); }
       });
       if (gen !== loadGen || !sheetLayer.isConnected) return;
       streamChoices = dedupeEntries(entries || []);
@@ -3808,6 +3907,7 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
           <div class="streamEmptyActs">
             <button type="button" class="cta primary full" id="streamRetryBtn">Retry</button>
             ${btn('addons', 'Manage Addons', 'Manage Addons', 'cta full')}
+            ${btn('cs3Plugins', 'CS3 Plugins', 'CS3 Plugins', 'cta full')}
           </div>
         </div>`;
       }
@@ -3866,7 +3966,13 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
           onPartial: addCross,
         });
         addCross(cross);
-      } catch (_) {}
+      } catch (e) {
+        // CS3 side failure shows in the same Failed line as
+        // addon failures; it used to vanish silently.
+        if (!ctrl.signal.aborted) {
+          errors.push(`CloudStream: ${e?.message || 'No links'}`);
+        }
+      }
       if (activeStreamAbort === ctrl) { doneCount++; paintSheet(); }
     })() : Promise.resolve();
     await Promise.all([cs3Job,
@@ -4870,6 +4976,7 @@ document.addEventListener('click', async (e) => {
 // Android lifecycle hooks
 window.handleAndroidBack = () => {
   if (topLayer()) { pop(); return true; }
+  if (backGesture) window.handleBackGestureCancel();
   if (tab !== 'home') {
     tab = 'home';
     renderDock();
