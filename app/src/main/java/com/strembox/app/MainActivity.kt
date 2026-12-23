@@ -59,7 +59,7 @@ class MainActivity : AppCompatActivity() {
                         "APP",
                         "last exit reason=${last.reason} " +
                             "status=${last.status} " +
-                            "desc=${last.description ?: "-"}",
+                            "desc=${last.description ?: "-"} process=${last.processName}",
                     )
                 }
             } catch (_: Throwable) {}
@@ -680,7 +680,7 @@ class MainActivity : AppCompatActivity() {
                 // dead source is not remembered as the best.
                 PlayerPrefs.recordLaunch(this@MainActivity, key, title, poster)
                 val epToken = if (episodesJson.isNotBlank()) {
-                    PlayerActivity.storeLaunchEpisodes(key, episodesJson)
+                    PlayerActivity.storeLaunchEpisodes(this@MainActivity, key, episodesJson)
                 } else {
                     ""
                 }

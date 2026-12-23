@@ -1573,10 +1573,17 @@
         tipTimer = setTimeout(() => $('feedback').classList.remove('current'), 1100);
       }
       function hide() {
-        if (!drag && $('modal').hidden && !touched) {
+        if (locked || (!drag && $('modal').hidden && !touched && !state.paused)) {
           document.body.classList.remove('show');
           $('controls').setAttribute('aria-hidden', 'true');
           send('controls', 0);
+        } else if (document.body.classList.contains('show')) {
+          // Blocked this once (finger down, seek drag, panel
+          // open, paused): retry instead of dropping the
+          // auto-hide for good -- buttons came back on tap
+          // and then never hid again (KING 2026-12-23).
+          clearTimeout(hideTimer);
+          hideTimer = setTimeout(hide, state.paused ? 3000 : 1000);
         }
       }
       function show() {
@@ -1585,7 +1592,10 @@
         document.body.classList.add('show');
         $('controls').removeAttribute('aria-hidden');
         send('controls', 1);
-        if (state.d && !state.paused && !prefs.accessible) hideTimer = setTimeout(hide, 3000);
+        // No duration gate: shown before duration lands (or
+        // on a live stream) the timer was never scheduled
+        // and nothing rescheduled it later.
+        if (!state.paused && !prefs.accessible) hideTimer = setTimeout(hide, 3000);
         tick();
       }
       function toggleLock(on) {
@@ -2908,7 +2918,9 @@
           flashLock();
           return;
         }
-        if (!state.d && !state.started) return;
+        // Tap show/hide must work even before duration/start
+        // lands, or auto-hidden buttons cannot come back;
+        // jump() itself guards on duration.
         const now = Date.now(),
           side = event.clientX < innerWidth * 0.34 ? -1 : event.clientX > innerWidth * 0.66 ? 1 : 0;
         if (side && now - lastTap < 300 && side === tap.side) {
@@ -3080,7 +3092,10 @@
         'touchend',
         guard(() => {
           touched = false;
-          if (!drag && $('modal').hidden && document.body.classList.contains('show')) show();
+          // A seek drag whose change event never lands must
+          // not leave drag stuck true blocking every hide.
+          drag = false;
+          if ($('modal').hidden && document.body.classList.contains('show')) show();
         }, true),
         { passive: true },
       );

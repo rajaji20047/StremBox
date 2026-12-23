@@ -2,7 +2,10 @@ package com.strembox.app
 
 import android.animation.ValueAnimator
 import android.app.PictureInPictureParams
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -13,6 +16,9 @@ import android.content.pm.ActivityInfo
 import android.media.AudioAttributes as AndroidAudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.MediaMetadata
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -69,23 +75,40 @@ class PlayerActivity : AppCompatActivity() {
         private const val DEFAULT_UA =
             "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
 
-        private val launchEpisodesCache = LinkedHashMap<String, String>()
+        // Launch episodes travel through a file, not a
+        // static map: the player runs in its own process
+        // (KING 2026-12-23), so a companion-object cache
+        // written by the home process is invisible there
+        // and the episode panel/switch would come up
+        // empty. The intent still carries only the token
+        // (episodes JSON can be far too big for a Binder
+        // transaction). Keep the newest few launches.
+        private fun launchEpisodesDir(ctx: Context): java.io.File =
+            java.io.File(ctx.filesDir, "launch-episodes").apply { mkdirs() }
 
-        fun storeLaunchEpisodes(key: String, json: String): String {
-            synchronized(launchEpisodesCache) {
-                if (launchEpisodesCache.size >= 4) {
-                    val oldest = launchEpisodesCache.keys.firstOrNull()
-                    if (oldest != null) launchEpisodesCache.remove(oldest)
-                }
-                val token = "${System.currentTimeMillis()}_${key.hashCode()}"
-                launchEpisodesCache[token] = json
-                return token
+        fun storeLaunchEpisodes(ctx: Context, key: String, json: String): String {
+            val token = "${System.currentTimeMillis()}_${key.hashCode()}"
+            try {
+                val dir = launchEpisodesDir(ctx)
+                java.io.File(dir, "$token.json").writeText(json)
+                dir.listFiles()
+                    ?.sortedByDescending { it.lastModified() }
+                    ?.drop(4)
+                    ?.forEach { runCatching { it.delete() } }
+            } catch (_: Throwable) {
             }
+            return token
         }
 
-        private fun getLaunchEpisodes(token: String): String {
+        private fun getLaunchEpisodes(ctx: Context, token: String): String {
             if (token.isBlank()) return ""
-            return synchronized(launchEpisodesCache) { launchEpisodesCache[token].orEmpty() }
+            val safe = token.replace(Regex("[^A-Za-z0-9._-]"), "_")
+            return try {
+                val f = java.io.File(launchEpisodesDir(ctx), "$safe.json")
+                if (f.isFile) f.readText() else ""
+            } catch (_: Throwable) {
+                ""
+            }
         }
 
     }
@@ -323,9 +346,14 @@ class PlayerActivity : AppCompatActivity() {
         streamPoster = intent.getStringExtra(EXTRA_POSTER).orEmpty()
         streamLogo = intent.getStringExtra(EXTRA_LOGO).orEmpty()
         streamHeadersJson = intent.getStringExtra(EXTRA_HEADERS).orEmpty()
-        parseEpisodesData(getLaunchEpisodes(intent.getStringExtra(EXTRA_EPISODES_TOKEN).orEmpty()))
+        parseEpisodesData(getLaunchEpisodes(this, intent.getStringExtra(EXTRA_EPISODES_TOKEN).orEmpty()))
 
         PlayerLogs.init(this)
+        // CS3 episode-switch link fetch loads the plugin in
+        // this process; give plugins the player activity
+        // as their host activity (toasts/settings), the
+        // same attach the home process does.
+        Cs3Host.attach(this)
         triedSourceUrls.add(streamUrl)
         if (streamUrl.isBlank()) {
             PlayerLogs.log("APP", "player opened with blank stream url, finishing")
@@ -348,6 +376,7 @@ class PlayerActivity : AppCompatActivity() {
         buildViews()
         loadPosterFreeze()
         applyImmersive()
+        setupMediaSession()
         startPlayback(pendingResumeMs)
         startTicker()
 
@@ -719,6 +748,201 @@ class PlayerActivity : AppCompatActivity() {
     private fun firstFrameRendered(): Boolean = mpvFirstFrameRendered
 
     private var audioFocusRequest: AudioFocusRequest? = null
+
+    // Earbuds/headset controls (KING 2026-12-23): there was
+    // no MediaSession at all, so Bluetooth/wired earbud taps
+    // had nowhere to land and the player never reacted.
+    // Audio focus alone does not receive media buttons.
+    private var mediaSession: MediaSession? = null
+    private var noisyReceiver: BroadcastReceiver? = null
+    @Volatile private var activityPaused = false
+    private var sessionMetaKey = ""
+
+    private fun setupMediaSession() {
+        try {
+            val session = MediaSession(this, "StremBoxPlayer")
+            session.setCallback(object : MediaSession.Callback() {
+                override fun onPlay() {
+                    handler.post { plog("earbuds play"); handleCommand("play", 0.0) }
+                }
+
+                override fun onPause() {
+                    handler.post { plog("earbuds pause"); handleCommand("pause", 0.0) }
+                }
+
+                override fun onStop() {
+                    // Earbuds stop = pause here; closing the
+                    // player stays a deliberate on-screen/back
+                    // action only.
+                    handler.post { plog("earbuds stop"); handleCommand("pause", 0.0) }
+                }
+
+                override fun onSeekTo(pos: Long) {
+                    handler.post {
+                        plog("earbuds seek posMs=$pos")
+                        handleCommand("seek", max(0L, pos) / 1000.0)
+                    }
+                }
+
+                override fun onFastForward() {
+                    handler.post {
+                        handleCommand("seek", (lastPositionMs + 10_000L) / 1000.0)
+                    }
+                }
+
+                override fun onRewind() {
+                    handler.post {
+                        handleCommand("seek", max(0L, lastPositionMs - 10_000L) / 1000.0)
+                    }
+                }
+
+                override fun onSkipToNext() {
+                    handler.post { plog("earbuds next"); skipEpisodeBy(1) }
+                }
+
+                override fun onSkipToPrevious() {
+                    handler.post { plog("earbuds previous"); skipEpisodeBy(-1) }
+                }
+
+                override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
+                    val event = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        mediaButtonIntent.getParcelableExtra(
+                            Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
+                    }
+                    if (event != null && handleMediaKey(event)) return true
+                    return super.onMediaButtonEvent(mediaButtonIntent)
+                }
+            }, handler)
+            session.isActive = true
+            mediaSession = session
+            updateMediaSessionState()
+        } catch (_: Throwable) {
+        }
+        // Earbuds unplugged/disconnected: pause instead of
+        // blasting the phone speaker (normal player rule).
+        try {
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(context: Context?, intent: Intent?) {
+                    if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY &&
+                        !userPaused && mpvActive) {
+                        plog("earbuds disconnected, pausing")
+                        handleCommand("pause", 0.0)
+                    }
+                }
+            }
+            registerReceiver(
+                receiver,
+                IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+            )
+            noisyReceiver = receiver
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun skipEpisodeBy(delta: Int) {
+        if (episodesArray.length() == 0) {
+            // Movie: next/previous earbud taps seek like
+            // fast-forward/rewind instead of doing nothing.
+            val target = if (delta > 0) lastPositionMs + 10_000L
+            else max(0L, lastPositionMs - 10_000L)
+            handleCommand("seek", target / 1000.0)
+            return
+        }
+        var curIdx = -1
+        for (i in 0 until episodesArray.length()) {
+            val row = episodesArray.optJSONArray(i) ?: continue
+            if (row.optInt(0, 1) == curSeason && row.optInt(1, 0) == curEpisode) {
+                curIdx = i
+                break
+            }
+        }
+        if (curIdx < 0) return
+        switchEpisode(curIdx + delta)
+    }
+
+    private fun handleMediaKey(event: KeyEvent): Boolean {
+        if (event.action != KeyEvent.ACTION_DOWN || event.repeatCount > 0) return false
+        when (event.keyCode) {
+            KeyEvent.KEYCODE_MEDIA_PLAY -> handleCommand("play", 0.0)
+            KeyEvent.KEYCODE_MEDIA_PAUSE -> handleCommand("pause", 0.0)
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+            KeyEvent.KEYCODE_HEADSETHOOK -> {
+                if (userPaused || focusPaused || activityPaused) {
+                    handleCommand("play", 0.0)
+                } else {
+                    handleCommand("pause", 0.0)
+                }
+            }
+            KeyEvent.KEYCODE_MEDIA_STOP -> handleCommand("pause", 0.0)
+            KeyEvent.KEYCODE_MEDIA_NEXT -> skipEpisodeBy(1)
+            KeyEvent.KEYCODE_MEDIA_PREVIOUS -> skipEpisodeBy(-1)
+            KeyEvent.KEYCODE_MEDIA_FAST_FORWARD ->
+                handleCommand("seek", (lastPositionMs + 10_000L) / 1000.0)
+            KeyEvent.KEYCODE_MEDIA_REWIND ->
+                handleCommand("seek", max(0L, lastPositionMs - 10_000L) / 1000.0)
+            else -> return false
+        }
+        plog("earbuds key ${event.keyCode}")
+        return true
+    }
+
+    private fun updateMediaSessionState() {
+        val session = mediaSession ?: return
+        try {
+            val metaKey = streamTitle + "|" + lastDurationMs
+            if (metaKey != sessionMetaKey) {
+                sessionMetaKey = metaKey
+                session.setMetadata(
+                    MediaMetadata.Builder()
+                        .putString(MediaMetadata.METADATA_KEY_TITLE, streamTitle)
+                        .putString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE, streamTitle)
+                        .putLong(MediaMetadata.METADATA_KEY_DURATION, max(0L, lastDurationMs))
+                        .build(),
+                )
+            }
+            val paused = userPaused || focusPaused || activityPaused
+            val state = when {
+                playbackStopped -> PlaybackState.STATE_STOPPED
+                paused -> PlaybackState.STATE_PAUSED
+                isBuffering || !hasReportedStart -> PlaybackState.STATE_BUFFERING
+                else -> PlaybackState.STATE_PLAYING
+            }
+            session.setPlaybackState(
+                PlaybackState.Builder()
+                    .setActions(
+                        PlaybackState.ACTION_PLAY or
+                            PlaybackState.ACTION_PAUSE or
+                            PlaybackState.ACTION_PLAY_PAUSE or
+                            PlaybackState.ACTION_STOP or
+                            PlaybackState.ACTION_SEEK_TO or
+                            PlaybackState.ACTION_FAST_FORWARD or
+                            PlaybackState.ACTION_REWIND or
+                            PlaybackState.ACTION_SKIP_TO_NEXT or
+                            PlaybackState.ACTION_SKIP_TO_PREVIOUS,
+                    )
+                    .setState(state, max(0L, lastPositionMs), currentSpeed)
+                    .build(),
+            )
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun releaseMediaSession() {
+        try {
+            noisyReceiver?.let { unregisterReceiver(it) }
+        } catch (_: Throwable) {
+        }
+        noisyReceiver = null
+        try {
+            mediaSession?.isActive = false
+            mediaSession?.release()
+        } catch (_: Throwable) {
+        }
+        mediaSession = null
+    }
 
     // Other apps (YouTube etc.) must stop when StremBox plays
     // (KING 2026-12-22): request audio focus on every start.
@@ -2089,6 +2313,14 @@ class PlayerActivity : AppCompatActivity() {
         am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
     }
 
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // Wired headset hook / some OEM earbuds deliver media
+        // keys straight to the foreground activity instead of
+        // the session; catch those here too (KING 2026-12-23).
+        if (handleMediaKey(event)) return true
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
             if (keyCode == KeyEvent.KEYCODE_VOLUME_UP && muted) {
@@ -2699,6 +2931,7 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun sendState() {
+        updateMediaSessionState()
         if (!overlayReady) return
         val posMs = max(0L, lastPositionMs)
         val durMs = max(0L, lastDurationMs)
@@ -2896,6 +3129,8 @@ class PlayerActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        activityPaused = false
+        updateMediaSessionState()
         applyImmersive()
         // After screen-off/minimize the surface dies:
         // rebind it, otherwise audio will play and video stays black
@@ -2954,6 +3189,8 @@ class PlayerActivity : AppCompatActivity() {
     override fun onPause() {
         plog("onPause pip=$isInPictureInPictureMode")
         super.onPause()
+        activityPaused = !isInPictureInPictureMode
+        updateMediaSessionState()
         if (!isInPictureInPictureMode) {
             wasPlayingBeforePause = !userPaused && (hasReportedStart || mpvActive)
             saveCurrentProgress()
@@ -2968,6 +3205,7 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        releaseMediaSession()
         abandonAudioFocus()
         plog("onDestroy finishing=$isFinishing")
         destroyed = true

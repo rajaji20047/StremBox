@@ -16,8 +16,15 @@ object DataStore {
     fun getFolderName(folder: String, path: String): String =
         "${folder.trimEnd('/')}/${path.trimStart('/')}"
 
+    // Multi-process: CS3 plugins also load in the player
+    // process (episode-switch link fetch), so plugin data
+    // must not be served from a stale per-process cache.
+    @Suppress("DEPRECATION")
     fun Context.getSharedPrefs(): SharedPreferences =
-        getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
+        getSharedPreferences(
+            PREFERENCES_NAME,
+            Context.MODE_PRIVATE or Context.MODE_MULTI_PROCESS,
+        )
 
     fun <T : Any> Context.getKey(path: String, valueType: Class<T>): T? {
         return runCatching {

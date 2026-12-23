@@ -3,6 +3,7 @@ package com.strembox.app
 import android.content.Context
 import android.net.Uri
 import java.io.File
+import java.io.RandomAccessFile
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -47,7 +48,7 @@ object PlayerLogs {
     fun init(context: Context) {
         if (logFile == null) {
             logFile = File(context.filesDir, "player-logs.txt")
-            trimLocked()
+            withFileLock { trimLocked() }
         }
         if (!crashHandlerInstalled) {
             crashHandlerInstalled = true
@@ -73,6 +74,15 @@ object PlayerLogs {
 
     @Synchronized
     fun log(tag: String, message: String) {
+        // Home and player processes append to the same
+        // file (player in its own process, KING
+        // 2026-12-23): a cross-process file lock keeps
+        // lines whole and the trim rewrite from racing
+        // an append in the other process.
+        withFileLock { logLocked(tag, message) }
+    }
+
+    private fun logLocked(tag: String, message: String) {
         val file = logFile ?: return
         val clean = sanitize(message).take(MAX_LINE_CHARS)
         if (clean.isBlank()) return
@@ -111,7 +121,9 @@ object PlayerLogs {
     }
 
     @Synchronized
-    fun read(): String {
+    fun read(): String = withFileLock { readLocked() }
+
+    private fun readLocked(): String {
         val file = logFile ?: return ""
         flushRepeatLocked(file)
         // Surface suppressed warn repeats before handing the log out.
@@ -135,7 +147,7 @@ object PlayerLogs {
         repeatCount = 0
         warnSeen.clear()
         try {
-            logFile?.writeText("")
+            withFileLock { logFile?.writeText("") }
         } catch (_: Throwable) {
         }
     }
@@ -166,6 +178,25 @@ object PlayerLogs {
         ).replace(out) { "${it.groupValues[1]}=***" }
         out = Regex("""(?i)\bBearer\s+\S+""").replace(out, "Bearer ***")
         return out.trim()
+    }
+
+    private fun <T> withFileLock(block: () -> T): T {
+        val file = logFile ?: return block()
+        var raf: RandomAccessFile? = null
+        var lock: java.nio.channels.FileLock? = null
+        try {
+            raf = RandomAccessFile(file, "rw")
+            lock = raf.channel.lock()
+        } catch (_: Throwable) {
+            // Locking must never break playback/logging:
+            // fall through and append unlocked.
+        }
+        try {
+            return block()
+        } finally {
+            try { lock?.release() } catch (_: Throwable) {}
+            try { raf?.close() } catch (_: Throwable) {}
+        }
     }
 
     private fun flushRepeatLocked(file: File) {

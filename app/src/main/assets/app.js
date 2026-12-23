@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '2.1.1'; } catch (_) { return '2.1.1'; }
+  try { return native?.getAppVersion?.() || '2.1.2'; } catch (_) { return '2.1.2'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -360,9 +360,33 @@ function rememberItem(m) {
 
 function getItem(key) {
   const hit = S.metaMap[key] || S.saved.find((x) => itemKey(x) === key);
-  if (hit) return hit;
   const [t, ...rest] = String(key || '').split(':');
-  return rest.length ? { id: rest.join(':'), type: t || 'movie', name: rest.join(':') } : null;
+  const id = rest.join(':');
+  // A CS3 title's id itself carries plugin/provider/url
+  // (cs3:<plugin>:<provider>:<url>). The remembered copy
+  // can be pruned (metaMap cap/quota) or lost when the home
+  // WebView is destroyed during playback, and then CW
+  // routed the title to Stremio addons only — CS3 links
+  // never fetched (KING 2026-12-23). Rebuild the CS3
+  // identity from the id so the route survives any cache.
+  let cs3 = null;
+  if (id.startsWith('cs3:')) {
+    const parts = id.split(':');
+    if (parts.length >= 4 && parts[1]) {
+      const dec = (s) => { try { return decodeURIComponent(s); } catch (_) { return s; } };
+      cs3 = {
+        cs3Plugin: parts[1],
+        cs3Provider: dec(parts[2] || ''),
+        cs3Url: dec(parts.slice(3).join(':')),
+      };
+    }
+  }
+  if (hit) {
+    if (cs3 && !hit.cs3Plugin) Object.assign(hit, cs3);
+    return hit;
+  }
+  if (!rest.length) return null;
+  return { id, type: t || 'movie', name: id, ...(cs3 || {}) };
 }
 
 function isSaved(key) {
@@ -451,6 +475,27 @@ function setImgSrc(img, src, fallbacks, imdb) {
   img.removeAttribute('data-img-retry');
   img.removeAttribute('data-img-retry-src');
   img.classList.remove('imgDead');
+  // Probe first when art is already showing: swapping src
+  // directly blanks the frame until the new art downloads,
+  // which flickered on details when metadata landed.
+  const cur = img.getAttribute('src') || '';
+  if (cur && cur !== src) {
+    img.dataset.pendingSrc = src;
+    const probe = new Image();
+    probe.onload = () => {
+      if (img.dataset.pendingSrc !== src) return;
+      delete img.dataset.pendingSrc;
+      if (img.isConnected) img.src = src;
+    };
+    probe.onerror = () => {
+      if (img.dataset.pendingSrc !== src) return;
+      delete img.dataset.pendingSrc;
+      // New art is dead: hand it to the normal fallback chain.
+      if (img.isConnected) img.src = src;
+    };
+    probe.src = src;
+    return;
+  }
   img.src = src;
 }
 
@@ -463,9 +508,17 @@ function rememberDeadImg(url) {
   deadImgUrls.add(url);
 }
 
+// Card artwork fades in on load (CSS .imgLoaded) instead of
+// popping in mid-scroll (KING 2026-12-23).
+document.addEventListener('load', (ev) => {
+  const img = ev.target;
+  if (img && img.tagName === 'IMG') img.classList.add('imgLoaded');
+}, true);
+
 document.addEventListener('error', (ev) => {
   const img = ev.target;
   if (!img || img.tagName !== 'IMG') return;
+  img.classList.remove('imgLoaded');
   const curSrc = img.getAttribute('src') || '';
   if (!curSrc || curSrc.startsWith('data:') || !/^https?:\/\//i.test(curSrc)) return;
   // Transient network failure must not poison the URL for
@@ -582,6 +635,9 @@ function wideCard(m, eager = false) {
 // Bottom Dock
 // ---------------------------------------------------------------------------
 function renderDock() {
+  const dock = $('#dock');
+  if (dock && dock.dataset.tab === tab && dock.children.length) return;
+  if (dock) dock.dataset.tab = tab;
   const items = [
     { id: 'home', label: 'Home', ico: 'home' },
     { id: 'search', label: 'Search', ico: 'search' },
@@ -754,7 +810,7 @@ function enrichHeroLogos() {
           rememberItem(m);
           if (!t.isConnected) return;
           const img = document.createElement('img');
-          img.className = 'stremHeroLogo';
+          img.className = 'stremHeroLogo swapLogo';
           img.alt = m.name || '';
           img.decoding = 'async';
           img.dataset.imgKind = 'logo';
@@ -1310,7 +1366,8 @@ function homeChipsHtml() {
     '',
     catalogRefreshing ? 'aria-busy="true"' : '',
   );
-  return `<div class="chips">${filters}${refreshBtn}</div>`;
+  const sig = [mode, selectedGenre, catalogRefreshing ? 1 : 0].join('|');
+  return `<div class="chips" data-sig="${html(sig)}">${filters}${refreshBtn}</div>`;
 }
 
 function homeRowsHtml() {
@@ -1345,11 +1402,26 @@ function homeRowHtml(r, idx) {
 // Spin/stop the chips-row refresh button in place. Only the
 // chips row node is swapped (so a Movies/TV/category pick
 // also reflects at once); hero, rows and scroll stay put.
+// Swap the chips row only when its state actually changed:
+// rebuilding it on every catalog publish restarted the refresh
+// spin and flickered the pills (KING 2026-12-23).
+function paintHomeChips() {
+  const chips = $('#main .chips');
+  if (!chips || !chips.querySelector('[data-do]')) return;
+  const sig = [mode, selectedGenre, catalogRefreshing ? 1 : 0].join('|');
+  if (chips.dataset.sig === sig) return;
+  const tpl = document.createElement('template');
+  tpl.innerHTML = homeChipsHtml().trim();
+  const next = tpl.content.firstElementChild;
+  if (!next) return;
+  next.dataset.sig = sig;
+  chips.replaceWith(next);
+}
+
 function setCatalogRefreshing(on) {
   catalogRefreshing = !!on;
   if (tab !== 'home') return;
-  const chips = $('#main .chips');
-  if (chips && chips.querySelector('[data-do]')) chips.outerHTML = homeChipsHtml();
+  paintHomeChips();
 }
 
 // Catalog refresh finished: swap only hero (if its set
@@ -1395,12 +1467,17 @@ function syncHomeRowsInPlace() {
     if (!existing.has(sec.dataset.rowKey)) existing.set(sec.dataset.rowKey, sec);
   });
   const keep = new Set();
-  for (const sec of desired) {
+  desired.forEach((sec, i) => {
     const key = sec.dataset.rowKey || '';
     const old = existing.get(key);
     if (old && old.dataset.rowSig === sec.dataset.rowSig) {
       keep.add(old);
-      wrap.appendChild(old); // move into order, node untouched
+      // Move only when the order actually changed: re-inserting
+      // a DOM node restarts its CSS entrance animations, so
+      // appendChild on every sync replayed cardIn on kept rows.
+      if (wrap.children[i] !== old) {
+        wrap.insertBefore(old, wrap.children[i] || null);
+      }
     } else {
       if (old) {
         const oldRail = old.querySelector('.rail');
@@ -1410,15 +1487,18 @@ function syncHomeRowsInPlace() {
         }
         old.remove();
       }
+      // A changed row re-paints in place; its cards must not
+      // replay the entrance stagger over posters already seen.
+      if (old) sec.classList.add('noEnter');
       keep.add(sec);
-      wrap.appendChild(sec);
+      wrap.insertBefore(sec, wrap.children[i] || null);
       const rail = sec.querySelector('.rail[data-restore-scroll]');
       if (rail) {
         rail.scrollLeft = Number(rail.dataset.restoreScroll) || 0;
         rail.removeAttribute('data-restore-scroll');
       }
     }
-  }
+  });
   [...wrap.children].forEach((el) => { if (!keep.has(el)) el.remove(); });
   return true;
 }
@@ -1429,7 +1509,7 @@ function updateHomeRowsInPlace() {
   const chips = $('#main .chips');
   if (!wrap || !chips) return false;
   syncHeroInPlace(chips);
-  chips.outerHTML = homeChipsHtml();
+  paintHomeChips();
   syncHomeRowsInPlace();
   syncHomeCs3SearchBar();
   enrichHeroLogos();
@@ -1666,7 +1746,9 @@ function renderHomeShell(loading = false) {
   const searchSelEnd = searchWasFocused ? prevSearch.selectionEnd : null;
   const prevHero = !loading ? $('#main .heroWrap') : null;
   const prevHeroSig = prevHero ? prevHero.dataset.sig || '' : '';
-  $('#main').innerHTML = `<div class="view scroll">
+  // Re-render of a live home page: no entrance replay.
+  const reRender = !!prevScroller;
+  $('#main').innerHTML = `<div class="view scroll${reRender ? ' noEnter' : ''}">
     <header class="bar home">
       ${btn('refreshHome', 'StremBox Home', '<img class="brand" alt="StremBox" src="brand.webp" style="height:30px;width:auto;">')}
       ${homeCs3SearchHtml()}
@@ -1680,6 +1762,9 @@ function renderHomeShell(loading = false) {
     const sig = heroItems.map((m) => itemKey(m)).join('|');
     newHero.dataset.sig = sig;
     if (prevHero && prevHeroSig && prevHeroSig === sig) {
+      // Transplanting the node restarts its entrance animations;
+      // settled keeps logo/tags/actions still.
+      prevHero.classList.add('settled');
       newHero.replaceWith(prevHero);
     }
   }
@@ -2249,12 +2334,20 @@ async function runSearch(query) {
   const found = [];
   let pending = targets.length + 1;
   let lastSig = '';
+  let paintedOnce = false;
   const paint = () => {
     if ($('#searchInput')?.value.trim() !== query || !box.isConnected) return;
     const all = dedupeSearchItems(found);
     all.sort((a, b) => a.rank - b.rank);
-    const sig = pending + '|' + all.map(({ m }) => itemKey(m)).join('|');
-    if (sig === lastSig) return;
+    // Pending is not part of the grid signature: a source
+    // finishing with no new titles used to rebuild the whole
+    // grid, replaying card entrances and blinking posters.
+    const sig = all.map(({ m }) => itemKey(m)).join('|');
+    if (sig === lastSig) {
+      const foot = $('#searchMoreFoot', box);
+      if (foot) foot.hidden = pending <= 0;
+      return;
+    }
     lastSig = sig;
     if (!all.length) {
       box.innerHTML = pending > 0
@@ -2262,9 +2355,9 @@ async function runSearch(query) {
         : `<p style="color:var(--dim);text-align:center;padding:40px 0;">No results found for "${html(query)}".</p>`;
       return;
     }
-    box.innerHTML = `<div class="grid">${all.map(({ m }) => posterCard(m)).join('')}</div>` +
-      (pending > 0
-        ? `<div class="streamLoading">${spin}<small>Searching more…</small></div>` : '');
+    box.innerHTML = `<div class="grid${paintedOnce ? ' noEnter' : ''}">${all.map(({ m }) => posterCard(m)).join('')}</div>` +
+      `<div class="streamLoading" id="searchMoreFoot" ${pending > 0 ? '' : 'hidden'}>${spin}<small>Searching more…</small></div>`;
+    paintedOnce = true;
   };
   const addItems = (items) => {
     for (const m of items || []) {
@@ -2359,6 +2452,10 @@ function renderDetailTab(layer, meta, activeTab) {
         : [meta.releaseInfo, meta.runtime, meta.imdbRating,
            (meta.cast || []).join(','), (meta.director || []).join(',')].join('|'));
   if (layer._dtTabSig === sig && pane.innerHTML) return;
+  // Same tab re-painted because metadata landed: content swaps
+  // in place, episode/card entrances must not replay.
+  pane.classList.toggle('noEnter', layer._dtTabName === activeTab);
+  layer._dtTabName = activeTab;
   layer._dtTabSig = sig;
   if (activeTab === 'episodes') {
     if (Array.isArray(meta.videos) && meta.videos.length) {
@@ -2484,7 +2581,7 @@ async function openDetail(key) {
     const probe = new Image();
     probe.onload = () => {
       if (layer.isConnected) {
-        tw.innerHTML = `<img class="dtLogo" alt="${html(m.name || base.name)}" data-title="${html(m.name || base.name)}" fetchpriority="high" decoding="async" data-img-kind="logo" src="${html(m.logo)}">`;
+        tw.innerHTML = `<img class="dtLogo swapLogo" alt="${html(m.name || base.name)}" data-title="${html(m.name || base.name)}" fetchpriority="high" decoding="async" data-img-kind="logo" src="${html(m.logo)}">`;
       }
     };
     probe.src = m.logo;
@@ -2959,18 +3056,28 @@ async function openEntriesPicker(displayTitle, playKey, fetchEntries) {
       if (src.key && !sources.some((x) => x.key === src.key)) sources.push(src);
     }
     if (activeFilter && !sources.some((x) => x.key === activeFilter)) activeFilter = '';
-    addonBar.innerHTML = [
-      `<button type="button" class="addonFilterChip${!activeFilter ? ' on' : ''}" data-addon-filter="">All</button>`,
-      ...sources.map((src) => `<button type="button" class="addonFilterChip${activeFilter === src.key ? ' on' : ''}" data-addon-filter="${html(src.key)}">${html(src.name)}</button>`),
-    ].join('');
-    $$('[data-addon-filter]', addonBar).forEach((b) => b.addEventListener('click', () => {
-      activeFilter = b.dataset.addonFilter || '';
-      paint();
-    }));
+    const barSig = activeFilter + '|' + sources.map((x) => x.key).join('\u0001');
+    if (addonBar.dataset.sig !== barSig) {
+      addonBar.dataset.sig = barSig;
+      addonBar.innerHTML = [
+        `<button type="button" class="addonFilterChip${!activeFilter ? ' on' : ''}" data-addon-filter="">All</button>`,
+        ...sources.map((src) => `<button type="button" class="addonFilterChip${activeFilter === src.key ? ' on' : ''}" data-addon-filter="${html(src.key)}">${html(src.name)}</button>`),
+      ].join('');
+      $$('[data-addon-filter]', addonBar).forEach((b) => b.addEventListener('click', () => {
+        activeFilter = b.dataset.addonFilter || '';
+        paint();
+      }));
+    }
     addonBar.hidden = sources.length <= 0;
     const visible = sortPickerEntries(activeFilter
       ? visibleAll.filter(({ e }) => entrySource(e).key === activeFilter)
       : visibleAll, lastUrl);
+    // Progressive arrivals repaint only when the visible list
+    // actually changed; rows already shown never re-animate.
+    const sig = [loading ? 1 : 0, activeFilter, errorMsg,
+      visible.map(({ i }) => i).join(',')].join('|');
+    if (content.dataset.sig === sig) return;
+    content.dataset.sig = sig;
     const keepScroll = content.scrollTop;
     if (loading && !visible.length) {
       content.innerHTML = `<div class="streamLoading">${spin}<small>Fetching links…</small></div>`;
@@ -2980,7 +3087,8 @@ async function openEntriesPicker(displayTitle, playKey, fetchEntries) {
         <div class="streamEmptyActs"><button type="button" class="cta primary full" id="streamRetryBtn">Retry</button></div></div>`;
       $('#streamRetryBtn', content)?.addEventListener('click', () => load(true));
     } else {
-      content.innerHTML = `<div class="streamList">${visible.map(({ e, i }) => renderStreamCardHtml(e, i, lastUrl)).join('')}</div>`;
+      content.innerHTML = `<div class="streamList${content.dataset.painted ? ' noEnter' : ''}">${visible.map(({ e, i }) => renderStreamCardHtml(e, i, lastUrl)).join('')}</div>`;
+      content.dataset.painted = '1';
     }
     if (keepScroll > 0) content.scrollTop = keepScroll;
   };
@@ -3518,6 +3626,17 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
       ? visibleAll.filter(({ e }) => entrySource(e).key === activeAddonFilter)
       : visibleAll, lastUrl);
 
+    // A source finishing only moves the progress counter; the
+    // list itself must not rebuild (row entrances replayed and
+    // posters of text blinked on every arrival).
+    const sig = [stillLoading ? 1 : 0, activeAddonFilter,
+      errors.join(','), visible.map(({ i }) => i).join(',')].join('|');
+    if (content.dataset.sig === sig) {
+      const prog = $('.streamProgressRow span', content);
+      if (prog) prog.textContent = `Loaded ${doneCount}/${totalJobs} sources…`;
+      return;
+    }
+    content.dataset.sig = sig;
     const keepScroll = content.scrollTop;
     if (!visible.length) {
       if (stillLoading) {
@@ -3533,7 +3652,8 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
         </div>`;
       }
     } else {
-      content.innerHTML = `${progressHtml}${warnHtml}<div class="streamList">${visible.map(({ e, i }) => renderStreamCardHtml(e, i, lastUrl)).join('')}</div>`;
+      content.innerHTML = `${progressHtml}${warnHtml}<div class="streamList${content.dataset.painted ? ' noEnter' : ''}">${visible.map(({ e, i }) => renderStreamCardHtml(e, i, lastUrl)).join('')}</div>`;
+      content.dataset.painted = '1';
     }
 
     // Progressive re-render must not yank the list back to top

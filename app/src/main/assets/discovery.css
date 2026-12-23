@@ -512,22 +512,9 @@
 
 /* Cinematic motion (KING 2026-12-21): cards rise in with a
    stagger, press shrinks, hero slowly zooms. */
-@keyframes cardIn {
-  from { opacity: 0; transform: translateY(14px) scale(.96); }
-  to { opacity: 1; transform: none; }
-}
-.strip .poster, .strip .rank, .strip .wide, .grid .poster {
-  animation: cardIn .45s cubic-bezier(.2,.7,.2,1) both;
-}
-.strip > *:nth-child(2), .grid > *:nth-child(2) { animation-delay: .04s; }
-.strip > *:nth-child(3), .grid > *:nth-child(3) { animation-delay: .08s; }
-.strip > *:nth-child(4), .grid > *:nth-child(4) { animation-delay: .12s; }
-.strip > *:nth-child(5), .grid > *:nth-child(5) { animation-delay: .16s; }
-.strip > *:nth-child(6), .grid > *:nth-child(6) { animation-delay: .2s; }
-.strip > *:nth-child(7), .grid > *:nth-child(7) { animation-delay: .24s; }
-.strip > *:nth-child(8), .grid > *:nth-child(8) { animation-delay: .28s; }
-.poster, .rank, .wide { transition: transform .18s cubic-bezier(.2,.7,.2,1); }
-.poster:active, .rank:active, .wide:active { transform: scale(.95); }
+/* Card entrance lives in the motion system below; the old
+   duplicate block here (opacity 0, scale .96, fill both)
+   fought it and left a retained layer on every card. */
 
 .catMoreBtn {
   padding: 0 30px; min-width: 170px; box-sizing: border-box;
@@ -593,7 +580,7 @@
   margin: 2px 8px 10px; border-radius: 14px;
   aspect-ratio: 4 / 5.3; max-height: 72vh; min-height: 290px;
   background: linear-gradient(100deg,#17171c 40%,#22222a 50%,#17171c 60%);
-  background-size: 200% 100%; animation: skelShine 1.4s infinite;
+  animation: skelPulse 1.4s ease-in-out infinite;
   display: flex; align-items: flex-end; padding: 16px; box-sizing: border-box;
 }
 .skelHeroBtns { display: flex; gap: 10px; width: 100%; }
@@ -605,14 +592,16 @@
 .skelCard {
   flex: 0 0 31%; aspect-ratio: 2/3; border-radius: 10px;
   background: linear-gradient(100deg,#17171c 40%,#22222a 50%,#17171c 60%);
-  background-size: 200% 100%; animation: skelShine 1.4s infinite;
+  animation: skelPulse 1.4s ease-in-out infinite;
 }
 .skelWide {
   flex: 0 0 72%; aspect-ratio: 16/9; border-radius: 12px;
   background: linear-gradient(100deg,#17171c 40%,#22222a 50%,#17171c 60%);
-  background-size: 200% 100%; animation: skelShine 1.4s infinite;
+  animation: skelPulse 1.4s ease-in-out infinite;
 }
-@keyframes skelShine { to { background-position: -200% 0; } }
+/* Opacity pulse stays on the compositor; animating
+   background-position repainted every skeleton card. */
+@keyframes skelPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.55; } }
 
 /* Smooth cinematic motion system (KING 2026-12-23).
    Transform/opacity only, so every animation stays on the
@@ -625,20 +614,22 @@
 /* Tab/view switch: gentle fade-rise, no jump. */
 .view { animation: viewIn 260ms var(--ease-out) backwards; }
 @keyframes viewIn {
-  from { opacity: 0.6; transform: translate3d(0, 5px, 0); }
-  to { opacity: 1; transform: none; }
+  from { transform: translate3d(0, 5px, 0); }
+  to { transform: none; }
 }
 
 /* Pages push in from the right, detail layers rise. */
 .layer { animation: slide 340ms var(--ease-out) backwards; }
 .layer.page { animation: push 340ms var(--ease-out) backwards; }
+/* Transform only: fading an opaque page/layer lets the page
+   behind ghost through it, which read as flicker. */
 @keyframes push {
-  from { opacity: 0.6; transform: translate3d(5%, 0, 0); }
-  to { opacity: 1; transform: none; }
+  from { transform: translate3d(5%, 0, 0); }
+  to { transform: none; }
 }
 @keyframes slide {
-  from { opacity: 0.6; transform: translate3d(0, 22px, 0); }
-  to { opacity: 1; transform: none; }
+  from { transform: translate3d(0, 22px, 0); }
+  to { transform: none; }
 }
 
 /* Sheets: shade fades, sheet springs up. The veil itself must
@@ -678,10 +669,10 @@
   transition-delay: 50ms;
 }
 .strip .poster, .strip .rank, .strip .wide, .grid .poster {
-  animation: cardIn 220ms var(--ease-out) backwards;
+  animation: cardIn 200ms var(--ease-out) backwards;
 }
 @keyframes cardIn {
-  from { opacity: 0.6; transform: translateY(5px); }
+  from { opacity: 0.75; transform: translateY(4px); }
   to { opacity: 1; transform: none; }
 }
 .strip > *:nth-child(2), .grid > *:nth-child(2) { animation-delay: 12ms; }
@@ -702,7 +693,7 @@
 /* Hero: logo/title fade in, dots stretch smoothly. */
 .logotype, .heroInfo h1 { animation: heroTextIn 520ms var(--ease-out) backwards; }
 @keyframes heroTextIn {
-  from { opacity: 0.35; transform: translateY(6px); }
+  from { opacity: 0.55; transform: translateY(5px); }
   to { opacity: 1; transform: none; }
 }
 .dots button { transition: width 300ms var(--ease-out); }
@@ -787,10 +778,10 @@
 .heroIntro .banner:first-child .tags { animation-delay: 480ms; }
 .heroIntro .banner:first-child .actions { animation-delay: 580ms; }
 @keyframes logoGrow {
-  from { opacity: 0; transform: translateY(14px) scale(0.92); }
+  from { opacity: 0.25; transform: translateY(10px) scale(0.96); }
   to { opacity: 1; transform: none; }
 }
-.stremHeroLogo, .stremHeroTitle { animation: logoGrow 520ms var(--ease-out) 40ms backwards; }
+.stremHeroLogo, .stremHeroTitle { animation: logoGrow 480ms var(--ease-out) backwards; }
 .heroInfo .tags { animation: heroTextIn 440ms var(--ease-out) 140ms backwards; }
 .heroInfo .actions { animation: heroTextIn 440ms var(--ease-out) 210ms backwards; }
 .heroInfo .cta { transition: transform 180ms var(--ease-out), background-color 200ms ease; }
@@ -811,7 +802,6 @@
 .layer.detail {
   animation: detailIn 480ms cubic-bezier(0.32, 0.72, 0, 1) backwards;
   transform-origin: 50% 100%;
-  will-change: transform;
   backface-visibility: hidden;
 }
 /* Poster loading animation is fade-only (KING 2026-12-23:
@@ -830,7 +820,7 @@
 .artTop > img:first-child {
   animation: detailArtFade 650ms ease-out backwards;
 }
-.dtLogo, .dtTitle { animation: logoGrow 500ms var(--ease-out) 40ms backwards; }
+.dtLogo, .dtTitle { animation: logoGrow 460ms var(--ease-out) backwards; }
 .dtMetaLine { animation: heroTextIn 420ms var(--ease-out) 110ms backwards; }
 .dtGenreText { animation: heroTextIn 420ms var(--ease-out) 150ms backwards; }
 .dtOverview { animation: heroTextIn 420ms var(--ease-out) 200ms backwards; }
@@ -959,7 +949,17 @@
   left: 10px;
   right: 10px;
   z-index: 20;
-  max-height: min(68dvh, 620px);
+  /* Panel stays inside the hero area (KING 2026-12-23): its
+     bottom edge never passes the hero poster's bottom, so
+     the chips row and Continue Watching heading below stay
+     visible. The height mirrors the .carousel --hh hero
+     heights in design.css (same breakpoints, same order),
+     minus the 52px top offset and a 12px gap; results
+     scroll inside the panel. The dvh term keeps it above
+     the keyboard when the viewport shrinks. */
+  max-height: min(
+    calc(clamp(540px, min(165vw, 78vh), 850px) - 64px),
+    calc(100dvh - var(--top) - 64px));
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 12px;
@@ -989,3 +989,64 @@
 @media (max-width: 380px) {
   .bar.home .homeCs3Search.open { flex-basis: 150px; width: 150px; }
 }
+/* Hero-height breakpoints mirrored from design.css .carousel
+   so the results panel bottom tracks the hero bottom. */
+@media (max-height: 675px) and (orientation: portrait) {
+  .homeCs3Results {
+    max-height: min(
+      calc(clamp(370px, 64vh, 425px) - 64px),
+      calc(100dvh - var(--top) - 64px));
+  }
+}
+@media (min-width: 620px) {
+  .homeCs3Results {
+    max-height: min(
+      calc(min(694px, 78vh) - 64px),
+      calc(100dvh - var(--top) - 64px));
+  }
+}
+@media (orientation: landscape) and (max-height: 600px) {
+  .homeCs3Results {
+    max-height: min(
+      calc(394px - 64px),
+      calc(100dvh - var(--top) - 64px));
+  }
+}
+
+/* Flicker fix (KING 2026-12-23): entrance animations must not
+   replay on re-render. JS marks re-painted containers .noEnter
+   (home re-render, search/link progressive paint, same-tab
+   detail refresh) and a transplanted hero .settled; only the
+   entrance animations stop, spinners and press feedback keep
+   working. */
+.view.noEnter { animation: none; }
+.noEnter .poster, .noEnter .rank, .noEnter .wide,
+.noEnter .streamItem, .noEnter .epRow,
+.noEnter .sheetBody > *, .noEnter .dtTabPane > * {
+  animation: none;
+}
+.heroWrap.settled .banner .cover,
+.heroWrap.settled .banner .shade,
+.heroWrap.settled .stremHeroLogo,
+.heroWrap.settled .stremHeroTitle,
+.heroWrap.settled .heroInfo .tags,
+.heroWrap.settled .heroInfo .actions {
+  animation: none;
+}
+.heroWrap.settled .banner:first-child::after { animation: none; }
+/* A logo swapped in after metadata lands fades gently instead
+   of restarting the grow-from-invisible entrance. */
+img.swapLogo { animation: logoSwapIn 260ms ease-out backwards; }
+@keyframes logoSwapIn { from { opacity: 0; } to { opacity: 1; } }
+/* Card artwork fades in when it actually loads instead of
+   popping in mid-scroll; JS adds .imgLoaded on the load event.
+   Hero cover, detail art and logos keep their own entrances. */
+.poster img[data-img-kind], .wideCard img[data-img-kind]:not(.wideLogo),
+.cwCard img[data-img-kind], .epThumb[data-img-kind] {
+  opacity: 0;
+  transition: opacity 280ms ease, transform 320ms var(--ease-out);
+}
+.poster img[data-img-kind].imgLoaded,
+.wideCard img[data-img-kind].imgLoaded,
+.cwCard img[data-img-kind].imgLoaded,
+.epThumb[data-img-kind].imgLoaded { opacity: 1; }

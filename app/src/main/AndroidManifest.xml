@@ -36,6 +36,7 @@
     </queries>
 
     <application
+        android:name=".StremBoxApp"
         android:allowBackup="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
@@ -61,8 +62,18 @@
             </intent-filter>
         </activity>
 
+        <!-- Player runs in its own process (KING 2026-12-23,
+             memory kill permanent fix): home/CS3 memory and
+             the player peak no longer share one process, so
+             the low-memory killer takes the stopped home
+             process first and playback keeps running. Same
+             taskAffinity, so back stack / recents stay one
+             task. Cross-process data: intent extras,
+             launch-episodes file, multi-process prefs,
+             locked log file. -->
         <activity
             android:name=".PlayerActivity"
+            android:process=":player"
             android:exported="false"
             android:launchMode="singleTop"
             android:screenOrientation="sensorLandscape"

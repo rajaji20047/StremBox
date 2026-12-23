@@ -4,6 +4,23 @@ import android.content.Context
 import org.json.JSONObject
 
 object PlayerPrefs {
+
+    // The player runs in its own process (KING
+    // 2026-12-23): progress/CW, last link, decoder mode
+    // and volume are written there and read back by the
+    // home process. Plain MODE_PRIVATE serves a stale
+    // per-process cache, so CW/resume would not see the
+    // player's saves. Multi-process mode reloads when
+    // the file changed, and writes commit() to disk
+    // before returning instead of apply()'s async flush
+    // the other process could read ahead of.
+    @Suppress("DEPRECATION")
+    private fun prefs(ctx: Context, name: String) =
+        ctx.getSharedPreferences(
+            name,
+            Context.MODE_PRIVATE or Context.MODE_MULTI_PROCESS,
+        )
+
     private const val PREFS_NAME = "strembox_prefs"
     private const val PROGRESS_NAME = "strembox_progress"
     private const val LAST_LINK_NAME = "strembox_last_link"
@@ -20,7 +37,7 @@ object PlayerPrefs {
     // Manual HW/SW pick sticks. Migration from the old Settings
     // HW switch value: off becomes SW, on becomes Auto.
     fun getDecoderMode(ctx: Context): String {
-        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prefs = prefs(ctx, PREFS_NAME)
         val mode = prefs.getString(KEY_DECODER_MODE, null)
         if (mode == DECODER_AUTO || mode == DECODER_HW || mode == DECODER_SW) return mode
         return if (prefs.getBoolean(KEY_HW_DECODE_MPV, true)) DECODER_AUTO else DECODER_SW
@@ -28,12 +45,12 @@ object PlayerPrefs {
 
     fun setDecoderMode(ctx: Context, mode: String) {
         val m = if (mode == DECODER_HW || mode == DECODER_SW) mode else DECODER_AUTO
-        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs(ctx, PREFS_NAME)
             .edit()
             .putString(KEY_DECODER_MODE, m)
             // Settings HW switch sync: off for SW, on for Auto/HW.
             .putBoolean(KEY_HW_DECODE_MPV, m != DECODER_SW)
-            .apply()
+            .commit()
     }
 
     fun getHwDecodeMpv(ctx: Context): Boolean = getDecoderMode(ctx) != DECODER_SW
@@ -52,18 +69,18 @@ object PlayerPrefs {
     private const val KEY_LAST_VOLUME = "lastVolumePct"
 
     fun getLastVolumePct(ctx: Context): Int =
-        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs(ctx, PREFS_NAME)
             .getInt(KEY_LAST_VOLUME, 50).coerceIn(1, 100)
 
     fun setLastVolumePct(ctx: Context, pct: Int) {
         if (pct <= 0) return
-        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit().putInt(KEY_LAST_VOLUME, pct.coerceIn(1, 100)).apply()
+        prefs(ctx, PREFS_NAME)
+            .edit().putInt(KEY_LAST_VOLUME, pct.coerceIn(1, 100)).commit()
     }
 
     fun saveLastLink(ctx: Context, key: String, url: String, label: String = "") {
         if (key.isBlank() || url.isBlank()) return
-        val prefs = ctx.getSharedPreferences(LAST_LINK_NAME, Context.MODE_PRIVATE)
+        val prefs = prefs(ctx, LAST_LINK_NAME)
         val prevLabel = try {
             val raw = prefs.getString(key, null)
             if (raw != null) {
@@ -75,17 +92,17 @@ object PlayerPrefs {
             .put("url", url)
             .put("label", label.ifBlank { prevLabel })
             .put("at", System.currentTimeMillis())
-        prefs.edit().putString(key, obj.toString()).apply()
+        prefs.edit().putString(key, obj.toString()).commit()
     }
 
     fun getLastLinkJson(ctx: Context, key: String): String {
         if (key.isBlank()) return ""
-        return ctx.getSharedPreferences(LAST_LINK_NAME, Context.MODE_PRIVATE)
+        return prefs(ctx, LAST_LINK_NAME)
             .getString(key, "").orEmpty()
     }
 
     fun getAllLastLinksJson(ctx: Context): String {
-        val all = ctx.getSharedPreferences(LAST_LINK_NAME, Context.MODE_PRIVATE).all
+        val all = prefs(ctx, LAST_LINK_NAME).all
         val out = JSONObject()
         for ((k, v) in all) {
             if (v is String) {
@@ -108,7 +125,7 @@ object PlayerPrefs {
     ) {
         if (key.isBlank()) return
         if (url.isNotBlank()) saveLastLink(ctx, key, url, label)
-        val prefs = ctx.getSharedPreferences(PROGRESS_NAME, Context.MODE_PRIVATE)
+        val prefs = prefs(ctx, PROGRESS_NAME)
         val existing = try {
             val raw = prefs.getString(key, null)
             if (raw != null) JSONObject(raw) else JSONObject()
@@ -125,7 +142,7 @@ object PlayerPrefs {
             .put("label", label.ifBlank { existing.optString("label", "") })
             .put("started", true)
             .put("at", System.currentTimeMillis())
-        prefs.edit().putString(key, existing.toString()).apply()
+        prefs.edit().putString(key, existing.toString()).commit()
     }
 
     fun saveProgress(
@@ -140,7 +157,7 @@ object PlayerPrefs {
     ) {
         if (key.isBlank()) return
         if (url.isNotBlank()) saveLastLink(ctx, key, url, label)
-        val prefs = ctx.getSharedPreferences(PROGRESS_NAME, Context.MODE_PRIVATE)
+        val prefs = prefs(ctx, PROGRESS_NAME)
         val existing = try {
             val raw = prefs.getString(key, null)
             if (raw != null) JSONObject(raw) else JSONObject()
@@ -150,7 +167,7 @@ object PlayerPrefs {
         if (durationMs > 0L) {
             val pct = (positionMs.toDouble() / durationMs.toDouble()).coerceIn(0.0, 1.0)
             if (pct >= 0.96) {
-                prefs.edit().remove(key).apply()
+                prefs.edit().remove(key).commit()
                 return
             }
             existing
@@ -165,12 +182,12 @@ object PlayerPrefs {
             .put("label", label.ifBlank { existing.optString("label", "") })
             .put("started", true)
             .put("at", System.currentTimeMillis())
-        prefs.edit().putString(key, existing.toString()).apply()
+        prefs.edit().putString(key, existing.toString()).commit()
     }
 
     fun getPositionMs(ctx: Context, key: String): Long {
         if (key.isBlank()) return 0L
-        val raw = ctx.getSharedPreferences(PROGRESS_NAME, Context.MODE_PRIVATE)
+        val raw = prefs(ctx, PROGRESS_NAME)
             .getString(key, null) ?: return 0L
         return try {
             val obj = JSONObject(raw)
@@ -192,7 +209,7 @@ object PlayerPrefs {
     }
 
     fun getAllProgressJson(ctx: Context): String {
-        val all = ctx.getSharedPreferences(PROGRESS_NAME, Context.MODE_PRIVATE).all
+        val all = prefs(ctx, PROGRESS_NAME).all
         val out = JSONObject()
         for ((k, v) in all) {
             if (v is String) {
@@ -206,6 +223,6 @@ object PlayerPrefs {
     }
 
     fun clearProgress(ctx: Context, key: String) {
-        ctx.getSharedPreferences(PROGRESS_NAME, Context.MODE_PRIVATE).edit().remove(key).apply()
+        prefs(ctx, PROGRESS_NAME).edit().remove(key).commit()
     }
 }

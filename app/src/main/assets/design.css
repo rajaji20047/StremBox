@@ -70,7 +70,7 @@ button {
   transition:
     transform 150ms var(--ease),
     opacity 150ms,
-    background 180ms;
+    background-color 180ms;
 }
 button:active {
   transform: scale(0.975);

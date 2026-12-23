@@ -1781,7 +1781,7 @@ async function openCs3Detail(key) {
         const probe = new Image();
         probe.onload = () => {
           if (layer.isConnected) {
-            tw.innerHTML = `<img class="dtLogo" alt="${html(item.name)}" data-title="${html(item.name)}" fetchpriority="high" decoding="async" data-img-kind="logo" src="${html(logoUrl)}">`;
+            tw.innerHTML = `<img class="dtLogo swapLogo" alt="${html(item.name)}" data-title="${html(item.name)}" fetchpriority="high" decoding="async" data-img-kind="logo" src="${html(logoUrl)}">`;
           }
         };
         probe.src = logoUrl;
@@ -1851,7 +1851,7 @@ async function openCs3Detail(key) {
       const probe = new Image();
       probe.onload = () => {
         if (layer.isConnected) {
-          tw.innerHTML = `<img class="dtLogo" alt="${html(currentMeta.name)}" data-title="${html(currentMeta.name)}" fetchpriority="high" decoding="async" data-img-kind="logo" src="${html(currentMeta.logo)}">`;
+          tw.innerHTML = `<img class="dtLogo swapLogo" alt="${html(currentMeta.name)}" data-title="${html(currentMeta.name)}" fetchpriority="high" decoding="async" data-img-kind="logo" src="${html(currentMeta.logo)}">`;
         }
       };
       probe.src = currentMeta.logo;
