@@ -25,7 +25,7 @@ window.addEventListener('unhandledrejection', (e) => {
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '2.2.3'; } catch (_) { return '2.2.3'; }
+  try { return native?.getAppVersion?.() || '2.2.4'; } catch (_) { return '2.2.4'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -370,43 +370,20 @@ function pop(immediate = false) {
   return true;
 }
 
-// Predictive back peek, second attempt (KING 2026-12-24),
-// optimized for this app on his phone. First attempt's
-// failures are designed out, not patched over:
-// - cleanup first: a new gesture force-clears any old peek
-//   (styles, classes, timers) before it starts, so nothing
-//   can stay shifted/frozen mid-peek;
-// - no CSS transition:none class on the moving element:
-//   the transform is inline, and settle sets an inline
-//   transition BEFORE clearing it, so cancel cannot snap;
-// - blur repaint: the veil shade is a plain dark layer
-//   (no blur since 2026-12-24) and only its opacity moves;
-//   the sheet's own 6px glass stays on, untouched, and the
-//   sheet travel is capped small. Bar/dock blur never moves;
-// - stale progress: native coalesces to the latest value
-//   per frame and this side keeps only the latest too,
-//   applied once per rAF -- no queue can replay old spots;
-// - watchdog: 1.6s without progress settles the peek back,
-//   so a gesture the system drops cannot freeze the page;
-// - mapping: linear from the first pixel, capped travel,
-//   so it follows the finger instead of creeping then
-//   jumping;
-// - heavy render: commit only transforms/removes the top
-//   layer; the tab-to-home render stays on the next frame
-//   as in fast back, never inside the gesture.
-// Root home gets no peek (nothing behind it to reveal);
-// commit there finishes exactly as before.
+// Fade back (KING 2026-12-24, option 1): the swipe only
+// fades opacity, nothing follows the finger. Moving the
+// sheet dragged its glass blur across the page and
+// repainted it every frame -- that was the link-box lag.
+// Opacity is compositor-only and the glass stays put, so
+// no blur is added, paused or removed anywhere. Fade
+// intensity is fast: opacity answers from the first
+// pixels of the swipe, not creeping behind it.
+// Cleanup/watchdog/latest-progress rules from the peek
+// attempt stay: a new gesture force-clears the old one,
+// only the latest progress applies per rAF, and a dropped
+// gesture settles itself. Root home gets no fade.
 let backPeek = null;
 let backPeekGen = 0;
-
-function peekMatrix(node) {
-  const t = node ? getComputedStyle(node).transform : 'none';
-  if (!t || t === 'none') return { x: 0, y: 0 };
-  const m = t.match(/matrix\(([^)]+)\)/);
-  if (!m) return { x: 0, y: 0 };
-  const parts = m[1].split(',').map(Number);
-  return { x: parts[4] || 0, y: parts[5] || 0 };
-}
 
 function clearPeekStyles(st) {
   if (!st) return;
@@ -447,21 +424,17 @@ function applyBackPeek() {
   if (!st) return;
   st.raf = 0;
   if (!st.el.isConnected) { forceClearBackPeek(); return; }
-  const p = st.progress;
+  // Fast intensity: boost progress so the fade answers
+  // immediately, capped so the page never goes fully
+  // invisible before the commit actually happens.
+  const f = Math.min(1, st.progress * 1.7);
   if (st.kind === 'sheet') {
-    // Sheet drops a capped 72px, shade lightens with it.
-    st.sheet.style.transform =
-      `translate3d(0, ${(st.sheetBaseY + p * 72).toFixed(1)}px, 0)`;
-    st.el.style.setProperty('--peekShade', String(1 - p * 0.55));
+    st.sheet.style.opacity = String(1 - f * 0.55);
+    st.el.style.setProperty('--peekShade', String(1 - f * 0.8));
   } else if (st.kind === 'main') {
-    st.el.style.transform =
-      `translate3d(${(st.baseX + st.dir * p * 40).toFixed(1)}px, 0, 0)`;
-    st.el.style.opacity = String(1 - p * 0.12);
+    st.el.style.opacity = String(1 - f * 0.3);
   } else {
-    const cap = Math.min(64, window.innerWidth * 0.16);
-    st.el.style.transform =
-      `translate3d(${(st.baseX + st.dir * p * cap).toFixed(1)}px, ` +
-      `${st.baseY.toFixed(1)}px, 0)`;
+    st.el.style.opacity = String(1 - f * 0.55);
   }
 }
 
@@ -472,17 +445,14 @@ function settleBackPeek() {
   const gen = ++backPeekGen;
   if (st.raf) cancelAnimationFrame(st.raf);
   clearTimeout(st.watchdog);
-  // Transition first, then clear the transform: the settle
-  // runs from the peek spot, never a snap to rest first.
+  // Transition first, then clear opacity: the settle runs
+  // from the faded spot, never a snap to full first.
   const node = st.kind === 'sheet' ? st.sheet : st.el;
   if (node && node.isConnected) {
-    node.style.transition = 'transform 180ms cubic-bezier(0.22, 0.9, 0.24, 1)';
+    node.style.transition = 'opacity 160ms ease-out, transform 160ms ease-out';
     void node.offsetWidth;
+    node.style.opacity = '';
     node.style.transform = '';
-    if (st.kind === 'main') {
-      st.el.style.transition += ', opacity 180ms ease';
-      st.el.style.opacity = '';
-    }
   }
   if (st.kind === 'sheet' && st.el.isConnected) {
     st.el.classList.add('backSettle');
@@ -491,7 +461,7 @@ function settleBackPeek() {
   }
   setTimeout(() => {
     if (gen === backPeekGen) clearPeekStyles(st);
-  }, 200);
+  }, 180);
 }
 
 function commitBackPeek() {
@@ -502,7 +472,7 @@ function commitBackPeek() {
   if (st.raf) cancelAnimationFrame(st.raf);
   clearTimeout(st.watchdog);
   if (st.kind === 'main') {
-    // Tab/search commit: clear the peek, the normal back
+    // Tab/search commit: clear the fade, the normal back
     // path below does the (next-frame) home render.
     clearPeekStyles(st);
     return false;
@@ -510,24 +480,20 @@ function commitBackPeek() {
   const el = st.el;
   if (!el.isConnected) return true;
   el.classList.add('closing');
+  // Fade out in place: inline transform none wins over the
+  // .closing slide/drop rules, so nothing moves.
   if (st.kind === 'sheet') {
     el.classList.add('backCommit');
-    st.sheet.style.transition =
-      'transform 120ms cubic-bezier(0.4, 0, 0.7, 0.4)';
+    st.sheet.style.transition = 'opacity 110ms ease';
+    if (!st.sheet.style.transform) st.sheet.style.transform = 'none';
     void st.sheet.offsetWidth;
-    st.sheet.style.transform = 'translate3d(0, 100%, 0)';
+    st.sheet.style.opacity = '0';
     el.style.setProperty('--peekShade', '0');
   } else {
-    // Exit continues from the peek spot toward the swipe
-    // edge; inline transform wins over the .closing rule.
-    el.style.transition =
-      'transform 120ms cubic-bezier(0.4, 0, 0.7, 0.4), opacity 110ms ease';
+    el.style.transition = 'opacity 110ms ease';
+    if (!el.style.transform) el.style.transform = 'none';
     void el.offsetWidth;
-    const isDetail = el.classList.contains('detail');
-    el.style.transform = isDetail
-      ? `translate3d(${st.dir * 12}%, 18px, 0)`
-      : `translate3d(${st.dir * 14}%, 0, 0)`;
-    if (!el.classList.contains('page') && !isDetail) el.style.opacity = '0';
+    el.style.opacity = '0';
   }
   setTimeout(() => el.remove(), 135);
   return true;
@@ -542,31 +508,32 @@ window.handleAndroidBackStart = (edge) => {
       !layer.classList.contains('playLoading')) {
     const sheet = layer.querySelector(':scope > .sheet');
     if (layer.classList.contains('veil') && sheet) {
-      const base = peekMatrix(sheet);
       sheet.style.transition = '';
+      const sheetT = getComputedStyle(sheet).transform;
+      if (sheetT && sheetT !== 'none') sheet.style.transform = sheetT;
       sheet.style.animation = 'none';
-      sheet.style.willChange = 'transform';
+      sheet.style.willChange = 'opacity';
       layer.classList.add('backPeek');
       layer.style.setProperty('--peekShade', '1');
       backPeek = { kind: 'sheet', el: layer, sheet, dir,
-        sheetBaseY: base.y, progress: 0, raf: 0, watchdog: 0 };
+        progress: 0, raf: 0, watchdog: 0 };
     } else {
-      const base = peekMatrix(layer);
       layer.style.transition = '';
+      const layerT = getComputedStyle(layer).transform;
+      if (layerT && layerT !== 'none') layer.style.transform = layerT;
       layer.style.animation = 'none';
-      layer.style.willChange = 'transform';
+      layer.style.willChange = 'opacity';
       backPeek = { kind: 'layer', el: layer, sheet: null, dir,
-        baseX: base.x, baseY: base.y, progress: 0, raf: 0, watchdog: 0 };
+        progress: 0, raf: 0, watchdog: 0 };
     }
   } else if (!layer && (tab !== 'home' ||
       (tab === 'home' && (homeCs3SearchOpen || homeCs3ResultsOpen)))) {
     const main = $('#main');
     if (!main) return;
-    const base = peekMatrix(main);
     main.style.transition = '';
-    main.style.willChange = 'transform';
+    main.style.willChange = 'opacity';
     backPeek = { kind: 'main', el: main, sheet: null, dir,
-      baseX: base.x, progress: 0, raf: 0, watchdog: 0 };
+      progress: 0, raf: 0, watchdog: 0 };
   } else {
     return;
   }

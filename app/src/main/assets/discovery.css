@@ -768,19 +768,20 @@
   transform: translate3d(0, 100%, 0);
 }
 
-/* Predictive back peek (KING 2026-12-24): only the plain
-   dark shade's opacity follows the finger via --peekShade.
-   No blur is added, paused or removed anywhere; the sheet
-   glass stays on while it moves. Settle/commit re-enable
-   the shade transition before the value changes, so the
-   shade never snaps. */
+/* Fade back (KING 2026-12-24): only opacity follows the
+   finger -- the sheet itself fades in place and the plain
+   dark shade lightens via --peekShade. Nothing moves, so
+   the sheet glass blur never repaints across the page.
+   No blur is added, paused or removed anywhere.
+   Settle/commit re-enable the shade transition before
+   the value changes, so the shade never snaps. */
 .layer.veil.backPeek::before {
   animation: none;
   transition: none;
   opacity: var(--peekShade, 1);
 }
 .layer.veil.backPeek.backSettle::before {
-  transition: opacity 180ms ease-out;
+  transition: opacity 160ms ease-out;
 }
 .layer.veil.backPeek.backCommit::before {
   transition: opacity 120ms ease;
