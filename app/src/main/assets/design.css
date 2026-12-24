@@ -1812,6 +1812,11 @@ button[data-do='resume']:active {
   *::before,
   *::after {
     animation-duration: 0.001s !important;
+    /* Delay/iteration too: a staggered entrance sat at its
+       from-state for the delay, and infinite spinner/pulse
+       animations spun at 1000Hz instead of stopping. */
+    animation-delay: 0s !important;
+    animation-iteration-count: 1 !important;
     transition: none !important;
     scroll-behavior: auto !important;
   }
@@ -1820,6 +1825,8 @@ button[data-do='resume']:active {
 .reduce *::before,
 .reduce *::after {
   animation-duration: 0.001s !important;
+  animation-delay: 0s !important;
+  animation-iteration-count: 1 !important;
   transition: none !important;
   scroll-behavior: auto !important;
 }

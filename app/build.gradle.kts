@@ -13,8 +13,8 @@ android {
         applicationId = "com.strembox.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 89
-        versionName = "2.2.0"
+        versionCode = 90
+        versionName = "2.2.1"
         // TMDB key from GitHub secret, XOR-obfuscated at build
         // time so it is not a plain string in the APK (KING
         // 2026-12-22); empty in local builds.
@@ -97,6 +97,11 @@ dependencies {
     // is older and failed compileReleaseKotlin (2026-12-23).
     implementation("androidx.activity:activity:1.9.3")
     implementation("androidx.appcompat:appcompat:1.7.0")
+    // CS3 plugins ship UI classes extending Material widgets
+    // (Phisher's CfWebViewDialog extends
+    // BottomSheetDialogFragment); without Material in the host
+    // that class fails resolution at runtime.
+    implementation("com.google.android.material:material:1.12.0")
     implementation("androidx.work:work-runtime-ktx:2.10.0")
 
     // The one player: MPV (Stremio's libmpv-android fork,

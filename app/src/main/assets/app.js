@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '2.2.0'; } catch (_) { return '2.2.0'; }
+  try { return native?.getAppVersion?.() || '2.2.1'; } catch (_) { return '2.2.1'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -333,7 +333,24 @@ function pop(immediate = false) {
   }
   // Exit the way it entered: page slides right, sheet drops,
   // layer sinks, all with the shade fading (CSS .closing).
+  // Close during the entrance: .closing kills the entrance
+  // animation, so the layer/sheet first snapped back to its
+  // rest spot and exited from there (visible jump on a fast
+  // back). Pin the current animated transform inline, then
+  // release it after a reflow so the exit transition runs
+  // from where the entrance actually was.
+  const sheet = el.querySelector(':scope > .sheet');
+  const pin = (node) => {
+    if (!node) return;
+    const t = getComputedStyle(node).transform;
+    if (t && t !== 'none') node.style.transform = t;
+  };
+  pin(el);
+  pin(sheet);
   el.classList.add('closing');
+  void el.offsetWidth;
+  el.style.transform = '';
+  if (sheet) sheet.style.transform = '';
   setTimeout(() => el.remove(), 135);
   return true;
 }
@@ -1068,7 +1085,11 @@ function wireHeroCarousel() {
     // an instant scroll to the current spot cancels it.
     if (animating) track.scrollTo({ left: track.scrollLeft, behavior: 'auto' });
     animating = false;
-    track.classList.remove('noSnap');
+    // Finger grab mid-slide: snap stays off while touching,
+    // or mandatory snap fights the finger and the slide
+    // jumps to the nearest poster under it. Release turns
+    // snap back on for the normal settle.
+    if (!touching) track.classList.remove('noSnap');
   };
   track._cancelTween = cancelTween;
   const goTo = (idx, smooth = true) => {
@@ -1143,10 +1164,15 @@ function wireHeroCarousel() {
   if (heroIdx > 0 && heroIdx < slidesCount) snapTo(heroIdx);
 
   track.addEventListener('touchstart', () => { touching = true; clearInterval(heroTimer); cancelTween(); }, { passive: true });
-  track.addEventListener('touchend', () => { touching = false; resetAuto(); }, { passive: true });
-  track.addEventListener('touchcancel', () => { touching = false; resetAuto(); }, { passive: true });
+  const releaseTouch = () => {
+    touching = false;
+    track.classList.remove('noSnap');
+    resetAuto();
+  };
+  track.addEventListener('touchend', releaseTouch, { passive: true });
+  track.addEventListener('touchcancel', releaseTouch, { passive: true });
   track.addEventListener('pointerdown', () => { touching = true; clearInterval(heroTimer); cancelTween(); }, { passive: true });
-  track.addEventListener('pointerup', () => { touching = false; resetAuto(); }, { passive: true });
+  track.addEventListener('pointerup', releaseTouch, { passive: true });
 
   track.addEventListener('scroll', () => {
     if (animating) return;
@@ -2122,7 +2148,10 @@ function renderHomeShell(loading = false) {
           bar.classList.remove('away');
         } else if (y > 150 && y > lastY + 6) bar.classList.add('away');
         else if (y < lastY - 8 || y <= 90) bar.classList.remove('away');
-        bar.classList.toggle('floating', y > 40);
+        // Hysteresis: hovering at the threshold flickered
+        // the bar gradient fade on and off.
+        bar.classList.toggle('floating',
+          bar.classList.contains('floating') ? y > 32 : y > 48);
         lastY = y;
       });
     }, { passive: true });
@@ -3223,11 +3252,12 @@ function renderEpisodes(layer, meta, selectedSeason = null) {
     b.addEventListener('click', () => renderEpisodes(layer, meta, Number(b.dataset.season)));
   });
 
-  // Keep the selected/remembered season pill visible (preserve position on tap, center on reopen).
-  requestAnimationFrame(() => {
-    const bar = $('.seasonPills', box);
-    const act = $('.pill.sel', box);
-    if (!bar || !act) return;
+  // Keep the selected/remembered season pill visible (preserve
+  // position on tap, center on reopen). Synchronous: restoring
+  // in rAF painted one frame at scrollLeft 0, then jumped.
+  const bar = $('.seasonPills', box);
+  const act = $('.pill.sel', box);
+  if (bar && act) {
     if (prevScroll >= 0) {
       bar.scrollLeft = prevScroll;
       const left = act.offsetLeft;
@@ -3237,7 +3267,7 @@ function renderEpisodes(layer, meta, selectedSeason = null) {
     } else {
       bar.scrollLeft = Math.max(0, act.offsetLeft - (bar.clientWidth - act.offsetWidth) / 2);
     }
-  });
+  }
 }
 
 // ---------------------------------------------------------------------------

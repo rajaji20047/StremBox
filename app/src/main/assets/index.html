@@ -553,6 +553,8 @@
       .group .setting .switch.yes:before { transform: translateX(18px); }
       body.reduce-motion *, body.reduce-motion *::before, body.reduce-motion *::after {
         animation-duration: 0.01ms !important;
+        animation-delay: 0s !important;
+        animation-iteration-count: 1 !important;
         transition-duration: 0.01ms !important;
       }
       .addonBadge.cat { background: #244a9c; }
@@ -641,6 +643,8 @@
         background: #141417; border-radius: 14px; padding: 12px 13px;
         margin-bottom: 10px; border: 1px solid rgba(255,255,255,.06);
         display: flex; flex-direction: column; gap: 9px;
+        /* Hide/show toggle fades instead of snapping opacity. */
+        transition: opacity .18s ease;
       }
       .catCard.hiddenCat { opacity: 0.56; }
       .catTop { display: flex; align-items: center; gap: 10px; }

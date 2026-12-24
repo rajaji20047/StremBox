@@ -245,7 +245,34 @@ const Stremio = (() => {
   async function fetchManifest(rawUrl) {
     const manifestUrl = normalizeAddonUrl(rawUrl);
     if (!manifestUrl) throw new Error('Invalid addon URL');
-    const m = await fetchJson(manifestUrl, 15000);
+    // Hedged fetch: if the first manifest request is still
+    // hanging after 4s (slow connection, cold addon server),
+    // a second one races it and whichever lands first wins,
+    // instead of the add sitting on one stuck request for
+    // the full 15s. The 15s ceiling itself stays, so a
+    // cold-starting addon still gets its time.
+    const deadlineAt = Date.now() + 15000;
+    const first = fetchJson(manifestUrl, 15000, { deadlineAt, dedupe: false });
+    const hedged = new Promise((resolve, reject) => {
+      let settled = false;
+      const win = (v) => { if (!settled) { settled = true; resolve(v); } };
+      const lose = (e) => { if (!settled) { settled = true; reject(e); } };
+      first.then(win, (e) => {
+        // Fast definitive failure: no point waiting for the
+        // hedge timer, surface it now.
+        if (Date.now() < deadlineAt - 11000) lose(e);
+        else second.then(win, lose);
+      });
+      const second = new Promise((res2, rej2) => {
+        setTimeout(() => {
+          if (settled) { rej2(new Error('superseded')); return; }
+          fetchJson(manifestUrl, Math.max(1, deadlineAt - Date.now()),
+            { deadlineAt, dedupe: false }).then(res2, rej2);
+        }, 4000);
+      });
+      second.then(win, (e) => { if (e.message !== 'superseded') first.then(win, lose); });
+    });
+    const m = await hedged;
     if (!m || typeof m !== 'object' || !m.id || !m.name) {
       throw new Error('Invalid Stremio manifest');
     }

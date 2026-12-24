@@ -57,6 +57,12 @@
 -keep interface kotlinx.** { *; }
 -keep class androidx.** { *; }
 -keep interface androidx.** { *; }
+# Plugin UI classes extend Material bottom-sheet widgets and
+# look them up by name; keep only that package (plus the one
+# R.id they reference) so the rest of Material still shrinks.
+-keep class com.google.android.material.bottomsheet.** { *; }
+-keep class com.google.android.material.R$id { int design_bottom_sheet; }
+-dontwarn com.google.android.material.**
 -keep class org.jetbrains.annotations.** { *; }
 -dontwarn okhttp3.**
 -dontwarn okio.**

@@ -782,8 +782,10 @@
 .strip .poster, .strip .rank, .strip .wide, .grid .poster {
   animation: cardIn 210ms var(--ease-out) backwards;
 }
+/* A touch deeper entrance, same 210ms: transform/opacity
+   only, so it stays on the compositor and adds no lag. */
 @keyframes cardIn {
-  from { opacity: 0.55; transform: translateY(8px) scale(0.985); }
+  from { opacity: 0.45; transform: translateY(10px) scale(0.975); }
   to { opacity: 1; transform: none; }
 }
 .strip > *:nth-child(2), .grid > *:nth-child(2) { animation-delay: 8ms; }
@@ -815,6 +817,19 @@
 /* Details: artwork settles, logo and actions rise in order. */
 .dtLogo, .dtTitle { animation: heroTextIn 360ms var(--ease-out) backwards; }
 .dtPlayBtn { animation: heroTextIn 360ms var(--ease-out) 45ms backwards; }
+/* Play tap (details + hero, both data-do=playTitle): quick
+   soft press, smooth settle back on release. */
+.dtPlayBtn[data-do='playTitle'],
+.heroInfo .cta.primary[data-do='playTitle'] {
+  transition: transform 220ms var(--ease-out), opacity 220ms ease, background-color 200ms ease;
+  will-change: transform;
+}
+.dtPlayBtn[data-do='playTitle']:active,
+.heroInfo .cta.primary[data-do='playTitle']:active {
+  transform: scale(0.965);
+  opacity: 0.94;
+  transition-duration: 110ms;
+}
 .dtActionBar { animation: heroTextIn 360ms var(--ease-out) 90ms backwards; }
 .dtTabBtn { transition: color 200ms ease, background-color 200ms ease, transform 160ms var(--ease-out); }
 .dtTabBtn:active { transform: scale(0.95); }
@@ -839,6 +854,8 @@
   -webkit-overflow-scrolling: touch;
   overflow-anchor: none;
 }
+/* Rail end must not chain the swipe into the page/edge glow. */
+.rail { overscroll-behavior-x: contain; }
 
 /* Cinematic app motion (KING 2026-12-23): billboard hero,
    expanding detail page, staggered sheets and lists.
@@ -888,7 +905,7 @@
 .heroIntro .banner:first-child .tags { animation-delay: 300ms; }
 .heroIntro .banner:first-child .actions { animation-delay: 380ms; }
 @keyframes logoGrow {
-  from { opacity: 0.25; transform: translateY(10px) scale(0.96); }
+  from { opacity: 0; transform: translateY(12px) scale(0.94); }
   to { opacity: 1; transform: none; }
 }
 .stremHeroLogo, .stremHeroTitle { animation: logoGrow 360ms var(--ease-out) backwards; }
@@ -960,11 +977,17 @@
 .streamItem:active, .epRow:active { transform: scale(0.985); }
 
 /* Cards: artwork zooms inside the frame on press while the
-   card itself settles, like a preview about to open. */
-.poster img, .wide img, .cwCard img, .rank img {
+   card itself settles, like a preview about to open. Wide
+   and Continue Watching cards (both .wideCard) were missing
+   here, so only poster cards zoomed; the title logo inside
+   a wide card stays put. Transform only, no repaint. */
+.poster img, .wide img, .wideCard img:not(.wideLogo),
+.cwCard img, .rank img {
   transition: transform 240ms var(--ease-out);
 }
-.poster:active img, .wide:active img, .cwCard:active img, .rank:active img {
+.poster:active img, .wide:active img,
+.wideCard:active img:not(.wideLogo),
+.cwCard:active img, .rank:active img {
   transform: scale(1.045);
   transition-delay: 60ms;
 }
@@ -1004,7 +1027,9 @@
 .bar.home .homeCs3Search.open {
   flex: 0 1 188px;
   width: 188px;
-  height: 36px;
+  /* Same height as the closed round button: 36px here made
+     the whole bar jump 2px the instant the pill opened. */
+  height: 38px;
   justify-content: flex-start;
   padding: 0 6px 0 8px;
 }
@@ -1017,6 +1042,8 @@
   flex: none;
   width: 38px;
   height: 38px;
+  /* Shrink with the pill instead of jumping 38 -> 22px. */
+  transition: width 180ms var(--ease-out);
   border-radius: 50%;
   display: inline-flex;
   align-items: center;
@@ -1024,7 +1051,7 @@
   background: transparent;
   color: #fff;
 }
-.bar.home .homeCs3Search.open #homeCs3SearchOpen { width: 22px; height: 36px; }
+.bar.home .homeCs3Search.open #homeCs3SearchOpen { width: 22px; height: 38px; }
 .bar.home .homeCs3Search.open #homeCs3SearchOpen svg {
   width: 16px;
   height: 16px;
@@ -1145,7 +1172,8 @@
 .noEnter .poster, .noEnter .rank, .noEnter .wide,
 .noEnter .wideCard, .noEnter .cwCard,
 .noEnter .streamItem, .noEnter .epRow,
-.noEnter .sheetBody > *, .noEnter .dtTabPane > * {
+.noEnter .sheetBody > *, .noEnter .dtTabPane > *,
+.dtTabPane.noEnter > * {
   animation: none;
 }
 .heroWrap.settled .banner .cover,

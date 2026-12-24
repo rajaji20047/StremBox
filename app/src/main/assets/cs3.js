@@ -165,13 +165,33 @@ const Cs3 = (() => {
       /^(https:\/\/raw\.githubusercontent\.com\/[^/]+\/[^/]+)\/refs\/heads\//i, '$1/');
   }
   async function fetchRepoJson(url) {
+    // One 15s deadline for both attempts: without a timeout a
+    // dead repo host held the native fetch for its full 60s,
+    // then the retry held it another 60s -- adding a repo
+    // looked stuck for up to two minutes. The abort signal
+    // cancels the native call too (dns-fetch bridge).
+    const deadlineAt = Date.now() + 15000;
     let lastErr = null;
     for (let attempt = 0; attempt < 2; attempt++) {
+      const remaining = deadlineAt - Date.now();
+      if (attempt > 0 && remaining < 3000) break;
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), Math.max(1, remaining));
       try {
-        const res = await fetch(url, { cache: 'no-store' });
-        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const res = await fetch(url, { cache: 'no-store', signal: ac.signal });
+        if (!res.ok) {
+          const err = new Error('HTTP ' + res.status);
+          err.status = res.status;
+          throw err;
+        }
         return await res.json();
-      } catch (e) { lastErr = e; }
+      } catch (e) {
+        lastErr = e;
+        // A definitive client error will not fix itself on
+        // retry; a timeout already burned the budget.
+        if ((typeof e.status === 'number' && e.status >= 400 && e.status < 500) ||
+            e.name === 'AbortError') break;
+      } finally { clearTimeout(timer); }
     }
     throw lastErr || new Error('Fetch failed');
   }
@@ -182,13 +202,17 @@ const Cs3 = (() => {
     if (Array.isArray(data)) return { name: url, plugins: data };
     if (Array.isArray(data.plugins)) return { name: data.name || url, plugins: data.plugins };
     if (Array.isArray(data.pluginLists)) {
+      // Lists in parallel, not one after another: a repo
+      // with several plugin lists paid every list's latency
+      // in sequence before the add finished.
+      const settled = await Promise.allSettled(data.pluginLists.map(
+        (listUrl) => fetchRepoJson(new URL(listUrl, url).href)));
       const all = [];
       let lastErr = null;
-      for (const listUrl of data.pluginLists) {
-        try {
-          const arr = await fetchRepoJson(new URL(listUrl, url).href);
-          if (Array.isArray(arr)) all.push(...arr);
-        } catch (e) { lastErr = e; }
+      for (const s of settled) {
+        if (s.status === 'fulfilled') {
+          if (Array.isArray(s.value)) all.push(...s.value);
+        } else lastErr = s.reason;
       }
       // A failed plugin list must not save an empty repo that
       // looks added but never shows plugins; surface the error
@@ -251,9 +275,9 @@ const Cs3 = (() => {
   }
 
   async function refreshRepos() {
-    for (const repo of [...state().repos]) {
-      try { await addRepo(repo.url); } catch (_) {}
-    }
+    // All repos at once: checking updates used to pay every
+    // repo's fetch latency in sequence.
+    await Promise.allSettled([...state().repos].map((repo) => addRepo(repo.url)));
   }
 
   const pluginRepos = (p) => (Array.isArray(p.repoUrls) && p.repoUrls.length
@@ -1695,7 +1719,7 @@ function openCs3Page() {
     const plugins = Cs3.state().plugins;
     box.innerHTML = plugins.length ? plugins.map((p) => `
       <div class="setting">
-        ${p.iconUrl ? `<img src="${html(p.iconUrl)}" alt="" style="width:40px;height:40px;border-radius:10px;object-fit:cover;flex:none;">` : icon('link', 22)}
+        ${p.iconUrl ? `<img src="${html(p.iconUrl)}" alt="" loading="lazy" decoding="async" style="width:40px;height:40px;border-radius:10px;object-fit:cover;flex:none;">` : icon('link', 22)}
         <span class="flex">${html(p.name)}<small>v${html(String(p.version))}${p.language ? ' · ' + html(p.language) : ''}${p.installed ? ' · Installed' : ''}${Cs3.state().active === p.id ? ' · Active' + (Cs3.activeProvider() ? ' · ' + html(Cs3.activeProvider()) : '') : ''}</small></span>
         ${p.installed ? '' : `<button type="button" class="cta primary" style="padding:0 20px;flex:none;" data-cs3-install="${html(p.id)}">Install</button>`}
       </div>
@@ -1732,22 +1756,33 @@ function openCs3Page() {
   };
   renderRepos();
   renderList();
-  $('#cs3AddRepo', layer)?.addEventListener('click', async () => {
-    const url = $('#cs3RepoUrl', layer).value.trim();
-    if (!url) return;
+  $('#cs3AddRepo', layer)?.addEventListener('click', async (e) => {
+    const input = $('#cs3RepoUrl', layer);
+    const url = input.value.trim();
+    if (!url || e.currentTarget.disabled) return;
+    e.currentTarget.disabled = true;
+    e.currentTarget.textContent = 'Adding…';
     notify('Adding repo…');
-    try { const n = await Cs3.addRepo(url); notify(n + ' plugins found'); pop(true); openCs3Page(); }
-    catch (e) { notify(e.message); }
+    try {
+      const n = await Cs3.addRepo(url);
+      notify(n + ' plugins found');
+      input.value = '';
+      // Refresh in place: closing and reopening the whole
+      // page replayed the page animation and re-rendered
+      // every plugin row, which read as add delay.
+      renderRepos(); renderList();
+    } catch (err) { notify(err.message); }
+    e.currentTarget.disabled = false;
+    e.currentTarget.textContent = 'Add';
   });
   $('#cs3Refresh', layer)?.addEventListener('click', async () => {
     notify('Checking updates…');
     await Cs3.refreshRepos();
-    // Update only if there is a new version (addon refresh rule).
-    for (const p of Cs3.state().plugins.filter((x) => x.installed)) {
-      if (Number(p.version) > Number(p.installedVersion || 0)) {
-        try { await Cs3.installPlugin(p); } catch (_) {}
-      }
-    }
+    // Update only if there is a new version (addon refresh
+    // rule), all at once instead of one download at a time.
+    await Promise.allSettled(Cs3.state().plugins
+      .filter((x) => x.installed && Number(x.version) > Number(x.installedVersion || 0))
+      .map((p) => Cs3.installPlugin(p)));
     Cs3.clearCaches();
     notify('Updated'); renderList(); loadHomeCatalogs(false);
   });
