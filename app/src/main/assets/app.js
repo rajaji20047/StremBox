@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '2.1.9'; } catch (_) { return '2.1.9'; }
+  try { return native?.getAppVersion?.() || '2.2.0'; } catch (_) { return '2.2.0'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -39,6 +39,20 @@ const spin = '<span class="spin" aria-hidden="true"></span>';
 
 function cloneCinemeta() {
   return JSON.parse(JSON.stringify(Stremio.DEFAULT_CINEMETA));
+}
+
+// Default home shelves: only the first Cinemeta row
+// (Popular movies) is on, the rest are off. The user can
+// turn any of them back on in Catalog Manager.
+function defaultCatalogPrefs() {
+  const addon = Stremio.DEFAULT_CINEMETA;
+  return {
+    order: [],
+    hidden: (addon.catalogs || []).slice(1)
+      .map((c) => catalogKey(addon, c)),
+    layout: {},
+    cinemetaOneRowDefault: true,
+  };
 }
 
 // Catalog duplication protection: an addon identity does not
@@ -107,13 +121,24 @@ function loadState() {
         if (typeof s.hwDecodeMpv !== 'boolean') s.hwDecodeMpv = true;
         if (typeof s.pauseHistory !== 'boolean') s.pauseHistory = false;
         if (!s.catalogPrefs || typeof s.catalogPrefs !== 'object') {
-          s.catalogPrefs = { order: [], hidden: [], layout: {} };
+          s.catalogPrefs = defaultCatalogPrefs();
         }
         if (!Array.isArray(s.catalogPrefs.order)) s.catalogPrefs.order = [];
         if (!Array.isArray(s.catalogPrefs.hidden)) s.catalogPrefs.hidden = [];
         s.catalogPrefs.order = [...new Set(s.catalogPrefs.order)];
         s.catalogPrefs.hidden = [...new Set(s.catalogPrefs.hidden)];
         if (!s.catalogPrefs.layout || typeof s.catalogPrefs.layout !== 'object') s.catalogPrefs.layout = {};
+        // One-time: existing installs also get the one-row
+        // Cinemeta default. The flag keeps later manual
+        // Catalog Manager choices from being overridden.
+        if (!s.catalogPrefs.cinemetaOneRowDefault) {
+          const addon = Stremio.DEFAULT_CINEMETA;
+          const hidden = new Set(s.catalogPrefs.hidden);
+          if (addon.catalogs?.[0]) hidden.delete(catalogKey(addon, addon.catalogs[0]));
+          defaultCatalogPrefs().hidden.forEach((k) => hidden.add(k));
+          s.catalogPrefs.hidden = [...hidden];
+          s.catalogPrefs.cinemetaOneRowDefault = true;
+        }
         if (!s.metaMap || typeof s.metaMap !== 'object') s.metaMap = {};
         if (!s.lastSeason || typeof s.lastSeason !== 'object') s.lastSeason = {};
         if (!s.lastEpisode || typeof s.lastEpisode !== 'object') s.lastEpisode = {};
@@ -139,7 +164,7 @@ function loadState() {
     reduceMotion: false,
     hwDecodeMpv: true,
     pauseHistory: false,
-    catalogPrefs: { order: [], hidden: [], layout: {} },
+    catalogPrefs: defaultCatalogPrefs(),
     metaMap: {},    // cached minimal item summaries by `${type}:${id}`
     lastSeason: {}, // remembered selected season per `series:<id>`
     lastEpisode: {}, // remembered last played episode per `series:<id>`
@@ -4384,6 +4409,16 @@ function launchStream(idx) {
     return;
   }
   if (native?.playStream) {
+    // Return-to-details (KING 2026-12-24): the home
+    // WebView is destroyed while the player is up (memory
+    // kill guard, stays as is), so the page that launched
+    // playback is gone on return and back landed on home.
+    // Save the title's detail key now; boot reopens that
+    // details page over home. rememberItem + save() above
+    // already persisted the item/season state it needs.
+    try {
+      if (baseKey && isDirect) localStorage.setItem('strembox_return_detail', baseKey);
+    } catch (_) {}
     // Last link is recorded natively only when a source
     // actually starts, so a dead pick is not remembered.
     native.playStream(entry.playKey, !isDirect, targetUrl, entry.displayTitle, JSON.stringify(directRows), entry.imdbId || '', episodesJson, poster, headersJson, titleLogo);
@@ -4692,7 +4727,7 @@ function renderAddonsList(root) {
 
 function ensureCatalogOrder() {
   const all = getAllCatalogEntries();
-  if (!S.catalogPrefs || typeof S.catalogPrefs !== 'object') S.catalogPrefs = { order: [], hidden: [], layout: {} };
+  if (!S.catalogPrefs || typeof S.catalogPrefs !== 'object') S.catalogPrefs = defaultCatalogPrefs();
   S.catalogPrefs.order = all.map((e) => e.key);
   return all;
 }
@@ -4819,7 +4854,7 @@ function openCatalogManager() {
   );
   renderCatalogManagerList(layer);
   $('#catMgrReset', layer).addEventListener('click', () => {
-    S.catalogPrefs = { order: [], hidden: [], layout: {} };
+    S.catalogPrefs = defaultCatalogPrefs();
     save();
     const subEl = $('#catMgrSub');
     if (subEl) subEl.textContent = catalogSummaryText();
@@ -5348,6 +5383,10 @@ window.onAppResume = () => {
   // (KING 2026-12-22): current screen stays, only progress
   // refreshes quietly.
   playerOpen = false;
+  // Page survived playback: the details layer is still
+  // underneath, so the boot return-to-details flag must
+  // not fire on a later cold start.
+  try { localStorage.removeItem('strembox_return_detail'); } catch (_) {}
   // Play-loading layer kept up for the player transition;
   // if this page survived playback, it must not linger.
   $$('.layer.playLoading').forEach((el) => el.remove());
@@ -5392,3 +5431,15 @@ if (!homePainted) renderHomeShell(true);
 renderDock();
 document.body.classList.add('booted');
 loadHomeCatalogs(false);
+// Return-to-details (KING 2026-12-24): this boot is the
+// return from the player (home WebView was destroyed
+// during playback), so reopen the played title's details
+// page over home instead of landing on home. Flag clears
+// first so a crash here cannot loop it.
+try {
+  const returnKey = localStorage.getItem('strembox_return_detail');
+  if (returnKey) {
+    localStorage.removeItem('strembox_return_detail');
+    openDetail(returnKey);
+  }
+} catch (_) {}

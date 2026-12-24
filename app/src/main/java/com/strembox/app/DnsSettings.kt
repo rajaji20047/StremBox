@@ -191,6 +191,14 @@ object DnsSettings {
         }
         val built = OkHttpClient.Builder()
             .apply { dns(ctx)?.let { dns(it) } }
+            // OkHttp's default 5-per-host queued addon link
+            // fetches behind catalog/metadata calls to the
+            // same host; the JS timeout burned in the queue
+            // and fetching ended with links missing (KING
+            // 2026-12-24). Total cap stays the default 64.
+            .dispatcher(okhttp3.Dispatcher().apply {
+                maxRequestsPerHost = 12
+            })
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)

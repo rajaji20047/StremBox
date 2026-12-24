@@ -177,10 +177,13 @@ const Stremio = (() => {
         err.status = res.status;
         throw err;
       }
+      // Same 8MB cap the native bridge enforces: the old
+      // 4MB JS cap threw away a big addon's whole stream
+      // list even though native had already delivered it.
       const declared = Number(res.headers.get('content-length') || 0);
-      if (declared > 4 * 1024 * 1024) throw new Error('Response too large');
+      if (declared > 8 * 1024 * 1024) throw new Error('Response too large');
       const text = await res.text();
-      if (text.length > 4 * 1024 * 1024) throw new Error('Response too large');
+      if (text.length > 8 * 1024 * 1024) throw new Error('Response too large');
       if (!text || !text.trim()) throw new Error('Empty response');
       try {
         return JSON.parse(text);
@@ -1427,6 +1430,16 @@ const Stremio = (() => {
     if (typeof out.externalUrl === 'string') out.externalUrl = out.externalUrl.trim();
     if (typeof out.ytId === 'string') out.ytId = out.ytId.trim();
     if (typeof out.infoHash === 'string') out.infoHash = out.infoHash.trim().toLowerCase();
+    // Magnet-only stream (no infoHash field): keep the hash
+    // instead of dropping the link whole. Protocol-relative
+    // urls get https so they count as direct links.
+    if (out.url && /^magnet:/i.test(out.url)) {
+      const m = out.url.match(/xt=urn:btih:([0-9a-f]{40}|[a-z2-7]{32})/i);
+      if (m && !out.infoHash) out.infoHash = m[1].toLowerCase();
+      out.url = '';
+    } else if (out.url && out.url.startsWith('//')) {
+      out.url = 'https:' + out.url;
+    }
     const hasValidUrl = !!(out.url && /^(https?|rtsp|ftp):\/\//i.test(out.url));
     const hasValidExt = !!(out.externalUrl && /^https?:\/\//i.test(out.externalUrl));
     const hasValidYt = !!(out.ytId && /^[A-Za-z0-9_-]{6,}$/.test(out.ytId));
@@ -1540,44 +1553,92 @@ const Stremio = (() => {
         { at: Date.now(), streams, error }, 60);
     };
     const task = (async () => {
-      const urls = buildStreamUrlCandidates(addon, type, stremioId, fallbackImdb);
-      let lastErr = null;
+      // Poori links, fetching beech me band nahi (KING
+      // 2026-12-24): the old fetch stopped at the first id
+      // variant that answered, gave a slow scraper addon
+      // one 25s shot inside a 35s deadline, broke whole on
+      // 429, and negative-cached the timeout so the next
+      // tap failed instantly without fetching at all.
+      // Now: every id variant is queried in parallel and
+      // merged, a timeout/429/5xx/network failure retries
+      // once inside a 60s per-addon deadline (the server
+      // scrape is usually warm on the second hit), and a
+      // transient failure is never negative-cached.
+      const DEADLINE_MS = 60000;
       const startedAt = Date.now();
-      for (let i = 0; i < urls.length; i++) {
-        // Per-addon deadline (KING 2026-12-23: links were
-        // incomplete, loading ended early): scraper addons
-        // often need well over 9s; give the fetch its real
-        // time, bounded so one dead addon cannot hang forever.
-        const remaining = 35000 - (Date.now() - startedAt);
-        if (remaining < 1500) break;
-        try {
-          const data = await fetchJson(urls[i], Math.min(25000, remaining),
-            { retries: i === 0 ? 1 : 0, deadlineAt: startedAt + 35000 });
-          const rawList = Array.isArray(data?.streams) ? data.streams : [];
-          const clean = rawList.map(sanitizeStream).filter(Boolean);
-          if (clean.length) {
-            writeCache(clean, '');
-            return { addonName: addon.name, streams: clean, cached: false };
+      const base = addonBaseUrl(addon.baseUrl || addon.url);
+      const ids = buildStreamIdCandidates(type, stremioId, fallbackImdb);
+      let lastErr = null;
+      let anySuccess = false;
+      const fetchSpelling = async (url) => {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const remaining = DEADLINE_MS - (Date.now() - startedAt);
+          if (remaining < 1500) break;
+          try {
+            // dedupe off: a refresh must not join the old
+            // in-flight fetch and inherit its burned budget.
+            const data = await fetchJson(url, Math.min(30000, remaining),
+              { retries: 0, deadlineAt: startedAt + DEADLINE_MS, dedupe: false });
+            anySuccess = true;
+            const rawList = Array.isArray(data?.streams) ? data.streams : [];
+            return rawList.map(sanitizeStream).filter(Boolean);
+          } catch (e) {
+            const status = Number(e?.status) || 0;
+            const transient = e?.name === 'AbortError' || status === 408 ||
+              status === 429 || status >= 500 ||
+              (!status && e?.message !== 'Response too large');
+            lastErr = new Error(`${addon.name}: ${e?.name === 'AbortError' ? 'Timed out' : (e?.message || 'Network error')}`);
+            lastErr.transient = transient;
+            const left = DEADLINE_MS - (Date.now() - startedAt);
+            if (!transient || attempt === 1 || left < 8000) break;
+            if (status === 429) await sleep(Math.min(2500, left - 6000));
           }
-          if (i === urls.length - 1) {
-            // Empty success is not cached: the next tap retries
-            // instead of serving a stuck empty box.
-            return { addonName: addon.name, streams: [], cached: false };
-          }
-          // Empty: try the encoded/fallback id variant.
-        } catch (e) {
-          lastErr = new Error(`${addon.name}: ${e?.name === 'AbortError' ? 'Timed out' : (e?.message || 'Network error')}`);
-          // Another id spelling can still answer when the
-          // first variant 404s/403s/5xxs; the deadline above
-          // bounds the total wait. A timeout burned the
-          // budget already, so it does not retry variants.
-          if (e?.status === 429) break;
-          // Timeout on one id spelling: the next variant may
-          // still answer inside the remaining deadline.
+        }
+        return null;
+      };
+      const fetchId = async (sid) => {
+        const spellings = [`${base}/stream/${type}/${sid}.json`];
+        if (sid.includes(':')) {
+          spellings.push(`${base}/stream/${type}/${encodeURIComponent(sid)}.json`);
+        }
+        let best = null;
+        for (const url of spellings) {
+          const clean = await fetchSpelling(url);
+          if (!clean) continue;
+          if (clean.some((s) => s.url || s.infoHash || s.ytId)) return clean;
+          // Empty or promo-only (externalUrl cards): the
+          // other spelling may still hold the real links.
+          if (!best || clean.length > best.length) best = clean;
+        }
+        return best || [];
+      };
+      const lists = await Promise.all(ids.map(fetchId));
+      const merged = [];
+      const seen = new Set();
+      for (const list of lists) {
+        for (const s of list) {
+          const k = s.url ? 'u:' + s.url
+            : s.infoHash ? 'h:' + s.infoHash + ':' + (s.fileIdx ?? '')
+            : s.ytId ? 'y:' + s.ytId : 'e:' + s.externalUrl;
+          if (seen.has(k)) continue;
+          seen.add(k);
+          merged.push(s);
         }
       }
+      if (merged.length) {
+        writeCache(merged, '');
+        return { addonName: addon.name, streams: merged, cached: false };
+      }
+      if (anySuccess) {
+        // Empty success is not cached: the next tap retries
+        // instead of serving a stuck empty box.
+        return { addonName: addon.name, streams: [], cached: false };
+      }
       const err = lastErr || new Error(`${addon.name}: No streams`);
-      writeCache([], err.message);
+      // Transient failure (timeout/429/5xx/network) is not
+      // negative-cached: the next tap fetches again instead
+      // of failing instantly with fetching already over.
+      if (!err.transient) writeCache([], err.message);
       // A failed refetch serves the still-fresh cached links
       // instead of throwing them away.
       const prev = streamCache.get(cacheKey);

@@ -302,20 +302,17 @@ const Cs3 = (() => {
     if (p.providers.length) providersFreshAt.set(p.id, Date.now());
     p.installedVersion = p.version;
     if (!wasInstalled) {
-      // Fresh install becomes the home catalog at once (KING
-      // 2026-12-23: after install the catalog did not come).
-      // Active used to stay on the previous plugin, so the new
-      // plugin's rows never showed until a manual long-press
-      // switch. Pick its first main-page provider too: one
-      // provider fetches far faster than every provider in the
-      // plugin. An update reinstall keeps the user's pick.
+      // Install must not steal the home pick (KING
+      // 2026-12-24): whatever plugin/provider the user
+      // selected manually stays selected. The new plugin
+      // becomes active only when there is no valid pick
+      // yet (first plugin), picking its first main-page
+      // provider so the home catalog can load at all.
       const first = p.providers.find((x) => x.hasMainPage &&
         providerOn(p, x.name));
-      // A search-only plugin has no catalog to show: making
-      // it active wiped the home catalog the user already
-      // had. It becomes active only with a main-page
-      // provider, or when nothing else is active yet.
-      if (first || !state().active) {
+      const hasPick = installed().some((x) =>
+        x.id === state().active && x.id !== p.id);
+      if (!hasPick && (first || !state().active)) {
         state().active = p.id;
         state().activeProvider = first ? first.name : '';
       }
