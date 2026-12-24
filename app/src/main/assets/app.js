@@ -25,7 +25,7 @@ window.addEventListener('unhandledrejection', (e) => {
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '2.2.2'; } catch (_) { return '2.2.2'; }
+  try { return native?.getAppVersion?.() || '2.2.3'; } catch (_) { return '2.2.3'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -369,6 +369,220 @@ function pop(immediate = false) {
   setTimeout(() => el.remove(), 135);
   return true;
 }
+
+// Predictive back peek, second attempt (KING 2026-12-24),
+// optimized for this app on his phone. First attempt's
+// failures are designed out, not patched over:
+// - cleanup first: a new gesture force-clears any old peek
+//   (styles, classes, timers) before it starts, so nothing
+//   can stay shifted/frozen mid-peek;
+// - no CSS transition:none class on the moving element:
+//   the transform is inline, and settle sets an inline
+//   transition BEFORE clearing it, so cancel cannot snap;
+// - blur repaint: the veil shade is a plain dark layer
+//   (no blur since 2026-12-24) and only its opacity moves;
+//   the sheet's own 6px glass stays on, untouched, and the
+//   sheet travel is capped small. Bar/dock blur never moves;
+// - stale progress: native coalesces to the latest value
+//   per frame and this side keeps only the latest too,
+//   applied once per rAF -- no queue can replay old spots;
+// - watchdog: 1.6s without progress settles the peek back,
+//   so a gesture the system drops cannot freeze the page;
+// - mapping: linear from the first pixel, capped travel,
+//   so it follows the finger instead of creeping then
+//   jumping;
+// - heavy render: commit only transforms/removes the top
+//   layer; the tab-to-home render stays on the next frame
+//   as in fast back, never inside the gesture.
+// Root home gets no peek (nothing behind it to reveal);
+// commit there finishes exactly as before.
+let backPeek = null;
+let backPeekGen = 0;
+
+function peekMatrix(node) {
+  const t = node ? getComputedStyle(node).transform : 'none';
+  if (!t || t === 'none') return { x: 0, y: 0 };
+  const m = t.match(/matrix\(([^)]+)\)/);
+  if (!m) return { x: 0, y: 0 };
+  const parts = m[1].split(',').map(Number);
+  return { x: parts[4] || 0, y: parts[5] || 0 };
+}
+
+function clearPeekStyles(st) {
+  if (!st) return;
+  for (const node of [st.el, st.sheet]) {
+    if (!node) continue;
+    node.style.transform = '';
+    node.style.transition = '';
+    node.style.willChange = '';
+    // animation stays 'none' on purpose: clearing it would
+    // restart the entrance animation on the settled layer.
+    node.style.opacity = '';
+  }
+  if (st.el) {
+    st.el.classList.remove('backPeek', 'backSettle', 'backCommit');
+    st.el.style.removeProperty('--peekShade');
+  }
+}
+
+function forceClearBackPeek() {
+  backPeekGen++;
+  if (!backPeek) return;
+  const st = backPeek;
+  backPeek = null;
+  if (st.raf) cancelAnimationFrame(st.raf);
+  clearTimeout(st.watchdog);
+  clearPeekStyles(st);
+}
+
+function armPeekWatchdog(st) {
+  clearTimeout(st.watchdog);
+  st.watchdog = setTimeout(() => {
+    if (backPeek === st) settleBackPeek();
+  }, 1600);
+}
+
+function applyBackPeek() {
+  const st = backPeek;
+  if (!st) return;
+  st.raf = 0;
+  if (!st.el.isConnected) { forceClearBackPeek(); return; }
+  const p = st.progress;
+  if (st.kind === 'sheet') {
+    // Sheet drops a capped 72px, shade lightens with it.
+    st.sheet.style.transform =
+      `translate3d(0, ${(st.sheetBaseY + p * 72).toFixed(1)}px, 0)`;
+    st.el.style.setProperty('--peekShade', String(1 - p * 0.55));
+  } else if (st.kind === 'main') {
+    st.el.style.transform =
+      `translate3d(${(st.baseX + st.dir * p * 40).toFixed(1)}px, 0, 0)`;
+    st.el.style.opacity = String(1 - p * 0.12);
+  } else {
+    const cap = Math.min(64, window.innerWidth * 0.16);
+    st.el.style.transform =
+      `translate3d(${(st.baseX + st.dir * p * cap).toFixed(1)}px, ` +
+      `${st.baseY.toFixed(1)}px, 0)`;
+  }
+}
+
+function settleBackPeek() {
+  const st = backPeek;
+  if (!st) return;
+  backPeek = null;
+  const gen = ++backPeekGen;
+  if (st.raf) cancelAnimationFrame(st.raf);
+  clearTimeout(st.watchdog);
+  // Transition first, then clear the transform: the settle
+  // runs from the peek spot, never a snap to rest first.
+  const node = st.kind === 'sheet' ? st.sheet : st.el;
+  if (node && node.isConnected) {
+    node.style.transition = 'transform 180ms cubic-bezier(0.22, 0.9, 0.24, 1)';
+    void node.offsetWidth;
+    node.style.transform = '';
+    if (st.kind === 'main') {
+      st.el.style.transition += ', opacity 180ms ease';
+      st.el.style.opacity = '';
+    }
+  }
+  if (st.kind === 'sheet' && st.el.isConnected) {
+    st.el.classList.add('backSettle');
+    void st.el.offsetWidth;
+    st.el.style.setProperty('--peekShade', '1');
+  }
+  setTimeout(() => {
+    if (gen === backPeekGen) clearPeekStyles(st);
+  }, 200);
+}
+
+function commitBackPeek() {
+  const st = backPeek;
+  if (!st) return false;
+  backPeek = null;
+  backPeekGen++;
+  if (st.raf) cancelAnimationFrame(st.raf);
+  clearTimeout(st.watchdog);
+  if (st.kind === 'main') {
+    // Tab/search commit: clear the peek, the normal back
+    // path below does the (next-frame) home render.
+    clearPeekStyles(st);
+    return false;
+  }
+  const el = st.el;
+  if (!el.isConnected) return true;
+  el.classList.add('closing');
+  if (st.kind === 'sheet') {
+    el.classList.add('backCommit');
+    st.sheet.style.transition =
+      'transform 120ms cubic-bezier(0.4, 0, 0.7, 0.4)';
+    void st.sheet.offsetWidth;
+    st.sheet.style.transform = 'translate3d(0, 100%, 0)';
+    el.style.setProperty('--peekShade', '0');
+  } else {
+    // Exit continues from the peek spot toward the swipe
+    // edge; inline transform wins over the .closing rule.
+    el.style.transition =
+      'transform 120ms cubic-bezier(0.4, 0, 0.7, 0.4), opacity 110ms ease';
+    void el.offsetWidth;
+    const isDetail = el.classList.contains('detail');
+    el.style.transform = isDetail
+      ? `translate3d(${st.dir * 12}%, 18px, 0)`
+      : `translate3d(${st.dir * 14}%, 0, 0)`;
+    if (!el.classList.contains('page') && !isDetail) el.style.opacity = '0';
+  }
+  setTimeout(() => el.remove(), 135);
+  return true;
+}
+
+window.handleAndroidBackStart = (edge) => {
+  forceClearBackPeek();
+  if (document.body.classList.contains('reduce-motion')) return;
+  const dir = edge === 1 ? -1 : 1;
+  const layer = topLayer();
+  if (layer && !layer.classList.contains('closing') &&
+      !layer.classList.contains('playLoading')) {
+    const sheet = layer.querySelector(':scope > .sheet');
+    if (layer.classList.contains('veil') && sheet) {
+      const base = peekMatrix(sheet);
+      sheet.style.transition = '';
+      sheet.style.animation = 'none';
+      sheet.style.willChange = 'transform';
+      layer.classList.add('backPeek');
+      layer.style.setProperty('--peekShade', '1');
+      backPeek = { kind: 'sheet', el: layer, sheet, dir,
+        sheetBaseY: base.y, progress: 0, raf: 0, watchdog: 0 };
+    } else {
+      const base = peekMatrix(layer);
+      layer.style.transition = '';
+      layer.style.animation = 'none';
+      layer.style.willChange = 'transform';
+      backPeek = { kind: 'layer', el: layer, sheet: null, dir,
+        baseX: base.x, baseY: base.y, progress: 0, raf: 0, watchdog: 0 };
+    }
+  } else if (!layer && (tab !== 'home' ||
+      (tab === 'home' && (homeCs3SearchOpen || homeCs3ResultsOpen)))) {
+    const main = $('#main');
+    if (!main) return;
+    const base = peekMatrix(main);
+    main.style.transition = '';
+    main.style.willChange = 'transform';
+    backPeek = { kind: 'main', el: main, sheet: null, dir,
+      baseX: base.x, progress: 0, raf: 0, watchdog: 0 };
+  } else {
+    return;
+  }
+  armPeekWatchdog(backPeek);
+};
+
+window.handleAndroidBackProgress = (progress, edge) => {
+  const st = backPeek;
+  if (!st) return;
+  st.progress = Math.min(1, Math.max(0, Number(progress) || 0));
+  st.dir = edge === 1 ? -1 : 1;
+  armPeekWatchdog(st);
+  if (!st.raf) st.raf = requestAnimationFrame(applyBackPeek);
+};
+
+window.handleAndroidBackCancel = () => settleBackPeek();
 
 function openPage(title, bodyHtml, cls = '') {
   const layer = document.createElement('section');
@@ -4146,7 +4360,7 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
       'No Streaming Addon',
       `<p class="overview">Add a Stremio streaming addon in Settings to load streams for <strong>${html(displayTitle)}</strong>.</p>
        <div style="margin-top:14px;">${btn('addons', 'Add Stremio Addon', 'Add Stremio Addon', 'cta primary full')}</div>`,
-      'streamSheet',
+      'streamSheet noAddonSheet',
     );
     return;
   }
@@ -4641,12 +4855,6 @@ function openSettings() {
       ${btn('dnsSettings', 'DNS', icon('link', 22) + `<span class="flex">DNS<small id="dnsSub">${html(dnsSubText())}</small></span>` + icon('right', 16), 'setting')}
     </div>
 
-    <h2 class="sub">Diagnostic</h2>
-    <div class="group">
-      ${btn('playerLogs', 'Player Logs', icon('rows', 22) + '<span class="flex">Player Logs<small>Playback, buffering, error, reconnect and exit logs. Share as .txt or copy.</small></span>' + icon('right', 16), 'setting')}
-      ${btn('appLogs', 'App Logs', icon('rows', 22) + '<span class="flex">App Logs<small>Catalog, addon, details and app error logs. Share as .txt or copy.</small></span>' + icon('right', 16), 'setting')}
-    </div>
-
     <h2 class="sub">Browsing</h2>
     <div class="group">
       <button type="button" class="setting" id="tgMotion" role="switch" aria-checked="${!!S.reduceMotion}">
@@ -4660,6 +4868,12 @@ function openSettings() {
         <i class="switch${S.pauseHistory ? ' yes' : ''}"></i>
       </button>
       ${btn('clearCache', 'Clear WebView cache', icon('folder', 22) + '<span class="flex">Clear WebView cache<small>WebView, catalog and poster cache.</small></span>' + icon('right', 16), 'setting')}
+    </div>
+
+    <h2 class="sub">Diagnostic</h2>
+    <div class="group">
+      ${btn('playerLogs', 'Player Logs', icon('rows', 22) + '<span class="flex">Player Logs<small>Playback, buffering, error, reconnect and exit logs. Share as .txt or copy.</small></span>' + icon('right', 16), 'setting')}
+      ${btn('appLogs', 'App Logs', icon('rows', 22) + '<span class="flex">App Logs<small>Catalog, CS3, addon, details and app error logs. Share as .txt or copy.</small></span>' + icon('right', 16), 'setting')}
     </div>
 
     <h2 class="sub">About</h2>
@@ -5472,6 +5686,9 @@ document.addEventListener('click', async (e) => {
 
 // Android lifecycle hooks
 window.handleAndroidBack = () => {
+  // Predictive commit exits from the peek spot; a main peek
+  // falls through to the normal tab/search/root path.
+  if (backPeek && commitBackPeek()) return true;
   if (topLayer()) { pop(); return true; }
   if (tab === 'home' && (homeCs3SearchOpen || homeCs3ResultsOpen)) {
     collapseHomeCs3Search();
@@ -5493,6 +5710,7 @@ window.handleAndroidBack = () => {
 };
 
 window.onAppResume = () => {
+  forceClearBackPeek();
   // Returning from minimize shouldn't reload everything
   // (KING 2026-12-22): current screen stays, only progress
   // refreshes quietly.

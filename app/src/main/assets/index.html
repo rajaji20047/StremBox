@@ -487,6 +487,11 @@
       .layer.veil.streamSheet .sheetBody {
         display: flex; flex-direction: column; overflow: hidden; padding: 0;
       }
+      /* No-addon sheet has no streamScroll wrapper, so its
+         text/button need the sheet's own bottom padding. */
+      .layer.veil.streamSheet.noAddonSheet .sheetBody {
+        padding-bottom: calc(var(--bt) + 20px);
+      }
       .streamScroll {
         flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden;
         overscroll-behavior: contain;

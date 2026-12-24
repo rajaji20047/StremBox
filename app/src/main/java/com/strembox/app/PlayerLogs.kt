@@ -53,18 +53,20 @@ object PlayerLogs {
         if (!crashHandlerInstalled) {
             crashHandlerInstalled = true
             // Auto-close evidence: a Java/Kotlin crash must land
-            // in Player Logs before the process dies, so the next
-            // log shows crash vs finish instead of just stopping.
+            // in a log before the process dies, so the next log
+            // shows crash vs finish instead of just stopping.
+            // Player process crash -> Player Logs, home crash ->
+            // App Logs (KING 2026-12-24: Player Logs only player).
+            val playerProcess = context is PlayerActivity
             val previous = Thread.getDefaultUncaughtExceptionHandler()
             Thread.setDefaultUncaughtExceptionHandler { thread, error ->
                 try {
                     val frames = error.stackTrace.take(8)
                         .joinToString(" <- ") { "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}" }
-                    log(
-                        "CRASH",
-                        "uncaught ${error.javaClass.simpleName}: ${error.message ?: "-"} " +
-                            "thread=${thread.name} at $frames",
-                    )
+                    val msg = "uncaught ${error.javaClass.simpleName}: " +
+                        "${error.message ?: "-"} thread=${thread.name} at $frames"
+                    if (playerProcess) log("CRASH", msg)
+                    else AppLogs.log("CRASH", msg)
                 } catch (_: Throwable) {
                 }
                 previous?.uncaughtException(thread, error)

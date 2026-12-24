@@ -116,7 +116,7 @@ object Cs3Host {
         if (!hostReady) return
         runCatching { app.baseClient.dispatcher.cancelAll() }
         runCatching { app.initClient(ctx.applicationContext) }
-            .onFailure { PlayerLogs.log("CS3", "dns refresh fail: " + it.message) }
+            .onFailure { AppLogs.log("CS3", "dns refresh fail: " + it.message) }
     }
 
     fun attach(activity: Activity) {
@@ -137,7 +137,7 @@ object Cs3Host {
             // the NiceHttp client is never created and every
             // catalog/link fetch keeps failing.
             val ok = runCatching { app.initClient(ctx.applicationContext) }
-                .onFailure { PlayerLogs.log("CS3", "initClient fail: " + it.message) }
+                .onFailure { AppLogs.log("CS3", "initClient fail: " + it.message) }
                 .isSuccess
             // 30s, not 60: a dead/blocked host burned a full
             // minute per section connect (KING log 2026-12-23
@@ -172,7 +172,7 @@ object Cs3Host {
                     reply(requestId, partial.toString())
                 }
             } catch (t: Throwable) {
-                PlayerLogs.log(
+                AppLogs.log(
                     "CS3",
                     "op fail: " + (t.message ?: t.javaClass.simpleName),
                 )
@@ -558,7 +558,7 @@ object Cs3Host {
                                 api.getMainPage(page, request)
                             }
                         }.onFailure {
-                            PlayerLogs.log("CS3", "mainPage section fail " +
+                            AppLogs.log("CS3", "mainPage section fail " +
                                 api.name + ": " + (it.message ?: it.javaClass.simpleName))
                         }.getOrNull()
                         landed(index, data, resp)
@@ -589,7 +589,7 @@ object Cs3Host {
                                                 api.getMainPage(page, request)
                                             }
                                         }.onFailure {
-                                            PlayerLogs.log("CS3", "mainPage section fail " +
+                                            AppLogs.log("CS3", "mainPage section fail " +
                                                 api.name + ": " + (it.message ?: it.javaClass.simpleName))
                                         }.getOrNull()
                                         landed(index, data, resp)
@@ -605,7 +605,7 @@ object Cs3Host {
             for (slot in landedRows) {
                 slot?.forEach { rows.put(it) }
             }
-            PlayerLogs.log("CS3", "mainPage " + api.name + " rows=" + rows.length() +
+            AppLogs.log("CS3", "mainPage " + api.name + " rows=" + rows.length() +
                 " items=" + itemCount)
             // If every section fails/is empty, return an error so JS
             // takes the retry + cache path and no empty catalog shows.
@@ -663,7 +663,7 @@ object Cs3Host {
         } ?: emptyList()
         val items = JSONArray()
         results.forEach { items.put(itemJson(it, req.getString("id"), api.name)) }
-        PlayerLogs.log("CS3", "search " + api.name + " items=" + items.length())
+        AppLogs.log("CS3", "search " + api.name + " items=" + items.length())
         return JSONObject().put("ok", true).put("items", items)
     }
 
@@ -797,7 +797,7 @@ object Cs3Host {
                     // Failure must not read as genuinely no links:
                     // log it, and report error when nothing came.
                     loadError = e.message ?: e.javaClass.simpleName
-                    PlayerLogs.log("CS3", "links " + api.name + " error " + loadError)
+                    AppLogs.log("CS3", "links " + api.name + " error " + loadError)
                 }
             }
             while (job.isActive) {
@@ -812,7 +812,7 @@ object Cs3Host {
         }
         val arr = JSONArray()
         synchronized(found) { found.forEach { arr.put(it) } }
-        PlayerLogs.log("CS3", "links " + api.name + " count=" + arr.length() +
+        AppLogs.log("CS3", "links " + api.name + " count=" + arr.length() +
             if (partial) " partial" else "")
         val sarr = JSONArray()
         synchronized(subs) { subs.forEach { sarr.put(it) } }

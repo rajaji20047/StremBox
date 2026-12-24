@@ -110,7 +110,7 @@ object DnsSettings {
             sharedClient = null
             sharedClientId = null
         }
-        PlayerLogs.log("DNS", "provider=$id")
+        AppLogs.log("DNS", "provider=$id")
         return true
     }
 

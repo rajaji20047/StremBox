@@ -356,6 +356,10 @@ class PlayerActivity : AppCompatActivity() {
         parseEpisodesData(getLaunchEpisodes(this, intent.getStringExtra(EXTRA_EPISODES_TOKEN).orEmpty()))
 
         PlayerLogs.init(this)
+        // CS3 logs go to App Logs now (KING 2026-12-24:
+        // Player Logs only player), including the episode-
+        // switch link fetch that runs in this process.
+        AppLogs.init(this)
         // CS3 episode-switch link fetch loads the plugin in
         // this process; give plugins the player activity
         // as their host activity (toasts/settings), the

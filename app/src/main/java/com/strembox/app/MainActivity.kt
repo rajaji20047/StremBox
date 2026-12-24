@@ -9,6 +9,7 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.Choreographer
 import android.view.View
 import android.view.WindowInsetsController
 import android.webkit.JavascriptInterface
@@ -19,6 +20,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebViewClient
 import android.widget.Toast
+import androidx.activity.BackEventCompat
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
@@ -46,6 +48,29 @@ class MainActivity : AppCompatActivity() {
     private var resumed = false
     private var homeRendererDead = false
     private var playerLaunching = false
+    // Predictive-back progress coalescing: only the latest
+    // value is kept, flushed once per frame.
+    private var backProgressValue = 0f
+    private var backSwipeEdge = 0
+    private var backFrameScheduled = false
+    private val backFrameCallback = Choreographer.FrameCallback {
+        backFrameScheduled = false
+        if (!::webView.isInitialized || homeRendererDead) return@FrameCallback
+        val p = String.format(Locale.US, "%.4f", backProgressValue)
+        webView.evaluateJavascript(
+            "window.handleAndroidBackProgress&&" +
+                "window.handleAndroidBackProgress($p,$backSwipeEdge)",
+            null,
+        )
+    }
+
+    private fun clearPendingBackProgress() {
+        if (backFrameScheduled) {
+            Choreographer.getInstance()
+                .removeFrameCallback(backFrameCallback)
+            backFrameScheduled = false
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -55,8 +80,10 @@ class MainActivity : AppCompatActivity() {
             (try { packageManager.getPackageInfo(packageName, 0).versionName } catch (_: Throwable) { "?" }))
         // Why did the last process die? If playback auto-closed
         // and the app restarted, the system exit reason (low
-        // memory / native crash / ANR) is evidence in Player
-        // Logs instead of a guess (KING 2026-12-23).
+        // memory / native crash / ANR) is evidence instead of
+        // a guess (KING 2026-12-23). Player process exit goes
+        // to Player Logs, everything else to App Logs (KING
+        // 2026-12-24: Player Logs only player).
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             try {
                 val am = getSystemService(Context.ACTIVITY_SERVICE)
@@ -65,12 +92,14 @@ class MainActivity : AppCompatActivity() {
                     packageName, 0, 1,
                 ).firstOrNull()
                 if (last != null) {
-                    PlayerLogs.log(
-                        "APP",
-                        "last exit reason=${last.reason} " +
-                            "status=${last.status} " +
-                            "desc=${last.description ?: "-"} process=${last.processName}",
-                    )
+                    val msg = "last exit reason=${last.reason} " +
+                        "status=${last.status} " +
+                        "desc=${last.description ?: "-"} process=${last.processName}"
+                    if (last.processName.endsWith(":player")) {
+                        PlayerLogs.log("APP", msg)
+                    } else {
+                        AppLogs.log("APP", msg)
+                    }
                 }
             } catch (_: Throwable) {}
         }
@@ -120,14 +149,48 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Throwable) {}
         webView.loadUrl("file:///android_asset/index.html")
 
-        // Normal/stable back (KING 2026-12-24): commit only,
-        // no custom predictive peek. The page closes its top
-        // layer / returns home; at the root the activity
-        // finishes with the system transition.
+        // Predictive back, second attempt (KING 2026-12-24),
+        // optimized for this app on his phone: progress is
+        // coalesced to the LATEST value once per display
+        // frame (Choreographer), never queued -- a stale
+        // position replaying after the finger moved on was
+        // one of the first attempt's stutters. The page
+        // moves only the top layer/sheet with a transform;
+        // commit/cancel clear any pending frame first so a
+        // late progress can never land after the settle.
         onBackPressedDispatcher.addCallback(
             this,
             object : OnBackPressedCallback(true) {
+                override fun handleOnBackStarted(backEvent: BackEventCompat) {
+                    clearPendingBackProgress()
+                    webView.evaluateJavascript(
+                        "window.handleAndroidBackStart&&" +
+                            "window.handleAndroidBackStart(${backEvent.swipeEdge})",
+                        null,
+                    )
+                }
+
+                override fun handleOnBackProgressed(backEvent: BackEventCompat) {
+                    backProgressValue = backEvent.progress
+                    backSwipeEdge = backEvent.swipeEdge
+                    if (!backFrameScheduled) {
+                        backFrameScheduled = true
+                        Choreographer.getInstance()
+                            .postFrameCallback(backFrameCallback)
+                    }
+                }
+
+                override fun handleOnBackCancelled() {
+                    clearPendingBackProgress()
+                    webView.evaluateJavascript(
+                        "window.handleAndroidBackCancel&&" +
+                            "window.handleAndroidBackCancel()",
+                        null,
+                    )
+                }
+
                 override fun handleOnBackPressed() {
+                    clearPendingBackProgress()
                     // No result round-trip: the page finishes the
                     // activity itself at the root via the bridge
                     // (fast back, KING 2026-12-24). Page not
@@ -254,7 +317,7 @@ class MainActivity : AppCompatActivity() {
                         // process for both. Recreate and reload;
                         // state returns from localStorage and the
                         // native CS3 backup.
-                        PlayerLogs.log(
+                        AppLogs.log(
                             "APP",
                             "home render gone crashed=${detail?.didCrash()}, recreating",
                         )
@@ -376,7 +439,7 @@ class MainActivity : AppCompatActivity() {
         // whole process mid-playback (OOM kill, KING
         // 2026-12-23). JS drops its in-memory caches too.
         if (level >= TRIM_MEMORY_RUNNING_MODERATE && ::webView.isInitialized && !homeRendererDead) {
-            PlayerLogs.log("APP", "trim memory level=$level")
+            AppLogs.log("APP", "trim memory level=$level")
             try { webView.clearCache(false) } catch (_: Throwable) {}
             webView.evaluateJavascript(
                 "window.onTrimMemory&&window.onTrimMemory()", null,
@@ -385,6 +448,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        clearPendingBackProgress()
         if (::webView.isInitialized && !homeRendererDead) {
             try { webView.destroy() } catch (_: Throwable) {}
         }
