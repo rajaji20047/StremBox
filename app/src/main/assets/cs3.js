@@ -801,7 +801,20 @@ const Cs3 = (() => {
       // plugin load delayed every other plugin's search.
       let incomplete = false;
       const perPlugin = await Promise.all(installed().map(async (p) => {
-        const providers = await providersOf(p, true).catch(() => { incomplete = true; return []; });
+        // A saved provider list searches at once; forcing a
+        // native providers call for every plugin first queued
+        // them on the 2-thread catalog pool, so one slow plugin
+        // load held up every plugin's search and results looked
+        // missing (KING 2026-12-24). Refresh stale lists behind.
+        let providers = p.providers || [];
+        if (providers.length) {
+          if (!providersFresh(p)) {
+            setTimeout(() => providersOf(p, true).catch(() => {}), 0);
+          }
+        } else {
+          providers = await providersOf(p, true)
+            .catch(() => { incomplete = true; return []; });
+        }
         if (!providers.length) incomplete = true;
         return providers.filter((x) => providerOn(p, x.name))
           .map((prov) => ({ p, prov }));
@@ -823,7 +836,11 @@ const Cs3 = (() => {
               { op: 'search', id: p.id, name: p.name, provider: prov.name, query }, 95000)
               .then((r) => {
                 if (!r.ok) { incomplete = true; return []; }
-                return cleanItems(r.items, keepNoPoster);
+                const items = cleanItems(r.items, keepNoPoster);
+                // Same rule as top search: a provider whose
+                // results carry no poster at all still has
+                // results; dropping them read as "not finding".
+                return items.length ? items : cleanItems(r.items, true);
               })
               .catch(() => { incomplete = true; return []; });
           }

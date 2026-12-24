@@ -50,6 +50,9 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         PlayerLogs.init(this)
+        AppLogs.init(this)
+        AppLogs.log("APP", "app start version=" +
+            (try { packageManager.getPackageInfo(packageName, 0).versionName } catch (_: Throwable) { "?" }))
         // Why did the last process die? If playback auto-closed
         // and the app restarted, the system exit reason (low
         // memory / native crash / ANR) is evidence in Player
@@ -503,19 +506,22 @@ class MainActivity : AppCompatActivity() {
         }.start()
     }
 
-    private fun sharePlayerLogsFile(text: String) {
+    private fun sharePlayerLogsFile(text: String) =
+        shareLogsFile(text, "strembox-player-logs-", "StremBox Player Logs", "Share player logs .txt")
+
+    private fun shareLogsFile(text: String, prefix: String, subject: String, chooser: String) {
         try {
             val dir = File(cacheDir, "shared-logs").apply { mkdirs() }
             val cutoff = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
             dir.listFiles()?.forEach { old ->
-                if (old.name.startsWith("strembox-player-logs-") &&
+                if (old.name.startsWith(prefix) &&
                     old.lastModified() < cutoff
                 ) {
                     old.delete()
                 }
             }
             val stamp = SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.US).format(Date())
-            val file = File(dir, "strembox-player-logs-$stamp.txt")
+            val file = File(dir, "$prefix$stamp.txt")
             file.writeText(text, Charsets.UTF_8)
             val uri = FileProvider.getUriForFile(
                 this,
@@ -525,15 +531,15 @@ class MainActivity : AppCompatActivity() {
             val intent = Intent(Intent.ACTION_SEND).apply {
                 type = "text/plain"
                 putExtra(Intent.EXTRA_STREAM, uri)
-                putExtra(Intent.EXTRA_SUBJECT, "StremBox Player Logs")
+                putExtra(Intent.EXTRA_SUBJECT, subject)
                 clipData = ClipData.newUri(contentResolver, file.name, uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            startActivity(Intent.createChooser(intent, "Share player logs .txt"))
+            startActivity(Intent.createChooser(intent, chooser))
         } catch (_: Throwable) {
             Toast.makeText(
                 this,
-                "Could not share player logs",
+                "Could not share logs",
                 Toast.LENGTH_LONG,
             ).show()
         }
@@ -1130,6 +1136,32 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun clearPlayerLogs() {
             PlayerLogs.clear()
+        }
+
+        @JavascriptInterface
+        fun logApp(tag: String, message: String) {
+            AppLogs.log(tag.take(16), message)
+        }
+
+        @JavascriptInterface
+        fun getAppLogs(): String = AppLogs.read()
+
+        @JavascriptInterface
+        fun shareAppLogs(): Boolean {
+            val text = AppLogs.read()
+            if (text.isBlank()) return false
+            runOnUiThread {
+                shareLogsFile(
+                    text, "strembox-app-logs-",
+                    "StremBox App Logs", "Share app logs .txt",
+                )
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun clearAppLogs() {
+            AppLogs.clear()
         }
 
         @JavascriptInterface

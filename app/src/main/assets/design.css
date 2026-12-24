@@ -144,36 +144,18 @@ small,
 .layer.lock {
   overflow: hidden;
 }
+/* slide/push/fade/pop keyframes live in discovery.css
+   (loaded after this file, so its definitions always won;
+   the copies here only fought them). */
 @keyframes enter {
   from {
     opacity: 0.45;
     transform: translateY(6px);
   }
 }
-@keyframes slide {
-  from {
-    transform: translate3d(0, 26px, 0);
-    opacity: 0.3;
-  }
-}
 @keyframes sheet {
   from { transform: translate3d(0, 100%, 0); }
   to { transform: translate3d(0, 0, 0); }
-}
-@keyframes fade {
-  from {
-    opacity: 0;
-  }
-}
-@keyframes pop {
-  from {
-    transform: scale(0.88);
-    opacity: 0.75;
-  }
-  to {
-    transform: scale(1);
-    opacity: 1;
-  }
 }
 @keyframes shine {
   to {
@@ -839,12 +821,6 @@ img.loading {
 }
 .pagebar + .grid {
   margin-top: 10px;
-}
-@keyframes push {
-  from {
-    opacity: 0.38;
-    transform: translate3d(12%, 0, 0);
-  }
 }
 .veil {
   position: absolute;

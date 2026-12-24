@@ -777,7 +777,12 @@
 .poster:active, .rank:active, .wide:active {
   transform: scale(0.965);
   transition-duration: 110ms;
-  transition-delay: 55ms;
+  /* No press delay: 55ms meant a quick tap got no press
+     animation at all and a held press started late, which
+     read as the animation not working (KING 2026-12-24).
+     Scrolling cancels :active in the WebView, so the shrink
+     does not fight a fling. */
+  transition-delay: 0ms;
 }
 .strip .poster, .strip .rank, .strip .wide, .grid .poster {
   animation: cardIn 210ms var(--ease-out) backwards;
@@ -814,9 +819,11 @@
   transition: width 300ms var(--ease-out), background 300ms ease;
 }
 
-/* Details: artwork settles, logo and actions rise in order. */
-.dtLogo, .dtTitle { animation: heroTextIn 360ms var(--ease-out) backwards; }
-.dtPlayBtn { animation: heroTextIn 360ms var(--ease-out) 45ms backwards; }
+/* Details: logo rule is with logoGrow below (one rule,
+   the copy here was overridden by it). Stagger kept short
+   so the page settles fast instead of trailing (KING
+   2026-12-24 animation not working well). */
+.dtPlayBtn { animation: heroTextIn 300ms var(--ease-out) 30ms backwards; }
 /* Play tap (details + hero, both data-do=playTitle): quick
    soft press, smooth settle back on release. */
 .dtPlayBtn[data-do='playTitle'],
@@ -830,7 +837,7 @@
   opacity: 0.94;
   transition-duration: 110ms;
 }
-.dtActionBar { animation: heroTextIn 360ms var(--ease-out) 90ms backwards; }
+.dtActionBar { animation: heroTextIn 300ms var(--ease-out) 60ms backwards; }
 .dtTabBtn { transition: color 200ms ease, background-color 200ms ease, transform 160ms var(--ease-out); }
 .dtTabBtn:active { transform: scale(0.95); }
 
@@ -908,9 +915,9 @@
   from { opacity: 0; transform: translateY(12px) scale(0.94); }
   to { opacity: 1; transform: none; }
 }
-.stremHeroLogo, .stremHeroTitle { animation: logoGrow 360ms var(--ease-out) backwards; }
-.heroInfo .tags { animation: heroTextIn 340ms var(--ease-out) 100ms backwards; }
-.heroInfo .actions { animation: heroTextIn 340ms var(--ease-out) 150ms backwards; }
+.stremHeroLogo, .stremHeroTitle { animation: logoGrow 300ms var(--ease-out) backwards; }
+.heroInfo .tags { animation: heroTextIn 280ms var(--ease-out) 60ms backwards; }
+.heroInfo .actions { animation: heroTextIn 280ms var(--ease-out) 100ms backwards; }
 .heroInfo .cta { transition: transform 180ms var(--ease-out), background-color 200ms ease; }
 .heroInfo .cta:active { transform: scale(0.94); }
 
@@ -945,10 +952,10 @@
   transition: opacity 300ms ease;
 }
 .artTop > img:first-child.imgLoaded { opacity: 1; }
-.dtLogo, .dtTitle { animation: logoGrow 360ms var(--ease-out) backwards; }
-.dtMetaLine { animation: heroTextIn 330ms var(--ease-out) 80ms backwards; }
-.dtGenreText { animation: heroTextIn 330ms var(--ease-out) 110ms backwards; }
-.dtOverview { animation: heroTextIn 330ms var(--ease-out) 140ms backwards; }
+.dtLogo, .dtTitle { animation: logoGrow 300ms var(--ease-out) backwards; }
+.dtMetaLine { animation: heroTextIn 280ms var(--ease-out) 50ms backwards; }
+.dtGenreText { animation: heroTextIn 280ms var(--ease-out) 70ms backwards; }
+.dtOverview { animation: heroTextIn 280ms var(--ease-out) 90ms backwards; }
 .dtTabPane > * { animation: viewIn 240ms var(--ease-out) backwards; }
 .dtActBtn { transition: transform 180ms var(--ease-out), color 200ms ease; }
 .dtActBtn:active { transform: scale(0.9); }
@@ -989,7 +996,9 @@
 .wideCard:active img:not(.wideLogo),
 .cwCard:active img, .rank:active img {
   transform: scale(1.045);
-  transition-delay: 60ms;
+  /* Same press moment as the card shrink; the old 60ms
+     delay made the zoom trail behind it. */
+  transition-delay: 0ms;
 }
 
 /* Detail close must win over the detail entrance animation. */

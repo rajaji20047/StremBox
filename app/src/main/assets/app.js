@@ -8,9 +8,24 @@
 const STORE_KEY = 'strembox_state_v1';
 const native = window.Native || null;
 
+// App function logs (Settings > Diagnostic > App Logs,
+// separate from Player Logs): catalog, addon, details
+// and page errors, so a home/addon problem is evidence.
+function appLog(tag, message) {
+  try { native?.logApp?.(tag, String(message)); } catch (_) {}
+}
+window.addEventListener('error', (e) => {
+  appLog('ERROR', (e.message || 'page error') +
+    (e.filename ? ' at ' + e.filename.split('/').pop() + ':' + (e.lineno || 0) : ''));
+});
+window.addEventListener('unhandledrejection', (e) => {
+  const r = e.reason;
+  appLog('ERROR', 'unhandled ' + ((r && (r.message || r.name)) || r || 'rejection'));
+});
+
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '2.2.1'; } catch (_) { return '2.2.1'; }
+  try { return native?.getAppVersion?.() || '2.2.2'; } catch (_) { return '2.2.2'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -2243,9 +2258,12 @@ async function loadHomeCatalogs(force = false) {
   // Only the newest load publishes rows; an old load
   // arriving late won't push duplicate/stale rows.
   const gen = ++homeLoadGen;
+  appLog('CATALOG', 'home load start force=' + !!force);
   try {
     await loadHomeCatalogsInner(force, gen);
-  } catch (_) {
+    if (gen === homeLoadGen) appLog('CATALOG', 'home load done rows=' + homeRows.length);
+  } catch (e) {
+    appLog('CATALOG', 'home load fail ' + ((e && e.message) || e));
     // A failed refresh must not leave the button spinning.
     if (gen === homeLoadGen) setCatalogRefreshing(false);
   }
@@ -2851,7 +2869,11 @@ async function runSearch(query) {
   // text, best match first (KING 2026-12-22). Partial paint:
   // each source paints as it lands; a slow CS3/addon search
   // must not hold back results already in.
-  const norm = (x) => String(x || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  // Accent-fold too: "amelie" must match "Amélie" instead of
+  // the CS3/addon result being filtered out as a non-match.
+  const norm = (x) => String(x || '').toLowerCase()
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ').trim();
   const q = norm(query);
   const words = q.split(' ').filter(Boolean);
   const found = [];
@@ -2886,7 +2908,11 @@ async function runSearch(query) {
   const addItems = (items) => {
     for (const m of items || []) {
       const name = norm(m.name);
-      if (!words.every((w) => name.includes(w))) continue;
+      // Year in the query ("dune 2021") matches the result's
+      // year field; the title alone rarely carries it, so the
+      // word filter dropped exactly the title searched for.
+      const hay = name + ' ' + norm(m.year || m.releaseInfo || '');
+      if (!words.every((w) => hay.includes(w))) continue;
       const rank = name === q ? 0 : name.startsWith(q) ? 1 : name.includes(q) ? 2 : 3;
       found.push({ m, rank });
     }
@@ -3038,6 +3064,7 @@ async function openDetail(key) {
   if (detailAlreadyOpen(key)) return;
   const base = getItem(key);
   if (!base) return;
+  appLog('DETAILS', 'open ' + (base.type || 'movie') + ' "' + String(base.name || '').slice(0, 60) + '"');
   if (base.cs3Plugin) { openCs3Detail(key); return; }
   if (!S.pauseHistory) {
     if (!Array.isArray(S.history)) S.history = [];
@@ -4617,6 +4644,7 @@ function openSettings() {
     <h2 class="sub">Diagnostic</h2>
     <div class="group">
       ${btn('playerLogs', 'Player Logs', icon('rows', 22) + '<span class="flex">Player Logs<small>Playback, buffering, error, reconnect and exit logs. Share as .txt or copy.</small></span>' + icon('right', 16), 'setting')}
+      ${btn('appLogs', 'App Logs', icon('rows', 22) + '<span class="flex">App Logs<small>Catalog, addon, details and app error logs. Share as .txt or copy.</small></span>' + icon('right', 16), 'setting')}
     </div>
 
     <h2 class="sub">Browsing</h2>
@@ -4715,6 +4743,56 @@ function openPlayerLogs() {
     try { native?.clearPlayerLogs?.(); } catch (_) {}
     render();
     notify('Player logs cleared');
+  });
+  render();
+}
+
+function openAppLogs() {
+  const readLogs = () => {
+    try { return native?.getAppLogs ? String(native.getAppLogs() || '') : ''; } catch (_) { return ''; }
+  };
+  const body = `<div class="pad">
+    <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px;">
+      <button type="button" class="cta primary" id="shareAppLogs" style="width:100%;">Share .txt file</button>
+      <div style="display:flex;gap:8px;">
+        <button type="button" class="cta" id="copyAppLogs" style="flex:1;">Copy logs</button>
+        <button type="button" class="cta" id="refreshAppLogs" style="flex:1;">Refresh</button>
+        <button type="button" class="cta" id="clearAppLogs" style="flex:1;">Clear</button>
+      </div>
+    </div>
+    <pre id="appLogText" style="margin:0;padding:12px;border-radius:12px;background:rgba(255,255,255,.06);font-size:11px;line-height:1.5;white-space:pre-wrap;word-break:break-word;user-select:text;-webkit-user-select:text;"></pre>
+  </div>`;
+  const layer = openPage('App Logs', body);
+  const pre = $('#appLogText', layer);
+  const render = () => {
+    const text = readLogs();
+    pre.textContent = text || 'No app logs yet. Use the app first, then come back here.';
+    const scroller = $('.scroll', layer);
+    if (scroller) scroller.scrollTop = scroller.scrollHeight;
+  };
+  $('#shareAppLogs', layer)?.addEventListener('click', () => {
+    try {
+      if (!native?.shareAppLogs) { notify('Could not share app logs'); return; }
+      if (!native.shareAppLogs()) notify('No app logs to share');
+    } catch (_) {
+      notify('Could not share app logs');
+    }
+  });
+  $('#copyAppLogs', layer)?.addEventListener('click', () => {
+    const text = readLogs();
+    if (!text) { notify('No app logs to copy'); return; }
+    if (native?.copyText) { native.copyText(text); notify('App logs copied'); }
+    else if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(text)
+        .then(() => notify('App logs copied'))
+        .catch(() => notify('Could not copy'));
+    } else notify('Could not copy');
+  });
+  $('#refreshAppLogs', layer)?.addEventListener('click', render);
+  $('#clearAppLogs', layer)?.addEventListener('click', () => {
+    try { native?.clearAppLogs?.(); } catch (_) {}
+    render();
+    notify('App logs cleared');
   });
   render();
 }
@@ -4931,9 +5009,11 @@ function openAddonsPage() {
         S.addons = S.addons.filter((a, i) => i === existing || !sameAddon(a, addon));
         S.addons[existing] = addon;
         notify('Updated ' + addon.name);
+        appLog('ADDON', 'updated ' + addon.name);
       } else {
         S.addons.push(addon);
         notify('Added ' + addon.name);
+        appLog('ADDON', 'added ' + addon.name);
       }
       save();
       Stremio.clearCaches();
@@ -4942,6 +5022,7 @@ function openAddonsPage() {
       renderAddonsList(layer);
       loadHomeCatalogs(true);
     } catch (e) {
+      appLog('ADDON', 'add fail ' + raw + ' ' + ((e && e.message) || e));
       msg.textContent = 'Could not load addon: ' + (e.name === 'AbortError' ? 'Timed out' : (e.message || 'Network error'));
     } finally {
       btnAdd.disabled = false;
@@ -5153,6 +5234,9 @@ document.addEventListener('click', async (e) => {
       break;
     case 'playerLogs':
       openPlayerLogs();
+      break;
+    case 'appLogs':
+      openAppLogs();
       break;
     case 'dnsSettings':
       openDnsPicker();

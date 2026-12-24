@@ -614,14 +614,56 @@ object Cs3Host {
         return JSONObject().put("ok", true).put("rows", rows)
     }
 
+    // Which search entry points the provider actually overrides.
+    // Newer providers implement only the paged search(query, page)
+    // (or only quickSearch); the base search(query) then returns
+    // null and the plugin looked like it found nothing (KING
+    // 2026-12-24). Suspend functions compile to a trailing
+    // Continuation parameter, so arity tells them apart.
+    private fun overridesSearch(api: MainAPI, name: String, params: Int): Boolean {
+        var cls: Class<*>? = api.javaClass
+        while (cls != null && cls != MainAPI::class.java) {
+            if (cls.declaredMethods.any { it.name == name && it.parameterTypes.size == params }) {
+                return true
+            }
+            cls = cls.superclass
+        }
+        return false
+    }
+
     private fun search(ctx: Context, req: JSONObject): JSONObject {
         val api = api(ctx, req)
         val query = req.getString("query")
+        val budget = (api.searchTimeoutMs ?: 45000L).coerceIn(10000L, 90000L)
+        val paged = overridesSearch(api, "search", 3)
+        val plain = overridesSearch(api, "search", 2)
+        val quick = overridesSearch(api, "quickSearch", 2)
         val results = runBlocking {
-            withTimeout((api.searchTimeoutMs ?: 45000L).coerceIn(10000L, 90000L)) { api.search(query) }
+            withTimeout(budget) {
+                // Paged first when the provider implements it (the
+                // current entry point); plain search next; a
+                // quick-search-only provider last. Fall through
+                // only to entry points the provider really
+                // overrides, so a genuine no-result answer does
+                // not scrape the site twice through the base
+                // class delegation.
+                var found: List<SearchResponse>? = null
+                if (paged) found = api.search(query, 1)?.items
+                if (found.isNullOrEmpty() && plain) {
+                    found = api.search(query) ?: found
+                }
+                if (found.isNullOrEmpty() && quick) {
+                    found = api.quickSearch(query) ?: found
+                }
+                if (found == null && !paged && !plain && !quick) {
+                    found = api.search(query)
+                }
+                found
+            }
         } ?: emptyList()
         val items = JSONArray()
         results.forEach { items.put(itemJson(it, req.getString("id"), api.name)) }
+        PlayerLogs.log("CS3", "search " + api.name + " items=" + items.length())
         return JSONObject().put("ok", true).put("items", items)
     }
 
