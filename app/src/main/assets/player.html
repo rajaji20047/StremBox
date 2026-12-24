@@ -410,7 +410,7 @@
         background: url('logo.webp') center/contain no-repeat;
         animation: breathe 2.4s ease-in-out infinite;
         opacity: 0;
-        transition: opacity 320ms ease;
+        transition: opacity 200ms ease;
         will-change: transform, opacity;
         pointer-events: none;
         z-index: 6;
@@ -432,7 +432,7 @@
       /* Fade out over the moving frame; breathe keeps running
          so the scale never snaps back mid-fade. */
       #buffer.leaving { opacity: 0; }
-      #center #play, #center #prev, #center #skip { transition: opacity 260ms ease; }
+      #center #play, #center #prev, #center #skip { transition: opacity 180ms ease; }
       /* Seek buttons react like play: while the loading
          logo is up they stay hidden behind it, and come
          back with the frame. Starting covers the first
@@ -3229,7 +3229,7 @@
             $('buffer').classList.remove('leaving');
             $('buffer').hidden=false;
             requestAnimationFrame(()=>requestAnimationFrame(()=>$('buffer').classList.add('on')));
-          }, true),250);
+          }, true),document.body.classList.contains('starting')?0:250);
         }else{
           clearTimeout(reloadOfferTimer);
           reloadOfferTimer=0;
@@ -3245,7 +3245,7 @@
               bufferOffTimer=0;
               $('buffer').hidden=true;
               $('buffer').classList.remove('leaving');
-            }, true),340);
+            }, true),220);
           }
         }
       }

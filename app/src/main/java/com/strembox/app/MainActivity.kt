@@ -125,13 +125,14 @@ class MainActivity : AppCompatActivity() {
             this,
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
+                    // No result round-trip: the page finishes the
+                    // activity itself at the root via the bridge
+                    // (fast back, KING 2026-12-24). Page not
+                    // loaded yet also finishes, as before.
                     webView.evaluateJavascript(
-                        "(function(){return window.handleAndroidBack?window.handleAndroidBack():false;})()",
-                    ) { res ->
-                        if (res != "true") {
-                            finish()
-                        }
-                    }
+                        "if(window.handleAndroidBack){window.handleAndroidBack()}else{Native.finishApp()}",
+                        null,
+                    )
                 }
             },
         )
@@ -858,6 +859,11 @@ class MainActivity : AppCompatActivity() {
 
     inner class Bridge {
 
+        @JavascriptInterface
+        fun finishApp() {
+            runOnUiThread { finish() }
+        }
+
         // CS3 repo/plugin state is also saved natively: if the WebView
         // localStorage quota fills up, catalogs must not disappear
         // on restart (KING 2026-12-23).
@@ -969,6 +975,23 @@ class MainActivity : AppCompatActivity() {
                 )
                 playerLaunching = true
                 startActivity(intent)
+                // Loading screen into player (KING
+                // 2026-12-24): fast crossfade instead of the
+                // default window transition; the JS
+                // play-loading poster stays up behind it.
+                if (Build.VERSION.SDK_INT >= 34) {
+                    overrideActivityTransition(
+                        android.app.Activity.OVERRIDE_TRANSITION_OPEN,
+                        R.anim.player_fade_in,
+                        R.anim.player_fade_out,
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    overridePendingTransition(
+                        R.anim.player_fade_in,
+                        R.anim.player_fade_out,
+                    )
+                }
             }
         }
 

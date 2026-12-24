@@ -10,7 +10,7 @@ const native = window.Native || null;
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '2.1.8'; } catch (_) { return '2.1.8'; }
+  try { return native?.getAppVersion?.() || '2.1.9'; } catch (_) { return '2.1.9'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -167,6 +167,7 @@ let homeCs3ResultsOpen = false;
 let homeCs3SearchOpen = false; // collapsed round button until tapped
 let homeCs3SearchState = ''; // '' | loading | done | error | msg
 let homeCs3ResultsAt = 0;
+let homeLastScrollAt = 0; // last home scroll (vertical or rail)
 let toastTimer = null;
 let streamChoices = [];
 let progressMap = {};
@@ -308,7 +309,7 @@ function pop(immediate = false) {
   // Exit the way it entered: page slides right, sheet drops,
   // layer sinks, all with the shade fading (CSS .closing).
   el.classList.add('closing');
-  setTimeout(() => el.remove(), 205);
+  setTimeout(() => el.remove(), 135);
   return true;
 }
 
@@ -547,6 +548,19 @@ document.addEventListener('load', (ev) => {
   const img = ev.target;
   if (img && img.tagName === 'IMG') img.classList.add('imgLoaded');
 }, true);
+// Home scroll clock (KING 2026-12-24 home lag): background
+// metadata prefetch pauses while the home page or a rail is
+// actually moving, so its network/parse work does not fight
+// scroll frames and poster decode. Capture phase catches
+// rail scrolls (they do not bubble); layers sit outside
+// #main and never count. One timestamp write per event.
+document.addEventListener('scroll', (ev) => {
+  if (tab !== 'home') return;
+  const t = ev.target;
+  if (t && t.nodeType === 1 && !t.closest('#main')) return;
+  homeLastScrollAt = performance.now();
+}, { capture: true, passive: true });
+
 // Rebuilt rows/grids recreate every <img> at opacity 0 and
 // the load event fires after paint, so cached posters dipped
 // blank then faded on every re-render. Mark already-complete
@@ -654,7 +668,7 @@ function posterCard(m, rank = 0, eager = false) {
   const k = itemKey(m);
   const { src: imgSrc, imdb, fallbacks } = resolveInitialImg(m.poster, m.background, `${m.id || ''} ${m.imdb_id || ''}`, 'poster');
   const imgHtml = imgSrc
-    ? `<img alt="${html(m.name)}" ${eager ? 'loading="eager" fetchpriority="low"' : 'loading="lazy"'} decoding="async" data-img-kind="poster" ${imdb ? `data-imdb="${html(imdb)}"` : ''}${imgFbAttr(fallbacks)} src="${html(imgSrc)}">`
+    ? `<img alt="${html(m.name)}" ${eager ? 'loading="eager"' : 'loading="lazy"'} fetchpriority="low" decoding="async" data-img-kind="poster" ${imdb ? `data-imdb="${html(imdb)}"` : ''}${imgFbAttr(fallbacks)} src="${html(imgSrc)}">`
     : `<div style="aspect-ratio:2/3;background:#19191f;width:100%"></div>`;
   const capHtml = `<span class="stremCardTitle">${html(m.name)}</span>`;
   if (rank > 0) {
@@ -669,12 +683,12 @@ function wideCard(m, eager = false) {
   const { src: imgSrc, imdb, fallbacks } = resolveInitialImg(m.background, m.poster, `${m.id || ''} ${m.imdb_id || ''}`, 'bg');
   const ratingBadge = m.imdbRating ? `<span class="wideMeta">★ ${html(m.imdbRating)}</span>` : '';
   const titleEl = m.logo
-    ? `<img class="wideLogo" alt="${html(m.name)}" data-title="${html(m.name)}" loading="lazy" decoding="async" data-img-kind="logo" src="${html(m.logo)}">`
+    ? `<img class="wideLogo" alt="${html(m.name)}" data-title="${html(m.name)}" loading="lazy" fetchpriority="low" decoding="async" data-img-kind="logo" src="${html(m.logo)}">`
     : `<span class="wideTitle">${html(m.name)}</span>`;
   return btn(
     'detail',
     m.name,
-    `${imgSrc ? `<img alt="${html(m.name)}" ${eager ? 'loading="eager" fetchpriority="low"' : 'loading="lazy"'} decoding="async" data-img-kind="bg" ${imdb ? `data-imdb="${html(imdb)}"` : ''}${imgFbAttr(fallbacks)} src="${html(imgSrc)}">` : ''}<span class="wideShade"></span>${ratingBadge}${titleEl}`,
+    `${imgSrc ? `<img alt="${html(m.name)}" ${eager ? 'loading="eager"' : 'loading="lazy"'} fetchpriority="low" decoding="async" data-img-kind="bg" ${imdb ? `data-imdb="${html(imdb)}"` : ''}${imgFbAttr(fallbacks)} src="${html(imgSrc)}">` : ''}<span class="wideShade"></span>${ratingBadge}${titleEl}`,
     'wideCard',
     k,
   );
@@ -1001,10 +1015,10 @@ function wireHeroCarousel() {
   let scrollDebounce = null;
   const dots = $$('[data-hero-dot]');
 
-  const syncDots = (idx) => {
+  const syncDots = (idx, promote = true) => {
     heroIdx = ((idx % slidesCount) + slidesCount) % slidesCount;
     dots.forEach((d, i) => d.classList.toggle('on', i === heroIdx));
-    promoteNeighbours(heroIdx);
+    if (promote) promoteNeighbours(heroIdx);
   };
 
   const snapTo = (pos) => {
@@ -1013,9 +1027,21 @@ function wireHeroCarousel() {
   };
 
   let tweenRaf = 0;
+  let endTimer = 0;
+  let endHandler = null;
+  const clearEndWait = () => {
+    clearTimeout(endTimer);
+    endTimer = 0;
+    if (endHandler) track.removeEventListener('scrollend', endHandler);
+    endHandler = null;
+  };
   const cancelTween = () => {
     if (tweenRaf) cancelAnimationFrame(tweenRaf);
     tweenRaf = 0;
+    clearEndWait();
+    // Stop a native smooth scroll where it is (finger grab):
+    // an instant scroll to the current spot cancels it.
+    if (animating) track.scrollTo({ left: track.scrollLeft, behavior: 'auto' });
     animating = false;
     track.classList.remove('noSnap');
   };
@@ -1029,30 +1055,48 @@ function wireHeroCarousel() {
     const wrap = smooth && idx >= slidesCount;
     const target = wrap ? slidesCount
       : ((idx % slidesCount) + slidesCount) % slidesCount;
-    syncDots(wrap ? 0 : target);
-    if (!smooth) { cancelTween(); snapTo(target); return; }
-    // Own rAF tween: native smooth scrolling plus scroll-snap
-    // fought each other and the fixed timer re-enabled snap
-    // mid-animation — that was the auto-slide glitch.
+    // No neighbour decode at slide start: decoding the next
+    // cover during the slide stole frames from it (jitter).
+    // It runs when the slide lands, 5.5s before the next.
+    syncDots(wrap ? 0 : target, false);
+    if (!smooth) { cancelTween(); snapTo(target); promoteNeighbours(heroIdx); return; }
     cancelTween();
-    animating = true;
-    track.classList.add('noSnap');
     const from = track.scrollLeft;
     const to = target * w;
     const dist = Math.abs(to - from);
-    if (dist < 1) { cancelTween(); if (wrap) snapTo(0); return; }
-    const dur = Math.min(520, 300 + dist / Math.max(1, w) * 180);
+    if (dist < 1) { if (wrap) snapTo(0); promoteNeighbours(heroIdx); return; }
+    animating = true;
+    track.classList.add('noSnap');
+    const finish = () => {
+      clearEndWait();
+      tweenRaf = 0;
+      if (wrap) snapTo(0);
+      else if (Math.abs(track.scrollLeft - to) > 1) snapTo(target);
+      animating = false;
+      track.classList.remove('noSnap');
+      promoteNeighbours(heroIdx);
+    };
+    // Native smooth scroll runs on the compositor, so main
+    // -thread catalog/decode work cannot drop its frames —
+    // the rAF scrollLeft tween jittered whenever JS was busy.
+    // Snap stays off until scrollend (the old glitch was a
+    // fixed timer re-enabling snap mid-animation); the
+    // timeout only covers WebViews without scrollend.
+    if ('scrollBehavior' in document.documentElement.style) {
+      endHandler = finish;
+      track.addEventListener('scrollend', endHandler, { once: true });
+      endTimer = setTimeout(finish, Math.min(1000, 450 + dist / Math.max(1, w) * 250));
+      track.scrollTo({ left: to, behavior: 'smooth' });
+      return;
+    }
+    const dur = Math.min(380, 240 + dist / Math.max(1, w) * 120);
     const t0 = performance.now();
     const step = (now) => {
       const p = Math.min(1, (now - t0) / dur);
       const e = 1 - Math.pow(1 - p, 3);
       track.scrollLeft = from + (to - from) * e;
       if (p < 1) { tweenRaf = requestAnimationFrame(step); return; }
-      tweenRaf = 0;
-      if (wrap) snapTo(0);
-      else snapTo(target);
-      animating = false;
-      track.classList.remove('noSnap');
+      finish();
     };
     tweenRaf = requestAnimationFrame(step);
   };
@@ -2414,10 +2458,14 @@ async function loadHomeCatalogsInner(force, gen) {
     const detailQueue = [];
     // While a details page is open, starting new prefetch
     // races only competes with that title's own metadata
-    // for network/native threads. Pause new starts (running
-    // ones finish), resume when the page closes.
+    // for network/native threads. Same while home is
+    // actively scrolling (KING 2026-12-24 home lag): 4
+    // metadata races + 2 CS3 detail warms starting mid-fling
+    // stole frames from scroll and poster decode. Pause new
+    // starts (running ones finish), resume on close/stop.
     let pfResumeTimer = 0;
-    const pfPaused = () => !!document.querySelector('.layer.detail');
+    const pfPaused = () => !!document.querySelector('.layer.detail') ||
+      performance.now() - homeLastScrollAt < 400;
     const pfResumeSoon = () => {
       if (pfResumeTimer) return;
       pfResumeTimer = setTimeout(() => {
@@ -3533,7 +3581,7 @@ async function openEntriesPicker(displayTitle, playKey, fetchEntries) {
     const sig = [loading ? 1 : 0, activeFilter, errorMsg,
       errors.join(','), visible.map(({ i }) => i).join(',')].join('|');
     if (content.dataset.sig === sig) {
-      const prog = $('.streamProgressRow span', content);
+      const prog = $('.streamProgressRow span:not(.spin)', content);
       if (prog) prog.textContent = `Fetching links… ${visibleAll.length} found`;
       return;
     }
@@ -4115,7 +4163,7 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
     const sig = [stillLoading ? 1 : 0, activeAddonFilter,
       errors.join(','), visible.map(({ i }) => i).join(',')].join('|');
     if (content.dataset.sig === sig) {
-      const prog = $('.streamProgressRow span', content);
+      const prog = $('.streamProgressRow span:not(.spin)', content);
       if (prog) prog.textContent = `Loaded ${doneCount}/${totalJobs} sources…`;
       return;
     }
@@ -4287,7 +4335,18 @@ function launchStream(idx) {
   }
   const activeHeaders = s.behaviorHints?.proxyHeaders?.request;
   const headersJson = activeHeaders && typeof activeHeaders === 'object' ? JSON.stringify(activeHeaders) : '';
-  pop(true);
+  // Loading screen into player (KING 2026-12-24): popping
+  // the play-loading layer here flashed the details/home
+  // underneath during the activity transition. Keep the
+  // poster up (spinner/text fade via .toPlayer) until the
+  // player window covers it; home is recreated on return,
+  // and onAppResume clears it if the page survived.
+  const top = topLayer();
+  if (isDirect && native?.playStream && top?.classList.contains('playLoading')) {
+    top.classList.add('toPlayer');
+  } else {
+    pop(true);
+  }
   const baseKey = entry.playKey && entry.playKey.includes('|') ? entry.playKey.split('|')[0] : entry.playKey;
   const item = getItem(baseKey);
   const prevProg = progressMap[entry.playKey] || {};
@@ -5272,9 +5331,15 @@ window.handleAndroidBack = () => {
   }
   if (tab !== 'home') {
     tab = 'home';
-    renderDock(); renderHomeShell(false);
+    renderDock();
+    // Heavy home render after the back commit paints, so
+    // the gesture itself never waits on it (fast back).
+    requestAnimationFrame(() => renderHomeShell(false));
     return true;
   }
+  // Root: finish straight through the bridge instead of
+  // waiting for the evaluateJavascript result round-trip.
+  try { native?.finishApp?.(); } catch (_) {}
   return false;
 };
 
@@ -5283,6 +5348,9 @@ window.onAppResume = () => {
   // (KING 2026-12-22): current screen stays, only progress
   // refreshes quietly.
   playerOpen = false;
+  // Play-loading layer kept up for the player transition;
+  // if this page survived playback, it must not linger.
+  $$('.layer.playLoading').forEach((el) => el.remove());
   refreshProgress();
   refreshLastLinks();
   if (catalogDeferred) {
