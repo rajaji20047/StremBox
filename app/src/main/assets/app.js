@@ -29,7 +29,7 @@ window.addEventListener('unhandledrejection', (e) => {
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '2.2.9'; } catch (_) { return '2.2.9'; }
+  try { return native?.getAppVersion?.() || '2.2.10'; } catch (_) { return '2.2.10'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -199,10 +199,11 @@ let catalogRefreshing = false; // catalog refresh in flight: refresh button spin
 const seriesEpisodesMap = new Map(); // 'series:<id>' -> { seriesId, seriesName, background, videos }
 let heroItems = [];
 let heroIdx = 0;
-// Home always paints settled, no intro replay (KING
-// 2026-12-25): kill/cold restart lands straight on home,
-// same as player return -- no logo, no intro.
-let heroIntroShown = true;
+// Hero intro is cold-start only (KING 2026-12-25):
+// kill/restart (#kill) and player return (#return) land
+// straight on settled home, no logo, no intro replay.
+let heroIntroShown = location.hash === '#return' ||
+  location.hash === '#kill';
 let heroTimer = null;
 let searchTimer = null;
 let homeCs3SearchTimer = null;
@@ -4962,7 +4963,7 @@ function openSettings() {
       <div style="font-size:21px;font-weight:850;letter-spacing:.02em;margin-top:8px;">STREM<span style="color:#e50914;">BOX</span></div>
       <div style="font-size:10px;font-weight:600;letter-spacing:.42em;color:var(--dim);margin-top:3px;padding-left:.42em;">STREAMING HUB</div>
       <div style="font-size:12px;color:var(--dim);margin-top:14px;">MPV Enhanced Player</div>
-      <div id="aboutLogsPanel" hidden style="max-width:420px;margin:16px auto 0;padding:0 16px;background:#16161a;border:1px solid #2a2a30;border-radius:14px;overflow:hidden;text-align:left;">
+      <div id="aboutLogsPanel" hidden style="position:fixed;left:16px;right:16px;top:calc(var(--top) + 64px);z-index:90;max-width:420px;margin:0 auto;padding:0 16px;background:#16161a;border:1px solid #2a2a30;border-radius:14px;overflow:hidden;text-align:left;box-shadow:0 18px 50px rgba(0,0,0,.55);">
         ${btn('appLogs', 'App Logs', icon('rows', 22) + '<span class="flex">App Logs</span>' + icon('right', 16), 'setting')}
         ${btn('playerLogs', 'Player Logs', icon('rows', 22) + '<span class="flex">Player Logs</span>' + icon('right', 16), 'setting', '', 'style="border-top:1px solid #2b2b2f;"')}
       </div>
@@ -4973,21 +4974,16 @@ function openSettings() {
   const layer = openPage('Settings', body);
   const aboutLogo = $('#aboutLogo', layer);
   const aboutLogsPanel = $('#aboutLogsPanel', layer);
-  // Pointer-up, not click: WebView can delay/swallow the
-  // second click of a double tap (double-tap zoom wait),
-  // and 400ms was too tight on the phone (KING 2026-12-25:
-  // panel never opened). The panel also sits below the
-  // fold at the page end, so scroll it into view on open.
+  // The panel is fixed at the top of the Settings page:
+  // in-flow at the page end it depended on scrollIntoView
+  // inside the nested scroller and stayed unseen on the
+  // phone (KING 2026-12-25). Tap counting uses pointerup
+  // with a click fallback, deduped so one physical tap
+  // never counts twice whichever path the WebView takes.
   let aboutLogoTapAt = 0;
   let aboutLogoDown = null;
-  aboutLogo?.addEventListener('pointerdown', (e) => {
-    aboutLogoDown = { x: e.clientX, y: e.clientY, at: Date.now() };
-  });
-  aboutLogo?.addEventListener('pointerup', (e) => {
-    const down = aboutLogoDown;
-    aboutLogoDown = null;
-    if (!down || Date.now() - down.at > 500 ||
-        Math.hypot(e.clientX - down.x, e.clientY - down.y) > 12) return;
+  let aboutLogoPointerTapAt = 0;
+  const aboutLogoTap = () => {
     const now = Date.now();
     if (now - aboutLogoTapAt > 700) {
       aboutLogoTapAt = now;
@@ -5000,7 +4996,24 @@ function openSettings() {
     }
     aboutLogsPanel.hidden = false;
     aboutLogo.setAttribute('aria-expanded', 'true');
-    aboutLogsPanel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  };
+  aboutLogo?.addEventListener('pointerdown', (e) => {
+    aboutLogoDown = { x: e.clientX, y: e.clientY, at: Date.now() };
+  });
+  aboutLogo?.addEventListener('pointerup', (e) => {
+    const down = aboutLogoDown;
+    aboutLogoDown = null;
+    if (!down || Date.now() - down.at > 500 ||
+        Math.hypot(e.clientX - down.x, e.clientY - down.y) > 12) return;
+    aboutLogoPointerTapAt = Date.now();
+    aboutLogoTap();
+  });
+  aboutLogo?.addEventListener('pointercancel', () => {
+    aboutLogoDown = null;
+  });
+  aboutLogo?.addEventListener('click', () => {
+    if (Date.now() - aboutLogoPointerTapAt < 400) return;
+    aboutLogoTap();
   });
   aboutLogsPanel?.addEventListener('click', (e) => {
     if (e.target.closest('[data-do="appLogs"], [data-do="playerLogs"]')) {
@@ -5901,6 +5914,40 @@ window.onAppResume = () => {
   }
 };
 
+// Cold-start splash fade (KING 2026-12-25): home has
+// already painted behind the logo and the catalog fetch
+// is already running. With cached rows, fade as soon as
+// that paint lands; with no cache, hold the logo only
+// until the first fresh rows arrive (capped, so a slow
+// network never traps the user on the splash -- the
+// skeleton is underneath either way). Kill/return boots
+// have no splash element shown at all (#kill/#return).
+function dismissSplash(cachedPainted) {
+  const sp = document.getElementById('splash');
+  if (!sp || document.documentElement.classList.contains('nosplash')) {
+    if (sp) sp.remove();
+    return;
+  }
+  const startedAt = Date.now();
+  const fade = () => {
+    appLog('APP', 'splash fade ms=' + (Date.now() - startedAt) +
+      ' rows=' + homeRows.length);
+    sp.classList.add('gone');
+    setTimeout(() => sp.remove(), 300);
+  };
+  const check = () => {
+    if (cachedPainted || homeRows.length ||
+        Date.now() - startedAt > 1500) {
+      // Two frames: the home paint behind the splash must
+      // actually land before the logo starts fading.
+      requestAnimationFrame(() => requestAnimationFrame(fade));
+    } else {
+      setTimeout(check, 100);
+    }
+  };
+  check();
+}
+
 // Boot. Home paints first, dock with it (KING 2026-12-23):
 // the nav bar used to show alone on launch while home was
 // still coming up. The dock stays hidden (index.html) until
@@ -5908,7 +5955,8 @@ window.onAppResume = () => {
 restoreCs3State();
 appLog('APP', 'boot addons=' + S.addons.length + ' cs3Installed=' +
   (typeof Cs3 !== 'undefined' ? Cs3.installed().length : 0) +
-  ' return=' + (location.hash === '#return'));
+  ' return=' + (location.hash === '#return') +
+  ' kill=' + (location.hash === '#kill'));
 applyMotionPref();
 refreshProgress();
 refreshLastLinks();
@@ -5929,7 +5977,13 @@ try {
 if (!homePainted) renderHomeShell(true);
 renderDock();
 document.body.classList.add('booted');
+// Catalog fetch starts NOW, behind the cold-start splash
+// (KING 2026-12-25): cached home is already painted under
+// it and fresh rows stream in while the logo shows, so
+// home is ready the moment the splash fades -- the splash
+// never blocks or delays home loading.
 loadHomeCatalogs(false);
+dismissSplash(homePainted);
 // Return-to-details (KING 2026-12-24): this boot is the
 // return from the player (home WebView was destroyed
 // during playback), so reopen the played title's details

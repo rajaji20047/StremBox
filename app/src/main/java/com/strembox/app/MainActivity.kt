@@ -94,13 +94,24 @@ class MainActivity : AppCompatActivity() {
         // a guess (KING 2026-12-23). Player process exit goes
         // to Player Logs, everything else to App Logs (KING
         // 2026-12-24: Player Logs only player).
+        // Kill/restart vs normal cold start (KING
+        // 2026-12-25): splash logo only on a normal cold
+        // start; if the last main process was killed
+        // (system low-memory/signal/crash/ANR, or the task
+        // was removed) this launch goes straight to home
+        // with no logo (#kill). A clean self-exit (back at
+        // root) is a cold start and keeps the splash.
+        // savedInstanceState means the task survived a
+        // process death: also a kill restart.
+        var killRestart = savedInstanceState != null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             try {
                 val am = getSystemService(Context.ACTIVITY_SERVICE)
                     as android.app.ActivityManager
-                val last = am.getHistoricalProcessExitReasons(
-                    packageName, 0, 1,
-                ).firstOrNull()
+                val exits = am.getHistoricalProcessExitReasons(
+                    packageName, 0, 5,
+                )
+                val last = exits.firstOrNull()
                 if (last != null) {
                     val msg = "last exit reason=${last.reason} " +
                         "status=${last.status} " +
@@ -111,8 +122,26 @@ class MainActivity : AppCompatActivity() {
                         AppLogs.log("APP", msg)
                     }
                 }
+                val mainExit = exits.firstOrNull {
+                    it.processName == packageName
+                }
+                if (mainExit != null) {
+                    killRestart = killRestart || mainExit.reason in setOf(
+                        android.app.ApplicationExitInfo.REASON_SIGNALED,
+                        android.app.ApplicationExitInfo.REASON_LOW_MEMORY,
+                        android.app.ApplicationExitInfo.REASON_CRASH,
+                        android.app.ApplicationExitInfo.REASON_CRASH_NATIVE,
+                        android.app.ApplicationExitInfo.REASON_ANR,
+                        android.app.ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE,
+                        android.app.ApplicationExitInfo.REASON_USER_REQUESTED,
+                        android.app.ApplicationExitInfo.REASON_DEPENDENCY_DIED,
+                    )
+                }
             } catch (_: Throwable) {}
         }
+        AppLogs.log("APP", "launch " +
+            if (killRestart) "kill-restart, no splash"
+            else "cold start, splash")
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
@@ -157,7 +186,8 @@ class MainActivity : AppCompatActivity() {
                 req,
             )
         } catch (_: Throwable) {}
-        webView.loadUrl("file:///android_asset/index.html")
+        webView.loadUrl("file:///android_asset/index.html" +
+            if (killRestart) "#kill" else "")
 
         // Predictive back, second attempt (KING 2026-12-24),
         // optimized for this app on his phone: progress is
@@ -343,7 +373,9 @@ class MainActivity : AppCompatActivity() {
                             if (resumed) {
                                 webView = createWebView()
                                 setContentView(webView)
-                                webView.loadUrl("file:///android_asset/index.html")
+                                // Renderer was killed: home
+                                // directly, no splash logo.
+                                webView.loadUrl("file:///android_asset/index.html#kill")
                             } else {
                                 // Player is on top (the memory
                                 // peak): do not reload the whole
