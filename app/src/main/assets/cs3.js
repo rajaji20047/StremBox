@@ -26,11 +26,14 @@ const Cs3 = (() => {
   // slow): reopening a title paints episodes/description from
   // disk at once, fresh plugin load refreshes behind. Without
   // this every restart paid the full native load again.
-  // v4: v3 entries can carry Cinemeta rating/episode fill
-  // merged over a TMDB match; CS3 metadata is TMDB-first
-  // now, Cinemeta backup only (KING 2026-12-25).
-  const DETAIL_CACHE_KEY = 'strembox_cs3_detail_cache_v4';
-  try { localStorage.removeItem('strembox_cs3_detail_cache_v3'); } catch (_) {}
+  // v5: v4 entries can carry a metadata match that was
+  // never rechecked against the detail's own name/year, so
+  // a wrong poster/logo/rating could stick on the page.
+  const DETAIL_CACHE_KEY = 'strembox_cs3_detail_cache_v5';
+  try {
+    localStorage.removeItem('strembox_cs3_detail_cache_v3');
+    localStorage.removeItem('strembox_cs3_detail_cache_v4');
+  } catch (_) {}
   let detailPersistTimer = 0;
   try {
     const savedDetails = JSON.parse(localStorage.getItem(DETAIL_CACHE_KEY) || '{}');
@@ -1226,8 +1229,19 @@ const Cs3 = (() => {
     const pendingMetas = [];
     let metaReadyResolve;
     const metaReady = new Promise((res) => { metaReadyResolve = res; });
+    // The catalog name/year is only a hint: once the plugin
+    // detail lands, its own name/year/type is the truth. A
+    // match that fits the catalog hint but not the detail is
+    // another title's metadata and must never paint/apply
+    // (logo-retry partials included).
+    const metaFitsDetail = (meta, detail) => !!meta && !!detail &&
+      Stremio.validStrictMeta(meta,
+        detail.episodes?.length ? 'series' : (detail.type || item.type),
+        item.id, detail.name || item.name,
+        { year: yearFrom(item, detail) });
     const onPartial = (meta) => {
       if (!meta) return;
+      if (detailRef && !metaFitsDetail(meta, detailRef)) return;
       pendingMetas.push(meta);
       // Apply before notify: the open page re-applies the
       // detail on notify, and must see this meta in it
@@ -1340,7 +1354,33 @@ const Cs3 = (() => {
         }
       }
     };
-    if (pendingMetas.length) { pendingMetas.forEach((m) => applyMeta(m, r)); metaReadyResolve(); }
+    // Plugin-original snapshot: a match applied from the
+    // catalog hint can still be overturned by the detail's
+    // own name/year/type, and reverting must restore the
+    // provider's poster/logo/rating/episodes whole, not
+    // leave the wrong title's fields behind in the cache.
+    const pluginOrig = {
+      poster: r.poster, background: r.background, logo: r.logo,
+      plot: r.plot, year: r.year, tags: r.tags, rating: r.rating,
+      runtime: r.runtime, cast: r.cast, director: r.director,
+      writer: r.writer, country: r.country,
+      imdbId: r.imdbId || '', meta: r.meta,
+    };
+    const episodeOrig = r.episodes.map((e) => ({
+      poster: e.poster, description: e.description, name: e.name,
+    }));
+    const revertMeta = () => {
+      Object.assign(r, pluginOrig);
+      r.episodes.forEach((e, i) => {
+        Object.assign(e, episodeOrig[i]);
+        delete e._metaThumb; delete e._metaDesc; delete e._metaName;
+      });
+    };
+    if (pendingMetas.length) {
+      pendingMetas.filter((m) => metaFitsDetail(m, r))
+        .forEach((m) => applyMeta(m, r));
+      metaReadyResolve();
+    }
     r.metaPromise = (async () => {
       try {
       let meta = await metaPromise;
@@ -1350,34 +1390,45 @@ const Cs3 = (() => {
       // the catalog type can be wrong; the detail knows both.
       const detailType = r.episodes?.length ? 'series' : (r.type || item.type);
       const detailYear = yearFrom(item, r);
-      if (ttInUrl && (!meta || !meta.imdbId)) {
-        // URL tt failed the title/year check (wrong title):
-        // fall back to the strict title search instead of
-        // settling for no metadata.
+      // A match with an IMDb id used to settle here unchecked
+      // against the detail: catalog name/year wrong (or the
+      // URL tt another same-name title) meant the wrong
+      // poster/logo/rating/episodes stayed and were cached.
+      // Recheck against the detail itself; a contradiction
+      // reverts to plugin data and rematches on detail truth.
+      let metaRejected = false;
+      if (meta && !metaFitsDetail(meta, r)) {
+        metaRejected = true;
+        meta = null;
+        revertMeta();
+        notifyDetailMeta(cacheKey, { _clearMeta: true });
+      }
+      if ((!meta || !meta.imdbId) &&
+          (metaRejected || ttInUrl ||
+           (r.name && (r.name !== item.name ||
+             detailYear !== matchOpts.year ||
+             detailType !== item.type)))) {
+        // URL tt failed the title/year check, the catalog
+        // match was overturned, or it landed without an IMDb
+        // id (cross links): one strict retry on the detail's
+        // own name/year/type. Missing episode fill alone no
+        // longer triggers a second full metadata race —
+        // cross-fill and TMDB seasons already tried, and the
+        // retry made series metadata land twice as late
+        // (KING 2026-12-23).
         const retry = await Stremio.fetchMeta(addons, detailType, item.id,
           r.name || item.name,
           { strict: true, year: detailYear, onPartial }).catch(() => null);
-        if (retry && (!meta || retry.imdbId || retry.videos?.length)) meta = retry;
-      } else if (meta && meta.type && meta.type !== detailType && !ttInUrl) {
-        // Catalog type was wrong and the parallel match attached
-        // a same-name title of the other type. Clear the early
-        // paint and rematch as the type the detail proves.
-        notifyDetailMeta(cacheKey, { _clearMeta: true });
-        meta = await Stremio.fetchMeta(addons, detailType, item.id, r.name || item.name,
-          { strict: true, year: detailYear, onPartial }).catch(() => null);
-      } else if (r.name && !ttInUrl &&
-          (!meta || !meta.imdbId) &&
-          (r.name !== item.name || detailYear !== matchOpts.year ||
-           detailType !== item.type)) {
-        // Catalog match landed but without an IMDb id (cross
-        // links): the detail's own name/year/type gets one
-        // strict retry. Missing episode fill alone no longer
-        // triggers a second full metadata race — cross-fill
-        // and TMDB seasons already tried, and the retry made
-        // series metadata land twice as late (KING 2026-12-23).
-        const retry = await Stremio.fetchMeta(addons, detailType, item.id, r.name,
-          { strict: true, year: detailYear, onPartial }).catch(() => null);
-        if (retry && (!meta || retry.imdbId || retry.videos?.length)) meta = retry;
+        if (retry && metaFitsDetail(retry, r) &&
+            (!meta || retry.imdbId || retry.videos?.length)) {
+          meta = retry;
+        } else {
+          // Retry partials may have painted/applied over the
+          // settled match: restore plugin data, then the
+          // settled match reapplies below.
+          revertMeta();
+          if (!meta) notifyDetailMeta(cacheKey, { _clearMeta: true });
+        }
       }
       applyMeta(meta, r);
       alog('DETAILS', 'cs3 meta ' + (meta ? 'matched' : 'no match') +

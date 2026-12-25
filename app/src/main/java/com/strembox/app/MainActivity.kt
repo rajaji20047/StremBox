@@ -132,7 +132,15 @@ class MainActivity : AppCompatActivity() {
                         android.app.ApplicationExitInfo.REASON_CRASH_NATIVE,
                         android.app.ApplicationExitInfo.REASON_ANR,
                         android.app.ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE,
-                        android.app.ApplicationExitInfo.REASON_USER_REQUESTED,
+                        // REASON_USER_REQUESTED is NOT here:
+                        // recents swipe / force stop / update
+                        // install is the user closing the app
+                        // himself, so the next launch is a
+                        // normal cold start and the splash
+                        // animation must play (KING
+                        // 2026-12-25: animation never showed
+                        // because every close counted as a
+                        // kill). Only system kills skip it.
                         android.app.ApplicationExitInfo.REASON_DEPENDENCY_DIED,
                     )
                 }

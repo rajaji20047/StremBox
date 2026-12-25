@@ -76,11 +76,10 @@ const Stremio = (() => {
       const parsed = JSON.parse(localStorage.getItem('strembox_meta_cache') || '{}');
       savedMetaCache = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
         ? parsed : {};
-      // strict2 entries predate conflict/year scoring and may
-      // hold a wrong or incomplete match: drop them once.
+      // Older strict entries predate the current match rules
+      // and may hold a wrong match forever: drop them once.
       Object.keys(savedMetaCache).forEach((k) => {
-        if (k.includes(':strict2:') || k.includes(':strict3:') ||
-            k.includes(':strict4:')) delete savedMetaCache[k];
+        if (/:strict[2-6]:/.test(k)) delete savedMetaCache[k];
       });
     } catch (_) { savedMetaCache = {}; }
     return savedMetaCache;
@@ -589,21 +588,34 @@ const Stremio = (() => {
       if (!info) continue;
       scored.push({ c, info, tie: Number(tieOf?.(c)) || 0 });
     }
+    // Score first, popularity only breaks a true tie: the
+    // tie bonus used to overturn year exactness, so a popular
+    // same-name title from the next year beat the exact-year
+    // one and its poster/logo/rating landed on the page.
     const eligible = scored.filter((x) => x.info.yearOk)
-      .sort((a, b) => (b.info.score + b.tie) - (a.info.score + a.tie));
+      .sort((a, b) => (b.info.score - a.info.score) || (b.tie - a.tie));
     if (eligible.length) {
+      const exact = eligible.filter((x) => x.info.exact);
+      const exactYears = exact.map((x) =>
+        Number(String(yearOf(x.c) || '').slice(0, 4)) || 0);
       // No year hint and several exact titles from different
-      // years (Dune 1984 vs 2021): popularity must not pick
-      // the poster. Ambiguous means no match; the provider's
-      // own poster stays instead of a wrong one.
-      if (!wantYear) {
-        const exact = eligible.filter((x) => x.info.exact);
-        if (exact.length > 1) {
-          const years = exact.map((x) =>
-            Number(String(yearOf(x.c) || '').slice(0, 4)) || 0);
-          if (years.some((y) => !y) ||
-              Math.max(...years) - Math.min(...years) > 1) return null;
-        }
+      // years (Dune 1984 vs 2021, or a remake one year apart):
+      // popularity must not pick the poster. Ambiguous means
+      // no match; the provider's own poster stays instead of
+      // a wrong one.
+      if (!wantYear && exact.length > 1 &&
+          (exactYears.some((y) => !y) ||
+           Math.max(...exactYears) - Math.min(...exactYears) >= 1)) {
+        return null;
+      }
+      // Year hint with exact titles on both sides of it and
+      // none on it (2019 + 2021 for a 2020 hint): the hint is
+      // off by one either way, so either pick is a guess.
+      if (wantYear && exact.length > 1 &&
+          !exact.some((x) => x.info.yearExact) &&
+          exactYears.some((y) => y && y < Number(wantYear)) &&
+          exactYears.some((y) => y > Number(wantYear))) {
+        return null;
       }
       const hit = eligible[0].c;
       hit._matchExact = eligible[0].info.exact;
@@ -905,7 +917,7 @@ const Stremio = (() => {
     // retry uses a different name/year and must not read the
     // catalog attempt's cached miss.
     return opts.strict
-      ? `${type}:${id}:strict6:${cleanTitleHint(nameHint).toLowerCase()}:${opts.year || ''}`
+      ? `${type}:${id}:strict7:${cleanTitleHint(nameHint).toLowerCase()}:${opts.year || ''}`
       : `${type}:${id}:v2`;
   }
   // A cached/fetched strict match must still prove itself:
@@ -1816,6 +1828,7 @@ const Stremio = (() => {
     fetchCatalog,
     fetchMeta,
     cachedMeta,
+    validStrictMeta,
     flushMetaCache,
     yearHint,
     fetchStreamsFromAddon,
