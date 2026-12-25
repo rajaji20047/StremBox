@@ -224,6 +224,10 @@ class PlayerActivity : AppCompatActivity() {
     private var lastMemLogAtMs = 0L
     private var lastMemShedAtMs = 0L
     @Volatile private var lastUserSeekAtMs = 0L
+    @Volatile private var lastUserSeekTargetMs = -1L
+    @Volatile private var seekRecoveryForSeekAtMs = 0L
+    @Volatile private var mpvLastHttpErrorAtMs = 0L
+    @Volatile private var mpvLastHttpErrorCode = 0
     private lateinit var backCallback: OnBackPressedCallback
     @Volatile private var destroyed = false
 
@@ -1153,6 +1157,7 @@ class PlayerActivity : AppCompatActivity() {
         gen: Int,
         eofReached: Boolean = false,
         failed: Boolean = false,
+        definitiveFail: Boolean = false,
     ) {
         if (destroyed || gen != playbackGeneration) return
         // Right after a source change, the old end/error signal
@@ -1161,13 +1166,19 @@ class PlayerActivity : AppCompatActivity() {
         // the old end for certain (END_FILE stops there);
         // even so, hold a fail in the first 5s for 5s before judging --
         // if the position advanced, the signal was old; ignore it.
-        if (failed && System.currentTimeMillis() - playbackStartedAtMs < 5_000L) {
+        // Definitive HTTP answer (403/404/410...) after START_FILE
+        // is this file's own failure, not a stale signal: holding
+        // it 5s only delayed the next source (KING log
+        // 2026-12-25 09:15:26 403, next source at 09:15:31).
+        if (failed && !definitiveFail &&
+            System.currentTimeMillis() - playbackStartedAtMs < 5_000L
+        ) {
             val posAtFail = lastPositionMs
             handler.postDelayed({
                 if (!destroyed && gen == playbackGeneration &&
                     lastPositionMs <= posAtFail + 1_000L
                 ) {
-                    handleStreamEnd(gen, eofReached, failed)
+                    handleStreamEnd(gen, eofReached, failed, definitiveFail)
                 } else {
                     plog("stale fail ignored, playback moving")
                 }
@@ -1694,6 +1705,10 @@ class PlayerActivity : AppCompatActivity() {
             val body = text.replace(Regex("https?://\\S+"), "").trim().take(200)
             if (body.isEmpty() || body.contains("ytdl_hook", ignoreCase = true)) return
             mpvLastErrorLog = if (prefix.isBlank()) body else "[${prefix.trim()}] $body"
+            Regex("HTTP error (\\d{3})\\b").find(body)?.let {
+                mpvLastHttpErrorCode = it.groupValues[1].toIntOrNull() ?: 0
+                mpvLastHttpErrorAtMs = System.currentTimeMillis()
+            }
             PlayerLogs.log("MPV", "libmpv warn [${prefix.trim()}] $body")
             android.util.Log.w("StremBoxMPV", "mpv_log level=$level prefix=$prefix $body")
         }
@@ -1848,10 +1863,13 @@ class PlayerActivity : AppCompatActivity() {
                 return
             }
             android.util.Log.w("StremBoxMPV", "END_FILE reason=$reason error=$error log=$mpvLastErrorLog")
+            val definitiveFail = failed && Regex(
+                "HTTP error (400|401|403|404|405|410|451)\\b",
+            ).containsMatchIn(mpvLastErrorLog ?: "")
             mpvExec { m ->
                 val eof = m.getPropertyBoolean("eof-reached") == true
                 handler.post {
-                    handleStreamEnd(gen, eof, failed)
+                    handleStreamEnd(gen, eof, failed, definitiveFail)
                 }
             }
         }
@@ -1904,6 +1922,45 @@ class PlayerActivity : AppCompatActivity() {
                         System.currentTimeMillis() - lastUserSeekAtMs > 10_000L &&
                         System.currentTimeMillis() - playbackStartedAtMs > 10_000L
                     ) {
+                        return
+                    }
+                    // Seek range request failed (HTTP 429 in KING
+                    // log 2026-12-25 09:22:56): mpv reported the
+                    // seek target, then position jumped straight
+                    // to duration with no END_FILE, so no recovery
+                    // ran and progress would save as finished.
+                    // Reload the same source at the seek target
+                    // once for that seek instead of accepting end.
+                    val nowMs = System.currentTimeMillis()
+                    if (lastDurationMs > 60_000L &&
+                        newPosMs >= lastDurationMs - 2_000L &&
+                        lastUserSeekTargetMs in 0 until lastDurationMs - 30_000L &&
+                        nowMs - lastUserSeekAtMs in 0..15_000L &&
+                        mpvLastHttpErrorAtMs >= lastUserSeekAtMs &&
+                        seekRecoveryForSeekAtMs != lastUserSeekAtMs
+                    ) {
+                        seekRecoveryForSeekAtMs = lastUserSeekAtMs
+                        val targetMs = lastUserSeekTargetMs
+                        val gen = playbackGeneration
+                        val delayMs = if (mpvLastHttpErrorCode == 429) 1_500L else 400L
+                        plog(
+                            "seek failed HTTP $mpvLastHttpErrorCode, " +
+                                "position jumped to end; reload at targetMs=$targetMs delayMs=$delayMs",
+                        )
+                        lastPositionMs = targetMs
+                        handler.postDelayed({
+                            if (!destroyed && gen == playbackGeneration &&
+                                seekRecoveryForSeekAtMs == lastUserSeekAtMs
+                            ) {
+                                isBuffering = true
+                                evalJs("UI.buffering(${!userPaused})")
+                                showFreezeFrame()
+                                evalJs(
+                                    "window._showToast&&window._showToast('Seek failed — reconnecting…')",
+                                )
+                                startPlayback(targetMs)
+                            }
+                        }, delayMs)
                         return
                     }
                     if (newPosMs > lastPositionMs + 250L) {
@@ -3529,12 +3586,23 @@ class PlayerActivity : AppCompatActivity() {
                     targetMs >= lastPositionMs - 32_000L
                 plog("user seek targetMs=$targetMs inBuffer=$inBuffer")
                 lastUserSeekAtMs = System.currentTimeMillis()
+                lastUserSeekTargetMs = targetMs
                 if (!inBuffer) captureFreezeNow()
                 isBuffering = !userPaused && !inBuffer
                 evalJs("UI.buffering(${isBuffering})")
                 if (mpvActive && mpvFileLoaded) {
                     val seekSec = value.toString()
-                    mpvExec { it.command(arrayOf("seek", seekSec, "absolute")) }
+                    // Far out-of-buffer seek: land on the nearest
+                    // keyframe instead of exact-frame decode from
+                    // an earlier keyframe over HTTP (KING log
+                    // 2026-12-25 09:24:19 seek landed in 17.3s,
+                    // cacheAhead stayed 0; reload at same spot
+                    // landed in 6.1s). Small/in-buffer seeks stay
+                    // exact. Position may sit a GOP before target.
+                    val farSeek = !inBuffer &&
+                        kotlin.math.abs(targetMs - lastPositionMs) > 60_000L
+                    val flags = if (farSeek) "absolute+keyframes" else "absolute"
+                    mpvExec { it.command(arrayOf("seek", seekSec, flags)) }
                 } else {
                     mpvPendingSeekMs = targetMs
                 }

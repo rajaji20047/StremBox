@@ -25,7 +25,7 @@ window.addEventListener('unhandledrejection', (e) => {
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '2.2.4'; } catch (_) { return '2.2.4'; }
+  try { return native?.getAppVersion?.() || '2.2.5'; } catch (_) { return '2.2.5'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -4115,7 +4115,12 @@ async function pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, o
       const txt = [e.stream.name, e.stream.title, e.stream.description,
         e.stream.behaviorHints?.filename].filter(Boolean).join(' ');
       const m = txt.match(/\bs(\d{1,2})[ ._-]?e\d{1,3}\b/i);
-      return m && Number(m[1]) === epReq.season;
+      // Auto-play only a pack-labelled link: plain same-season
+      // links are other episodes, and playing one silently
+      // is a wrong-episode play. The manual box still shows
+      // them with their labels for the user to choose.
+      return m && Number(m[1]) === epReq.season &&
+        /\b(pack|complete|full\s*(season|series))\b/i.test(txt);
     });
   }
   // CAM only when nothing else exists, however fast it answers.
@@ -5423,7 +5428,7 @@ document.addEventListener('click', async (e) => {
       openDnsPicker();
       break;
     case 'clearCache':
-      Stremio.clearCaches();
+      Stremio.clearCaches(true);
       Cs3.clearCaches();
       if (native?.clearCache) native.clearCache();
       else notify('WebView cache cleared');

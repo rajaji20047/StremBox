@@ -20,7 +20,10 @@ const Cs3 = (() => {
   // slow): reopening a title paints episodes/description from
   // disk at once, fresh plugin load refreshes behind. Without
   // this every restart paid the full native load again.
-  const DETAIL_CACHE_KEY = 'strembox_cs3_detail_cache_v2';
+  // v3: v2 entries can carry a wrong-match poster/logo and
+  // duplicate S/E rows from before the mismatch fix.
+  const DETAIL_CACHE_KEY = 'strembox_cs3_detail_cache_v3';
+  try { localStorage.removeItem('strembox_cs3_detail_cache_v2'); } catch (_) {}
   let detailPersistTimer = 0;
   try {
     const savedDetails = JSON.parse(localStorage.getItem(DETAIL_CACHE_KEY) || '{}');
@@ -1168,12 +1171,15 @@ const Cs3 = (() => {
       notifyDetailMeta(cacheKey, meta);
     };
     const matchOpts = { strict: true, year: yearFrom(item, null), onPartial };
-    // Some providers carry the IMDb id in the title URL; that
-    // id is authoritative, no title match needed at all.
+    // Some providers carry the IMDb id in the title URL.
+    // It is only a hint: a wrong/related tt in the URL used
+    // to attach another title's poster/logo/episodes with
+    // no title check at all. Strict validation (title +
+    // year) still runs; a rejected tt falls back to the
+    // title search below.
     const ttInUrl = String(item.cs3Url || '').match(/\btt\d{7,10}\b/)?.[0] || '';
     const metaPromise = (ttInUrl
-      ? Stremio.fetchMeta(addons, item.type, ttInUrl, item.name,
-          { ...matchOpts, authoritativeId: true })
+      ? Stremio.fetchMeta(addons, item.type, ttInUrl, item.name, matchOpts)
       : Stremio.fetchMeta(addons, item.type, item.id, item.name, matchOpts))
       .catch(() => null);
     const r = await call({ op: 'load', id: p.id, name: p.name, provider: item.cs3Provider, url: item.cs3Url });
@@ -1185,6 +1191,17 @@ const Cs3 = (() => {
     r.recommendations = cleanItems(r.recommendations)
       .filter((m) => providerOn(p, m.cs3Provider));
     r.episodes = (r.episodes || []).filter((e) => e && e.data);
+    // Duplicate S/E rows (anime dub/sub): details picked the
+    // first, player switch maps kept the last, so the same
+    // episode fetched links from different data. First wins
+    // everywhere now.
+    const seenEp = new Set();
+    r.episodes = r.episodes.filter((e) => {
+      const k = (e.season ?? 1) + ':' + (e.episode || 0);
+      if (seenEp.has(k)) return false;
+      seenEp.add(k);
+      return true;
+    });
     r.poster = artUrl(r.poster, item.cs3Url);
     r.background = artUrl(r.background, item.cs3Url) || r.poster;
     r.logo = artUrl(r.logo, item.cs3Url);
@@ -1231,15 +1248,29 @@ const Cs3 = (() => {
       // From the episode thumb/title/overview match, fill only
       // the empty spots — CS3 episode data/order stays as-is.
       if (Array.isArray(meta.videos) && r.episodes.length) {
-        const bySE = new Map(meta.videos.map((v) => [
-          (Number(v.season ?? 1)) + ':' + (Number(v.episode ?? v.number ?? 0)), v]));
+        const bySE = new Map();
+        for (const v of meta.videos) {
+          const k = (Number(v.season ?? 1)) + ':' +
+            (Number(v.episode ?? v.number ?? 0));
+          if (!bySE.has(k)) bySE.set(k, v);
+        }
         for (const e of r.episodes) {
-          const v = bySE.get((e.season || 1) + ':' + (e.episode || 0));
+          // Season 0 specials match S0 only, never S1E1's thumb.
+          const v = bySE.get((Number(e.season ?? 1)) + ':' + (e.episode || 0));
           if (!v) continue;
-          if (!e.poster && v.thumbnail) e.poster = v.thumbnail;
-          if (!e.description && v.overview) e.description = v.overview;
-          if ((!e.name || /^episode \d+$/i.test(e.name)) && (v.title || v.name)) {
-            e.name = v.title || v.name;
+          // Meta-filled values stay replaceable: an early
+          // partial match's thumb used to stick even after
+          // the settled match corrected it. Provider values
+          // are never overwritten.
+          if ((!e.poster || e._metaThumb === e.poster) && v.thumbnail) {
+            e.poster = v.thumbnail; e._metaThumb = v.thumbnail;
+          }
+          if ((!e.description || e._metaDesc === e.description) && v.overview) {
+            e.description = v.overview; e._metaDesc = v.overview;
+          }
+          if ((!e.name || /^episode \d+$/i.test(e.name) ||
+               e._metaName === e.name) && (v.title || v.name)) {
+            e.name = v.title || v.name; e._metaName = e.name;
           }
         }
       }
@@ -1254,7 +1285,15 @@ const Cs3 = (() => {
       // the catalog type can be wrong; the detail knows both.
       const detailType = r.episodes?.length ? 'series' : (r.type || item.type);
       const detailYear = yearFrom(item, r);
-      if (meta && meta.type && meta.type !== detailType && !ttInUrl) {
+      if (ttInUrl && (!meta || !meta.imdbId)) {
+        // URL tt failed the title/year check (wrong title):
+        // fall back to the strict title search instead of
+        // settling for no metadata.
+        const retry = await Stremio.fetchMeta(addons, detailType, item.id,
+          r.name || item.name,
+          { strict: true, year: detailYear, onPartial }).catch(() => null);
+        if (retry && (!meta || retry.imdbId || retry.videos?.length)) meta = retry;
+      } else if (meta && meta.type && meta.type !== detailType && !ttInUrl) {
         // Catalog type was wrong and the parallel match attached
         // a same-name title of the other type. Clear the early
         // paint and rematch as the type the detail proves.
@@ -1362,7 +1401,14 @@ const Cs3 = (() => {
           const m = text.match(/\bs(\d{1,2})[ ._-]?e(\d{1,3})\b/i) ||
             text.match(/\b(\d{1,2})x(\d{1,3})\b/) ||
             text.match(/season\s*(\d{1,2})[^0-9]{0,12}episode\s*(\d{1,3})/i);
-          if (m && (Number(m[1]) !== wantS || Number(m[2]) !== wantE)) continue;
+          if (m && (Number(m[1]) !== wantS || Number(m[2]) !== wantE)) {
+            // Season-pack links carry the first episode's
+            // label; dropping them lost the pack whole. A
+            // pack-labelled same-season link stays, a plain
+            // wrong-episode link still goes.
+            const pack = /\b(pack|complete|full\s*(season|series))\b/i.test(text);
+            if (!(pack && Number(m[1]) === wantS)) continue;
+          }
         }
       }
       // No repeated name in the detail below (KING 2026-12-23):
@@ -1446,7 +1492,8 @@ const Cs3 = (() => {
   // from cross links, so a catalog-addon title got no CS3
   // links at all (KING 2026-12-23).
   const normT = (x) => String(x || '').toLowerCase()
-    .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
+    .replace(/\(([^)]*)\)/g, (m, inner) => /^(us|uk|usa|in|india|kr|jp|cn|au|ca|nz|ie|za)$/i.test(inner.trim()) ? ' ' + inner.trim() + ' ' : ' ')
+    .replace(/\[[^\]]*\]/g, ' ')
     .replace(/\b(season\s*\d+|s\d{1,2}e\d{1,3}|s\d{1,2}|complete|pack|full series|full movie)\b/g, ' ')
     .replace(/\b(hindi|dubbed|dual audio|multi audio|web[- ]?dl|webrip|bluray|blu[- ]ray|hdrip|brrip|dvdrip|hdtv|camrip|hdcam|hdts|predvd|esubs?|subs?|org|amzn|nf|hotstar|zee5|sonyliv|jiocinema|prime video|netflix|4k|uhd|2160p|1080p|720p|480p|360p|hevc|x264|x265|h264|h265|10bit)\b/g, ' ')
     .replace(/\b(19|20)\d{2}\b/g, ' ').replace(/[^a-z0-9]+/g, ' ').trim();
@@ -1496,11 +1543,21 @@ const Cs3 = (() => {
     if (!want) return [];
     // Year compatibility: series releaseInfo is a range and
     // a provider year is often a season year inside it.
-    const yearFits = (y) => {
+    const yearGate = (y) => {
       const n = Number(y) || 0;
       if (!year || !n) return true;
       const end = Math.max(Number(year), Number(yearEnd) || 0);
-      return n >= Number(year) - 1 && n <= end + 1;
+      if (n >= Number(year) - 1 && n <= end + 1) return true;
+      // Season 2+ only: one side's year can be a season year
+      // and the other's first-air (Dark 2019 vs 2017), with
+      // room for multi-year gaps between seasons. A remake
+      // decades away (Charmed 1998 vs 2018) never fits.
+      if (type === 'series' && Number(season) >= 2) {
+        const tol = Number(season) * 3 + 2;
+        if (n < Number(year) && n >= Number(year) - tol) return true;
+        if (n > end + 1 && n <= Number(year) + tol) return true;
+      }
+      return false;
     };
     // Exact title, or one side carrying a subtitle the other
     // lacks ("Pushpa 2" / "Pushpa 2: The Rule") — the prefix
@@ -1509,11 +1566,13 @@ const Cs3 = (() => {
     const titleFits = (name, y) => {
       const a = normT(name);
       if (!a) return false;
-      if (a === want) return true;
+      // Exact title still needs a compatible year: a newer
+      // remake with the same name must not serve its links.
+      if (a === want) return yearGate(y);
       const short = a.length < want.length ? a : want;
       const long = a.length < want.length ? want : a;
       return short.length >= 6 && long.startsWith(short + ' ') &&
-        !!year && !!Number(y) && yearFits(y);
+        !!year && !!Number(y) && yearGate(y);
     };
     let found = await searchAll(clean, true).catch(() => []);
     let matches = found.filter((m) =>
@@ -1559,23 +1618,25 @@ const Cs3 = (() => {
         if (type === 'movie' && (detail.episodes || []).length) return;
         if (type === 'series') {
           const ep = (detail.episodes || []).find((e) =>
-            (e.season || 1) === Number(season) && (e.episode || 0) === Number(episode));
+            (Number(e.season ?? 1)) === Number(season) && (e.episode || 0) === Number(episode));
           if (!ep) return;
           data = ep.data;
         }
-        // Year gate after the episode check: a series detail
-        // year past the range is a season year when the exact
-        // episode exists under the exact title; a year before
-        // the range (or any movie mismatch) is a wrong title.
-        if (year && dy && !yearFits(dy) &&
-            !(type === 'series' && dy > Number(year))) return;
+        // Year gate after the episode check, same gate as
+        // the search match. One allowance: the search year
+        // already fit and the detail year is newer -- that
+        // is a latest-season year on the provider page, not
+        // a remake (a remake's search year would not fit).
+        const iy = Number(item.year) || 0;
+        if (year && dy && !yearGate(dy) &&
+            !(iy && yearGate(iy) && dy > Number(year))) return;
         if (type === 'series') {
           const baseKey = String(playKey || '').split('|')[0];
           if (baseKey) crossLaunch.set(baseKey, {
             pluginId: detail.plugin.id, pluginName: detail.plugin.name,
             provider: detail.provider, imdbId: imdbId || detail.imdbId || '',
             episodes: Object.fromEntries((detail.episodes || []).map((e) => [
-              's' + (e.season || 1) + 'e' + (e.episode || 0), e.data])),
+              's' + (e.season ?? 1) + 'e' + (e.episode || 0), e.data])),
           });
         }
         const entries = await linkEntries(detail.plugin, detail.provider, data,
@@ -1774,11 +1835,15 @@ function openCs3Page() {
   renderRepos();
   renderList();
   $('#cs3AddRepo', layer)?.addEventListener('click', async (e) => {
+    // Capture before await: e.currentTarget is null once the
+    // handler yields (app log 2026-12-25 09:21:03 unhandled
+    // "Cannot set properties of null (setting 'disabled')").
+    const btn = e.currentTarget;
     const input = $('#cs3RepoUrl', layer);
     const url = input.value.trim();
-    if (!url || e.currentTarget.disabled) return;
-    e.currentTarget.disabled = true;
-    e.currentTarget.textContent = 'Adding…';
+    if (!url || btn.disabled) return;
+    btn.disabled = true;
+    btn.textContent = 'Adding…';
     notify('Adding repo…');
     try {
       const n = await Cs3.addRepo(url);
@@ -1789,8 +1854,8 @@ function openCs3Page() {
       // every plugin row, which read as add delay.
       renderRepos(); renderList();
     } catch (err) { notify(err.message); }
-    e.currentTarget.disabled = false;
-    e.currentTarget.textContent = 'Add';
+    btn.disabled = false;
+    btn.textContent = 'Add';
   });
   $('#cs3Refresh', layer)?.addEventListener('click', async () => {
     notify('Checking updates…');
@@ -2028,7 +2093,7 @@ async function cs3Play(detail, data, title, playKey, manual, refreshDetail = nul
     openEntriesPicker(title, playKey, fetchEntries));
 }
 
-function cs3EpisodeId(e) { return 's' + (e.season || 1) + 'e' + (e.episode || 0); }
+function cs3EpisodeId(e) { return 's' + (e.season ?? 1) + 'e' + (e.episode || 0); }
 
 function rememberCs3Episodes(item, detail) {
   if (!detail.episodes?.length) return;
@@ -2040,7 +2105,7 @@ function rememberCs3Episodes(item, detail) {
     poster: detail.poster || item.poster || '',
     videos: detail.episodes.map((e) => ({
       id: cs3EpisodeId(e),
-      season: e.season || 1,
+      season: e.season ?? 1,
       episode: e.episode || 0,
       title: e.name || '',
       overview: e.description || '',
@@ -2079,10 +2144,10 @@ async function playTitleCs3(key, manual) {
     const baseKey = item.type + ':' + item.id;
     const lastEpId = getLastPlayedEpisodeId(baseKey);
     const sorted = [...detail.episodes].sort((a, b) =>
-      ((a.season || 1) - (b.season || 1)) || ((a.episode || 0) - (b.episode || 0)));
+      ((a.season ?? 1) - (b.season ?? 1)) || ((a.episode || 0) - (b.episode || 0)));
     const ep = sorted.find((e) => cs3EpisodeId(e) === lastEpId) ||
-      sorted.find((e) => (e.season || 1) > 0) || sorted[0];
-    const title = detail.name + ' · S' + (ep.season || 1) + ' E' + (ep.episode || 0);
+      sorted.find((e) => (e.season ?? 1) > 0) || sorted[0];
+    const title = detail.name + ' · S' + (ep.season ?? 1) + ' E' + (ep.episode || 0);
     const epId = cs3EpisodeId(ep);
     await cs3Play(detail, ep.data, title, baseKey + '|' + epId, manual, async () => {
       const fresh = await Cs3.loadDetail(item, true);
@@ -2111,8 +2176,12 @@ async function playContinueCs3(pk, manual) {
   const v = progressMap[pk] || {};
   if (pk.includes('|') && detail.episodes?.length) {
     const epId = pk.split('|')[1];
-    const ep = detail.episodes.find((e) => cs3EpisodeId(e) === epId) || detail.episodes[0];
-    const title = v.title || (detail.name + ' · S' + (ep.season || 1) + ' E' + (ep.episode || 0));
+    const ep = detail.episodes.find((e) => cs3EpisodeId(e) === epId);
+    // CW episode gone from the provider list: say so instead
+    // of silently playing episode 1 under the old playKey
+    // (progress then recorded on the wrong episode).
+    if (!ep) { notify('Episode not found'); return; }
+    const title = v.title || (detail.name + ' · S' + (ep.season ?? 1) + ' E' + (ep.episode || 0));
     await cs3Play(detail, ep.data, title, pk, manual, async () => {
       const fresh = await Cs3.loadDetail(item, true);
       rememberCs3Episodes(item, fresh);
@@ -2156,7 +2225,7 @@ function cs3DetailMeta(item, detail) {
     recommendations: detail?.recommendations || [],
     videos: eps.map((e) => ({
       id: cs3EpisodeId(e),
-      season: e.season || 1,
+      season: e.season ?? 1,
       episode: e.episode || 0,
       title: e.name || '',
       overview: e.description || '',
@@ -2176,7 +2245,7 @@ async function playCs3EpisodeByKey(epKey, manual) {
   const epId = epKey.split('|')[1] || '';
   const ep = (detail.episodes || []).find((e) => cs3EpisodeId(e) === epId);
   if (!ep) { notify('Episode not found'); return; }
-  const title = detail.name + ' · S' + (ep.season || 1) + ' E' + (ep.episode || 0);
+  const title = detail.name + ' · S' + (ep.season ?? 1) + ' E' + (ep.episode || 0);
   await cs3Play(detail, ep.data, title, epKey, manual, async () => {
     const fresh = await Cs3.loadDetail(item, true);
     rememberCs3Episodes(item, fresh);

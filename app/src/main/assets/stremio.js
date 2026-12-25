@@ -64,7 +64,8 @@ const Stremio = (() => {
       // strict2 entries predate conflict/year scoring and may
       // hold a wrong or incomplete match: drop them once.
       Object.keys(savedMetaCache).forEach((k) => {
-        if (k.includes(':strict2:') || k.includes(':strict3:')) delete savedMetaCache[k];
+        if (k.includes(':strict2:') || k.includes(':strict3:') ||
+            k.includes(':strict4:')) delete savedMetaCache[k];
       });
     } catch (_) { savedMetaCache = {}; }
     return savedMetaCache;
@@ -436,7 +437,8 @@ const Stremio = (() => {
   function cleanTitleHint(nameHint) {
     return String(nameHint || '')
       .replace(/\.(mkv|mp4|avi|mov|webm|m4v)$/i, ' ')
-      .replace(/\([^)]*\)/g, ' ').replace(/\[[^\]]*\]/g, ' ')
+      .replace(/\(([^)]*)\)/g, (m, inner) => /^(us|uk|usa|in|india|kr|jp|cn|au|ca|nz|ie|za)$/i.test(inner.trim()) ? ' ' + inner.trim() + ' ' : ' ')
+      .replace(/\[[^\]]*\]/g, ' ')
       .replace(/\b(ddp|eac3|ac3|aac|dd)\s?\d[.\s]\d\b/gi, ' ')
       .replace(/\bh[.\s]?(264|265)\b/gi, ' ')
       .replace(/[._]+/g, ' ')
@@ -532,7 +534,7 @@ const Stremio = (() => {
   // title from the wrong year must not beat a subtitle title
   // from the right year; a wrong-year exact title is only a
   // relaxed fallback when it is the sole exact title found.
-  function pickStrictCandidate(candidates, cleanHint, wantYear, namesOf, yearOf, tieOf) {
+  function pickStrictCandidate(candidates, cleanHint, wantYear, namesOf, yearOf, tieOf, opts = {}) {
     const scored = [];
     for (const c of candidates || []) {
       const info = matchInfo(namesOf(c), cleanHint, yearOf(c), wantYear);
@@ -542,14 +544,36 @@ const Stremio = (() => {
     const eligible = scored.filter((x) => x.info.yearOk)
       .sort((a, b) => (b.info.score + b.tie) - (a.info.score + a.tie));
     if (eligible.length) {
+      // No year hint and several exact titles from different
+      // years (Dune 1984 vs 2021): popularity must not pick
+      // the poster. Ambiguous means no match; the provider's
+      // own poster stays instead of a wrong one.
+      if (!wantYear) {
+        const exact = eligible.filter((x) => x.info.exact);
+        if (exact.length > 1) {
+          const years = exact.map((x) =>
+            Number(String(yearOf(x.c) || '').slice(0, 4)) || 0);
+          if (years.some((y) => !y) ||
+              Math.max(...years) - Math.min(...years) > 1) return null;
+        }
+      }
       const hit = eligible[0].c;
       hit._matchExact = eligible[0].info.exact;
       hit._matchYearExact = eligible[0].info.yearExact;
       hit._yearRelaxed = false;
       return hit;
     }
+    // Wrong-year sole exact title: never for a movie (that
+    // is a remake's poster). Series only, and only when the
+    // candidate starts before the hint year -- the hint is
+    // then a season year, not a newer remake.
     const relaxed = scored.filter((x) => x.info.exact);
-    if (relaxed.length === 1) {
+    if (opts.allowYearRelaxed && relaxed.length === 1 &&
+        (Number(String(yearOf(relaxed[0].c) || '').slice(0, 4)) || 0) > 0 &&
+        (Number(String(yearOf(relaxed[0].c) || '').slice(0, 4)) || 0) <
+          Number(wantYear) &&
+        (Number(String(yearOf(relaxed[0].c) || '').slice(0, 4)) || 0) >=
+          Number(wantYear) - 12) {
       const hit = relaxed[0].c;
       hit._matchExact = true;
       hit._matchYearExact = false;
@@ -588,7 +612,8 @@ const Stremio = (() => {
       const pickStrict = (results, target = clean) => pickStrictCandidate(
         results, target, opts.year,
         (r) => [r.title || r.name, r.original_title || r.original_name],
-        (r) => r.release_date || r.first_air_date, tieOf);
+        (r) => r.release_date || r.first_air_date, tieOf,
+        { allowYearRelaxed: kind === 'tv' });
       // Exact titles can sit past page 1 for common names, and
       // a "unique" wrong-year exact title on page 1 is not
       // unique until later pages are checked. Fetch up to
@@ -651,8 +676,19 @@ const Stremio = (() => {
           // Alt titles in parallel: serial retries made a
           // miss take three search round trips in a row.
           const altHits = await Promise.all(alts.map((alt) => searchBoth(alt)));
-          const altHit = altHits.find((h) => h && !h._yearRelaxed) ||
-            altHits.find(Boolean);
+          // An alt (subtitle-stripped) hit must still match
+          // the full title: "Xyz: Chapter 2" must not take
+          // the base film "Xyz" poster just because the
+          // sequel search missed.
+          const altValid = (h) => {
+            if (!h) return false;
+            const info = matchInfo(
+              [h.title || h.name, h.original_title || h.original_name],
+              clean, h.release_date || h.first_air_date, opts.year);
+            return !!info && (info.yearOk || h._yearRelaxed);
+          };
+          const altHit = altHits.find((h) => h && !h._yearRelaxed && altValid(h)) ||
+            altHits.find(altValid);
           if (altHit && (!hit || !altHit._yearRelaxed)) hit = altHit;
         }
         if (hit) { tmdbId = hit.id; searchHit = hit; yearRelaxed = !!hit._yearRelaxed; }
@@ -732,7 +768,12 @@ const Stremio = (() => {
       const info = matchInfo(
         [d.title || d.name, d.original_title || d.original_name],
         cleanTitleHint(nameHint), d.release_date || d.first_air_date, opts.year);
-      if (!info || (opts.year && !info.yearOk && !yearRelaxed)) return null;
+      const candYear = Number(String(
+        d.release_date || d.first_air_date || '').slice(0, 4)) || 0;
+      if (!info || (opts.year && !info.yearOk && !yearRelaxed &&
+          !(type === 'series' && info.exact && candYear &&
+            candYear < Number(opts.year) &&
+            candYear >= Number(opts.year) - 12))) return null;
     }
     const img = (p, size) => (p ? `https://image.tmdb.org/t/p/${size}${p}` : '');
     // Best-voted art wins, not whichever the API lists first:
@@ -816,7 +857,7 @@ const Stremio = (() => {
     // retry uses a different name/year and must not read the
     // catalog attempt's cached miss.
     return opts.strict
-      ? `${type}:${id}:strict4:${cleanTitleHint(nameHint).toLowerCase()}:${opts.year || ''}`
+      ? `${type}:${id}:strict5:${cleanTitleHint(nameHint).toLowerCase()}:${opts.year || ''}`
       : `${type}:${id}:v2`;
   }
   // A cached/fetched strict match must still prove itself:
@@ -830,10 +871,19 @@ const Stremio = (() => {
     if (opts.authoritativeId && /^tt\d+$/.test(String(id))) {
       return imdb === String(id);
     }
+    if (m._yearRelaxed && type !== 'series') return false;
     const clean = cleanTitleHint(nameHint);
     if (!clean) return false;
     const info = matchInfo([m.name, m.altName], clean, m.releaseInfo, opts.year);
-    return !!info && (info.yearOk || m._yearRelaxed);
+    if (!info) return false;
+    if (info.yearOk || m._yearRelaxed) return true;
+    // Series hint year can be a season year after first air
+    // (exact title, candidate starts earlier): that is the
+    // same show, not a remake.
+    const candYear = Number(String(m.releaseInfo || '').slice(0, 4)) || 0;
+    return type === 'series' && info.exact && !!candYear &&
+      !!opts.year && candYear < Number(opts.year) &&
+      candYear >= Number(opts.year) - 12;
   }
   // Sync cached metadata for the first details paint: no
   // waiting for the native plugin load when a match is
@@ -1116,20 +1166,31 @@ const Stremio = (() => {
               return pickStrictCandidate(
                 metas, target, opts.year, (m) => [m.name],
                 (m) => m.releaseInfo,
-                (m) => Math.min(3, (Number(m.imdbRating) || 0) / 3));
+                (m) => Math.min(3, (Number(m.imdbRating) || 0) / 3),
+                { allowYearRelaxed: t === 'series' });
             }
             return metas.find((m) => norm(m.name) === norm(clean)) ||
               metas.find((m) => norm(m.name).startsWith(norm(clean))) || null;
+          };
+          // Alt (subtitle-stripped) hits must still match the
+          // full title, same rule as TMDB: no base-film poster
+          // for a sequel the search missed.
+          const validHit = (h) => {
+            if (!h) return false;
+            if (!opts.strict) return true;
+            const info = matchInfo([h.name], clean, h.releaseInfo, opts.year);
+            return !!info && (info.yearOk || h._yearRelaxed);
           };
           if (opts.strict && targets.length > 1) {
             // Variants together, preference order kept: serial
             // misses cost a round trip each on details.
             const hits = await Promise.all(targets.map((target) =>
               searchTarget(target).catch((e) => { noteImdbFailure(e); return null; })));
-            hitM = hits.find(Boolean) || null;
+            hitM = hits.find(validHit) || null;
           } else {
             for (const target of targets) {
               hitM = await searchTarget(target);
+              if (hitM && !validHit(hitM)) hitM = null;
               if (hitM) break;
             }
           }
@@ -1749,8 +1810,16 @@ const Stremio = (() => {
     return badges;
   }
 
-  function clearCaches() {
+  function clearCaches(clearSavedMeta) {
     metaCacheGen++;
+    // Explicit Clear Cache also drops the persistent meta
+    // cache: a wrong match used to survive it forever.
+    // Refresh/DNS/trim calls pass nothing and keep it.
+    if (clearSavedMeta) {
+      savedMetaCache = {};
+      clearTimeout(savedMetaTimer);
+      try { localStorage.removeItem('strembox_meta_cache'); } catch (_) {}
+    }
     catalogCacheGen++;
     catalogFetchSeq.clear();
     logoRetry.forEach((entry) => clearTimeout(entry.timer));
