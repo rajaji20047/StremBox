@@ -403,10 +403,9 @@ class MainActivity : AppCompatActivity() {
             webView = createWebView()
             setContentView(webView)
             // Return from the player (KING 2026-12-25):
-            // cached home/details paint directly.
-            // Only a renderer the system killed mid-playback
-            // lands here; the normal return reattaches the
-            // surviving page below.
+            // cached home/details paint directly, no logo.
+            // The home WebView was destroyed for playback
+            // (or its renderer killed); recreate here.
             webView.loadUrl("file:///android_asset/index.html#return")
             return
         }
@@ -459,24 +458,25 @@ class MainActivity : AppCompatActivity() {
                     ?.removeView(webView)
             } catch (_: Throwable) {}
             if (playerLaunching) {
-                // Home stays alive, light (KING 2026-12-25):
-                // destroying the WebView made every return a
-                // rebuild -- logo, details reload. Now the
-                // page shell survives detached: renderer
-                // priority waived above (LMK takes it before
-                // the player process if it must), HTTP cache
-                // dropped from RAM, and the page shed its
-                // decoded poster art + in-memory caches in
-                // onPlayerOpen. Return reattaches the same
-                // page, details exactly as left. Tradeoff:
-                // the shell + JS heap stay resident through
-                // playback, so player-process memory headroom
-                // is smaller than with destroy -- the waived
-                // renderer is the release valve, and a dead
-                // renderer still recreates on return through
-                // homeRendererDead.
+                // Destroy the home WebView outright while the
+                // player is up. Keeping the page shell alive
+                // light (2026-12-25) brought the crash back:
+                // KING log 2026-12-25 18:18-19:26, the waived
+                // home renderer was killed ~20s into every
+                // playback and the vendor killer then took
+                // the player process (oom_kill at player PSS
+                // 131MB in PiP and 225MB, avail ~2GB) and
+                // once the home process itself -- the
+                // resident shell + JS heap counted against
+                // the app through playback. Destroy sheds
+                // renderer, tiles and JS heap together;
+                // return recreates through homeRendererDead
+                // and paints cached home/details directly
+                // (#return, no logo splash).
                 playerLaunching = false
-                AppLogs.log("APP", "home kept light during playback")
+                homeRendererDead = true
+                try { webView.destroy() } catch (_: Throwable) {}
+                AppLogs.log("APP", "home shed for playback (destroy)")
                 // In-flight CS3 catalog/search calls in this
                 // process held sockets and pages through
                 // playback while the killer counted the app
