@@ -857,7 +857,7 @@ const Stremio = (() => {
     // retry uses a different name/year and must not read the
     // catalog attempt's cached miss.
     return opts.strict
-      ? `${type}:${id}:strict5:${cleanTitleHint(nameHint).toLowerCase()}:${opts.year || ''}`
+      ? `${type}:${id}:strict6:${cleanTitleHint(nameHint).toLowerCase()}:${opts.year || ''}`
       : `${type}:${id}:v2`;
   }
   // A cached/fetched strict match must still prove itself:
@@ -1285,135 +1285,44 @@ const Stremio = (() => {
     };
     const pTmdb = tagged(tmdbMeta(type, id, nameHint,
       { ...opts, _net: tmdbNet, onPartial: gatedPartial }), 'tmdb');
-    const pImdb = tagged(imdbFetch(), 'imdb');
+    // Strict (CS3) defers Cinemeta: TMDB first, Cinemeta
+    // backup only on a TMDB miss/fail (KING 2026-12-25).
+    // Non-strict (Stremio) keeps the parallel race as-is.
+    const pImdb = opts.strict ? null : tagged(imdbFetch(), 'imdb');
     const pAddon = tagged(addonFetch(), 'addon');
     if (opts.strict) {
-      // CS3 strict match, progressive: first valid source
-      // paints at once, the other merges behind it. If the
-      // two sources disagree on the IMDb id, one of them
-      // matched the wrong title — never merge across that
-      // conflict; the higher-confidence match wins whole.
+      // CS3 only (KING 2026-12-25): TMDB first, Cinemeta
+      // backup only. A TMDB match stands alone -- no
+      // Cinemeta rating/episodes/poster merged over it.
+      // Cinemeta runs only when TMDB misses or fails, and
+      // then its result stands alone as the backup.
       const okMeta = (m) => validStrictMeta(m, type, id, nameHint, opts);
       const imdbOf = (m) => m?.imdbId ||
         (/^tt\d+$/.test(String(m?.id)) ? String(m.id) : '');
-      const confidence = (m) => {
-        if (!m) return -1;
-        const info = matchInfo([m.name, m.altName],
-          cleanTitleHint(nameHint), m.releaseInfo, opts.year);
-        let score = info ? info.score : 0;
-        if (m._matchExact) score += 5;
-        if (m._yearRelaxed) score -= 25;
-        if (imdbOf(m)) score += 4;
-        if (type === 'series' && m.videos?.length) score += 4;
-        if (m._incomplete) score -= 3;
-        return score;
-      };
-      const asList = (v) => (Array.isArray(v) ? v : (v ? [v] : []));
-      const mergeStrict = (tmdb, imdbMeta) => {
-        if (!tmdb && !imdbMeta) return null;
+      const pickStrict = (tmdb, imdbMeta) => {
+        const m = tmdb || imdbMeta;
+        if (!m) return null;
         const dead = new Set(opts._deadLogos || []);
-        const pickLogo = (m) => {
-          const imdb = imdbOf(m);
-          return [m.logo,
-            imdb ? `https://images.metahub.space/logo/medium/${imdb}/img` : '',
-          ].find((u) => u && !dead.has(u)) || '';
-        };
-        if (!tmdb) return { ...imdbMeta, imdbId: imdbOf(imdbMeta), logo: pickLogo(imdbMeta) };
-        if (!imdbMeta) return { ...tmdb, imdbId: imdbOf(tmdb), logo: pickLogo(tmdb) };
-        const tmdbImdb = imdbOf(tmdb);
-        const cineImdb = imdbOf(imdbMeta);
-        if (tmdbImdb && cineImdb && tmdbImdb !== cineImdb) {
-          const winner = confidence(tmdb) > confidence(imdbMeta)
-            ? tmdb : imdbMeta;
-          return { ...winner, imdbId: imdbOf(winner), _conflict: true };
-        }
-        const out = { ...tmdb };
-        out.imdbId = tmdbImdb || cineImdb;
-        const deadLogos = new Set(opts._deadLogos || []);
-        out.logo = [tmdb.logo, imdbMeta.logo,
-          out.imdbId ? `https://images.metahub.space/logo/medium/${out.imdbId}/img` : '',
-        ].find((u) => u && !deadLogos.has(u)) || '';
-        out.background = tmdb.background || imdbMeta.background || '';
-        out.poster = tmdb.poster || imdbMeta.poster || '';
-        out.description = tmdb.description || imdbMeta.description || '';
-        if (imdbMeta.imdbRating) out.imdbRating = imdbMeta.imdbRating;
-        out.runtime = tmdb.runtime || imdbMeta.runtime || '';
-        const union = (...lists) => [...new Set(
-          lists.flatMap((l) => asList(l)).filter(Boolean))];
-        out.genres = union(tmdb.genres, imdbMeta.genres, imdbMeta.genre);
-        out.cast = asList(tmdb.cast).length >= asList(imdbMeta.cast).length
-          ? asList(tmdb.cast) : asList(imdbMeta.cast);
-        out.director = union(tmdb.director, imdbMeta.director);
-        out.writer = union(tmdb.writer, imdbMeta.writer);
-        out.country = tmdb.country || imdbMeta.country || '';
-        if ((imdbMeta.description || '').length > (out.description || '').length)
-          out.description = imdbMeta.description;
-        out.altName = tmdb.altName || imdbMeta.altName || '';
-        if (type === 'series' && imdbMeta.videos?.length) out.videos = imdbMeta.videos;
-        out._incomplete = !!(tmdb._incomplete || imdbMeta._incomplete);
-        out._matchExact = !!(tmdb._matchExact || imdbMeta._matchExact);
-        out._matchYearExact = !!(tmdb._matchYearExact || imdbMeta._matchYearExact);
-        out._yearRelaxed = !!(tmdb._yearRelaxed && imdbMeta._yearRelaxed);
-        return out;
+        const imdb = imdbOf(m);
+        const logo = [m.logo,
+          imdb ? `https://images.metahub.space/logo/medium/${imdb}/img` : '',
+        ].find((u) => u && !dead.has(u)) || '';
+        return { ...m, imdbId: imdb, logo };
       };
       let tmdb = null; let imdbMeta = null;
-      let tmdbDone = false; let imdbDone = false;
-      const emitPartial = () => {
-        if (tmdbDone && imdbDone) return;
-        // One source in, other pending: only a high-confidence
-        // match paints early; a conflict can still overturn it.
-        const only = tmdb && !imdbMeta ? tmdb
-          : (imdbMeta && !tmdb ? imdbMeta : null);
-        if (only && !highConfidence(only)) return;
-        const m = mergeStrict(tmdb, imdbMeta);
-        if (m && opts.onPartial) { try { opts.onPartial(m); } catch (_) {} }
-      };
-      await Promise.all([
-        pTmdb.then((r) => { tmdb = okMeta(r.v) ? r.v : null; tmdbDone = true; emitPartial(); }),
-        pImdb.then((r) => { imdbMeta = okMeta(r.v) ? r.v : null; imdbDone = true; emitPartial(); }),
-      ]);
-      // Both sources settled: paint the merged metadata NOW.
-      // Cross-fill and TMDB season fetches below only enrich
-      // it; they used to hold the first paint hostage, worst
-      // on series (KING 2026-12-23).
-      const settled = mergeStrict(tmdb, imdbMeta);
-      if (settled && opts.onPartial) {
-        try { opts.onPartial(settled); } catch (_) {}
+      const tmdbRes = await pTmdb;
+      tmdb = okMeta(tmdbRes.v) ? tmdbRes.v : null;
+      if (!tmdb) {
+        const imdbRes = await tagged(imdbFetch(), 'imdb');
+        imdbMeta = okMeta(imdbRes.v) ? imdbRes.v : null;
       }
-      // Cross-fill by IMDb id: one source matched and knows
-      // the id, the other's title search missed. Fetch the
-      // missing side directly by id instead of settling for
-      // half metadata (no episodes/rating, or no logo/cast).
-      // Partial paint already happened, so this only delays
-      // the final merge, never the first paint.
-      if (tmdb && !imdbMeta && /^tt\d+$/.test(imdbOf(tmdb))) {
-        try {
-          const d = await fetchJson(
-            `https://v3-cinemeta.strem.io/meta/${encodeURIComponent(type)}/${imdbOf(tmdb)}.json`,
-            6000, { retries: 1 });
-          const meta = d?.meta;
-          if (meta && String(meta.id) === imdbOf(tmdb) &&
-              (!meta.type || meta.type === type)) {
-            meta._matchExact = true;
-            imdbMeta = meta;
-          }
-        } catch (e) { noteImdbFailure(e); }
-      } else if (imdbMeta && !tmdb && /^tt\d+$/.test(imdbOf(imdbMeta))) {
-        const want = imdbOf(imdbMeta);
-        const found = await tmdbMeta(type, want, nameHint,
-          { ...opts, authoritativeId: true, _net: tmdbNet, onPartial: gatedPartial })
-          .catch(() => null);
-        if (found && imdbOf(found) === want) tmdb = found;
-      }
-      let out = mergeStrict(tmdb, imdbMeta);
+      let out = pickStrict(tmdb, imdbMeta);
       if (out && opts.onPartial) {
         try { opts.onPartial(out); } catch (_) {}
       }
-      // Episodes from TMDB seasons when Cinemeta gave none
-      // (miss, failure, or no episode data): episode
-      // thumb/title/overview fill must not depend on one
-      // source. Seasons fetched in parallel, only on this
-      // miss, partial paint already done.
+      // Series episodes on a TMDB match come from TMDB
+      // seasons (Cinemeta backup carries its own videos).
+      // Seasons fetched in parallel, partial paint done.
       if (out && type === 'series' && !out.videos?.length &&
           tmdb?._tmdbId && tmdb._seasons?.length) {
         const seasons = tmdb._seasons.slice(0, 16);
@@ -1457,6 +1366,9 @@ const Stremio = (() => {
         return null;
       }
       const incomplete = out._incomplete || !out.logo ||
+        // Backup used after a transient TMDB failure: retry
+        // later so TMDB-first can still take over.
+        (imdbMeta && tmdbNet.failed) ||
         (sourceFailed && (!imdbOf(out) ||
           (type === 'series' && !out.videos?.length) ||
           (!out.logo && !out.background && !out.poster)));

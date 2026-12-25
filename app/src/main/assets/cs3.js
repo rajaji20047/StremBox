@@ -20,10 +20,11 @@ const Cs3 = (() => {
   // slow): reopening a title paints episodes/description from
   // disk at once, fresh plugin load refreshes behind. Without
   // this every restart paid the full native load again.
-  // v3: v2 entries can carry a wrong-match poster/logo and
-  // duplicate S/E rows from before the mismatch fix.
-  const DETAIL_CACHE_KEY = 'strembox_cs3_detail_cache_v3';
-  try { localStorage.removeItem('strembox_cs3_detail_cache_v2'); } catch (_) {}
+  // v4: v3 entries can carry Cinemeta rating/episode fill
+  // merged over a TMDB match; CS3 metadata is TMDB-first
+  // now, Cinemeta backup only (KING 2026-12-25).
+  const DETAIL_CACHE_KEY = 'strembox_cs3_detail_cache_v4';
+  try { localStorage.removeItem('strembox_cs3_detail_cache_v3'); } catch (_) {}
   let detailPersistTimer = 0;
   try {
     const savedDetails = JSON.parse(localStorage.getItem(DETAIL_CACHE_KEY) || '{}');
