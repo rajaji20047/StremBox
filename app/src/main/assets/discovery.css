@@ -836,10 +836,74 @@
   from { opacity: 0.55; transform: translateY(5px); }
   to { opacity: 1; transform: none; }
 }
-.dots button { transition: width 300ms var(--ease-out); }
+.dots button { position: relative; transition: width 300ms var(--ease-out); }
 .dots button:before {
   transition: width 300ms var(--ease-out), background 300ms ease;
 }
+.dots button.on { width: 28px; }
+.dots button.on:before {
+  width: 22px;
+  background: rgba(255, 255, 255, 0.32);
+}
+@keyframes heroDotFill {
+  from { transform: scaleX(0); }
+  to { transform: scaleX(1); }
+}
+.dots button.on:after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 22px;
+  height: 5.5px;
+  margin-left: -11px;
+  margin-top: -2.75px;
+  border-radius: 9px;
+  background: #fff;
+  transform-origin: left center;
+  transform: scaleX(0);
+  animation: heroDotFill 5500ms linear both;
+  pointer-events: none;
+}
+.dots.paused button.on:after { animation-play-state: paused; }
+body.reduce-motion .dots button.on:after { animation: none; transform: scaleX(1); }
+
+/* Smooth hero auto-scroll slide choreography (transform/opacity only;
+   poster bitmap stays unscaled to avoid seam/crack resampling). */
+.banner .heroInfo {
+  opacity: 0.55;
+  transition: opacity 280ms ease;
+}
+.banner.heroActive .heroInfo { opacity: 1; }
+@keyframes heroSlideLogo {
+  from { opacity: 0; transform: translate3d(0, 10px, 0) scale(0.96); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes heroSlideMeta {
+  from { opacity: 0; transform: translate3d(0, 7px, 0); }
+  to { opacity: 1; transform: none; }
+}
+.banner.heroActive:not(.heroNoAnim) .stremHeroLogo,
+.banner.heroActive:not(.heroNoAnim) .stremHeroTitle {
+  animation: heroSlideLogo 420ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+.banner.heroActive:not(.heroNoAnim) .heroInfo .tags {
+  animation: heroSlideMeta 360ms cubic-bezier(0.22, 1, 0.36, 1) 60ms backwards;
+}
+.banner.heroActive:not(.heroNoAnim) .heroInfo .actions {
+  animation: heroSlideMeta 360ms cubic-bezier(0.22, 1, 0.36, 1) 120ms backwards;
+}
+.banner.heroNoAnim .stremHeroLogo,
+.banner.heroNoAnim .stremHeroTitle,
+.banner.heroNoAnim .heroInfo .tags,
+.banner.heroNoAnim .heroInfo .actions {
+  animation: none !important;
+}
+body.reduce-motion .banner .heroInfo { opacity: 1; transition: none; }
+body.reduce-motion .banner.heroActive .stremHeroLogo,
+body.reduce-motion .banner.heroActive .stremHeroTitle,
+body.reduce-motion .banner.heroActive .heroInfo .tags,
+body.reduce-motion .banner.heroActive .heroInfo .actions { animation: none !important; }
 
 /* Details: logo rule is with logoGrow below (one rule,
    the copy here was overridden by it). Stagger kept short

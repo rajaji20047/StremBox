@@ -1389,12 +1389,35 @@ function wireHeroCarousel() {
   let animating = false;
   let scrollDebounce = null;
   const dots = $$('[data-hero-dot]');
+  const dotsWrap = dots[0]?.parentElement || null;
 
-  const syncDots = (idx, promote = true) => {
-    heroIdx = ((idx % slidesCount) + slidesCount) % slidesCount;
-    dots.forEach((d, i) => d.classList.toggle('on', i === heroIdx));
+  const setActiveSlide = (domIdx, noAnim = false) => {
+    const kids = track.children;
+    for (let i = 0; i < kids.length; i++) {
+      const on = i === domIdx;
+      kids[i].classList.toggle('heroActive', on);
+      kids[i].classList.toggle('heroNoAnim', on && noAnim);
+    }
+  };
+
+  const syncDots = (idx, promote = true, domIdx = null) => {
+    const next = ((idx % slidesCount) + slidesCount) % slidesCount;
+    const changed = next !== heroIdx;
+    heroIdx = next;
+    dots.forEach((d, i) => {
+      if (i === heroIdx) {
+        if (changed) { d.classList.remove('on'); void d.offsetWidth; }
+        d.classList.add('on');
+      } else {
+        d.classList.remove('on');
+      }
+    });
+    setActiveSlide(domIdx !== null ? domIdx : heroIdx, false);
     if (promote) promoteNeighbours(heroIdx);
   };
+
+  // Preserve cold-start .heroIntro timing while avoiding replay on settled re-renders.
+  setActiveSlide(heroIdx, !track.closest('.heroIntro'));
 
   const snapTo = (pos) => {
     const w = track.clientWidth;
@@ -1437,7 +1460,7 @@ function wireHeroCarousel() {
     // No neighbour decode at slide start: decoding the next
     // cover during the slide stole frames from it (jitter).
     // It runs when the slide lands, 5.5s before the next.
-    syncDots(wrap ? 0 : target, false);
+    syncDots(wrap ? 0 : target, false, target);
     if (!smooth) { cancelTween(); snapTo(target); promoteNeighbours(heroIdx); return; }
     cancelTween();
     const from = track.scrollLeft;
@@ -1449,8 +1472,12 @@ function wireHeroCarousel() {
     const finish = () => {
       clearEndWait();
       tweenRaf = 0;
-      if (wrap) snapTo(0);
-      else if (Math.abs(track.scrollLeft - to) > 1) snapTo(target);
+      if (wrap) {
+        snapTo(0);
+        setActiveSlide(0, true);
+      } else if (Math.abs(track.scrollLeft - to) > 1) {
+        snapTo(target);
+      }
       animating = false;
       track.classList.remove('noSnap');
       promoteNeighbours(heroIdx);
@@ -1480,15 +1507,20 @@ function wireHeroCarousel() {
     tweenRaf = requestAnimationFrame(step);
   };
 
+  const setDotsPaused = (paused) => {
+    if (dotsWrap) dotsWrap.classList.toggle('paused', !!paused);
+  };
   const resetAuto = () => {
     clearInterval(heroTimer);
+    setDotsPaused(touching || document.hidden || tab !== 'home' || !!topLayer());
     heroTimer = setInterval(() => {
-      if (tab !== 'home' || topLayer() || touching || animating || !track.isConnected) return;
-      if (document.hidden) return;
+      const blocked = tab !== 'home' || !!topLayer() || touching || animating || !track.isConnected || document.hidden;
+      if (blocked) { setDotsPaused(true); return; }
       // Hero scrolled off screen: do not slide unseen and
       // jump back into view mid-animation.
       const r = track.getBoundingClientRect();
-      if (r.bottom < 0 || r.top > window.innerHeight) return;
+      if (r.bottom < 0 || r.top > window.innerHeight) { setDotsPaused(true); return; }
+      setDotsPaused(false);
       goTo(heroIdx + 1, true);
     }, 5500);
   };
@@ -1496,7 +1528,7 @@ function wireHeroCarousel() {
   // Restore position on re-render, sync before paint.
   if (heroIdx > 0 && heroIdx < slidesCount) snapTo(heroIdx);
 
-  track.addEventListener('touchstart', () => { touching = true; clearInterval(heroTimer); cancelTween(); }, { passive: true });
+  track.addEventListener('touchstart', () => { touching = true; setDotsPaused(true); clearInterval(heroTimer); cancelTween(); }, { passive: true });
   const releaseTouch = () => {
     touching = false;
     track.classList.remove('noSnap');
@@ -1504,7 +1536,7 @@ function wireHeroCarousel() {
   };
   track.addEventListener('touchend', releaseTouch, { passive: true });
   track.addEventListener('touchcancel', releaseTouch, { passive: true });
-  track.addEventListener('pointerdown', () => { touching = true; clearInterval(heroTimer); cancelTween(); }, { passive: true });
+  track.addEventListener('pointerdown', () => { touching = true; setDotsPaused(true); clearInterval(heroTimer); cancelTween(); }, { passive: true });
   track.addEventListener('pointerup', releaseTouch, { passive: true });
 
   track.addEventListener('scroll', () => {
