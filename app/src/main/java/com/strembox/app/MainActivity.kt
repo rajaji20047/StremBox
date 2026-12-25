@@ -288,6 +288,7 @@ class MainActivity : AppCompatActivity() {
     private fun createWebView(): WebView {
         return WebView(this).apply {
                 setBackgroundColor(Color.parseColor("#000000"))
+                overScrollMode = View.OVER_SCROLL_NEVER
                 settings.apply {
                     javaScriptEnabled = true
                     domStorageEnabled = true

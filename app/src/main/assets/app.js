@@ -6176,3 +6176,127 @@ if (returnKeyBoot) {
   loadHomeCatalogs(false);
 }
 dismissSplash(homePainted);
+
+// Subtle elastic overscroll bounce for vertical scroll views
+// (Home, Search, Library, Settings, Details) without touching
+// horizontal rails, sheets, sliders, or glass blur effects.
+function installElasticOverscroll() {
+  if (window.__elasticInstalled) return;
+  window.__elasticInstalled = true;
+  let scroller = null;
+  let startX = 0;
+  let startY = 0;
+  let lastY = 0;
+  let anchorY = null;
+  let pull = 0;
+  let axis = '';
+  let rafId = 0;
+  let clearTimer = 0;
+  let pulling = false;
+
+  const isHorizontalOrControl = (el) =>
+    !!(el && el.closest && el.closest('input, textarea, select, [type="range"]'));
+
+  const findScroller = (el) =>
+    el && el.closest ? el.closest('.view.scroll, .layer.detail > .scroll') : null;
+
+  const applyPull = () => {
+    rafId = 0;
+    if (!scroller || !scroller.isConnected) return;
+    if (pull === 0) {
+      scroller.style.transition = '';
+      scroller.style.transform = '';
+    } else {
+      scroller.style.transition = 'none';
+      scroller.style.transform = `translate3d(0, ${pull.toFixed(1)}px, 0)`;
+    }
+  };
+
+  const release = () => {
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    const el = scroller;
+    const hadPull = pulling && Math.abs(pull) > 0.5;
+    scroller = null;
+    anchorY = null;
+    axis = '';
+    pulling = false;
+    pull = 0;
+    if (!el || !hadPull) return;
+    el.style.transition = 'transform 380ms cubic-bezier(0.22, 1.18, 0.36, 1)';
+    el.style.transform = 'translate3d(0, 0, 0)';
+    clearTimeout(clearTimer);
+    clearTimer = setTimeout(() => {
+      if (scroller !== el && el.isConnected) {
+        el.style.transition = '';
+        el.style.transform = '';
+      }
+    }, 400);
+  };
+
+  document.addEventListener('touchstart', (e) => {
+    if (e.touches.length !== 1) { release(); return; }
+    if (document.body.classList.contains('reduce-motion')) return;
+    if (isHorizontalOrControl(e.target)) return;
+    const sc = findScroller(e.target);
+    if (!sc) return;
+    clearTimeout(clearTimer);
+    scroller = sc;
+    startX = e.touches[0].clientX;
+    startY = lastY = e.touches[0].clientY;
+    anchorY = null;
+    pull = 0;
+    axis = '';
+    pulling = false;
+  }, { passive: true });
+
+  document.addEventListener('touchmove', (e) => {
+    if (!scroller) return;
+    if (e.touches.length !== 1) { release(); return; }
+    const x = e.touches[0].clientX;
+    const y = e.touches[0].clientY;
+    const dx = x - startX;
+    const dyFromStart = y - startY;
+    if (!axis) {
+      if (Math.abs(dx) < 6 && Math.abs(dyFromStart) < 6) return;
+      axis = Math.abs(dx) > Math.abs(dyFromStart) * 1.1 ? 'x' : 'y';
+      if (axis === 'x') { scroller = null; return; }
+    }
+    const stepY = y - lastY;
+    lastY = y;
+    const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    const atTop = scroller.scrollTop <= 1;
+    const atBottom = scroller.scrollTop >= maxScroll - 1;
+    const pullingDown = (anchorY !== null ? y - anchorY : stepY) > 0;
+    const pullingUp = (anchorY !== null ? y - anchorY : stepY) < 0;
+
+    if (!pulling) {
+      if ((atTop && stepY > 0) || (atBottom && stepY < 0)) {
+        pulling = true;
+        anchorY = y;
+      } else {
+        return;
+      }
+    }
+
+    const delta = y - anchorY;
+    if ((atTop && delta > 0) || (atBottom && delta < 0)) {
+      const sign = delta >= 0 ? 1 : -1;
+      const abs = Math.abs(delta);
+      const maxPull = 44;
+      pull = sign * maxPull * (1 - Math.exp(-abs / 150));
+      if (!rafId) rafId = requestAnimationFrame(applyPull);
+    } else if (pulling && ((pull > 0 && pullingUp) || (pull < 0 && pullingDown) || delta === 0)) {
+      pull = 0;
+      anchorY = null;
+      pulling = false;
+      if (!rafId) rafId = requestAnimationFrame(applyPull);
+    }
+  }, { passive: true });
+
+  document.addEventListener('touchend', release, { passive: true });
+  document.addEventListener('touchcancel', release, { passive: true });
+}
+installElasticOverscroll();

@@ -1133,6 +1133,10 @@
 .layer.detail.fromPlayer.closing > .scroll {
   animation: none;
 }
+/* Suppress native edge glow/stretch so JS elastic overscroll is single & clean. */
+.view.scroll, .layer.detail > .scroll {
+  overscroll-behavior-y: none;
+}
 
 /* Home top-corner CS3 search (KING 2026-12-23): only a round
    search button at the right end of the home bar; tapping it
