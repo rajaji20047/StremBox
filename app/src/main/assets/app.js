@@ -29,7 +29,7 @@ window.addEventListener('unhandledrejection', (e) => {
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '2.2.15'; } catch (_) { return '2.2.15'; }
+  try { return native?.getAppVersion?.() || '2.2.16'; } catch (_) { return '2.2.16'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -6097,64 +6097,35 @@ window.onAppResume = () => {
 // skeleton is underneath either way). Kill/return boots
 // have no splash element shown at all (#kill/#return).
 function dismissSplash(cachedPainted) {
-  const sp = document.getElementById('splash');
-  if (!sp) return;
   const skip =
-    document.documentElement.classList.contains('nosplash') ||
     location.hash === '#return' ||
     location.hash === '#kill' ||
     document.body.classList.contains('reduce-motion');
+  const notifyNative = (immediate) => {
+    try {
+      if (native && typeof native.splashReady === 'function') {
+        native.splashReady(!!immediate);
+      }
+    } catch (_) {}
+  };
   if (skip) {
-    sp.remove();
+    notifyNative(true);
     return;
   }
-
-  let started = false;
-  let faded = false;
-  let playStartedAt = 0;
   const bootAt = Date.now();
-  const minHold = 980;
-
-  const fade = () => {
-    if (faded) return;
-    faded = true;
-    appLog('APP', 'splash fade ms=' + Math.round(performance.now()) +
-      ' rows=' + homeRows.length);
-    sp.classList.add('gone');
-    setTimeout(() => sp.remove(), 380);
-  };
-
   const check = () => {
-    if (faded) return;
-    const ready = cachedPainted || homeRows.length > 0 || (Date.now() - bootAt > 1600);
-    if (started && ready && (performance.now() - playStartedAt >= minHold)) {
-      requestAnimationFrame(() => requestAnimationFrame(fade));
-      return;
+    const ready = cachedPainted || homeRows.length > 0 || (Date.now() - bootAt > 1400);
+    if (ready) {
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        appLog('APP', 'splash ready ms=' + Math.round(performance.now()) +
+          ' rows=' + homeRows.length);
+        notifyNative(false);
+      }));
+    } else {
+      setTimeout(check, 40);
     }
-    if (Date.now() - bootAt > 2600) {
-      fade();
-      return;
-    }
-    setTimeout(check, 40);
   };
-
-  const begin = () => {
-    if (started || faded) return;
-    started = true;
-    requestAnimationFrame(() => {
-      playStartedAt = performance.now();
-      sp.classList.add('play');
-      check();
-    });
-  };
-
-  const img = sp.querySelector('.splashIcon');
-  if (img && typeof img.decode === 'function') {
-    img.decode().then(begin).catch(begin);
-    setTimeout(begin, 220);
-  } else {
-    begin();
-  }
+  check();
 }
 
 // Boot. Home paints first, dock with it (KING 2026-12-23):
