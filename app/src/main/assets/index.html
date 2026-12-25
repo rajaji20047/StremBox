@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
-    <meta name="theme-color" content="#070708" />
+    <meta name="theme-color" content="#000000" />
     <meta
       http-equiv="Content-Security-Policy"
       content="default-src 'self'; img-src 'self' https: http: data:; connect-src 'self' https: http:; style-src 'self' 'unsafe-inline'; script-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-src 'none'"
@@ -34,13 +34,13 @@
         position: sticky;
         top: 0;
         z-index: 6;
-        background: rgba(7, 7, 8, 0.96);
+        background: rgba(0,0,0, 0.96);
       }
       .bar.home {
         min-height: calc(42px + var(--top));
         padding: calc(var(--top) + 2px) 12px 4px;
         margin-bottom: 0 !important;
-        background: linear-gradient(180deg, rgba(7,7,8,.92) 0%, rgba(7,7,8,.68) 100%) !important;
+        background: linear-gradient(180deg, rgba(0,0,0,.92) 0%, rgba(0,0,0,.68) 100%) !important;
         border-bottom: none;
       }
       .bar.home .tool { width: 34px; height: 34px; }
@@ -85,7 +85,7 @@
         color: rgba(255,255,255,.9);
         border: 1px solid rgba(255,255,255,.12);
       }
-      .chips .pill.sel { background: #fff; color: #070708; border-color: #fff; }
+      .chips .pill.sel { background: #fff; color: #000000; border-color: #fff; }
       .chips .pill.cl { width: 29px; padding: 0; }
       .chips .pill svg { width: 14px; height: 14px; }
       /* Catalog refresh button at the end of the Movies /
@@ -192,7 +192,7 @@
       .banner .cover { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: center 20%; transform: translateZ(0); backface-visibility: hidden; }
       .banner .shade {
         position: absolute; inset: 0;
-        background: linear-gradient(180deg, rgba(0,0,0,.06) 0%, rgba(0,0,0,.18) 42%, rgba(7,7,8,.88) 82%, rgba(7,7,8,.98) 100%);
+        background: linear-gradient(180deg, rgba(0,0,0,.06) 0%, rgba(0,0,0,.18) 42%, rgba(0,0,0,.88) 82%, rgba(0,0,0,.98) 100%);
         pointer-events: none;
       }
       .banner .heroOpen { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 1; background: transparent; }
@@ -304,7 +304,7 @@
       .top10Num {
         position: absolute; left: -2px; bottom: -10px;
         font-size: 86px; font-weight: 900; line-height: .88; letter-spacing: -4px;
-        color: #070708;
+        color: #000000;
         -webkit-text-stroke: 2.2px rgba(255,255,255,.78);
         z-index: 0; pointer-events: none; user-select: none;
         font-variant-numeric: tabular-nums;
@@ -585,7 +585,7 @@
       }
       .detail .artTop { position: relative; width: 100%; height: clamp(270px, 66vw, 390px); overflow: hidden; background: #0d0d10; margin: 0; }
       .detail .artTop > img:first-child { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: center 22%; }
-      .detail .artTop .vignette { position: absolute; inset: 0; background: linear-gradient(180deg, rgba(7,7,8,.42) 0%, transparent 28%, rgba(11,11,13,.18) 54%, rgba(11,11,13,.9) 86%, #0b0b0d 100%); }
+      .detail .artTop .vignette { position: absolute; inset: 0; background: linear-gradient(180deg, rgba(0,0,0,.42) 0%, transparent 28%, rgba(11,11,13,.18) 54%, rgba(11,11,13,.9) 86%, #0b0b0d 100%); }
       .detail .dtFloating {
         position: fixed; top: calc(10px + var(--top)); left: var(--gap); right: var(--gap);
         display: flex; justify-content: space-between; align-items: center; z-index: 30; pointer-events: none;
@@ -605,11 +605,11 @@
       .dtHd { border: 1px solid rgba(255,255,255,.48); color: rgba(255,255,255,.88); font-size: 10.5px; font-weight: 750; padding: 1px 5px; border-radius: 3px; line-height: 1.25; letter-spacing: .3px; }
       .dtGenreText { color: rgba(255,255,255,.68); font-size: 13.5px; font-weight: 500; margin: 0 0 14px; }
       .dtPlayBtn {
-        width: 100%; height: 48px; border-radius: 7px; background: #fff; color: #070708;
+        width: 100%; height: 48px; border-radius: 7px; background: #fff; color: #000000;
         font-size: 16.5px; font-weight: 800; display: flex; align-items: center; justify-content: center;
         gap: 9px; margin-bottom: 16px;
       }
-      .dtPlayBtn svg { fill: #070708; stroke: #070708; }
+      .dtPlayBtn svg { fill: #000000; stroke: #000000; }
       .dtOverview { font-size: 14.5px; line-height: 1.5; color: rgba(255,255,255,.92); margin: 0 0 13px; }
       .dtCredits { font-size: 13.5px; line-height: 1.48; color: rgba(255,255,255,.9); margin-bottom: 5px; }
       .dtCredits b { color: rgba(255,255,255,.52); font-weight: 600; margin-right: 6px; }
@@ -732,7 +732,7 @@
         transform: translateZ(0);
       }
       .bar.home {
-        background: linear-gradient(180deg, rgba(7,7,8,.72) 0%, rgba(7,7,8,.38) 100%) !important;
+        background: linear-gradient(180deg, rgba(0,0,0,.72) 0%, rgba(0,0,0,.38) 100%) !important;
         transition: transform 265ms var(--ease), opacity 210ms ease, visibility 0s;
       }
       #toast {

@@ -73,7 +73,7 @@ class PulseSplashOverlay(
     private val safetyDismiss = Runnable { maybeExit(true) }
 
     init {
-        setBackgroundColor(Color.parseColor("#070708"))
+        setBackgroundColor(Color.parseColor("#000000"))
         isClickable = true
         isFocusable = false
         clipChildren = false

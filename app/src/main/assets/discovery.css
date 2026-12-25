@@ -300,7 +300,7 @@
   gap:clamp(16px,6vw,40px);
   background:#0c0c0e;
   border-top:1px solid #ffffff13;
-  box-shadow:0 -8px 19px #070708ab;
+  box-shadow:0 -8px 19px #000000ab;
   isolation:isolate;
 }
 .chosenSlots { gap:9px; flex:none; }
@@ -535,7 +535,7 @@
 }
 
 .playLoading {
-  background: #070708; display: flex; align-items: center; justify-content: center;
+  background: #000000; display: flex; align-items: center; justify-content: center;
 }
 .playLoadingInner {
   display: flex; flex-direction: column; align-items: center; gap: 10px;
@@ -553,7 +553,7 @@
 }
 .playLoadingShade {
   position: absolute; inset: 0;
-  background: linear-gradient(180deg, rgba(0,0,0,.25), rgba(0,0,0,.55) 55%, rgba(7,7,8,.92));
+  background: linear-gradient(180deg, rgba(0,0,0,.25), rgba(0,0,0,.55) 55%, rgba(0,0,0,.92));
 }
 .playLoadingInner { position: relative; z-index: 1; }
 
@@ -584,7 +584,7 @@
   aspect-ratio: 4 / 5.3; max-height: 72vh; min-height: 290px;
   border: 1px solid rgba(255,255,255,.08);
   background:
-    linear-gradient(180deg, rgba(0,0,0,.06) 0%, rgba(0,0,0,.18) 42%, rgba(7,7,8,.88) 82%, rgba(7,7,8,.98) 100%),
+    linear-gradient(180deg, rgba(0,0,0,.06) 0%, rgba(0,0,0,.18) 42%, rgba(0,0,0,.88) 82%, rgba(0,0,0,.98) 100%),
     #17171c;
   animation: skelPulse 1.6s ease-in-out infinite;
 }

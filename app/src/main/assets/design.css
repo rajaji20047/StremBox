@@ -8,7 +8,7 @@
 :root {
   color-scheme: dark;
   --red: #ff192b;
-  --black: #070708;
+  --black: #000000;
   --panel: #151517;
   --dim: #b4b4ba;
   --gap: clamp(15px, 4.5vw, 30px);
@@ -240,7 +240,7 @@ small,
   position: sticky;
   top: 0;
   z-index: 4;
-  background: #070708f7;
+  background: #000000f7;
 }
 .bar.home {
   margin-bottom: calc(-56px - var(--top));
@@ -427,8 +427,8 @@ small,
       rgba(0, 0, 0, 0.09) 19%,
       rgba(0, 0, 0, 0) 37%,
       rgba(6, 5, 5, 0.04) 49%,
-      rgba(7, 7, 8, 0.66) 70%,
-      #070708 98%
+      rgba(0,0,0, 0.66) 70%,
+      #000000 98%
     ),
     linear-gradient(90deg, #0001, transparent 40%, #0001);
 }
@@ -1219,7 +1219,7 @@ img.loading {
 }
 /* Browse, search and lists */
 .searchPanel {
-  background: #070708f9;
+  background: #000000f9;
   position: sticky;
   top: calc(55px + var(--top));
   z-index: 3;
@@ -1705,7 +1705,7 @@ button[data-do='resume']:active {
   }
   .banner .shade {
     background:
-      linear-gradient(#000a, transparent 34%, #07070844 58%, #070708 98%),
+      linear-gradient(#000a, transparent 34%, #00000044 58%, #000000 98%),
       linear-gradient(90deg, #0005, transparent 50%, #0005);
   }
   .actions {
@@ -1835,7 +1835,7 @@ button[data-do='resume']:active {
     -webkit-mask-image: linear-gradient(90deg, transparent, black 38%, black 100%);
   }
   .banner .shade {
-    background: linear-gradient(180deg, #05050782, transparent 33%, transparent 71%, #070708);
+    background: linear-gradient(180deg, #05050782, transparent 33%, transparent 71%, #000000);
   }
   .heroInfo {
     right: auto;
@@ -1940,7 +1940,7 @@ button[data-do='resume']:active {
   }
   .banner[data-id='t94605'] .shade,
   .banner[data-id='m414906'] .shade {
-    background: linear-gradient(#0008, transparent 36%, transparent 52%, #070708ba 75%, #070708 97%);
+    background: linear-gradient(#0008, transparent 36%, transparent 52%, #000000ba 75%, #000000 97%);
   }
 }
 .banner .logotype {
@@ -2270,12 +2270,12 @@ button[data-do='resume']:active {
 }
 .banner[data-id='m1368337'] .shade {
   background: linear-gradient(
-    #07070855 0%,
+    #00000055 0%,
     #09090b15 19%,
     transparent 42%,
-    #07070823 57%,
-    #070708d4 73%,
-    #070708 97%
+    #00000023 57%,
+    #000000d4 73%,
+    #000000 97%
   );
 }
 @media (max-height: 670px) and (orientation: portrait) {

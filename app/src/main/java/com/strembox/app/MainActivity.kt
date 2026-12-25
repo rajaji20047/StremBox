@@ -177,7 +177,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val root = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#070708"))
+            setBackgroundColor(Color.parseColor("#000000"))
         }
         setContentView(root)
         if (!killRestart) {
@@ -287,7 +287,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun createWebView(): WebView {
         return WebView(this).apply {
-                setBackgroundColor(Color.parseColor("#070708"))
+                setBackgroundColor(Color.parseColor("#000000"))
                 settings.apply {
                     javaScriptEnabled = true
                     domStorageEnabled = true
