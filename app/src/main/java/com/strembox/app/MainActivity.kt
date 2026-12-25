@@ -95,12 +95,11 @@ class MainActivity : AppCompatActivity() {
         // to Player Logs, everything else to App Logs (KING
         // 2026-12-24: Player Logs only player).
         // Kill/restart vs normal cold start (KING
-        // 2026-12-25): splash logo only on a normal cold
-        // start; if the last main process was killed
-        // (system low-memory/signal/crash/ANR, or the task
-        // was removed) this launch goes straight to home
-        // with no logo (#kill). A clean self-exit (back at
-        // root) is a cold start and keeps the splash.
+        // 2026-12-25): no splash logo on any launch --
+        // straight to home. If the last main process was
+        // killed (system low-memory/signal/crash/ANR, or
+        // the task was removed) the launch is flagged
+        // #kill so home lands settled, no intro replay.
         // savedInstanceState means the task survived a
         // process death: also a kill restart.
         var killRestart = savedInstanceState != null
@@ -140,8 +139,8 @@ class MainActivity : AppCompatActivity() {
             } catch (_: Throwable) {}
         }
         AppLogs.log("APP", "launch " +
-            if (killRestart) "kill-restart, no splash"
-            else "cold start, splash")
+            if (killRestart) "kill-restart"
+            else "cold start")
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
@@ -402,7 +401,9 @@ class MainActivity : AppCompatActivity() {
             // Return from the player (KING 2026-12-25): no
             // logo splash on the way back -- the page skips
             // it and paints cached home/details directly.
-            // The destroy-during-playback shed above stays.
+            // Only a renderer the system killed mid-playback
+            // lands here; the normal return reattaches the
+            // surviving page below.
             webView.loadUrl("file:///android_asset/index.html#return")
             return
         }
@@ -455,25 +456,30 @@ class MainActivity : AppCompatActivity() {
                     ?.removeView(webView)
             } catch (_: Throwable) {}
             if (playerLaunching) {
-                // Detach was not enough: gfx stayed 96-110MB
-                // through playback and the vendor killer
-                // still landed at PSS 252-315MB with avail
-                // ~2GB (KING log 2026-12-23 19:31/19:37,
-                // two oom_kills). Destroy the home WebView
-                // outright while the player is up -- its
-                // tiles/textures are the biggest pool we can
-                // shed -- and recreate on return through
-                // the same path as a dead renderer; state
-                // returns from localStorage and the native
-                // CS3 backup, rows repaint from cache.
+                // Home stays alive, light (KING 2026-12-25):
+                // destroying the WebView made every return a
+                // rebuild -- logo, details reload. Now the
+                // page shell survives detached: renderer
+                // priority waived above (LMK takes it before
+                // the player process if it must), HTTP cache
+                // dropped from RAM, and the page shed its
+                // decoded poster art + in-memory caches in
+                // onPlayerOpen. Return reattaches the same
+                // page, details exactly as left. Tradeoff:
+                // the shell + JS heap stay resident through
+                // playback, so player-process memory headroom
+                // is smaller than with destroy -- the waived
+                // renderer is the release valve, and a dead
+                // renderer still recreates on return through
+                // homeRendererDead.
                 playerLaunching = false
-                homeRendererDead = true
-                try { webView.destroy() } catch (_: Throwable) {}
+                AppLogs.log("APP", "home kept light during playback")
                 // In-flight CS3 catalog/search calls in this
-                // process die with the home WebView: they held
-                // sockets and pages through playback while the
-                // killer counted the app (KING log 2026-12-23
-                // 22:52, catalog op failing mid-playback).
+                // process held sockets and pages through
+                // playback while the killer counted the app
+                // (KING log 2026-12-23 22:52, catalog op
+                // failing mid-playback). Cancel them; the
+                // deferred catalog load runs on return.
                 Cs3Host.cancelNetwork()
             }
         }

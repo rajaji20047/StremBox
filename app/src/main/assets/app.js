@@ -29,7 +29,7 @@ window.addEventListener('unhandledrejection', (e) => {
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '2.2.11'; } catch (_) { return '2.2.11'; }
+  try { return native?.getAppVersion?.() || '2.2.12'; } catch (_) { return '2.2.12'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -201,7 +201,7 @@ let heroItems = [];
 let heroIdx = 0;
 // Hero intro is cold-start only (KING 2026-12-25):
 // kill/restart (#kill) and player return (#return) land
-// straight on settled home, no logo, no intro replay.
+// straight on settled home, no intro replay.
 let heroIntroShown = location.hash === '#return' ||
   location.hash === '#kill';
 let heroTimer = null;
@@ -2442,6 +2442,50 @@ let homeLoadGen = 0;
 let playerOpen = false;
 let catalogDeferred = false;
 let catalogDeferredForce = false;
+// Home stays alive, light, during playback (KING
+// 2026-12-25): the WebView is no longer destroyed, so
+// return is instant and details never reload. The heavy
+// part is decoded poster art, so every <img> drops its
+// src (stashed for return) and in-memory caches shed;
+// the DOM shell -- rows, details layer, scroll, state --
+// survives. Art re-decodes from the disk cache on
+// return. Native side detaches the view and waives the
+// renderer priority, so the GPU tiles go too.
+let homeShed = false;
+function shedHomeForPlayback() {
+  if (homeShed) return;
+  homeShed = true;
+  let n = 0;
+  document.querySelectorAll('img').forEach((img) => {
+    const src = img.getAttribute('src');
+    if (src) {
+      img.dataset.shedSrc = src;
+      img.removeAttribute('src');
+      n++;
+    }
+    const srcset = img.getAttribute('srcset');
+    if (srcset) {
+      img.dataset.shedSrcset = srcset;
+      img.removeAttribute('srcset');
+    }
+  });
+  appLog('APP', 'home shed for playback images=' + n);
+}
+function restoreHomeAfterPlayback() {
+  if (!homeShed) return;
+  homeShed = false;
+  let n = 0;
+  document.querySelectorAll('img[data-shed-src]').forEach((img) => {
+    img.setAttribute('src', img.dataset.shedSrc);
+    delete img.dataset.shedSrc;
+    if (img.dataset.shedSrcset) {
+      img.setAttribute('srcset', img.dataset.shedSrcset);
+      delete img.dataset.shedSrcset;
+    }
+    n++;
+  });
+  appLog('APP', 'home restored after playback images=' + n);
+}
 window.onPlayerOpen = () => {
   appLog('APP', 'player open: home background work paused');
   playerOpen = true;
@@ -2450,6 +2494,7 @@ window.onPlayerOpen = () => {
   // any of the oom_kills (KING 2026-12-23): painted rows
   // stay, caches refill from disk/network on return.
   try { window.onTrimMemory && window.onTrimMemory(); } catch (_) {}
+  try { shedHomeForPlayback(); } catch (_) {}
 };
 window.onTrimMemory = () => {
   appLog('APP', 'trim memory: caches shed');
@@ -4959,15 +5004,17 @@ function openSettings() {
       ${btn('aboutApp', 'Check for updates', '<img src="logo.webp" alt="" style="width:26px;height:26px;object-fit:contain;flex-shrink:0;">' + '<span class="flex">Check for updates<small>Version ' + appVersion() + ' &middot; ' + appAbi() + '</small></span>' + icon('right', 16), 'setting')}
     </div>
     <div style="text-align:center;padding:22px 0 8px;">
+      <div style="position:relative;">
       <div id="aboutBrand" style="touch-action:manipulation;user-select:none;-webkit-user-select:none;">
       <img id="aboutLogo" src="logo.webp" alt="StremBox" draggable="false" aria-expanded="false" style="width:72px;height:72px;object-fit:contain;display:block;margin:0 auto;">
       <div style="font-size:21px;font-weight:850;letter-spacing:.02em;margin-top:8px;">STREM<span style="color:#e50914;">BOX</span></div>
       <div style="font-size:10px;font-weight:600;letter-spacing:.42em;color:var(--dim);margin-top:3px;padding-left:.42em;">STREAMING HUB</div>
       <div style="font-size:12px;color:var(--dim);margin-top:14px;">MPV Enhanced Player</div>
       </div>
-      <div id="aboutLogsPanel" hidden style="position:fixed;left:16px;right:16px;top:calc(var(--top) + 64px);z-index:90;max-width:420px;margin:0 auto;padding:0 16px;background:#16161a;border:1px solid #2a2a30;border-radius:14px;overflow:hidden;text-align:left;box-shadow:0 18px 50px rgba(0,0,0,.55);">
+      <div id="aboutLogsPanel" hidden style="position:absolute;left:16px;right:16px;bottom:calc(100% + 10px);z-index:90;max-width:420px;margin:0 auto;padding:0 16px;background:#16161a;border:1px solid #2a2a30;border-radius:14px;overflow:hidden;text-align:left;box-shadow:0 18px 50px rgba(0,0,0,.55);">
         ${btn('appLogs', 'App Logs', icon('rows', 22) + '<span class="flex">App Logs</span>' + icon('right', 16), 'setting')}
         ${btn('playerLogs', 'Player Logs', icon('rows', 22) + '<span class="flex">Player Logs</span>' + icon('right', 16), 'setting', '', 'style="border-top:1px solid #2b2b2f;"')}
+      </div>
       </div>
       <p style="font-size:11px;line-height:1.55;color:var(--dim);margin:10px auto 0;max-width:420px;padding:0 18px;">Disclaimer: This app does not host, store, or bundle any copyrighted media content. Out of the box, it connects to metadata catalogs (TMDB / Cinemeta) and lets users bring their own Stremio-compatible HTTP addons or direct media URLs.</p>
     </div>
@@ -4977,16 +5024,17 @@ function openSettings() {
   const aboutLogo = $('#aboutLogo', layer);
   const aboutBrand = $('#aboutBrand', layer);
   const aboutLogsPanel = $('#aboutLogsPanel', layer);
-  // The panel lives directly under the fixed Settings
-  // layer, outside the scroll container: fixed inside
-  // the scroller it stayed trapped/unseen on the phone
-  // (KING 2026-12-25). The double tap counts on the
-  // whole brand block (logo + name), visual unchanged.
-  // Once pointer events are seen, click is ignored for
-  // good: a WebView click delayed past the old 400ms
-  // dedupe window counted one tap twice and the panel
-  // opened then closed inside a single double tap.
-  if (aboutLogsPanel) layer.appendChild(aboutLogsPanel);
+  // The panel is anchored absolute just above the logo
+  // (bottom: calc(100% + 10px) on the brand wrapper),
+  // not fixed at the page top (KING 2026-12-25: dono
+  // option just logo ke upar aaye, top par nahi). It
+  // scrolls with the logo. The double tap counts on
+  // the whole brand block (logo + name), visual
+  // unchanged. Once pointer events are seen, click is
+  // ignored for good: a WebView click delayed past
+  // the old 400ms dedupe window counted one tap twice
+  // and the panel opened then closed inside a single
+  // double tap.
   let aboutLogoTapAt = 0;
   let aboutLogoDown = null;
   let aboutPointerSeen = false;
@@ -5897,6 +5945,9 @@ window.handleAndroidBack = () => {
 window.onAppResume = () => {
   appLog('APP', 'page resume tab=' + tab + ' deferred=' + catalogDeferred);
   forceClearBackPeek();
+  // Art shed for playback comes back from the disk cache;
+  // the page itself never reloaded, details included.
+  try { restoreHomeAfterPlayback(); } catch (_) {}
   // Returning from minimize shouldn't reload everything
   // (KING 2026-12-22): current screen stays, only progress
   // refreshes quietly.
@@ -5922,49 +5973,6 @@ window.onAppResume = () => {
     updateHomeRowsInPlace();
   }
 };
-
-// Cold-start splash fade (KING 2026-12-25): home has
-// already painted behind the logo and the catalog fetch
-// is already running. With cached rows, fade as soon as
-// that paint lands; with no cache, hold the logo only
-// until the first fresh rows arrive (capped, so a slow
-// network never traps the user on the splash -- the
-// skeleton is underneath either way). Kill/return boots
-// have no splash element shown at all (#kill/#return).
-function dismissSplash(cachedPainted) {
-  const sp = document.getElementById('splash');
-  if (!sp || document.documentElement.classList.contains('nosplash')) {
-    if (sp) sp.remove();
-    return;
-  }
-  const startedAt = Date.now();
-  const fade = () => {
-    appLog('APP', 'splash fade ms=' + Math.round(performance.now()) +
-      ' rows=' + homeRows.length);
-    sp.classList.add('gone');
-    setTimeout(() => sp.remove(), 380);
-  };
-  const check = () => {
-    // Minimum hold (KING 2026-12-25): with cached home the
-    // splash could fade before the logo entrance (520ms)
-    // finished, cutting the opening animation mid-flight.
-    // Hold until 650ms from navigation start so the logo
-    // settles briefly, then fades into home. Home loading
-    // behind the splash is unaffected -- it already ran.
-    const ready = cachedPainted || homeRows.length ||
-      Date.now() - startedAt > 1500;
-    const minHold = document.body.classList.contains('reduce-motion')
-      ? 0 : 650;
-    if (ready && performance.now() >= minHold) {
-      // Two frames: the home paint behind the splash must
-      // actually land before the logo starts fading.
-      requestAnimationFrame(() => requestAnimationFrame(fade));
-    } else {
-      setTimeout(check, 50);
-    }
-  };
-  check();
-}
 
 // Boot. Home paints first, dock with it (KING 2026-12-23):
 // the nav bar used to show alone on launch while home was
@@ -5995,13 +6003,9 @@ try {
 if (!homePainted) renderHomeShell(true);
 renderDock();
 document.body.classList.add('booted');
-// Catalog fetch starts NOW, behind the cold-start splash
-// (KING 2026-12-25): cached home is already painted under
-// it and fresh rows stream in while the logo shows, so
-// home is ready the moment the splash fades -- the splash
-// never blocks or delays home loading.
+// Catalog fetch starts NOW: cached home is already
+// painted and fresh rows stream in over it.
 loadHomeCatalogs(false);
-dismissSplash(homePainted);
 // Return-to-details (KING 2026-12-24): this boot is the
 // return from the player (home WebView was destroyed
 // during playback), so reopen the played title's details
