@@ -25,9 +25,14 @@ class ReleaseWorker(
 ) : CoroutineWorker(context, params) {
 
     override suspend fun doWork(): Result {
+        AppLogs.init(applicationContext)
+        val startedAt = System.currentTimeMillis()
         return try {
             val key = tmdbKey()
-            if (key.isEmpty()) return Result.success()
+            if (key.isEmpty()) {
+                AppLogs.log("UPDATE", "release check skipped: no TMDB key")
+                return Result.success()
+            }
             val prefs = applicationContext.getSharedPreferences("strembox_releases", Context.MODE_PRIVATE)
             val seen = prefs.getStringSet("seen", emptySet())?.toMutableSet() ?: mutableSetOf()
             val firstRun = seen.isEmpty()
@@ -57,8 +62,13 @@ class ReleaseWorker(
             }
             while (seen.size > 400) seen.remove(seen.first())
             prefs.edit().putStringSet("seen", seen).apply()
+            AppLogs.log("UPDATE", "release check done notified=" + notified +
+                " firstRun=" + firstRun + " ms=" +
+                (System.currentTimeMillis() - startedAt))
             Result.success()
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            AppLogs.log("UPDATE", "release check fail " +
+                (t.message ?: t.javaClass.simpleName))
             Result.retry()
         }
     }

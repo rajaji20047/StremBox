@@ -9,10 +9,15 @@ import java.util.Locale
 
 /**
  * In-app function log, separate from Player Logs (KING
- * 2026-12-24: app function logs, but separate). Catalog
- * loads, addon add/fetch, details open and page errors
- * land here so a home/addon problem is evidence he can
- * copy from Settings > Diagnostic > App Logs.
+ * 2026-12-24: app function logs, but separate; KING
+ * 2026-12-25: every app process except the player).
+ * Home/catalog, search, details/metadata, addon and CS3
+ * repo/plugin/provider work, link fetching, settings,
+ * DNS, update, library/CW actions and app errors land
+ * here as operation summaries with timing, so a problem
+ * is evidence he can copy from Settings > Diagnostic >
+ * App Logs. Render/scroll/prefetch/image noise stays out
+ * so the file does not fill with spam.
  *
  * Same shape as PlayerLogs: file-backed in filesDir,
  * capped at 256 KB (oldest lines dropped, newest

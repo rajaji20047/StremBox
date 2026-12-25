@@ -30,6 +30,14 @@ class CloudflareKiller : Interceptor {
         private val errorCodes = setOf(403, 503)
         private val cloudflareServers = setOf("cloudflare-nginx", "cloudflare")
 
+        // Solved cf_clearance cookies shared by every
+        // instance (KING 2026-12-25): plugins create a new
+        // CloudflareKiller per provider/op, so a per-instance
+        // map lost the solve and the captcha dialog came
+        // back on every poster/title.
+        val sharedCookies: MutableMap<String, Map<String, String>> =
+            ConcurrentHashMap()
+
         fun parseCookieMap(cookie: String): Map<String, String> =
             cookie.split(';').mapNotNull { entry ->
                 val separator = entry.indexOf('=')
@@ -40,11 +48,15 @@ class CloudflareKiller : Interceptor {
             }.toMap()
     }
 
-    init {
-        safe { CookieManager.getInstance().removeAllCookies(null) }
-    }
-
-    val savedCookies: MutableMap<String, Map<String, String>> = ConcurrentHashMap()
+    // No cookie wipe on init (KING 2026-12-25): this used
+    // to removeAllCookies() in init, so every new instance
+    // erased the cf_clearance the user had just solved in
+    // the captcha dialog -- XDMovies asked again on every
+    // poster. WebView cookies now persist, so one solve
+    // covers the whole session (and later launches until
+    // Cloudflare expires the clearance itself).
+    val savedCookies: MutableMap<String, Map<String, String>>
+        get() = sharedCookies
 
     fun getCookieHeaders(url: String): Headers {
         val userAgentHeaders = WebViewResolver.webViewUserAgent?.let { mapOf("user-agent" to it) }.orEmpty()
@@ -54,7 +66,19 @@ class CloudflareKiller : Interceptor {
 
     override fun intercept(chain: Interceptor.Chain): Response = runBlocking {
         val request = chain.request()
-        savedCookies[request.url.host]?.let { return@runBlocking proceed(request, it) }
+        savedCookies[request.url.host]?.let { saved ->
+            val solved = proceed(request, saved)
+            if (solved.header("Server") !in cloudflareServers ||
+                solved.code !in errorCodes
+            ) {
+                return@runBlocking solved
+            }
+            // Clearance expired/rejected: drop it and fall
+            // through to a fresh solve instead of handing
+            // the plugin a dead 403 forever.
+            solved.close()
+            savedCookies.remove(request.url.host)
+        }
 
         val response = chain.proceed(request)
         if (response.header("Server") !in cloudflareServers || response.code !in errorCodes) {
@@ -77,7 +101,12 @@ class CloudflareKiller : Interceptor {
     private fun trySolveWithSavedCookies(request: Request): Boolean =
         getWebViewCookie(request.url.toString())?.let { cookie ->
             cookie.contains("cf_clearance").also { solved ->
-                if (solved) savedCookies[request.url.host] = parseCookieMap(cookie)
+                if (solved) {
+                    savedCookies[request.url.host] = parseCookieMap(cookie)
+                    // Persist to disk so the solve survives
+                    // an app restart, not just this session.
+                    safe { CookieManager.getInstance().flush() }
+                }
             }
         } ?: false
 

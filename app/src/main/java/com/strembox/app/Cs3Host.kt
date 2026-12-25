@@ -18,6 +18,7 @@ import com.lagradost.cloudstream3.MainPageRequest
 import com.lagradost.cloudstream3.MovieLoadResponse
 import com.lagradost.cloudstream3.MovieSearchResponse
 import com.lagradost.cloudstream3.SearchResponse
+import com.lagradost.cloudstream3.SettingsJson
 import com.lagradost.cloudstream3.TvSeriesLoadResponse
 import com.lagradost.cloudstream3.TvSeriesSearchResponse
 import com.lagradost.cloudstream3.TvType
@@ -103,6 +104,7 @@ object Cs3Host {
     // vendor killer counted the app. Episode-switch fetches
     // run in the player process on its own client, untouched.
     fun cancelNetwork() {
+        AppLogs.log("CS3", "network cancel (player open)")
         runCatching { app.baseClient.dispatcher.cancelAll() }
     }
 
@@ -116,6 +118,7 @@ object Cs3Host {
         if (!hostReady) return
         runCatching { app.baseClient.dispatcher.cancelAll() }
         runCatching { app.initClient(ctx.applicationContext) }
+            .onSuccess { AppLogs.log("CS3", "dns refresh ok") }
             .onFailure { AppLogs.log("CS3", "dns refresh fail: " + it.message) }
     }
 
@@ -128,7 +131,42 @@ object Cs3Host {
     private fun fileFor(ctx: Context, id: String): File =
         File(dir(ctx), id.replace(Regex("[^A-Za-z0-9._-]"), "_") + ".cs3")
 
+    // Adult content (KING 2026-12-25): some plugins check
+    // MainAPI.settingsForProvider.enableAdult and throw
+    // "Content blocked by the NSFW filter" when it is off.
+    // The host never set it, so it stayed at the library
+    // default (off) with no way to turn it on. Settings
+    // toggle drives it now; default off, KING turns it on.
+    // Multi-process prefs + commit: episode-switch link
+    // fetch runs in the player process and must read the
+    // same value.
+    fun adultEnabled(ctx: Context): Boolean =
+        ctx.getSharedPreferences(
+            "cs3_settings",
+            Context.MODE_PRIVATE or Context.MODE_MULTI_PROCESS,
+        ).getBoolean("adult_content", false)
+
+    fun setAdultEnabled(ctx: Context, on: Boolean) {
+        ctx.getSharedPreferences(
+            "cs3_settings",
+            Context.MODE_PRIVATE or Context.MODE_MULTI_PROCESS,
+        ).edit().putBoolean("adult_content", on).commit()
+        AppLogs.log("SETTINGS", "adult content=" + if (on) "on" else "off")
+        applyAdultSetting(ctx)
+    }
+
+    private fun applyAdultSetting(ctx: Context) {
+        runCatching {
+            MainAPI.settingsForProvider =
+                SettingsJson(enableAdult = adultEnabled(ctx))
+        }
+    }
+
     private fun prepare(ctx: Context) {
+        // Every op, not just first init: a Settings toggle
+        // (or the player process starting later) must take
+        // effect on the very next plugin call, no restart.
+        applyAdultSetting(ctx)
         val identity = identity(ctx)
         CloudStreamApp.context = identity
         setContext(WeakReference(identity))
@@ -136,7 +174,12 @@ object Cs3Host {
             // If init fails, do not set hostReady true; otherwise
             // the NiceHttp client is never created and every
             // catalog/link fetch keeps failing.
+            val initStartedAt = System.currentTimeMillis()
             val ok = runCatching { app.initClient(ctx.applicationContext) }
+                .onSuccess {
+                    AppLogs.log("CS3", "host init ok ms=" +
+                        (System.currentTimeMillis() - initStartedAt))
+                }
                 .onFailure { AppLogs.log("CS3", "initClient fail: " + it.message) }
                 .isSuccess
             // 30s, not 60: a dead/blocked host burned a full
@@ -163,6 +206,16 @@ object Cs3Host {
         // dropped and the catalog lost despite succeeding.
         val enqueuedAt = System.currentTimeMillis()
         pool.execute {
+            val startedAt = System.currentTimeMillis()
+            val queueMs = startedAt - enqueuedAt
+            val who = listOf(req.optString("name"), req.optString("provider"))
+                .filter { it.isNotBlank() }.joinToString("/")
+            // Install timing evidence (KING 2026-12-25): the
+            // queue wait is part of why install feels slow.
+            if (op == "install" || queueMs >= 1000) {
+                AppLogs.log("CS3", "op start " + op + " " + who +
+                    " queueMs=" + queueMs)
+            }
             val out = try {
                 // Live catalog (KING 2026-12-23): mainPage emits
                 // each section as it lands on this same request
@@ -174,12 +227,21 @@ object Cs3Host {
             } catch (t: Throwable) {
                 AppLogs.log(
                     "CS3",
-                    "op fail: " + (t.message ?: t.javaClass.simpleName),
+                    "op fail " + op + " " + who + " ms=" +
+                        (System.currentTimeMillis() - startedAt) + ": " +
+                        (t.message ?: t.javaClass.simpleName),
                 )
                 val chain = generateSequence(t) { it.cause }.take(4)
                     .map { it.message ?: it.javaClass.simpleName }.distinct()
                     .joinToString(" <- ")
                 JSONObject().put("ok", false).put("error", chain)
+            }
+            if (op == "install" || op == "remove" || op == "providers" ||
+                op == "load" || op == "settings"
+            ) {
+                AppLogs.log("CS3", "op done " + op + " " + who +
+                    " ok=" + out.optBoolean("ok") + " ms=" +
+                    (System.currentTimeMillis() - startedAt))
             }
             reply(requestId, out.toString())
         }
@@ -207,6 +269,7 @@ object Cs3Host {
     }
 
     private fun install(ctx: Context, req: JSONObject): JSONObject {
+        val installStartedAt = System.currentTimeMillis()
         val id = req.getString("id")
         val url = req.getString("url")
         require(url.startsWith("http://") || url.startsWith("https://")) { "Invalid plugin URL" }
@@ -228,11 +291,15 @@ object Cs3Host {
             )
             .header("Accept", "*/*")
             .build()
+        val downloadStartedAt = System.currentTimeMillis()
         client.newCall(request).execute().use { response ->
             require(response.isSuccessful) { "Download failed HTTP ${response.code}" }
             val body = response.body ?: error("Download failed: empty body")
             body.byteStream().use { input -> tmp.outputStream().use { input.copyTo(it) } }
         }
+        AppLogs.log("CS3", "install " + req.optString("name", id) +
+            " download bytes=" + tmp.length() + " ms=" +
+            (System.currentTimeMillis() - downloadStartedAt))
         // .cs3 = zip: manifest.json + classes.dex are both required,
         // and pluginClassName must not be empty. A bad file must not kill
         // the running plugin, so check before swapping.
@@ -245,6 +312,9 @@ object Cs3Host {
                 "Invalid plugin file: no pluginClassName"
             }
         }
+        AppLogs.log("CS3", "install " + req.optString("name", id) +
+            " validate ok ms=" +
+            (System.currentTimeMillis() - installStartedAt))
         unload(id)
         bak.delete()
         val hadOld = dest.exists()
@@ -257,7 +327,12 @@ object Cs3Host {
             // Android 14+: a dynamically loaded dex must be
             // read-only, otherwise loading fails.
             dest.setReadOnly()
+            val loadStartedAt = System.currentTimeMillis()
             val loadedPlugin = loadPlugin(ctx, id, req.optString("name", id), url)
+            AppLogs.log("CS3", "install " + req.optString("name", id) +
+                " load providers=" + loadedPlugin.providers.size +
+                " loadMs=" + (System.currentTimeMillis() - loadStartedAt) +
+                " totalMs=" + (System.currentTimeMillis() - installStartedAt))
             bak.delete()
             return JSONObject().put("ok", true)
                 .put("providers", providerNames(loadedPlugin))
@@ -284,6 +359,7 @@ object Cs3Host {
         File(f.parentFile, f.name + ".bak").delete()
         File(dir(ctx), "native/" + id.replace(Regex("[^A-Za-z0-9._-]"), "_"))
             .deleteRecursively()
+        AppLogs.log("CS3", "plugin removed " + req.optString("name", id))
         return JSONObject().put("ok", true)
     }
 
@@ -309,6 +385,7 @@ object Cs3Host {
     }
 
     private fun loadPluginLocked(ctx: Context, id: String, name: String, url: String?): Loaded {
+        val loadStartedAt = System.currentTimeMillis()
         val file = fileFor(ctx, id)
         require(file.isFile) { "Plugin not installed" }
         // Android 14+ dynamic dex and Android 17 native libs
@@ -324,6 +401,8 @@ object Cs3Host {
         // Extract the plugin's bundled native libs (jni/<abi>/*.so)
         // into the library search path; otherwise loadLibrary fails.
         val nativeDir = extractNativeLibs(ctx, id, file)
+        AppLogs.log("CS3", "plugin load " + name + " manifest/native ms=" +
+            (System.currentTimeMillis() - loadStartedAt))
         val optimizedDir = File(ctx.codeCacheDir, "cs3").apply { mkdirs() }
         val loader = DexClassLoader(
             file.absolutePath,
@@ -336,6 +415,8 @@ object Cs3Host {
         @Suppress("UNCHECKED_CAST")
         val instance = (cls as Class<out BasePlugin>).getDeclaredConstructor().newInstance()
         instance.filename = file.absolutePath
+        AppLogs.log("CS3", "plugin load " + name + " dex/class ms=" +
+            (System.currentTimeMillis() - loadStartedAt))
         val identity = identity(ctx)
         CloudStreamApp.context = identity
         setContext(WeakReference(identity))
@@ -368,6 +449,8 @@ object Cs3Host {
         } finally {
             PluginManager.currentlyLoading = null
         }
+        AppLogs.log("CS3", "plugin load " + name + " plugin load() ms=" +
+            (System.currentTimeMillis() - loadStartedAt))
         val providers = APIHolder.allProviders
             .filter { it !in before || it.sourcePlugin == file.absolutePath }
             .distinct()
@@ -383,6 +466,9 @@ object Cs3Host {
         runCatching { APIHolder.initAll() }
         val lp = Loaded(file, instance, providers)
         synchronized(loaded) { loaded[id] = lp }
+        AppLogs.log("CS3", "plugin load " + name + " done providers=" +
+            providers.size + " init/total ms=" +
+            (System.currentTimeMillis() - loadStartedAt))
         return lp
     }
 
@@ -436,7 +522,11 @@ object Cs3Host {
     }
 
     private fun providers(ctx: Context, req: JSONObject): JSONObject {
+        val startedAt = System.currentTimeMillis()
         val lp = loadPlugin(ctx, req.getString("id"), req.optString("name"), null)
+        AppLogs.log("CS3", "providers " + req.optString("name") +
+            " count=" + lp.providers.size + " ms=" +
+            (System.currentTimeMillis() - startedAt))
         return JSONObject().put("ok", true).put("providers", providerNames(lp))
     }
 
@@ -478,6 +568,7 @@ object Cs3Host {
         emit: (JSONObject) -> Unit,
         enqueuedAt: Long,
     ): JSONObject {
+        val startedAt = System.currentTimeMillis()
         val api = api(ctx, req)
         val page = req.optInt("page", 1)
         val rows = JSONArray()
@@ -605,8 +696,9 @@ object Cs3Host {
             for (slot in landedRows) {
                 slot?.forEach { rows.put(it) }
             }
-            AppLogs.log("CS3", "mainPage " + api.name + " rows=" + rows.length() +
-                " items=" + itemCount)
+            AppLogs.log("CS3", "mainPage " + api.name + " page=" + page +
+                " rows=" + rows.length() + " items=" + itemCount +
+                " ms=" + (System.currentTimeMillis() - startedAt))
             // If every section fails/is empty, return an error so JS
             // takes the retry + cache path and no empty catalog shows.
             if (rows.length() == 0) error("Catalog empty from " + api.name)
@@ -632,6 +724,7 @@ object Cs3Host {
     }
 
     private fun search(ctx: Context, req: JSONObject): JSONObject {
+        val startedAt = System.currentTimeMillis()
         val api = api(ctx, req)
         val query = req.getString("query")
         val budget = (api.searchTimeoutMs ?: 45000L).coerceIn(10000L, 90000L)
@@ -663,11 +756,13 @@ object Cs3Host {
         } ?: emptyList()
         val items = JSONArray()
         results.forEach { items.put(itemJson(it, req.getString("id"), api.name)) }
-        AppLogs.log("CS3", "search " + api.name + " items=" + items.length())
+        AppLogs.log("CS3", "search " + api.name + " items=" + items.length() +
+            " ms=" + (System.currentTimeMillis() - startedAt))
         return JSONObject().put("ok", true).put("items", items)
     }
 
     private fun load(ctx: Context, req: JSONObject): JSONObject {
+        val startedAt = System.currentTimeMillis()
         val api = api(ctx, req)
         val resp: LoadResponse = runBlocking {
             withTimeout((api.loadTimeoutMs ?: 60000L).coerceIn(10000L, 110000L)) { api.load(req.getString("url")) }
@@ -708,6 +803,11 @@ object Cs3Host {
             recs.put(itemJson(it, req.getString("id"), api.name))
         }
         out.put("recommendations", recs)
+        AppLogs.log("CS3", "load " + api.name + " " + typeName(resp.type) +
+            " \"" + resp.name.take(60) + "\" episodes=" +
+            (out.optJSONArray("episodes")?.length() ?: 0) +
+            " recs=" + recs.length() + " ms=" +
+            (System.currentTimeMillis() - startedAt))
         return out
     }
 
@@ -736,6 +836,7 @@ object Cs3Host {
     }
 
     private fun links(ctx: Context, req: JSONObject): JSONObject {
+        val startedAt = System.currentTimeMillis()
         val api = api(ctx, req)
         val found = mutableListOf<JSONObject>()
         val subs = mutableListOf<JSONObject>()
@@ -813,6 +914,8 @@ object Cs3Host {
         val arr = JSONArray()
         synchronized(found) { found.forEach { arr.put(it) } }
         AppLogs.log("CS3", "links " + api.name + " count=" + arr.length() +
+            " subs=" + subs.size + " ms=" +
+            (System.currentTimeMillis() - startedAt) +
             if (partial) " partial" else "")
         val sarr = JSONArray()
         synchronized(subs) { subs.forEach { sarr.put(it) } }
@@ -828,6 +931,7 @@ object Cs3Host {
         val plugin = lp.instance as? Plugin
         val open = plugin?.openSettings
             ?: return JSONObject().put("ok", false).put("error", "No plugin settings")
+        AppLogs.log("CS3", "plugin settings open " + req.optString("name"))
         activity.runOnUiThread { runCatching { open(activity) } }
         return JSONObject().put("ok", true)
     }

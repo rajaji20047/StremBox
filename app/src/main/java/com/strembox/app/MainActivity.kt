@@ -45,6 +45,16 @@ class MainActivity : AppCompatActivity() {
     // so an AbortSignal in the page cancels the real call.
     private val httpFetchCalls =
         java.util.concurrent.ConcurrentHashMap<String, okhttp3.Call>()
+    // Prefetch can fail the same host for many titles at
+    // once: one NET line a minute per host/status, not spam.
+    private val netLogAt =
+        java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private fun logNetOnce(key: String, message: String) {
+        val now = System.currentTimeMillis()
+        if (now - (netLogAt[key] ?: 0L) < 60_000L) return
+        netLogAt[key] = now
+        AppLogs.log("NET", message)
+    }
     private var resumed = false
     private var homeRendererDead = false
     private var playerLaunching = false
@@ -352,11 +362,16 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         resumed = true
+        AppLogs.log("APP", "resume homeRendererDead=" + homeRendererDead)
         if (homeRendererDead) {
             homeRendererDead = false
             webView = createWebView()
             setContentView(webView)
-            webView.loadUrl("file:///android_asset/index.html")
+            // Return from the player (KING 2026-12-25): no
+            // logo splash on the way back -- the page skips
+            // it and paints cached home/details directly.
+            // The destroy-during-playback shed above stays.
+            webView.loadUrl("file:///android_asset/index.html#return")
             return
         }
         if (::webView.isInitialized) {
@@ -386,6 +401,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        AppLogs.log("APP", "pause playerLaunching=" + playerLaunching)
         resumed = false
         if (::webView.isInitialized && !homeRendererDead) {
             setRendererBound(false)
@@ -460,6 +476,7 @@ class MainActivity : AppCompatActivity() {
             val uri = Uri.parse(rawUrl.trim())
             // Only web/magnet links open externally; intent://, file://, etc. do not.
             if (uri.scheme?.lowercase() !in setOf("http", "https", "magnet")) {
+                AppLogs.log("APP", "external open blocked scheme=" + uri.scheme)
                 Toast.makeText(this, "No app available to open link", Toast.LENGTH_SHORT).show()
                 return
             }
@@ -467,7 +484,9 @@ class MainActivity : AppCompatActivity() {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             startActivity(intent)
-        } catch (_: Throwable) {
+            AppLogs.log("APP", "external open " + uri.scheme + "://" + (uri.host ?: ""))
+        } catch (t: Throwable) {
+            AppLogs.log("APP", "external open fail " + (t.message ?: t.javaClass.simpleName))
             Toast.makeText(this, "No app available to open link", Toast.LENGTH_SHORT).show()
         }
     }
@@ -525,6 +544,8 @@ class MainActivity : AppCompatActivity() {
     // Details share: poster image + title name, no IMDb id
     // (KING 2026-12-22).
     private fun shareTitlePoster(title: String, posterUrl: String) {
+        AppLogs.log("APP", "share title \"" + title.take(60) + "\" poster=" +
+            posterUrl.startsWith("http"))
         Thread {
             var file: File? = null
             try {
@@ -545,7 +566,10 @@ class MainActivity : AppCompatActivity() {
                         file = File(dir, "poster.jpg").apply { writeBytes(bytes) }
                     }
                 }
-            } catch (_: Throwable) {}
+            } catch (t: Throwable) {
+                AppLogs.log("APP", "share poster fetch fail " +
+                    (t.message ?: t.javaClass.simpleName))
+            }
             runOnUiThread {
                 try {
                     val intent = Intent(Intent.ACTION_SEND).apply {
@@ -742,6 +766,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun probeLinks(requestId: String, json: String) {
         Thread {
+            val probeStartedAt = System.currentTimeMillis()
             val results = JSONArray()
             try {
                 val arr = JSONArray(json)
@@ -774,8 +799,17 @@ class MainActivity : AppCompatActivity() {
                         if (slot != null) results.put(slot)
                     }
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                AppLogs.log("LINKS", "probe fail " +
+                    (t.message ?: t.javaClass.simpleName))
             }
+            var probeOk = 0
+            for (i in 0 until results.length()) {
+                if (results.optJSONObject(i)?.optBoolean("ok") == true) probeOk++
+            }
+            AppLogs.log("LINKS", "probe done ok=" + probeOk + "/" +
+                results.length() + " ms=" +
+                (System.currentTimeMillis() - probeStartedAt))
             runOnUiThread {
                 if (::webView.isInitialized) {
                     webView.evaluateJavascript(
@@ -811,8 +845,10 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+        val fetchStartedAt = System.currentTimeMillis()
         val req = runCatching { JSONObject(json) }.getOrNull()
         val url = req?.optString("url", "").orEmpty().trim()
+        val fetchHost = runCatching { Uri.parse(url).host ?: "" }.getOrDefault("")
         if (req == null ||
             (!url.startsWith("http://", true) && !url.startsWith("https://", true))
         ) {
@@ -873,6 +909,10 @@ class MainActivity : AppCompatActivity() {
         httpFetchCalls[requestId] = call
         call.enqueue(object : okhttp3.Callback {
             override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
+                logNetOnce("fail|" + fetchHost,
+                    "fetch fail " + fetchHost + " ms=" +
+                        (System.currentTimeMillis() - fetchStartedAt) + " " +
+                        (e.message ?: "network"))
                 reply(JSONObject().put("error", e.message ?: "network"))
             }
 
@@ -916,6 +956,12 @@ class MainActivity : AppCompatActivity() {
                     if (!outHeaders.has("content-length")) {
                         outHeaders.put("content-length", bytes.size.toString())
                     }
+                    if (it.code >= 400) {
+                        logNetOnce("http|" + it.code + "|" + fetchHost,
+                            "fetch HTTP " + it.code + " " + fetchHost +
+                                " ms=" +
+                                (System.currentTimeMillis() - fetchStartedAt))
+                    }
                     reply(
                         JSONObject()
                             .put("status", it.code)
@@ -931,6 +977,7 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun finishApp() {
+            AppLogs.log("APP", "finish requested")
             runOnUiThread { finish() }
         }
 
@@ -985,9 +1032,22 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun getDnsOptions(): String = DnsSettings.optionsJson(this@MainActivity)
 
+        // Adult content toggle (KING 2026-12-25): drives
+        // the CS3 plugin NSFW gate, default off.
+        @JavascriptInterface
+        fun getAdultContent(): Boolean =
+            Cs3Host.adultEnabled(this@MainActivity)
+
+        @JavascriptInterface
+        fun setAdultContent(on: Boolean): Boolean {
+            Cs3Host.setAdultEnabled(this@MainActivity, on)
+            return true
+        }
+
         @JavascriptInterface
         fun setDnsProvider(id: String): Boolean {
             val ok = DnsSettings.set(this@MainActivity, id)
+            AppLogs.log("DNS", "pick " + id + " ok=" + ok)
             if (ok) Cs3Host.refreshDns(this@MainActivity)
             return ok
         }
@@ -1007,7 +1067,15 @@ class MainActivity : AppCompatActivity() {
         ) {
             if (url.isBlank()) return
             val scheme = Uri.parse(url.trim()).scheme?.lowercase()
-            if (!isExternal && scheme !in setOf("http", "https", "rtsp")) return
+            if (!isExternal && scheme !in setOf("http", "https", "rtsp")) {
+                AppLogs.log("LINKS", "launch blocked scheme=" + scheme +
+                    " title=\"" + title.take(60) + "\"")
+                return
+            }
+            AppLogs.log("LINKS", "launch " +
+                (if (isExternal) "external" else "player") + " " + scheme +
+                "://" + (Uri.parse(url.trim()).host ?: "") +
+                " title=\"" + title.take(60) + "\"")
             runOnUiThread {
                 if (isExternal) {
                     openExternalVideo(url, title)
@@ -1120,8 +1188,11 @@ class MainActivity : AppCompatActivity() {
                     }
                     val dm = getSystemService(Context.DOWNLOAD_SERVICE) as android.app.DownloadManager
                     dm.enqueue(req)
+                    AppLogs.log("UPDATE", "download queued")
                     Toast.makeText(this@MainActivity, "Downloading update…", Toast.LENGTH_SHORT).show()
-                } catch (_: Throwable) {
+                } catch (t: Throwable) {
+                    AppLogs.log("UPDATE", "download fail, external fallback " +
+                        (t.message ?: t.javaClass.simpleName))
                     openExternalUrl(url)
                 }
             }
@@ -1138,6 +1209,7 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun clearProgress(key: String) {
+            AppLogs.log("CW", "progress cleared")
             PlayerPrefs.clearProgress(this@MainActivity, key)
         }
 
@@ -1165,6 +1237,7 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun clearCache() {
+            AppLogs.log("SETTINGS", "clear webview cache")
             runOnUiThread {
                 // Only the WebView HTTP cache (disk + RAM); local storage,
                 // addons, settings and Continue Watching are not wiped.
@@ -1237,6 +1310,7 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun setHwDecodeMpv(on: Boolean) {
+            AppLogs.log("SETTINGS", "decoder=" + if (on) "auto" else "sw")
             PlayerPrefs.setHwDecodeMpv(this@MainActivity, on)
         }
 

@@ -9,8 +9,12 @@ const STORE_KEY = 'strembox_state_v1';
 const native = window.Native || null;
 
 // App function logs (Settings > Diagnostic > App Logs,
-// separate from Player Logs): catalog, addon, details
-// and page errors, so a home/addon problem is evidence.
+// separate from Player Logs; KING 2026-12-25: every app
+// process except the player): home/catalog, search,
+// details/metadata, addon/CS3, links, settings, DNS,
+// update, library/CW and page errors, as operation
+// summaries with timing. Render/scroll/prefetch noise
+// stays out so the capped file does not fill with spam.
 function appLog(tag, message) {
   try { native?.logApp?.(tag, String(message)); } catch (_) {}
 }
@@ -25,7 +29,7 @@ window.addEventListener('unhandledrejection', (e) => {
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '2.2.6'; } catch (_) { return '2.2.6'; }
+  try { return native?.getAppVersion?.() || '2.2.7'; } catch (_) { return '2.2.7'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -195,7 +199,9 @@ let catalogRefreshing = false; // catalog refresh in flight: refresh button spin
 const seriesEpisodesMap = new Map(); // 'series:<id>' -> { seriesId, seriesName, background, videos }
 let heroItems = [];
 let heroIdx = 0;
-let heroIntroShown = false; // enhanced poster reveal: first app open only
+// Player return (#return): home paints settled, no intro
+// replay -- the logo/intro is for a cold start only.
+let heroIntroShown = location.hash === '#return';
 let heroTimer = null;
 let searchTimer = null;
 let homeCs3SearchTimer = null;
@@ -1700,6 +1706,7 @@ function openCategoriesSheet() {
   $$('[data-genre-pick]', layer).forEach((b) => {
     b.addEventListener('click', () => {
       selectedGenre = b.dataset.genrePick || '';
+      appLog('HOME', 'genre=' + (selectedGenre || 'all'));
       pop(true);
       loadHomeCatalogs(false);
     });
@@ -2068,7 +2075,9 @@ function paintHomeCs3Items(items, label, query, partial = false) {
     homeCs3ResultsVisible());
 }
 async function runHomeCs3Search(query, gen) {
+  const searchStartedAt = Date.now();
   const t = homeCs3SearchTarget();
+  appLog('SEARCH', 'home cs3 "' + query + '" target=' + (t.label || 'none'));
   if (!t.plugin) {
     homeCs3SearchState = 'msg';
     paintHomeCs3Results('<p class="homeCs3Msg">No CS3 plugin active on home.</p>',
@@ -2114,10 +2123,14 @@ async function runHomeCs3Search(query, gen) {
     });
     const items = Array.isArray(out) ? out : (out?.items || []);
     const label = (!Array.isArray(out) && out?.provider) || t.label;
+    appLog('SEARCH', 'home cs3 done items=' + items.length +
+      ' provider=' + label + ' ms=' + (Date.now() - searchStartedAt));
     if (!stillMine(label)) return;
     pendingPartial = null;
     paintHomeCs3Items(items, label, query, false);
-  } catch (_) {
+  } catch (e) {
+    appLog('SEARCH', 'home cs3 fail ms=' + (Date.now() - searchStartedAt) +
+      ' ' + ((e && e.message) || e));
     pendingPartial = null;
     if (!stillMine()) return;
     homeCs3SearchState = 'error';
@@ -2414,6 +2427,7 @@ let playerOpen = false;
 let catalogDeferred = false;
 let catalogDeferredForce = false;
 window.onPlayerOpen = () => {
+  appLog('APP', 'player open: home background work paused');
   playerOpen = true;
   // Shed home in-memory caches before the playback peak,
   // not only on a trim callback that never arrived before
@@ -2422,6 +2436,7 @@ window.onPlayerOpen = () => {
   try { window.onTrimMemory && window.onTrimMemory(); } catch (_) {}
 };
 window.onTrimMemory = () => {
+  appLog('APP', 'trim memory: caches shed');
   // Shed re-fetchable in-memory state under memory
   // pressure; painted rows stay, caches refill on use.
   try { Stremio.trimMemory && Stremio.trimMemory(); } catch (_) {}
@@ -2429,6 +2444,7 @@ window.onTrimMemory = () => {
 };
 async function loadHomeCatalogs(force = false) {
   if (playerOpen) {
+    appLog('CATALOG', 'home load deferred (player open) force=' + !!force);
     catalogDeferred = true;
     // A forced refresh asked for during playback stays
     // forced on return; downgrading it to a cached load
@@ -2439,12 +2455,16 @@ async function loadHomeCatalogs(force = false) {
   // Only the newest load publishes rows; an old load
   // arriving late won't push duplicate/stale rows.
   const gen = ++homeLoadGen;
-  appLog('CATALOG', 'home load start force=' + !!force);
+  const homeStartedAt = Date.now();
+  appLog('CATALOG', 'home load start force=' + !!force +
+    ' mode=' + (mode || 'all') + ' genre=' + (selectedGenre || '-'));
   try {
     await loadHomeCatalogsInner(force, gen);
-    if (gen === homeLoadGen) appLog('CATALOG', 'home load done rows=' + homeRows.length);
+    if (gen === homeLoadGen) appLog('CATALOG', 'home load done rows=' +
+      homeRows.length + ' ms=' + (Date.now() - homeStartedAt));
   } catch (e) {
-    appLog('CATALOG', 'home load fail ' + ((e && e.message) || e));
+    appLog('CATALOG', 'home load fail ms=' + (Date.now() - homeStartedAt) +
+      ' ' + ((e && e.message) || e));
     // A failed refresh must not leave the button spinning.
     if (gen === homeLoadGen) setCatalogRefreshing(false);
   }
@@ -2791,6 +2811,8 @@ async function loadHomeCatalogsInner(force, gen) {
 // frame the sheet closes; fresh rows swap in behind, and
 // only if they actually differ from what is already shown.
 async function switchCs3Home() {
+  const switchStartedAt = Date.now();
+  appLog('CATALOG', 'cs3 home switch start');
   syncHomeCs3SearchBar();
   const wasHome = tab === 'home';
   tab = 'home';
@@ -2862,12 +2884,16 @@ async function switchCs3Home() {
       if (gen === homeLoadGen) paint(rows, true, true);
     });
     if (gen === homeLoadGen) {
+      appLog('CATALOG', 'cs3 home switch done rows=' +
+        (fresh?.length || 0) + ' ms=' + (Date.now() - switchStartedAt));
       paint(fresh, false);
       // An empty catalog with no word looked like loading
       // forever; say it failed so refresh is the next tap.
       if (!fresh?.length) notify('Catalog failed to load');
     }
-  } catch (_) {
+  } catch (e) {
+    appLog('CATALOG', 'cs3 home switch fail ms=' +
+      (Date.now() - switchStartedAt) + ' ' + ((e && e.message) || e));
     if (gen === homeLoadGen) setCatalogRefreshing(false);
   }
 }
@@ -3021,6 +3047,7 @@ function dedupeSearchItems(list) {
 }
 
 async function runSearch(query) {
+  const searchStartedAt = Date.now();
   saveSearchHistory(query);
   const box = $('#searchResults');
   if (!box) return;
@@ -3036,7 +3063,10 @@ async function runSearch(query) {
       targets.push({ addon, cat: c });
     }
   }
+  appLog('SEARCH', 'tab "' + query + '" addonTargets=' + targets.length +
+    ' cs3Plugins=' + Cs3.installed().length);
   if (!targets.length && !Cs3.installed().length) {
+    appLog('SEARCH', 'tab no search source');
     box.innerHTML = `<p style="color:var(--dim);text-align:center;padding:40px 0;">No search-capable addons or CS3 plugins enabled.</p>`;
     return;
   }
@@ -3108,6 +3138,9 @@ async function runSearch(query) {
       .catch(() => {})
       .finally(() => { pending--; paintSoon(); }),
   ]);
+  appLog('SEARCH', 'tab done "' + query + '" items=' +
+    dedupeSearchItems(found).length + ' ms=' +
+    (Date.now() - searchStartedAt));
   paint();
 }
 
@@ -3326,8 +3359,12 @@ async function openDetail(key) {
     };
     probe.src = m.logo;
   };
+  const metaStartedAt = Date.now();
   const meta = await Stremio.fetchMeta(S.addons, type, id, base.name,
     { onPartial: applyLogo });
+  appLog('DETAILS', 'meta ' + (meta ? 'matched' : 'no match') + ' ' +
+    type + ' "' + String(base.name || '').slice(0, 60) + '" ms=' +
+    (Date.now() - metaStartedAt));
   if (!layer.isConnected) return;
   if (!meta) {
     // No meta anywhere: stop the loading text, keep catalog data.
@@ -3783,6 +3820,7 @@ function makePlayLoading(displayTitle, playKey) {
 // provider filter chips, refresh, WEB/PAGE only when nothing
 // playable exists, LAST badge, badges, external button.
 async function openEntriesPicker(displayTitle, playKey, fetchEntries) {
+  appLog('LINKS', 'picker open "' + String(displayTitle).slice(0, 60) + '"');
   closeStreamSheets();
   const lastUrl = getLastLink(playKey)?.url || '';
   let activeFilter = '';
@@ -3886,9 +3924,12 @@ async function openEntriesPicker(displayTitle, playKey, fetchEntries) {
         if (gen !== loadGen || !sheetLayer.isConnected) return;
         if (msg && !errors.includes(msg)) { errors.push(msg); paintSoon(); }
       });
+      appLog('LINKS', 'picker done count=' +
+        dedupeEntries(entries || []).length + ' force=' + !!force);
       if (gen !== loadGen || !sheetLayer.isConnected) return;
       streamChoices = dedupeEntries(entries || []);
     } catch (e) {
+      appLog('LINKS', 'picker fail ' + ((e && e.message) || e));
       if (gen !== loadGen) return;
       if (!streamChoices.length) errorMsg = e?.message || 'Failed to load streams';
     }
@@ -3940,7 +3981,11 @@ function cs3CrossOpts(mediaType, stremioId, displayTitle, playKey, imdbId, force
 async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   if (streamSheetOpen() || $('.layer.playLoading')) return;
   const eligible = streamAddons(mediaType, stremioId, imdbId);
+  appLog('LINKS', 'autoplay start ' + mediaType + ' "' +
+    String(displayTitle).slice(0, 60) + '" addons=' + eligible.length +
+    ' cs3=' + Cs3.installed().length);
   if (!eligible.length && !Cs3.installed().length) {
+    appLog('LINKS', 'autoplay no source, picker');
     openStreamPicker(mediaType, stremioId, displayTitle, playKey, imdbId);
     return;
   }
@@ -4081,6 +4126,9 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
     })(),
   ]);
   obs.disconnect();
+  appLog('LINKS', 'autoplay fetch done entries=' + entries.length +
+    ' jobs=' + done + '/' + totalJobs + ' ms=' +
+    (Date.now() - startedAt));
   if (!sheetLayer.isConnected) return;
   // Stop any still-running addon fetches; the pick is made.
   try { ctrl.abort(); } catch (_) {}
@@ -4093,6 +4141,7 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
 // (3GB cap, CW last-link exempt/first, CAM last, PAGE out,
 // duplicates out, probe for least-buffering) KING 2026-12-22.
 async function pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, onNoCandidates) {
+  const pickStartedAt = Date.now();
   const lastInfo = getLastLink(playKey);
   const lastUrl = lastInfo?.url || '';
   const isResume = !!(progressMap[playKey] && progressMap[playKey].p > 0.01);
@@ -4160,6 +4209,7 @@ async function pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, o
   if (isResume && lastBeforeCap && !candidates.includes(lastBeforeCap)) candidates.push(lastBeforeCap);
   if (!candidates.length) {
     sheetLayer.remove();
+    appLog('LINKS', 'pick no playable entries=' + entries.length);
     notify('No playable link — pick manually');
     if (onNoCandidates) onNoCandidates();
     return;
@@ -4203,7 +4253,10 @@ async function pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, o
   }
   const msg = $('#autoPlayMsg', sheetLayer);
   if (msg) msg.textContent = 'Checking fastest link…';
+  appLog('LINKS', 'pick candidates=' + candidates.length +
+    ' probe=' + probeSet.length + ' resume=' + isResume);
   const probeResults = await probeLinkLatencies(probeSet);
+  appLog('LINKS', 'pick probe done ms=' + (Date.now() - pickStartedAt));
   if (!sheetLayer.isConnected) return;
   const latencyByIndex = new Map();
   const kbpsByIndex = new Map();
@@ -4327,7 +4380,11 @@ async function playTitleAction(key, manual) {
 async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imdbId, force = false) {
   closeStreamSheets();
   const eligible = streamAddons(mediaType, stremioId, imdbId);
+  appLog('LINKS', 'stream picker open ' + mediaType + ' "' +
+    String(displayTitle).slice(0, 60) + '" addons=' + eligible.length +
+    ' cs3=' + Cs3.installed().length);
   if (!eligible.length && !Cs3.installed().length) {
+    appLog('LINKS', 'stream picker no streaming addon');
     openSheet(
       'No Streaming Addon',
       `<p class="overview">Add a Stremio streaming addon in Settings to load streams for <strong>${html(displayTitle)}</strong>.</p>
@@ -4480,6 +4537,8 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
   // Refresh runs this again in place: previous fetches abort, the box, title
   // stays exactly as it is.
   const loadStreams = async (forceFetch) => {
+    const loadStartedAt = Date.now();
+    appLog('LINKS', 'stream picker fetch force=' + !!forceFetch);
     if (abortCtrl) {
       try { abortCtrl.abort(); } catch (_) {}
     }
@@ -4542,6 +4601,8 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
       })]);
     // Loading ends only here, when every addon and CS3 fetch
     // has actually finished (KING 2026-12-23).
+    appLog('LINKS', 'stream picker done count=' + streamChoices.length +
+      ' failed=' + errors.length + ' ms=' + (Date.now() - loadStartedAt));
     if (activeStreamAbort === ctrl) {
       activeStreamAbort = null;
       paintSheet();
@@ -4564,6 +4625,8 @@ function launchStream(idx) {
   const s = entry.stream;
   const targetUrl = streamActionUrl(entry);
   if (!targetUrl) {
+    appLog('LINKS', 'launch invalid link "' +
+      String(entry.displayTitle || '').slice(0, 60) + '"');
     notify('Invalid stream link');
     return;
   }
@@ -4640,6 +4703,10 @@ function launchStream(idx) {
   }
   save();
   const episodesJson = buildSeriesLaunchPayload(entry);
+  appLog('LINKS', 'launch pick source=' +
+    (entry.addonName || entry.stream?.name || 'source') +
+    ' direct=' + isDirect + ' sources=' + directRows.length +
+    ' title="' + String(entry.displayTitle || '').slice(0, 60) + '"');
   if (isPageStream(entry)) {
     // Landing page: open in the browser, never in a player.
     notify('Opening page…');
@@ -4778,7 +4845,10 @@ function openDnsPicker() {
       const id = el.dataset.dnsPick;
       let ok = false;
       try { ok = !!native?.setDnsProvider?.(id); } catch (_) {}
-      if (!ok) { notify('Could not change DNS'); return; }
+      if (!ok) {
+        appLog('DNS', 'pick fail ' + id);
+        notify('Could not change DNS'); return;
+      }
       const picked = dnsOptions().providers.find((x) => x.id === id);
       const sub = $('#dnsSub');
       if (sub) sub.textContent = dnsSubText();
@@ -4792,6 +4862,13 @@ function openDnsPicker() {
       loadHomeCatalogs(true);
     });
   });
+}
+
+// Adult content (KING 2026-12-25): native-backed, not
+// in S -- the CS3 host reads it per plugin call (player
+// process too). Default off.
+function adultOn() {
+  try { return !!native?.getAdultContent?.(); } catch (_) { return false; }
 }
 
 function openSettings() {
@@ -4811,6 +4888,11 @@ function openSettings() {
     <h2 class="sub">CS3 Plugins</h2>
     <div class="group">
       ${btn('cs3Plugins', 'CS3 Plugins', icon('link', 22) + `<span class="flex">CS3 Plugins<small>${Cs3.installed().length} installed · ${Cs3.state().repos.length} repos</small></span>` + icon('right', 16), 'setting')}
+      <button type="button" class="setting" id="tgAdult" role="switch" aria-checked="${adultOn()}">
+        ${icon('info', 22)}
+        <span class="flex">Adult content<small>Allow CS3 plugins to show adult-flagged titles.</small></span>
+        <i class="switch${adultOn() ? ' yes' : ''}"></i>
+      </button>
     </div>
 
     <h2 class="sub">Playback</h2>
@@ -4845,7 +4927,7 @@ function openSettings() {
     <h2 class="sub">Diagnostic</h2>
     <div class="group">
       ${btn('playerLogs', 'Player Logs', icon('rows', 22) + '<span class="flex">Player Logs<small>Playback, buffering, error, reconnect and exit logs. Share as .txt or copy.</small></span>' + icon('right', 16), 'setting')}
-      ${btn('appLogs', 'App Logs', icon('rows', 22) + '<span class="flex">App Logs<small>Catalog, CS3, addon, details and app error logs. Share as .txt or copy.</small></span>' + icon('right', 16), 'setting')}
+      ${btn('appLogs', 'App Logs', icon('rows', 22) + '<span class="flex">App Logs<small>Every app process except player: home, search, details, addon, CS3, links, settings and errors. Share as .txt or copy.</small></span>' + icon('right', 16), 'setting')}
     </div>
 
     <h2 class="sub">About</h2>
@@ -4867,6 +4949,7 @@ function openSettings() {
     if (!el) return;
     el.addEventListener('click', () => {
       S[key] = !S[key];
+      appLog('SETTINGS', key + '=' + !!S[key]);
       save();
       el.setAttribute('aria-checked', String(!!S[key]));
       $('.switch', el).classList.toggle('yes', !!S[key]);
@@ -4878,6 +4961,19 @@ function openSettings() {
     const sub = $('#hwMpvSub', layer);
     if (sub) sub.textContent = decoderSubText();
     notify(on ? 'Decoder Auto' : 'Decoder SW');
+  });
+  const tgAdult = $('#tgAdult', layer);
+  if (tgAdult) tgAdult.addEventListener('click', () => {
+    const on = !adultOn();
+    let ok = false;
+    try { ok = !!native?.setAdultContent?.(on); } catch (_) {}
+    if (!ok) {
+      appLog('SETTINGS', 'adult content change fail');
+      notify('Could not change Adult content'); return;
+    }
+    tgAdult.setAttribute('aria-checked', String(on));
+    $('.switch', tgAdult).classList.toggle('yes', on);
+    notify(on ? 'Adult content on' : 'Adult content off');
   });
   wireSwitch('#tgMotion', 'reduceMotion', (on) => notify(on ? 'Reduced motion enabled' : 'Animations enabled'));
   wireSwitch('#tgHistory', 'pauseHistory', (on) => notify(on ? 'History paused' : 'History resumed'));
@@ -5092,6 +5188,7 @@ function renderCatalogManagerList(root) {
       else hs.add(entry.key);
       S.catalogPrefs.hidden = [...hs];
       const on = !hs.has(entry.key);
+      appLog('CATALOG', 'manager ' + entry.key + ' on=' + on);
       b.setAttribute('aria-checked', String(on));
       $('.switch', b)?.classList.toggle('yes', on);
       b.closest('.catCard')?.classList.toggle('hiddenCat', !on);
@@ -5106,6 +5203,7 @@ function renderCatalogManagerList(root) {
       const arr = [...S.catalogPrefs.order];
       [arr[i - 1], arr[i]] = [arr[i], arr[i - 1]];
       S.catalogPrefs.order = arr;
+      appLog('CATALOG', 'manager move up index=' + i);
       applyUpdate();
     });
   });
@@ -5117,6 +5215,7 @@ function renderCatalogManagerList(root) {
       const arr = [...S.catalogPrefs.order];
       [arr[i], arr[i + 1]] = [arr[i + 1], arr[i]];
       S.catalogPrefs.order = arr;
+      appLog('CATALOG', 'manager move down index=' + i);
       applyUpdate();
     });
   });
@@ -5129,6 +5228,7 @@ function renderCatalogManagerList(root) {
       if (!S.catalogPrefs.layout) S.catalogPrefs.layout = {};
       if (lay === 'auto') delete S.catalogPrefs.layout[entry.key];
       else S.catalogPrefs.layout[entry.key] = lay;
+      appLog('CATALOG', 'manager layout ' + entry.key + '=' + lay);
       $$('[data-cat-lay]', b.parentElement).forEach((chip) => {
         chip.classList.toggle('on', chip === b);
       });
@@ -5148,6 +5248,7 @@ function openCatalogManager() {
   );
   renderCatalogManagerList(layer);
   $('#catMgrReset', layer).addEventListener('click', () => {
+    appLog('CATALOG', 'manager reset');
     S.catalogPrefs = defaultCatalogPrefs();
     save();
     const subEl = $('#catMgrSub');
@@ -5228,6 +5329,8 @@ function openAddonsPage() {
 async function openCatalogPage(rowKey) {
   const row = homeRows.find((r) => r.key === rowKey);
   if (!row) return;
+  appLog('CATALOG', 'page open ' + row.addonName + ' "' + row.title +
+    '" items=' + row.items.length);
   const layer = openPage(
     `${row.title} (${row.addonName})`,
     `<div class="pad"><div class="grid" id="catGrid">${row.items.map((m) => posterCard(m)).join('')}</div>
@@ -5296,7 +5399,9 @@ async function openCatalogPage(rowKey) {
         }
         moreBtn.disabled = false;
         moreBtn.textContent = 'Load more';
-      } catch (_) {
+      } catch (e) {
+        appLog('CATALOG', 'page load more fail ' + row.addonName +
+          ' ' + ((e && e.message) || e));
         moreBtn.disabled = false;
         moreBtn.textContent = 'Retry';
       }
@@ -5369,6 +5474,7 @@ document.addEventListener('click', async (e) => {
 
   switch (act) {
     case 'tab':
+      appLog('APP', 'tab ' + k);
       collapseHomeCs3Search();
       if (k === 'settings') {
         openSettings();
@@ -5382,6 +5488,7 @@ document.addEventListener('click', async (e) => {
       break;
     case 'mode':
       mode = (mode === k || !k) ? '' : k;
+      appLog('HOME', 'mode=' + (mode || 'all'));
       loadHomeCatalogs(false);
       break;
     case 'categories':
@@ -5390,9 +5497,11 @@ document.addEventListener('click', async (e) => {
     case 'clearHomeFilters':
       mode = '';
       selectedGenre = '';
+      appLog('HOME', 'filters cleared');
       loadHomeCatalogs(false);
       break;
     case 'refreshHome':
+      appLog('HOME', 'refresh tap');
       loadHomeCatalogs(true);
       break;
     case 'detail':
@@ -5428,6 +5537,7 @@ document.addEventListener('click', async (e) => {
       openDnsPicker();
       break;
     case 'clearCache':
+      appLog('SETTINGS', 'clear cache tap');
       Stremio.clearCaches(true);
       Cs3.clearCaches();
       if (native?.clearCache) native.clearCache();
@@ -5442,11 +5552,15 @@ document.addEventListener('click', async (e) => {
         `<div style="text-align:center;padding:2px 0 12px;"><img src="brand.webp" alt="StremBox" style="height:42px;width:auto;max-width:80%;display:block;margin:0 auto;object-fit:contain;"></div><div class="streamLoading" id="updBox" style="text-align:center;align-items:center;">${spin}<small>Checking GitHub releases…</small></div>`,
       );
       const updBox = $('#updBox', sheetLayer);
+      const updateStartedAt = Date.now();
+      appLog('UPDATE', 'check start version=' + appVersion());
       try {
         const res = await fetch('https://api.github.com/repos/rajaji20047/StremBox/releases/latest', {
           headers: { Accept: 'application/vnd.github+json' },
         });
         if (!sheetLayer.isConnected) break;
+        appLog('UPDATE', 'check HTTP ' + res.status + ' ms=' +
+          (Date.now() - updateStartedAt));
         if (res.status === 404) {
           updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">Version ${appVersion()} · Up to date</p>
             <small style="color:var(--dim);">No new update available.</small>`;
@@ -5454,6 +5568,7 @@ document.addEventListener('click', async (e) => {
           const rel = await res.json();
           const tag = String(rel.tag_name || '').replace(/^v/i, '');
           const isNewer = tag && isNewerVersion(tag, appVersion());
+          appLog('UPDATE', 'latest=' + tag + ' newer=' + !!isNewer);
           // Changelog from the release notes (KING 2026-12-22).
           const notes = String(rel.body || '')
             .split('\n')
@@ -5474,7 +5589,9 @@ document.addEventListener('click', async (e) => {
         } else {
           throw new Error('HTTP ' + res.status);
         }
-      } catch (_) {
+      } catch (e) {
+        appLog('UPDATE', 'check fail ms=' + (Date.now() - updateStartedAt) +
+          ' ' + ((e && e.message) || e));
         if (!sheetLayer.isConnected) break;
         updBox.innerHTML = `<p style="font-weight:700;color:#fff;margin:0 0 6px;">Version ${appVersion()}</p>
           <small style="color:var(--dim);">Could not check updates right now.</small>`;
@@ -5485,6 +5602,7 @@ document.addEventListener('click', async (e) => {
       // Only this repo's release pages; no Actions/artifact links anywhere.
       const url = String(k || '');
       if (!url.startsWith('https://github.com/rajaji20047/StremBox/releases/')) break;
+      appLog('UPDATE', 'open release apk=' + url.endsWith('.apk'));
       if (url.endsWith('.apk') && native?.downloadUpdate) { native.downloadUpdate(url); notify('Downloading update…'); }
       else if (native?.openExternal) native.openExternal(url);
       else window.open(url, '_blank', 'noopener,noreferrer');
@@ -5496,6 +5614,8 @@ document.addEventListener('click', async (e) => {
       const idx = S.saved.findIndex((x) => itemKey(x) === k);
       if (idx >= 0) { S.saved.splice(idx, 1); notify('Removed from My List'); }
       else { S.saved.unshift(item); notify('Added to My List'); }
+      appLog('LIBRARY', 'my list ' + (idx >= 0 ? 'remove' : 'add') +
+        ' "' + String(item.name || '').slice(0, 60) + '"');
       saveSoon();
       const on = isSaved(k);
       b.classList.toggle('on', on);
@@ -5508,6 +5628,7 @@ document.addEventListener('click', async (e) => {
       const idx = S.liked.indexOf(k);
       if (idx >= 0) { S.liked.splice(idx, 1); notify('Removed Like'); }
       else { S.liked.push(k); notify('Liked'); }
+      appLog('LIBRARY', 'like=' + (idx < 0));
       saveSoon();
       const on = isLiked(k);
       b.classList.toggle('on', on);
@@ -5518,6 +5639,7 @@ document.addEventListener('click', async (e) => {
       const idx = S.watched.indexOf(k);
       if (idx >= 0) { S.watched.splice(idx, 1); notify('Marked unwatched'); }
       else { S.watched.push(k); notify('Marked watched'); }
+      appLog('LIBRARY', 'watched=' + (idx < 0));
       saveSoon();
       const w = isWatched(k);
       b.classList.toggle('on', w);
@@ -5552,6 +5674,7 @@ document.addEventListener('click', async (e) => {
       playContinue(k);
       break;
     case 'cwRemove': {
+      appLog('CW', 'remove tap');
       if (b.closest('.cwMenuLayer')) pop(true);
       clearContinue(k);
       notify('Removed from Continue Watching');
@@ -5568,11 +5691,13 @@ document.addEventListener('click', async (e) => {
       playContinue(k, true);
       break;
     case 'cwRestart':
+      appLog('CW', 'restart tap');
       pop(true);
       clearContinue(k);
       playContinue(k);
       break;
     case 'cwWatched': {
+      appLog('CW', 'watched tap');
       pop(true);
       const baseKey = k.includes('|') ? k.split('|')[0] : k;
       if (!S.watched.includes(baseKey)) S.watched.push(baseKey);
@@ -5590,6 +5715,8 @@ document.addEventListener('click', async (e) => {
       if (!entry) break;
       const url = streamActionUrl(entry);
       if (!url) { notify('Invalid stream link'); break; }
+      appLog('LINKS', 'external open page=' + isPageStream(entry) +
+        ' title="' + String(entry.displayTitle || '').slice(0, 60) + '"');
       notify(isPageStream(entry) ? 'Opening page…' : 'Opening external player…');
       try {
         if (isPageStream(entry) && native?.openExternal) native.openExternal(url);
@@ -5607,6 +5734,7 @@ document.addEventListener('click', async (e) => {
       const url = streamActionUrl(entry);
       if (native?.copyText) native.copyText(url);
       else if (navigator.clipboard?.writeText) navigator.clipboard.writeText(url).catch(() => {});
+      appLog('LINKS', 'stream link copied');
       notify('Stream link copied');
       break;
     }
@@ -5614,6 +5742,7 @@ document.addEventListener('click', async (e) => {
       const a = S.addons[Number(k)];
       if (!a) break;
       a.enabled = a.enabled === false;
+      appLog('ADDON', a.name + ' enabled=' + (a.enabled !== false));
       save();
       Stremio.clearCaches();
       // In place: list rebuild made the switch knob jump.
@@ -5625,6 +5754,7 @@ document.addEventListener('click', async (e) => {
       const a = S.addons[Number(k)];
       if (!a) break;
       S.addons.splice(Number(k), 1);
+      appLog('ADDON', 'removed ' + a.name);
       save();
       Stremio.clearCaches();
       renderAddonsList(topLayer());
@@ -5644,9 +5774,12 @@ document.addEventListener('click', async (e) => {
         save();
         Stremio.clearCaches();
         renderAddonsList(topLayer());
+        appLog('ADDON', 'refreshed ' + fresh.name);
         notify('Refreshed ' + fresh.name);
         loadHomeCatalogs(true);
       } catch (err) {
+        appLog('ADDON', 'refresh fail ' + a.name + ' ' +
+          ((err && err.message) || err));
         b.disabled = false;
         b.textContent = 'Refresh';
         notify('Refresh failed: ' + (err.message || 'Network error'));
@@ -5682,6 +5815,7 @@ window.handleAndroidBack = () => {
 };
 
 window.onAppResume = () => {
+  appLog('APP', 'page resume tab=' + tab + ' deferred=' + catalogDeferred);
   forceClearBackPeek();
   // Returning from minimize shouldn't reload everything
   // (KING 2026-12-22): current screen stays, only progress
@@ -5714,6 +5848,9 @@ window.onAppResume = () => {
 // still coming up. The dock stays hidden (index.html) until
 // home is in the DOM, then both show in the same paint.
 restoreCs3State();
+appLog('APP', 'boot addons=' + S.addons.length + ' cs3Installed=' +
+  (typeof Cs3 !== 'undefined' ? Cs3.installed().length : 0) +
+  ' return=' + (location.hash === '#return'));
 applyMotionPref();
 refreshProgress();
 refreshLastLinks();

@@ -11,6 +11,12 @@
    (player native, from the shared source list). */
 
 const Cs3 = (() => {
+  // App Logs (KING 2026-12-25: every app process except
+  // the player): repo/plugin/provider/catalog/search/
+  // detail/link operation summaries with timing.
+  const alog = (tag, message) => {
+    try { window.Native?.logApp?.(tag, String(message)); } catch (_) {}
+  };
   let seq = 0;
   const pending = new Map();
   const detailCache = new Map();
@@ -137,10 +143,12 @@ const Cs3 = (() => {
   // big in-memory row/search/link caches; the disk detail
   // cache stays so details still open fast on return.
   function trimMemory() {
+    alog('APP', 'cs3 trim memory');
     homeRowsMemory.clear();
     searchCache.clear(); linksCache.clear(); crossLaunch.clear();
   }
   function clearCaches() {
+    alog('CS3', 'caches cleared');
     detailCacheGen++;
     // A provider/plugin switch mid-fetch must not let the old
     // fetch be joined by the next home load or write its rows
@@ -247,8 +255,16 @@ const Cs3 = (() => {
   }
 
   async function addRepo(rawUrl) {
+    const startedAt = Date.now();
     const url = canonicalRepoUrl(rawUrl);
-    const repo = await fetchRepo(url);
+    let repo;
+    try {
+      repo = await fetchRepo(url);
+    } catch (e) {
+      alog('CS3', 'repo fetch fail ' + url + ' ms=' +
+        (Date.now() - startedAt) + ' ' + ((e && e.message) || e));
+      throw e;
+    }
     const st = state();
     // The same repo will not be added again (addon dedupe rule).
     if (!st.repos.some((r) => r.url === url)) st.repos.push({ url, name: repo.name });
@@ -275,13 +291,20 @@ const Cs3 = (() => {
       } else st.plugins.push(p);
     }
     save();
+    alog('CS3', 'repo ' + repo.name + ' plugins=' + repo.plugins.length +
+      ' ms=' + (Date.now() - startedAt));
     return repo.plugins.length;
   }
 
   async function refreshRepos() {
+    const startedAt = Date.now();
+    const repos = [...state().repos];
     // All repos at once: checking updates used to pay every
     // repo's fetch latency in sequence.
-    await Promise.allSettled([...state().repos].map((repo) => addRepo(repo.url)));
+    const settled = await Promise.allSettled(repos.map((repo) => addRepo(repo.url)));
+    alog('CS3', 'repos refresh done ok=' +
+      settled.filter((x) => x.status === 'fulfilled').length + '/' +
+      repos.length + ' ms=' + (Date.now() - startedAt));
   }
 
   const pluginRepos = (p) => (Array.isArray(p.repoUrls) && p.repoUrls.length
@@ -317,13 +340,20 @@ const Cs3 = (() => {
     try { localStorage.removeItem('strembox_cs3_home_cache'); } catch (_) {}
     clearCaches();
     save();
+    alog('CS3', 'repo removed pluginsRemoved=' + doomed.length);
     return doomed.length;
   }
 
   async function installPlugin(p) {
+    const startedAt = Date.now();
     const wasInstalled = !!p.installed;
+    alog('CS3', 'install start ' + p.name + ' update=' + wasInstalled);
     const r = await call({ op: 'install', id: p.id, name: p.name, url: p.url });
-    if (!r.ok) throw new Error(r.error || 'Install failed');
+    if (!r.ok) {
+      alog('CS3', 'install fail ' + p.name + ' ms=' +
+        (Date.now() - startedAt) + ' ' + (r.error || 'Install failed'));
+      throw new Error(r.error || 'Install failed');
+    }
     p.installed = true;
     if (p.enabled === undefined) p.enabled = true;
     p.providers = dedupeProviders(r.providers);
@@ -361,6 +391,9 @@ const Cs3 = (() => {
       if (k.startsWith(p.id + '|')) homeRowsFreshAt.delete(k);
     }
     save();
+    alog('CS3', 'install done ' + p.name + ' providers=' +
+      p.providers.length + ' active=' + (state().active === p.id) +
+      ' ms=' + (Date.now() - startedAt));
     return p;
   }
 
@@ -374,6 +407,7 @@ const Cs3 = (() => {
     clearCaches();
     if (state().active === p.id) { state().active = installed()[0]?.id || ''; state().activeProvider = ''; }
     save();
+    alog('CS3', 'plugin removed ' + p.name);
   }
 
   function artUrl(u, base) {
@@ -437,6 +471,7 @@ const Cs3 = (() => {
     if (hit) return hit;
     const task = (async () => {
       const r = await call({ op: 'providers', id: p.id, name: p.name });
+      if (!r.ok) alog('CS3', 'providers fail ' + p.name + ' ' + (r.error || ''));
       // A failed fetch must not wipe the saved provider list.
       if (r.ok && r.providers?.length) {
         p.providers = dedupeProviders(r.providers);
@@ -720,6 +755,8 @@ const Cs3 = (() => {
     };
     entry.promise = (async () => {
       const startedAt = Date.now();
+      alog('CATALOG', 'cs3 home fetch ' + p.name + '/' +
+        (activeProvider() || 'all') + ' force=' + !!force);
       let rows = await fetchHomeRowsOnce(p, emit).catch(() => []);
       // Null = no main-page provider at all; a retry fetch
       // can never produce rows, so skip straight to cache.
@@ -766,6 +803,8 @@ const Cs3 = (() => {
         rows = cachedHomeRows();
       }
       save();
+      alog('CATALOG', 'cs3 home done rows=' + rows.length +
+        ' ms=' + (Date.now() - startedAt));
       return rows;
     })();
     homeRowsInflight.set(key, entry);
@@ -791,6 +830,7 @@ const Cs3 = (() => {
   // dead poster + duplicates out. Matching/ranking happens in runSearch
   // together with addon results under one rule.
   async function searchAll(query, keepNoPoster = false) {
+    const searchStartedAt = Date.now();
     // 60s cache + inflight share: cross-link search runs on
     // every Play tap otherwise. Key carries plugin/provider
     // on-off state so a disabled provider never leaks back in.
@@ -869,6 +909,9 @@ const Cs3 = (() => {
         if (searchCache.size > 40) searchCache.delete(searchCache.keys().next().value);
         searchCache.set(cacheKey, { at: Date.now(), items });
       }
+      alog('SEARCH', 'cs3 all "' + query + '" items=' + items.length +
+        ' incomplete=' + incomplete + ' ms=' +
+        (Date.now() - searchStartedAt));
       return items;
     })();
     searchCache.set(cacheKey, { at: 0, promise: task });
@@ -885,6 +928,7 @@ const Cs3 = (() => {
   // when the search itself failed with nothing landed, so
   // the UI can say "failed" instead of a false "no results".
   async function searchActive(query, onPartial = null) {
+    const searchStartedAt = Date.now();
     const p = activePlugin();
     if (!p) return { items: [], provider: '' };
     const want = activeProvider();
@@ -1007,6 +1051,9 @@ const Cs3 = (() => {
         if (searchCache.size > 40) searchCache.delete(searchCache.keys().next().value);
         searchCache.set(cacheKey, { at: Date.now(), result });
       }
+      alog('SEARCH', 'cs3 active "' + query + '" provider=' + label +
+        ' items=' + items.length + ' incomplete=' + incomplete +
+        ' ms=' + (Date.now() - searchStartedAt));
       if (incomplete && !items.length) {
         throw new Error('Search failed');
       }
@@ -1316,6 +1363,8 @@ const Cs3 = (() => {
         if (retry && (!meta || retry.imdbId || retry.videos?.length)) meta = retry;
       }
       applyMeta(meta, r);
+      alog('DETAILS', 'cs3 meta ' + (meta ? 'matched' : 'no match') +
+        ' "' + String(item.name || '').slice(0, 60) + '"');
       persistDetailCache();
       notifyDetailMeta(cacheKey, meta);
       metaReadyResolve();
@@ -1374,7 +1423,12 @@ const Cs3 = (() => {
     return task;
   }
   async function linkEntriesOnce(plugin, provider, data, title, playKey, cacheKey, gen) {
+    const startedAt = Date.now();
     const r = await call({ op: 'links', id: plugin.id, name: plugin.name, provider, data }, 180000);
+    alog('LINKS', 'cs3 ' + plugin.name + '/' + provider + ' ok=' + !!r.ok +
+      ' count=' + (Array.isArray(r.links) ? r.links.length : 0) +
+      ' ms=' + (Date.now() - startedAt) +
+      (r.ok ? '' : ' ' + (r.error || '')));
     if (!r.ok) throw new Error(r.error || 'No links');
     const epMatch = String(playKey || '').match(/\|s(\d+)e(\d+)$/i);
     const byUrl = new Map();
@@ -1660,6 +1714,8 @@ const Cs3 = (() => {
       }
     });
     await Promise.all(workers);
+    alog('LINKS', 'cs3 cross "' + String(title).slice(0, 60) +
+      '" matches=' + matches.length + ' count=' + out.length);
     return out;
   }
   const getCrossLaunch = (baseKey) => crossLaunch.get(baseKey) || null;
@@ -1669,6 +1725,7 @@ const Cs3 = (() => {
   // gets its own plugin + every other CS3 plugin + every
   // addon. The shared picker/pick will dedupe.
   async function mergedEntries(detail, data, title, playKey, force = false, onPartial, onError) {
+    const mergedStartedAt = Date.now();
     // All sides start together and report as they land:
     // no fetch waits for another (KING 2026-12-23).
     const emit = (fresh) => {
@@ -1728,6 +1785,8 @@ const Cs3 = (() => {
       ...(addon.status === 'fulfilled' ? addon.value : []),
     ];
     for (const e of out) if (!e.imdbId && detail.imdbId) e.imdbId = detail.imdbId;
+    alog('LINKS', 'merged "' + String(title).slice(0, 60) + '" count=' +
+      out.length + ' ms=' + (Date.now() - mergedStartedAt));
     if (!out.length && cs3.status === 'rejected') throw cs3.reason;
     return out;
   }
@@ -1818,6 +1877,7 @@ function openCs3Page() {
     $$('[data-cs3-toggle]', box).forEach((b) => b.addEventListener('click', () => {
       const p = Cs3.state().plugins.find((x) => x.id === b.dataset.cs3Toggle);
       p.enabled = p.enabled === false;
+      appLog('CS3', 'plugin ' + p.name + ' enabled=' + p.enabled);
       if (!p.enabled && Cs3.state().active === p.id) {
         Cs3.state().active = Cs3.installed()[0]?.id || '';
         Cs3.state().activeProvider = '';
@@ -1859,6 +1919,7 @@ function openCs3Page() {
     btn.textContent = 'Add';
   });
   $('#cs3Refresh', layer)?.addEventListener('click', async () => {
+    appLog('CS3', 'check updates start');
     notify('Checking updates…');
     await Cs3.refreshRepos();
     // Update only if there is a new version (addon refresh
@@ -1867,6 +1928,7 @@ function openCs3Page() {
       .filter((x) => x.installed && Number(x.version) > Number(x.installedVersion || 0))
       .map((p) => Cs3.installPlugin(p)));
     Cs3.clearCaches();
+    appLog('CS3', 'check updates done');
     notify('Updated'); renderList(); loadHomeCatalogs(false);
   });
 }
@@ -1911,6 +1973,8 @@ async function openCs3PluginSettings(p) {
           !p.disabledProviders.includes(x.name));
         Cs3.state().activeProvider = next ? next.name : '';
       }
+      appLog('CS3', 'provider ' + p.name + '/' + prov.name + ' on=' +
+        !p.disabledProviders.includes(prov.name));
       save(); Cs3.clearCaches();
       try { localStorage.removeItem('strembox_cs3_home_cache'); } catch (_) {}
       render(); loadHomeCatalogs(false);
@@ -1921,6 +1985,7 @@ async function openCs3PluginSettings(p) {
   if (layer.isConnected) render();
   $('#cs3OwnSettings', layer)?.addEventListener('click', async () => {
     const r = await Cs3.call({ op: 'settings', id: p.id, name: p.name });
+    appLog('CS3', 'plugin own settings ' + p.name + ' ok=' + !!r.ok);
     if (!r.ok) notify(r.error || 'No plugin settings');
   });
 }
@@ -2001,6 +2066,7 @@ async function openCs3Switch() {
       }
       Cs3.state().active = pickId;
       Cs3.state().activeProvider = pickProv;
+      appLog('CS3', 'home pick ' + pickId + '/' + (pickProv || 'all'));
       save();
       switchCs3Home();
     }));

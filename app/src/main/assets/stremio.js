@@ -33,6 +33,21 @@ const DEFAULT_CINEMETA = {
 };
 
 const Stremio = (() => {
+  // App Logs (KING 2026-12-25: every app process except
+  // the player). Operation summaries + timing + failures
+  // only; prefetch/image/render noise stays out.
+  const alog = (tag, message) => {
+    try { window.Native?.logApp?.(tag, String(message)); } catch (_) {}
+  };
+  // Prefetch can fail the same TMDB path for many titles at
+  // once: one line a minute per path/status, not one a title.
+  const metaLogAt = new Map();
+  const alogMetaOnce = (message) => {
+    const now = Date.now();
+    if (now - (metaLogAt.get(message) || 0) < 60000) return;
+    metaLogAt.set(message, now);
+    alog('META', message);
+  };
   const catalogCache = new Map();
   const catalogFetchSeq = new Map();
   let catalogCacheGen = 0;
@@ -244,6 +259,7 @@ const Stremio = (() => {
   }
 
   async function fetchManifest(rawUrl) {
+    const manifestStartedAt = Date.now();
     const manifestUrl = normalizeAddonUrl(rawUrl);
     if (!manifestUrl) throw new Error('Invalid addon URL');
     // Hedged fetch: if the first manifest request is still
@@ -275,8 +291,12 @@ const Stremio = (() => {
     });
     const m = await hedged;
     if (!m || typeof m !== 'object' || !m.id || !m.name) {
+      alog('ADDON', 'manifest invalid ' + manifestUrl);
       throw new Error('Invalid Stremio manifest');
     }
+    alog('ADDON', 'manifest ' + m.name + ' catalogs=' +
+      (Array.isArray(m.catalogs) ? m.catalogs.length : 0) +
+      ' ms=' + (Date.now() - manifestStartedAt));
     return {
       url: manifestUrl,
       baseUrl: addonBaseUrl(manifestUrl),
@@ -344,6 +364,7 @@ const Stremio = (() => {
   }
 
   async function fetchCatalog(addon, type, catalogId, extraObj = null, useCache = true) {
+    const catalogStartedAt = Date.now();
     const url = buildCatalogUrl(addon, type, catalogId, extraObj);
     if (useCache) {
       const hit = catalogCache.get(url);
@@ -352,7 +373,16 @@ const Stremio = (() => {
     const seq = (catalogFetchSeq.get(url) || 0) + 1;
     catalogFetchSeq.set(url, seq);
     const gen = catalogCacheGen;
-    const data = await fetchJson(url, 15000);
+    let data;
+    try {
+      data = await fetchJson(url, 15000);
+    } catch (e) {
+      alog('CATALOG', 'fetch fail ' + addon.name + ' ' + type + '/' +
+        catalogId + (extraObj?.search ? ' search="' + extraObj.search + '"' : '') +
+        ' ms=' + (Date.now() - catalogStartedAt) + ' ' +
+        ((e && e.message) || e));
+      throw e;
+    }
     // Each title (type + id) once per row; if the addon
     // sends duplicates keep the first, order stays as-is.
     const seenMeta = new Set();
@@ -372,6 +402,11 @@ const Stremio = (() => {
     if (gen === catalogCacheGen && catalogFetchSeq.get(url) === seq) {
       cacheSet(catalogCache, url, { at: Date.now(), data: metas }, 40);
     }
+    alog('CATALOG', 'fetch ' + addon.name + ' ' + type + '/' + catalogId +
+      (extraObj?.search ? ' search="' + extraObj.search + '"' : '') +
+      (extraObj?.skip ? ' skip=' + extraObj.skip : '') +
+      (extraObj?.genre ? ' genre=' + extraObj.genre : '') +
+      ' items=' + metas.length + ' ms=' + (Date.now() - catalogStartedAt));
     return metas;
   }
 
@@ -406,6 +441,8 @@ const Stremio = (() => {
             if (transient) net.failed = true;
             else net.unavailable = true;
           }
+          alogMetaOnce('tmdb HTTP ' + res.status + ' ' +
+            String(path).split('?')[0].replace(/\/\d+/g, '/:id'));
           return null;
         }
         return await res.json();
@@ -415,6 +452,8 @@ const Stremio = (() => {
         // get one retry so a blip is not a 10-minute miss.
         if (attempt === 0 && Date.now() - started < 2500) { await sleep(350); continue; }
         if (net) net.failed = true;
+        alogMetaOnce('tmdb fetch fail ' +
+          String(path).split('?')[0].replace(/\/\d+/g, '/:id'));
         return null;
       } finally { clearTimeout(timer); }
     }
@@ -1508,6 +1547,7 @@ const Stremio = (() => {
   const streamInflight = new Map();
   const streamFetchGen = new Map();
   async function fetchStreamsFromAddon(addon, type, stremioId, opts = {}) {
+    const streamsStartedAt = Date.now();
     const force = !!opts.force;
     const signal = opts.signal || null;
     const fallbackImdb = opts.imdbId || '';
@@ -1517,6 +1557,8 @@ const Stremio = (() => {
       if (hit) {
         const age = Date.now() - hit.at;
         if (hit.streams.length && age < STREAM_CACHE_TTL_MS) {
+          alog('LINKS', 'addon ' + addon.name + ' cached count=' +
+            hit.streams.length);
           return { addonName: addon.name, streams: hit.streams, cached: true };
         }
         // Short negative cache: a dead/slow addon must not burn
@@ -1627,14 +1669,20 @@ const Stremio = (() => {
       }
       if (merged.length) {
         writeCache(merged, '');
+        alog('LINKS', 'addon ' + addon.name + ' count=' + merged.length +
+          ' ms=' + (Date.now() - streamsStartedAt));
         return { addonName: addon.name, streams: merged, cached: false };
       }
       if (anySuccess) {
+        alog('LINKS', 'addon ' + addon.name + ' count=0 ms=' +
+          (Date.now() - streamsStartedAt));
         // Empty success is not cached: the next tap retries
         // instead of serving a stuck empty box.
         return { addonName: addon.name, streams: [], cached: false };
       }
       const err = lastErr || new Error(`${addon.name}: No streams`);
+      alog('LINKS', 'addon ' + addon.name + ' fail ms=' +
+        (Date.now() - streamsStartedAt) + ' ' + err.message);
       // Transient failure (timeout/429/5xx/network) is not
       // negative-cached: the next tap fetches again instead
       // of failing instantly with fetching already over.
