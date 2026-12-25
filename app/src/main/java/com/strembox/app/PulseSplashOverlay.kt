@@ -3,8 +3,11 @@ package com.strembox.app
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.AnimatorSet
+import android.animation.Keyframe
 import android.animation.ObjectAnimator
+import android.animation.PropertyValuesHolder
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
@@ -20,6 +23,7 @@ import android.text.SpannableString
 import android.text.Spanned
 import android.text.style.ForegroundColorSpan
 import android.util.TypedValue
+import android.view.Choreographer
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -30,9 +34,14 @@ import android.widget.LinearLayout
 import android.widget.TextView
 
 /**
- * Hardware-accelerated native Pulse opening splash (no shine).
- * Drawn immediately inside MainActivity.onCreate() before WebView
- * finishes booting so there is zero black screen on cold start.
+ * Optimized hardware-accelerated native Pulse splash (no shine).
+ * - Renders immediately inside MainActivity.onCreate() before WebView boots.
+ * - Starts animation timing on the first real Choreographer frame after layout
+ *   so WebView creation never eats or drops the opening frames.
+ * - Scales RingView down from full 265dp size for razor-sharp edges at 120Hz.
+ * - Uses small per-child hardware layers (never a full-screen offscreen layer)
+ *   and caches Figtree Typeface instances across launches.
+ * - Releases decoded logo bitmap cleanly on exit.
  */
 class PulseSplashOverlay(
     context: Context,
@@ -47,15 +56,18 @@ class PulseSplashOverlay(
     private val wordView: TextView
     private val subView: TextView
 
+    private var ownedLogoBitmap: Bitmap? = null
     private var startedAt = 0L
     private var started = false
+    private var introStarted = false
     private var ready = false
     private var exiting = false
     private var canceled = false
     private var introSet: AnimatorSet? = null
+    private var firstFrameCallback: Choreographer.FrameCallback? = null
 
-    private val minHoldMs = 920L
-    private val safetyCapMs = 2500L
+    private val minHoldMs = 880L
+    private val safetyCapMs = 2400L
 
     private val dismissCheck = Runnable { maybeExit(false) }
     private val safetyDismiss = Runnable { maybeExit(true) }
@@ -82,52 +94,54 @@ class PulseSplashOverlay(
             ),
         )
 
-        // Icon + glow + ring centered at exact viewport center so
-        // handoff from Android 12+ system splash never jumps vertically.
+        // Centered radial crimson glow; scaled from 0.40 -> 1.18.
         glowView = GlowView(context).apply {
             alpha = 0f
-            scaleX = 0.42f
-            scaleY = 0.42f
+            scaleX = 0.40f
+            scaleY = 0.40f
+            setLayerType(View.LAYER_TYPE_HARDWARE, null)
         }
         exitContainer.addView(
             glowView,
             LayoutParams(dp(280f), dp(280f), Gravity.CENTER),
         )
 
-        ringView = RingView(context, d * 2f).apply {
+        // Full 265dp ring scaled DOWN (0.24 -> 1.0) so stroke stays razor-sharp
+        // instead of stretching blurry as it expands.
+        ringView = RingView(context, d * 2.2f).apply {
             alpha = 0f
-            scaleX = 0.60f
-            scaleY = 0.60f
+            scaleX = 0.24f
+            scaleY = 0.24f
+            setLayerType(View.LAYER_TYPE_HARDWARE, null)
         }
         exitContainer.addView(
             ringView,
-            LayoutParams(dp(100f), dp(100f), Gravity.CENTER),
+            LayoutParams(dp(265f), dp(265f), Gravity.CENTER),
         )
 
+        val iconW = dp(84f)
+        val iconH = dp(92f)
         iconView = ImageView(context).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
-            val bmp = try {
-                context.assets.open("logo.webp").use { BitmapFactory.decodeStream(it) }
-            } catch (_: Throwable) {
-                null
-            }
+            val bmp = decodeScaledLogo(context, iconW, iconH)
             if (bmp != null) {
+                ownedLogoBitmap = bmp
                 setImageBitmap(bmp)
             } else {
                 setImageResource(R.drawable.ic_launcher_foreground)
             }
-            // Start visible (alpha=1) to avoid any blink after system splash.
+            // Start visible (alpha=1) to prevent any blink after system splash.
             alpha = 1f
-            scaleX = 0.90f
-            scaleY = 0.90f
+            scaleX = 0.88f
+            scaleY = 0.88f
+            setLayerType(View.LAYER_TYPE_HARDWARE, null)
         }
         exitContainer.addView(
             iconView,
-            LayoutParams(dp(84f), dp(92f), Gravity.CENTER),
+            LayoutParams(iconW, iconH, Gravity.CENTER),
         )
 
-        val boldFace = loadFigtree(context, 800f, Typeface.BOLD)
-        val medFace = loadFigtree(context, 500f, Typeface.NORMAL)
+        val (boldFace, medFace) = getCachedTypefaces(context)
 
         val brandText = SpannableString("STREMBOX").apply {
             setSpan(
@@ -152,9 +166,10 @@ class PulseSplashOverlay(
             gravity = Gravity.CENTER
             includeFontPadding = false
             alpha = 0f
-            translationY = dp(10f).toFloat()
+            translationY = dp(9f).toFloat()
             scaleX = 0.96f
             scaleY = 0.96f
+            setLayerType(View.LAYER_TYPE_HARDWARE, null)
         }
 
         subView = TextView(context).apply {
@@ -169,6 +184,7 @@ class PulseSplashOverlay(
             translationY = dp(6f).toFloat()
             scaleX = 0.94f
             scaleY = 0.94f
+            setLayerType(View.LAYER_TYPE_HARDWARE, null)
         }
 
         val textStack = LinearLayout(context).apply {
@@ -197,7 +213,6 @@ class PulseSplashOverlay(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.CENTER,
             ).apply {
-                // Position cleanly below the centered icon.
                 topMargin = dp(86f)
             },
         )
@@ -206,10 +221,17 @@ class PulseSplashOverlay(
     fun start() {
         if (started || canceled) return
         started = true
-        startedAt = SystemClock.uptimeMillis()
         handler.postDelayed(safetyDismiss, safetyCapMs)
-        post {
-            if (!canceled && !exiting) playIntro()
+        // Wait for layout + one Choreographer frame so WebView creation on
+        // the main thread never steals or drops the opening frames.
+        postOnAnimation {
+            if (canceled || exiting) return@postOnAnimation
+            val cb = Choreographer.FrameCallback {
+                firstFrameCallback = null
+                if (!canceled && !exiting) playIntro()
+            }
+            firstFrameCallback = cb
+            Choreographer.getInstance().postFrameCallback(cb)
         }
     }
 
@@ -220,6 +242,7 @@ class PulseSplashOverlay(
             removeAndFinish()
             return
         }
+        if (!introStarted) return
         val elapsed = SystemClock.uptimeMillis() - startedAt
         val wait = minHoldMs - elapsed
         if (wait <= 0L) {
@@ -232,112 +255,128 @@ class PulseSplashOverlay(
 
     fun cancel() {
         canceled = true
+        firstFrameCallback?.let { Choreographer.getInstance().removeFrameCallback(it) }
+        firstFrameCallback = null
         handler.removeCallbacks(dismissCheck)
         handler.removeCallbacks(safetyDismiss)
         introSet?.cancel()
         introSet = null
         animate().cancel()
         exitContainer.animate().cancel()
+        releaseLayers()
     }
 
     override fun onDetachedFromWindow() {
         cancel()
+        releaseOwnedBitmap()
         super.onDetachedFromWindow()
     }
 
     private fun playIntro() {
-        val easeOut = PathInterpolator(0.22f, 1f, 0.36f, 1f)
-        val hexEase = PathInterpolator(0.16f, 1f, 0.3f, 1f)
+        if (introStarted || canceled || exiting) return
+        introStarted = true
+        startedAt = SystemClock.uptimeMillis()
 
-        val glowAlpha = ObjectAnimator.ofFloat(glowView, View.ALPHA, 0f, 1f, 0.48f).apply {
-            duration = 980L
-            interpolator = easeOut
-        }
-        val glowSX = ObjectAnimator.ofFloat(glowView, View.SCALE_X, 0.42f, 1.06f, 1.22f).apply {
-            duration = 980L
-            interpolator = easeOut
-        }
-        val glowSY = ObjectAnimator.ofFloat(glowView, View.SCALE_Y, 0.42f, 1.06f, 1.22f).apply {
-            duration = 980L
-            interpolator = easeOut
-        }
+        val smoothEase = PathInterpolator(0.16f, 1f, 0.3f, 1f)
+        val softExitEase = PathInterpolator(0.22f, 1f, 0.36f, 1f)
 
-        val ringAlpha = ObjectAnimator.ofFloat(ringView, View.ALPHA, 0.85f, 0f).apply {
-            startDelay = 80L
-            duration = 740L
-            interpolator = easeOut
+        val glowAlpha = ObjectAnimator.ofPropertyValuesHolder(
+            glowView,
+            PropertyValuesHolder.ofKeyframe(
+                View.ALPHA,
+                Keyframe.ofFloat(0f, 0f),
+                Keyframe.ofFloat(0.36f, 0.92f),
+                Keyframe.ofFloat(1f, 0.42f),
+            ),
+        ).apply {
+            duration = 1040L
+            interpolator = softExitEase
         }
-        val ringSX = ObjectAnimator.ofFloat(ringView, View.SCALE_X, 0.60f, 2.65f).apply {
-            startDelay = 80L
-            duration = 740L
-            interpolator = easeOut
-        }
-        val ringSY = ObjectAnimator.ofFloat(ringView, View.SCALE_Y, 0.60f, 2.65f).apply {
-            startDelay = 80L
-            duration = 740L
-            interpolator = easeOut
+        val glowScale = ObjectAnimator.ofPropertyValuesHolder(
+            glowView,
+            PropertyValuesHolder.ofFloat(View.SCALE_X, 0.40f, 1.05f, 1.18f),
+            PropertyValuesHolder.ofFloat(View.SCALE_Y, 0.40f, 1.05f, 1.18f),
+        ).apply {
+            duration = 1040L
+            interpolator = softExitEase
         }
 
-        val iconSX = ObjectAnimator.ofFloat(iconView, View.SCALE_X, 0.90f, 1.07f, 1f).apply {
-            duration = 500L
-            interpolator = hexEase
+        val ringAlpha = ObjectAnimator.ofPropertyValuesHolder(
+            ringView,
+            PropertyValuesHolder.ofKeyframe(
+                View.ALPHA,
+                Keyframe.ofFloat(0f, 0f),
+                Keyframe.ofFloat(0.12f, 0.82f),
+                Keyframe.ofFloat(1f, 0f),
+            ),
+        ).apply {
+            startDelay = 70L
+            duration = 780L
+            interpolator = softExitEase
         }
-        val iconSY = ObjectAnimator.ofFloat(iconView, View.SCALE_Y, 0.90f, 1.07f, 1f).apply {
-            duration = 500L
-            interpolator = hexEase
-        }
-
-        val wordAlpha = ObjectAnimator.ofFloat(wordView, View.ALPHA, 0f, 1f).apply {
-            startDelay = 180L
-            duration = 440L
-            interpolator = easeOut
-        }
-        val wordY = ObjectAnimator.ofFloat(wordView, View.TRANSLATION_Y, wordView.translationY, 0f).apply {
-            startDelay = 180L
-            duration = 440L
-            interpolator = easeOut
-        }
-        val wordSX = ObjectAnimator.ofFloat(wordView, View.SCALE_X, 0.96f, 1f).apply {
-            startDelay = 180L
-            duration = 440L
-            interpolator = easeOut
-        }
-        val wordSY = ObjectAnimator.ofFloat(wordView, View.SCALE_Y, 0.96f, 1f).apply {
-            startDelay = 180L
-            duration = 440L
-            interpolator = easeOut
+        val ringScale = ObjectAnimator.ofPropertyValuesHolder(
+            ringView,
+            PropertyValuesHolder.ofFloat(View.SCALE_X, 0.24f, 1.0f),
+            PropertyValuesHolder.ofFloat(View.SCALE_Y, 0.24f, 1.0f),
+        ).apply {
+            startDelay = 70L
+            duration = 780L
+            interpolator = softExitEase
         }
 
-        val subAlpha = ObjectAnimator.ofFloat(subView, View.ALPHA, 0f, 1f).apply {
-            startDelay = 300L
-            duration = 400L
-            interpolator = easeOut
+        val iconScale = ObjectAnimator.ofPropertyValuesHolder(
+            iconView,
+            PropertyValuesHolder.ofKeyframe(
+                View.SCALE_X,
+                Keyframe.ofFloat(0f, 0.88f),
+                Keyframe.ofFloat(0.58f, 1.055f),
+                Keyframe.ofFloat(1f, 1f),
+            ),
+            PropertyValuesHolder.ofKeyframe(
+                View.SCALE_Y,
+                Keyframe.ofFloat(0f, 0.88f),
+                Keyframe.ofFloat(0.58f, 1.055f),
+                Keyframe.ofFloat(1f, 1f),
+            ),
+        ).apply {
+            duration = 560L
+            interpolator = smoothEase
         }
-        val subY = ObjectAnimator.ofFloat(subView, View.TRANSLATION_Y, subView.translationY, 0f).apply {
-            startDelay = 300L
-            duration = 400L
-            interpolator = easeOut
+
+        val wordAnim = ObjectAnimator.ofPropertyValuesHolder(
+            wordView,
+            PropertyValuesHolder.ofFloat(View.ALPHA, 0f, 1f),
+            PropertyValuesHolder.ofFloat(View.TRANSLATION_Y, wordView.translationY, 0f),
+            PropertyValuesHolder.ofFloat(View.SCALE_X, 0.96f, 1f),
+            PropertyValuesHolder.ofFloat(View.SCALE_Y, 0.96f, 1f),
+        ).apply {
+            startDelay = 160L
+            duration = 460L
+            interpolator = smoothEase
         }
-        val subSX = ObjectAnimator.ofFloat(subView, View.SCALE_X, 0.94f, 1f).apply {
-            startDelay = 300L
-            duration = 400L
-            interpolator = easeOut
-        }
-        val subSY = ObjectAnimator.ofFloat(subView, View.SCALE_Y, 0.94f, 1f).apply {
-            startDelay = 300L
-            duration = 400L
-            interpolator = easeOut
+
+        val subAnim = ObjectAnimator.ofPropertyValuesHolder(
+            subView,
+            PropertyValuesHolder.ofFloat(View.ALPHA, 0f, 1f),
+            PropertyValuesHolder.ofFloat(View.TRANSLATION_Y, subView.translationY, 0f),
+            PropertyValuesHolder.ofFloat(View.SCALE_X, 0.94f, 1f),
+            PropertyValuesHolder.ofFloat(View.SCALE_Y, 0.94f, 1f),
+        ).apply {
+            startDelay = 270L
+            duration = 420L
+            interpolator = smoothEase
         }
 
         introSet = AnimatorSet().apply {
-            playTogether(
-                glowAlpha, glowSX, glowSY,
-                ringAlpha, ringSX, ringSY,
-                iconSX, iconSY,
-                wordAlpha, wordY, wordSX, wordSY,
-                subAlpha, subY, subSX, subSY,
-            )
+            playTogether(glowAlpha, glowScale, ringAlpha, ringScale, iconScale, wordAnim, subAnim)
             start()
+        }
+
+        // If JS already reported ready while WebView booted, schedule exit
+        // from this real first animated frame instead of dropping the intro.
+        if (ready) {
+            handler.removeCallbacks(dismissCheck)
+            handler.postDelayed(dismissCheck, minHoldMs)
         }
     }
 
@@ -349,10 +388,10 @@ class PulseSplashOverlay(
         handler.removeCallbacks(dismissCheck)
         handler.removeCallbacks(safetyDismiss)
 
-        val exitEase = PathInterpolator(0.32f, 0.72f, 0f, 1f)
+        val exitEase = PathInterpolator(0.22f, 1f, 0.36f, 1f)
         exitContainer.animate()
-            .scaleX(1.14f)
-            .scaleY(1.14f)
+            .scaleX(1.09f)
+            .scaleY(1.09f)
             .alpha(0f)
             .setDuration(320L)
             .setInterpolator(exitEase)
@@ -360,7 +399,7 @@ class PulseSplashOverlay(
 
         animate()
             .alpha(0f)
-            .setDuration(340L)
+            .setDuration(360L)
             .setInterpolator(exitEase)
             .setListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) {
@@ -373,27 +412,85 @@ class PulseSplashOverlay(
     private fun removeAndFinish() {
         if (canceled) return
         canceled = true
+        firstFrameCallback?.let { Choreographer.getInstance().removeFrameCallback(it) }
+        firstFrameCallback = null
         handler.removeCallbacks(dismissCheck)
         handler.removeCallbacks(safetyDismiss)
         introSet?.cancel()
         introSet = null
+        releaseLayers()
         (parent as? ViewGroup)?.removeView(this)
+        releaseOwnedBitmap()
         onFinished?.invoke()
     }
 
-    private fun loadFigtree(context: Context, weight: Float, fallbackStyle: Int): Typeface {
+    private fun releaseLayers() {
+        glowView.setLayerType(View.LAYER_TYPE_NONE, null)
+        ringView.setLayerType(View.LAYER_TYPE_NONE, null)
+        iconView.setLayerType(View.LAYER_TYPE_NONE, null)
+        wordView.setLayerType(View.LAYER_TYPE_NONE, null)
+        subView.setLayerType(View.LAYER_TYPE_NONE, null)
+    }
+
+    private fun releaseOwnedBitmap() {
+        iconView.setImageDrawable(null)
+        ownedLogoBitmap?.let {
+            if (!it.isRecycled) it.recycle()
+        }
+        ownedLogoBitmap = null
+    }
+
+    private fun decodeScaledLogo(context: Context, reqW: Int, reqH: Int): Bitmap? {
         return try {
-            Typeface.Builder(context.assets, "fonts/Figtree.ttf")
-                .setFontVariationSettings(arrayOf(FontVariationAxis("wght", weight)))
-                .build() ?: Typeface.defaultFromStyle(fallbackStyle)
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.assets.open("logo.webp").use { BitmapFactory.decodeStream(it, null, bounds) }
+            var sample = 1
+            if (bounds.outWidth > 0 && bounds.outHeight > 0 && reqW > 0 && reqH > 0) {
+                while ((bounds.outWidth / (sample * 2)) >= reqW &&
+                    (bounds.outHeight / (sample * 2)) >= reqH
+                ) {
+                    sample *= 2
+                }
+            }
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            context.assets.open("logo.webp").use { BitmapFactory.decodeStream(it, null, opts) }
         } catch (_: Throwable) {
-            try {
-                Typeface.create(
-                    Typeface.createFromAsset(context.assets, "fonts/Figtree.ttf"),
-                    fallbackStyle,
-                )
+            null
+        }
+    }
+
+    companion object {
+        @Volatile private var cachedBold: Typeface? = null
+        @Volatile private var cachedMed: Typeface? = null
+
+        private fun getCachedTypefaces(context: Context): Pair<Typeface, Typeface> {
+            val b = cachedBold
+            val m = cachedMed
+            if (b != null && m != null) return b to m
+            val bold = loadFigtree(context, 800f, Typeface.BOLD)
+            val med = loadFigtree(context, 500f, Typeface.NORMAL)
+            cachedBold = bold
+            cachedMed = med
+            return bold to med
+        }
+
+        private fun loadFigtree(context: Context, weight: Float, fallbackStyle: Int): Typeface {
+            return try {
+                Typeface.Builder(context.assets, "fonts/Figtree.ttf")
+                    .setFontVariationSettings(arrayOf(FontVariationAxis("wght", weight)))
+                    .build() ?: Typeface.defaultFromStyle(fallbackStyle)
             } catch (_: Throwable) {
-                Typeface.defaultFromStyle(fallbackStyle)
+                try {
+                    Typeface.create(
+                        Typeface.createFromAsset(context.assets, "fonts/Figtree.ttf"),
+                        fallbackStyle,
+                    )
+                } catch (_: Throwable) {
+                    Typeface.defaultFromStyle(fallbackStyle)
+                }
             }
         }
     }
