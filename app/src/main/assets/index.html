@@ -758,73 +758,106 @@
         border-color: rgba(255,255,255,.22);
         box-shadow: inset 0 1px 0 rgba(255,255,255,.28);
       }
-      /* Cold-start splash (KING 2026-12-25): logo overlay
-         only on a normal cold start. It sits OVER home, so
-         boot paints cached home and starts the catalog
-         fetch behind it; app.js fades it once home is
-         ready underneath. Kill/restart (#kill) and player
-         return (#return) skip it entirely -- straight to
-         home, no logo. */
+      /* Cold-start Pulse splash (no shine, GPU transform/opacity only). */
       #splash {
         position: fixed; inset: 0; z-index: 70;
         display: flex; align-items: center; justify-content: center;
         background: #070708;
-        transition: opacity 340ms cubic-bezier(.32,.72,0,1);
+        transition: opacity 360ms cubic-bezier(.32,.72,0,1);
+        will-change: opacity;
       }
-      /* Opening animation (KING 2026-12-25): the logo eases
-         in (fade + gentle rise/scale) instead of popping at
-         full opacity, and zooms slightly through as the
-         splash fades into the home already painted behind
-         it. Transform/opacity only -- compositor work, no
-         layout or paint cost while home loads underneath. */
-      #splash .splashLogo {
-        position: relative;
-        width: min(62vw, 280px);
-        animation: splashIn 520ms cubic-bezier(.22,.61,.21,1) both;
+      #splash .splashExit {
+        display: flex; align-items: center; justify-content: center;
+        transition: transform 360ms cubic-bezier(.32,.72,0,1), opacity 280ms ease;
         will-change: transform, opacity;
       }
-      #splash .splashLogo img {
+      #splash .splashBrand {
+        display: flex; flex-direction: column; align-items: center;
+        text-align: center; gap: 14px;
+      }
+      #splash .splashIconBox {
+        position: relative; width: 84px; height: 92px;
+        display: flex; align-items: center; justify-content: center;
+      }
+      #splash .splashGlow {
+        position: absolute; width: 280px; height: 280px; border-radius: 50%;
+        background: radial-gradient(circle, rgba(255,25,43,.40) 0%, rgba(255,25,43,.10) 44%, transparent 72%);
+        opacity: 0; transform: scale(.42);
+        pointer-events: none; will-change: transform, opacity;
+      }
+      #splash .splashRing {
+        position: absolute; width: 100px; height: 100px; border-radius: 50%;
+        border: 2px solid rgba(255,25,43,.75);
+        opacity: 0; transform: scale(.55);
+        pointer-events: none; will-change: transform, opacity;
+      }
+      #splash .splashIcon {
+        position: relative; z-index: 1;
         display: block; width: 100%; height: auto;
+        opacity: 0; transform: scale(.70);
+        will-change: transform, opacity;
       }
-      /* Shine sweep (KING 2026-12-25): one light pass over
-         the logo as it settles. The gradient is masked by
-         the logo image itself, so the shine only crosses
-         the logo pixels -- no light band over the black
-         background. It rides the wrapper, so it moves with
-         the entrance instead of sliding against it. */
-      #splash .splashLogo::after {
-        content: ""; position: absolute; inset: 0;
-        background: linear-gradient(105deg,
-          transparent 42%, rgba(255,255,255,.55) 50%, transparent 58%);
-        background-size: 260% 100%;
-        background-position: 130% 0;
-        -webkit-mask-image: url(brand-full.webp);
-        mask-image: url(brand-full.webp);
-        -webkit-mask-size: 100% 100%;
-        mask-size: 100% 100%;
-        -webkit-mask-repeat: no-repeat;
-        mask-repeat: no-repeat;
-        animation: splashShine 650ms ease-in-out 200ms both;
-        pointer-events: none;
+      #splash .splashWord {
+        font-family: Figtree, system-ui, sans-serif;
+        font-weight: 800; font-size: 28px; line-height: 1;
+        letter-spacing: .14em; white-space: nowrap;
+        opacity: 0; transform: translate3d(0, 10px, 0) scale(.96);
+        will-change: transform, opacity;
       }
-      @keyframes splashIn {
-        from { opacity: 0; transform: translateY(10px) scale(.92); }
+      #splash .splashWord span { color: #f5f5f7; }
+      #splash .splashWord b { color: var(--red, #ff192b); font-weight: 800; }
+      #splash .splashSub {
+        font-family: Figtree, system-ui, sans-serif;
+        font-weight: 500; font-size: 12px; line-height: 1;
+        letter-spacing: .24em; white-space: nowrap;
+        color: rgba(255,255,255,.58);
+        margin-top: -6px;
+        opacity: 0; transform: translate3d(0, 6px, 0) scale(.94);
+        will-change: transform, opacity;
+      }
+      #splash.play .splashGlow {
+        animation: splashGlowPop 1000ms cubic-bezier(.22,1,.36,1) both;
+      }
+      #splash.play .splashRing {
+        animation: splashRingBurst 760ms cubic-bezier(.22,1,.36,1) 100ms both;
+      }
+      #splash.play .splashIcon {
+        animation: splashHexIn 520ms cubic-bezier(.16,1,.3,1) both;
+      }
+      #splash.play .splashWord {
+        animation: splashWordIn 460ms cubic-bezier(.22,1,.36,1) 250ms both;
+      }
+      #splash.play .splashSub {
+        animation: splashSubIn 420ms cubic-bezier(.22,1,.36,1) 380ms both;
+      }
+      @keyframes splashGlowPop {
+        0% { opacity: 0; transform: scale(.42); }
+        38% { opacity: 1; transform: scale(1.06); }
+        100% { opacity: .50; transform: scale(1.22); }
+      }
+      @keyframes splashRingBurst {
+        0% { opacity: .85; transform: scale(.55); }
+        100% { opacity: 0; transform: scale(2.65); }
+      }
+      @keyframes splashHexIn {
+        0% { opacity: 0; transform: scale(.70); }
+        60% { opacity: 1; transform: scale(1.06); }
+        100% { opacity: 1; transform: scale(1); }
+      }
+      @keyframes splashWordIn {
+        from { opacity: 0; transform: translate3d(0, 10px, 0) scale(.96); }
         to { opacity: 1; transform: none; }
       }
-      @keyframes splashShine {
-        from { background-position: 130% 0; }
-        to { background-position: -30% 0; }
-      }
-      @keyframes splashOut {
-        from { opacity: 1; transform: none; }
-        to { opacity: 0; transform: scale(1.05); }
+      @keyframes splashSubIn {
+        from { opacity: 0; transform: translate3d(0, 6px, 0) scale(.94); }
+        to { opacity: 1; transform: none; }
       }
       #splash.gone { opacity: 0; pointer-events: none; }
-      #splash.gone .splashLogo { animation: splashOut 340ms cubic-bezier(.32,.72,0,1) both; }
+      #splash.gone .splashExit { opacity: 0; transform: scale(1.14); }
       html.nosplash #splash { display: none; }
-      body.reduce-motion #splash { transition: none; }
-      body.reduce-motion #splash .splashLogo,
-      body.reduce-motion #splash .splashLogo::after { animation: none; }
+      body.reduce-motion #splash,
+      body.reduce-motion #splash .splashExit { transition: none; }
+      body.reduce-motion #splash * { animation: none !important; }
       /* Launch (KING 2026-12-23): the empty dock strip must not
          paint before home. It stays hidden until boot has put
          home (cached rows or skeleton) on screen, then both
@@ -836,7 +869,19 @@
   <body>
     <script>if(location.hash==='#return'||location.hash==='#kill')document.documentElement.classList.add('nosplash');</script>
     <div id="main"></div>
-    <div id="splash" aria-hidden="true"><span class="splashLogo"><img src="brand-full.webp" alt="" fetchpriority="high" /></span></div>
+    <div id="splash" aria-hidden="true">
+      <div class="splashExit">
+        <div class="splashBrand">
+          <div class="splashIconBox">
+            <div class="splashGlow"></div>
+            <div class="splashRing"></div>
+            <img class="splashIcon" src="logo.webp" alt="" decoding="async" fetchpriority="high" />
+          </div>
+          <div class="splashWord"><span>STREM</span><b>BOX</b></div>
+          <div class="splashSub">STREAMING HUB</div>
+        </div>
+      </div>
+    </div>
     <nav id="dock" aria-label="Main"></nav>
     <div id="layers"></div>
     <div id="toast" role="status" aria-live="polite"></div>
