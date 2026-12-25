@@ -29,7 +29,7 @@ window.addEventListener('unhandledrejection', (e) => {
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '2.2.10'; } catch (_) { return '2.2.10'; }
+  try { return native?.getAppVersion?.() || '2.2.11'; } catch (_) { return '2.2.11'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -4959,10 +4959,12 @@ function openSettings() {
       ${btn('aboutApp', 'Check for updates', '<img src="logo.webp" alt="" style="width:26px;height:26px;object-fit:contain;flex-shrink:0;">' + '<span class="flex">Check for updates<small>Version ' + appVersion() + ' &middot; ' + appAbi() + '</small></span>' + icon('right', 16), 'setting')}
     </div>
     <div style="text-align:center;padding:22px 0 8px;">
-      <img id="aboutLogo" src="logo.webp" alt="StremBox" draggable="false" aria-expanded="false" style="width:72px;height:72px;object-fit:contain;display:block;margin:0 auto;touch-action:manipulation;user-select:none;-webkit-user-select:none;">
+      <div id="aboutBrand" style="touch-action:manipulation;user-select:none;-webkit-user-select:none;">
+      <img id="aboutLogo" src="logo.webp" alt="StremBox" draggable="false" aria-expanded="false" style="width:72px;height:72px;object-fit:contain;display:block;margin:0 auto;">
       <div style="font-size:21px;font-weight:850;letter-spacing:.02em;margin-top:8px;">STREM<span style="color:#e50914;">BOX</span></div>
       <div style="font-size:10px;font-weight:600;letter-spacing:.42em;color:var(--dim);margin-top:3px;padding-left:.42em;">STREAMING HUB</div>
       <div style="font-size:12px;color:var(--dim);margin-top:14px;">MPV Enhanced Player</div>
+      </div>
       <div id="aboutLogsPanel" hidden style="position:fixed;left:16px;right:16px;top:calc(var(--top) + 64px);z-index:90;max-width:420px;margin:0 auto;padding:0 16px;background:#16161a;border:1px solid #2a2a30;border-radius:14px;overflow:hidden;text-align:left;box-shadow:0 18px 50px rgba(0,0,0,.55);">
         ${btn('appLogs', 'App Logs', icon('rows', 22) + '<span class="flex">App Logs</span>' + icon('right', 16), 'setting')}
         ${btn('playerLogs', 'Player Logs', icon('rows', 22) + '<span class="flex">Player Logs</span>' + icon('right', 16), 'setting', '', 'style="border-top:1px solid #2b2b2f;"')}
@@ -4973,16 +4975,21 @@ function openSettings() {
 
   const layer = openPage('Settings', body);
   const aboutLogo = $('#aboutLogo', layer);
+  const aboutBrand = $('#aboutBrand', layer);
   const aboutLogsPanel = $('#aboutLogsPanel', layer);
-  // The panel is fixed at the top of the Settings page:
-  // in-flow at the page end it depended on scrollIntoView
-  // inside the nested scroller and stayed unseen on the
-  // phone (KING 2026-12-25). Tap counting uses pointerup
-  // with a click fallback, deduped so one physical tap
-  // never counts twice whichever path the WebView takes.
+  // The panel lives directly under the fixed Settings
+  // layer, outside the scroll container: fixed inside
+  // the scroller it stayed trapped/unseen on the phone
+  // (KING 2026-12-25). The double tap counts on the
+  // whole brand block (logo + name), visual unchanged.
+  // Once pointer events are seen, click is ignored for
+  // good: a WebView click delayed past the old 400ms
+  // dedupe window counted one tap twice and the panel
+  // opened then closed inside a single double tap.
+  if (aboutLogsPanel) layer.appendChild(aboutLogsPanel);
   let aboutLogoTapAt = 0;
   let aboutLogoDown = null;
-  let aboutLogoPointerTapAt = 0;
+  let aboutPointerSeen = false;
   const aboutLogoTap = () => {
     const now = Date.now();
     if (now - aboutLogoTapAt > 700) {
@@ -4992,27 +4999,29 @@ function openSettings() {
     aboutLogoTapAt = 0;
     if (!aboutLogsPanel.hidden) {
       closeAboutLogsPanel(layer);
+      appLog('SETTINGS', 'about logs panel closed');
       return;
     }
     aboutLogsPanel.hidden = false;
     aboutLogo.setAttribute('aria-expanded', 'true');
+    appLog('SETTINGS', 'about logs panel open');
   };
-  aboutLogo?.addEventListener('pointerdown', (e) => {
+  aboutBrand?.addEventListener('pointerdown', (e) => {
+    aboutPointerSeen = true;
     aboutLogoDown = { x: e.clientX, y: e.clientY, at: Date.now() };
   });
-  aboutLogo?.addEventListener('pointerup', (e) => {
+  aboutBrand?.addEventListener('pointerup', (e) => {
     const down = aboutLogoDown;
     aboutLogoDown = null;
     if (!down || Date.now() - down.at > 500 ||
         Math.hypot(e.clientX - down.x, e.clientY - down.y) > 12) return;
-    aboutLogoPointerTapAt = Date.now();
     aboutLogoTap();
   });
-  aboutLogo?.addEventListener('pointercancel', () => {
+  aboutBrand?.addEventListener('pointercancel', () => {
     aboutLogoDown = null;
   });
-  aboutLogo?.addEventListener('click', () => {
-    if (Date.now() - aboutLogoPointerTapAt < 400) return;
+  aboutBrand?.addEventListener('click', () => {
+    if (aboutPointerSeen) return;
     aboutLogoTap();
   });
   aboutLogsPanel?.addEventListener('click', (e) => {
@@ -5022,7 +5031,7 @@ function openSettings() {
   });
   layer.addEventListener('click', (e) => {
     if (aboutLogsPanel.hidden ||
-        e.target.closest('#aboutLogo, #aboutLogsPanel, [data-do="back"]')) return;
+        e.target.closest('#aboutBrand, #aboutLogsPanel, [data-do="back"]')) return;
     closeAboutLogsPanel(layer);
   });
   const wireSwitch = (id, key, onChange) => {
@@ -5930,19 +5939,28 @@ function dismissSplash(cachedPainted) {
   }
   const startedAt = Date.now();
   const fade = () => {
-    appLog('APP', 'splash fade ms=' + (Date.now() - startedAt) +
+    appLog('APP', 'splash fade ms=' + Math.round(performance.now()) +
       ' rows=' + homeRows.length);
     sp.classList.add('gone');
-    setTimeout(() => sp.remove(), 300);
+    setTimeout(() => sp.remove(), 380);
   };
   const check = () => {
-    if (cachedPainted || homeRows.length ||
-        Date.now() - startedAt > 1500) {
+    // Minimum hold (KING 2026-12-25): with cached home the
+    // splash could fade before the logo entrance (520ms)
+    // finished, cutting the opening animation mid-flight.
+    // Hold until 650ms from navigation start so the logo
+    // settles briefly, then fades into home. Home loading
+    // behind the splash is unaffected -- it already ran.
+    const ready = cachedPainted || homeRows.length ||
+      Date.now() - startedAt > 1500;
+    const minHold = document.body.classList.contains('reduce-motion')
+      ? 0 : 650;
+    if (ready && performance.now() >= minHold) {
       // Two frames: the home paint behind the splash must
       // actually land before the logo starts fading.
       requestAnimationFrame(() => requestAnimationFrame(fade));
     } else {
-      setTimeout(check, 100);
+      setTimeout(check, 50);
     }
   };
   check();
