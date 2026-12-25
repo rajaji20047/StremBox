@@ -2763,22 +2763,25 @@ class PlayerActivity : AppCompatActivity() {
     private fun startTicker() {
         val r = object : Runnable {
             override fun run() {
+                var nextTickMs = 500L
                 try {
-                if (!destroyed) {
+                if (!destroyed && !(activityPaused && !isInPictureInPictureMode)) {
                     maybeCaptureFreezeFrame()
                     syncFreezeFrame()
                 }
-                if (!destroyed && overlayReady) {
+                if (!destroyed && overlayReady && !(activityPaused && !isInPictureInPictureMode)) {
                     val nowMs = System.currentTimeMillis()
-                    // Chapters only need the 1s cadence (skip
-                    // pill); fast cadence for them churned
-                    // sendState twice a second all movie long.
+                    // Fast 500ms cadence only while UI/state is actively changing;
+                    // skip hidden-HUD JS updates when there are no chapter skip pills.
                     val fastCadence = panelOpen || userPaused ||
                         isBuffering || !hasReportedStart
-                    if (fastCadence || nowMs - lastTickSendAtMs >= 1_000L) {
+                    val needsOverlayTick = !isInPictureInPictureMode &&
+                        (controlsVisible || fastCadence || chapters.isNotEmpty())
+                    if (needsOverlayTick && (fastCadence || nowMs - lastTickSendAtMs >= 1_000L)) {
                         lastTickSendAtMs = nowMs
                         sendState()
                     }
+                    nextTickMs = if (fastCadence) 500L else 1_000L
                     // Loading watchdog: no first frame in 40s, or
                     // buffering with no position advance for 45s,
                     // falls into the same reconnect/next-source
@@ -2827,19 +2830,9 @@ class PlayerActivity : AppCompatActivity() {
                     // the six kills, so waiting for the
                     // system is waiting too long.
                     val memIntervalMs =
-                        if (now - playbackStartedAtMs < 90_000L) 3_000L else 5_000L
+                        if (now - playbackStartedAtMs < 90_000L) 5_000L else 15_000L
                     if (hasReportedStart && now - lastMemLogAtMs >= memIntervalMs) {
                         lastMemLogAtMs = now
-                        // cacheAheadSec, not cacheSec:
-                        // demuxer-cache-time is an absolute
-                        // timestamp, so the old log read
-                        // position+30 (2706 at pos 2676s) and
-                        // looked like a runaway cache. Breakdown
-                        // + system avail/lowMemory: PSS alone
-                        // was stable 271-286MB at the third
-                        // oom_kill, so the next log must show
-                        // which pool (graphics/native/java) and
-                        // how much system memory was left.
                         val mi = android.os.Debug.MemoryInfo()
                         android.os.Debug.getMemoryInfo(mi)
                         val st = mi.memoryStats
@@ -2851,16 +2844,7 @@ class PlayerActivity : AppCompatActivity() {
                         val aheadSec = ((mpvCacheTimeMs - lastPositionMs) / 1000)
                             .coerceAtLeast(0)
                         val pssMb = mi.totalPss / 1024
-                        // Kill landed at PSS 240MB: PSS alone
-                        // is not what the vendor killer counts.
-                        // RSS + otherPss show the rest.
-                        val rssMb = try {
-                            java.io.File("/proc/self/status").useLines { lines ->
-                                lines.firstOrNull { it.startsWith("VmRSS:") }
-                                    ?.filter { it.isDigit() }?.toLongOrNull()
-                            }?.div(1024) ?: 0L
-                        } catch (_: Throwable) { 0L }
-                        val procSnap = readProcMemSnapshot()
+                        val (rssMb, procSnap) = readProcMemSnapshot()
                         plog(
                             "memory pssMb=$pssMb rssMb=$rssMb " +
                                 "otherMb=${mi.otherPss / 1024} " +
@@ -2909,11 +2893,13 @@ class PlayerActivity : AppCompatActivity() {
                         lastProgressSaveAtMs = now
                         saveCurrentProgress(capture = true, async = true, updateLastLink = false)
                     }
+                } else if (activityPaused && !isInPictureInPictureMode) {
+                    nextTickMs = 2_000L
                 }
                 } catch (t: Throwable) {
                     plog("ticker failed: ${t.javaClass.simpleName}: ${t.message}")
                 }
-                handler.postDelayed(this, 500)
+                handler.postDelayed(this, nextTickMs)
             }
         }
         tickRunnable = r
@@ -3301,8 +3287,16 @@ class PlayerActivity : AppCompatActivity() {
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         overlay.visibility = if (isInPictureInPictureMode) View.GONE else View.VISIBLE
+        try {
+            if (isInPictureInPictureMode) overlay.onPause() else overlay.onResume()
+        } catch (_: Throwable) {}
         // PiP window shows only the video; never the freeze frame.
-        if (isInPictureInPictureMode) hideFreezeFrame() else syncFreezeFrame()
+        if (isInPictureInPictureMode) {
+            hideFreezeFrame()
+        } else {
+            syncFreezeFrame()
+            if (overlayReady) sendState()
+        }
     }
 
     override fun onResume() {
@@ -3380,19 +3374,23 @@ class PlayerActivity : AppCompatActivity() {
         super.onStop()
     }
 
-    private fun readProcMemSnapshot(): String {
+    private fun readProcMemSnapshot(): Pair<Long, String> {
         val oomAdj = try {
             java.io.File("/proc/self/oom_score_adj").readText().trim()
         } catch (_: Throwable) { "?" }
+        var rssMb = 0L
         var vmSwapMb = -1L
         var threads = -1
         try {
             java.io.File("/proc/self/status").useLines { lines ->
                 for (line in lines) {
-                    if (line.startsWith("VmSwap:")) {
-                        vmSwapMb = line.filter { it.isDigit() }.toLongOrNull()?.div(1024) ?: -1L
-                    } else if (line.startsWith("Threads:")) {
-                        threads = line.filter { it.isDigit() }.toIntOrNull() ?: -1
+                    when {
+                        line.startsWith("VmRSS:") ->
+                            rssMb = line.filter { it.isDigit() }.toLongOrNull()?.div(1024) ?: 0L
+                        line.startsWith("VmSwap:") ->
+                            vmSwapMb = line.filter { it.isDigit() }.toLongOrNull()?.div(1024) ?: -1L
+                        line.startsWith("Threads:") ->
+                            threads = line.filter { it.isDigit() }.toIntOrNull() ?: -1
                     }
                 }
             }
@@ -3419,9 +3417,9 @@ class PlayerActivity : AppCompatActivity() {
         val fds = try {
             java.io.File("/proc/self/fd").list()?.size ?: -1
         } catch (_: Throwable) { -1 }
-        return "oomAdj=$oomAdj vmSwapMb=$vmSwapMb threads=$threads fds=$fds " +
+        return rssMb to ("oomAdj=$oomAdj vmSwapMb=$vmSwapMb threads=$threads fds=$fds " +
             "memFreeMb=$memFreeMb cachedMb=$cachedMb shmemMb=$shmemMb " +
-            "swapFreeMb=$swapFreeMb/${swapTotalMb}"
+            "swapFreeMb=$swapFreeMb/${swapTotalMb}")
     }
 
     override fun onDestroy() {
@@ -3578,7 +3576,9 @@ class PlayerActivity : AppCompatActivity() {
             }
 
             "controls" -> {
-                controlsVisible = value >= 0.5
+                val show = value >= 0.5
+                controlsVisible = show
+                if (show && overlayReady) sendState()
             }
 
             "menu" -> {
