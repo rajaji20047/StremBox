@@ -6236,9 +6236,11 @@ function installElasticOverscroll() {
     rafId = 0;
     if (!scroller || !scroller.isConnected) return;
     if (pull === 0) {
+      scroller.style.willChange = '';
       scroller.style.transition = '';
       scroller.style.transform = '';
     } else {
+      scroller.style.willChange = 'transform';
       scroller.style.transition = 'none';
       scroller.style.transform = `translate3d(0, ${pull.toFixed(1)}px, 0)`;
     }
@@ -6257,15 +6259,16 @@ function installElasticOverscroll() {
     pulling = false;
     pull = 0;
     if (!el || !hadPull) return;
-    el.style.transition = 'transform 380ms cubic-bezier(0.22, 1.18, 0.36, 1)';
+    el.style.transition = 'transform 420ms cubic-bezier(0.22, 1.24, 0.36, 1)';
     el.style.transform = 'translate3d(0, 0, 0)';
     clearTimeout(clearTimer);
     clearTimer = setTimeout(() => {
       if (scroller !== el && el.isConnected) {
+        el.style.willChange = '';
         el.style.transition = '';
         el.style.transform = '';
       }
-    }, 400);
+    }, 440);
   };
 
   document.addEventListener('touchstart', (e) => {
@@ -6292,22 +6295,22 @@ function installElasticOverscroll() {
     const dx = x - startX;
     const dyFromStart = y - startY;
     if (!axis) {
-      if (Math.abs(dx) < 6 && Math.abs(dyFromStart) < 6) return;
+      if (Math.abs(dx) < 5 && Math.abs(dyFromStart) < 5) return;
       axis = Math.abs(dx) > Math.abs(dyFromStart) * 1.1 ? 'x' : 'y';
       if (axis === 'x') { scroller = null; return; }
     }
     const stepY = y - lastY;
     lastY = y;
     const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-    const atTop = scroller.scrollTop <= 1;
-    const atBottom = scroller.scrollTop >= maxScroll - 1;
+    const atTop = scroller.scrollTop <= 2;
+    const atBottom = scroller.scrollTop >= maxScroll - 2;
     const pullingDown = (anchorY !== null ? y - anchorY : stepY) > 0;
     const pullingUp = (anchorY !== null ? y - anchorY : stepY) < 0;
 
     if (!pulling) {
       if ((atTop && stepY > 0) || (atBottom && stepY < 0)) {
         pulling = true;
-        anchorY = y;
+        anchorY = y - (stepY > 0 ? 1 : -1);
       } else {
         return;
       }
@@ -6315,10 +6318,11 @@ function installElasticOverscroll() {
 
     const delta = y - anchorY;
     if ((atTop && delta > 0) || (atBottom && delta < 0)) {
+      if (e.cancelable) e.preventDefault();
       const sign = delta >= 0 ? 1 : -1;
       const abs = Math.abs(delta);
-      const maxPull = 44;
-      pull = sign * maxPull * (1 - Math.exp(-abs / 150));
+      const maxPull = 56;
+      pull = sign * maxPull * (1 - Math.exp(-abs / 130));
       if (!rafId) rafId = requestAnimationFrame(applyPull);
     } else if (pulling && ((pull > 0 && pullingUp) || (pull < 0 && pullingDown) || delta === 0)) {
       pull = 0;
@@ -6326,7 +6330,7 @@ function installElasticOverscroll() {
       pulling = false;
       if (!rafId) rafId = requestAnimationFrame(applyPull);
     }
-  }, { passive: true });
+  }, { passive: false });
 
   document.addEventListener('touchend', release, { passive: true });
   document.addEventListener('touchcancel', release, { passive: true });
