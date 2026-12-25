@@ -926,7 +926,7 @@ body.reduce-motion .banner.heroActive .heroInfo .actions { animation: none !impo
   transition-duration: 110ms;
 }
 .dtActionBar {
-  animation: detailTextIn 420ms cubic-bezier(0.22, 0.61, 0.36, 1) 60ms backwards;
+  animation: detailTextIn 440ms cubic-bezier(0.16, 1, 0.3, 1) 55ms backwards;
 }
 .dtTabBtn { transition: color 200ms ease, background-color 200ms ease, transform 160ms var(--ease-out); }
 .dtTabBtn:active { transform: scale(0.95); }
@@ -1062,11 +1062,11 @@ body.reduce-motion .banner.heroActive .heroInfo .actions { animation: none !impo
   to { opacity: 1; transform: none; }
 }
 @keyframes detailTextIn {
-  from { opacity: 0; transform: translateY(3px); }
+  from { opacity: 0; transform: translateY(6px); }
   to { opacity: 1; transform: none; }
 }
 .dtLogo, .dtTitle {
-  animation: detailTitleIn 520ms cubic-bezier(0.22, 0.61, 0.36, 1) backwards;
+  animation: detailTitleIn 480ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
 }
 /* Old title/logo clone fading out over its replacement. */
 .dtTitleWrap > .dtTitleFadeOut {
@@ -1077,35 +1077,35 @@ body.reduce-motion .banner.heroActive .heroInfo .actions { animation: none !impo
   pointer-events: none;
   animation: none !important;
   opacity: 1;
-  transition: opacity 480ms cubic-bezier(0.22, 0.61, 0.36, 1);
+  transition: opacity 420ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 .dtTitleWrap > .dtTitleFadeOut.fading { opacity: 0; }
 .dtMetaLine {
-  animation: detailTextIn 420ms cubic-bezier(0.22, 0.61, 0.36, 1) 40ms backwards;
-  transition: opacity 150ms ease;
+  animation: detailTextIn 420ms cubic-bezier(0.16, 1, 0.3, 1) 35ms backwards;
+  transition: opacity 260ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 .dtGenreText {
-  animation: detailTextIn 420ms cubic-bezier(0.22, 0.61, 0.36, 1) 70ms backwards;
-  transition: opacity 150ms ease;
+  animation: detailTextIn 420ms cubic-bezier(0.16, 1, 0.3, 1) 70ms backwards;
+  transition: opacity 260ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 .dtOverview {
-  animation: detailTextIn 420ms cubic-bezier(0.22, 0.61, 0.36, 1) 100ms backwards;
-  transition: opacity 150ms ease;
+  animation: detailTextIn 440ms cubic-bezier(0.16, 1, 0.3, 1) 95ms backwards;
+  transition: opacity 260ms cubic-bezier(0.16, 1, 0.3, 1);
 }
-#dtCreditsBox { transition: opacity 150ms ease; }
+#dtCreditsBox { transition: opacity 260ms cubic-bezier(0.16, 1, 0.3, 1); }
 .dtCredits {
-  animation: detailTextIn 420ms cubic-bezier(0.22, 0.61, 0.36, 1) backwards;
+  animation: detailTextIn 420ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
 }
 .dtContentFading { opacity: 0 !important; }
 .dtTabPane > * {
-  animation: detailTextIn 360ms cubic-bezier(0.22, 0.61, 0.36, 1) backwards;
+  animation: detailTextIn 380ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
 }
 @keyframes detailPaneFade {
-  from { opacity: 0.25; }
-  to { opacity: 1; }
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
 }
 .dtTabPane.dtPaneFade {
-  animation: detailPaneFade 420ms cubic-bezier(0.22, 0.61, 0.36, 1) backwards;
+  animation: detailPaneFade 380ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
 }
 .dtActBtn { transition: transform 180ms var(--ease-out), color 200ms ease; }
 .dtActBtn:active { transform: scale(0.9); }
