@@ -8,7 +8,7 @@
 const STORE_KEY = 'strembox_state_v1';
 const native = window.Native || null;
 
-// App function logs (Settings > Diagnostic > App Logs,
+// App function logs (About logo double tap > App Logs,
 // separate from Player Logs; KING 2026-12-25: every app
 // process except the player): home/catalog, search,
 // details/metadata, addon/CS3, links, settings, DNS,
@@ -29,7 +29,7 @@ window.addEventListener('unhandledrejection', (e) => {
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '2.2.7'; } catch (_) { return '2.2.7'; }
+  try { return native?.getAppVersion?.() || '2.2.8'; } catch (_) { return '2.2.8'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -376,6 +376,18 @@ function pop(immediate = false) {
   return true;
 }
 
+// About logo double tap opens the only logs entry point
+// (KING 2026-12-25). Back closes that panel before it
+// leaves Settings; a logs page above Settings pops back
+// to the same About spot.
+function closeAboutLogsPanel(layer = topLayer()) {
+  const panel = layer?.querySelector?.('#aboutLogsPanel:not([hidden])');
+  if (!panel) return false;
+  panel.hidden = true;
+  layer.querySelector('#aboutLogo')?.setAttribute('aria-expanded', 'false');
+  return true;
+}
+
 // Fade back (KING 2026-12-24, option 1): the swipe only
 // fades opacity, nothing follows the finger. Moving the
 // sheet dragged its glass blur across the page and
@@ -510,6 +522,8 @@ window.handleAndroidBackStart = (edge) => {
   if (document.body.classList.contains('reduce-motion')) return;
   const dir = edge === 1 ? -1 : 1;
   const layer = topLayer();
+  // Panel-open back only closes the panel, so no page fade.
+  if (layer?.querySelector?.('#aboutLogsPanel:not([hidden])')) return;
   if (layer && !layer.classList.contains('closing') &&
       !layer.classList.contains('playLoading')) {
     const sheet = layer.querySelector(':scope > .sheet');
@@ -4924,26 +4938,51 @@ function openSettings() {
       ${btn('clearCache', 'Clear WebView cache', icon('folder', 22) + '<span class="flex">Clear WebView cache<small>WebView, catalog and poster cache.</small></span>' + icon('right', 16), 'setting')}
     </div>
 
-    <h2 class="sub">Diagnostic</h2>
-    <div class="group">
-      ${btn('playerLogs', 'Player Logs', icon('rows', 22) + '<span class="flex">Player Logs<small>Playback, buffering, error, reconnect and exit logs. Share as .txt or copy.</small></span>' + icon('right', 16), 'setting')}
-      ${btn('appLogs', 'App Logs', icon('rows', 22) + '<span class="flex">App Logs<small>Every app process except player: home, search, details, addon, CS3, links, settings and errors. Share as .txt or copy.</small></span>' + icon('right', 16), 'setting')}
-    </div>
-
     <h2 class="sub">About</h2>
     <div class="group">
       ${btn('aboutApp', 'Check for updates', '<img src="logo.webp" alt="" style="width:26px;height:26px;object-fit:contain;flex-shrink:0;">' + '<span class="flex">Check for updates<small>Version ' + appVersion() + ' &middot; ' + appAbi() + '</small></span>' + icon('right', 16), 'setting')}
     </div>
     <div style="text-align:center;padding:22px 0 8px;">
-      <img src="logo.webp" alt="StremBox" style="width:72px;height:72px;object-fit:contain;display:block;margin:0 auto;">
+      <img id="aboutLogo" src="logo.webp" alt="StremBox" draggable="false" aria-expanded="false" style="width:72px;height:72px;object-fit:contain;display:block;margin:0 auto;touch-action:manipulation;user-select:none;-webkit-user-select:none;">
       <div style="font-size:21px;font-weight:850;letter-spacing:.02em;margin-top:8px;">STREM<span style="color:#e50914;">BOX</span></div>
       <div style="font-size:10px;font-weight:600;letter-spacing:.42em;color:var(--dim);margin-top:3px;padding-left:.42em;">STREAMING HUB</div>
-      <div style="font-size:12px;color:var(--dim);margin-top:14px;">MPV player</div>
+      <div style="font-size:12px;color:var(--dim);margin-top:14px;">MPV Enhanced Player</div>
+      <div id="aboutLogsPanel" hidden style="max-width:420px;margin:16px auto 0;padding:0 16px;background:#16161a;border:1px solid #2a2a30;border-radius:14px;overflow:hidden;text-align:left;">
+        ${btn('appLogs', 'App Logs', icon('rows', 22) + '<span class="flex">App Logs</span>' + icon('right', 16), 'setting')}
+        ${btn('playerLogs', 'Player Logs', icon('rows', 22) + '<span class="flex">Player Logs</span>' + icon('right', 16), 'setting', '', 'style="border-top:1px solid #2b2b2f;"')}
+      </div>
       <p style="font-size:11px;line-height:1.55;color:var(--dim);margin:10px auto 0;max-width:420px;padding:0 18px;">Disclaimer: This app does not host, store, or bundle any copyrighted media content. Out of the box, it connects to metadata catalogs (TMDB / Cinemeta) and lets users bring their own Stremio-compatible HTTP addons or direct media URLs.</p>
     </div>
   </div>`;
 
   const layer = openPage('Settings', body);
+  const aboutLogo = $('#aboutLogo', layer);
+  const aboutLogsPanel = $('#aboutLogsPanel', layer);
+  let aboutLogoTapAt = 0;
+  aboutLogo?.addEventListener('click', () => {
+    const now = Date.now();
+    if (now - aboutLogoTapAt > 400) {
+      aboutLogoTapAt = now;
+      return;
+    }
+    aboutLogoTapAt = 0;
+    if (!aboutLogsPanel.hidden) {
+      closeAboutLogsPanel(layer);
+      return;
+    }
+    aboutLogsPanel.hidden = false;
+    aboutLogo.setAttribute('aria-expanded', 'true');
+  });
+  aboutLogsPanel?.addEventListener('click', (e) => {
+    if (e.target.closest('[data-do="appLogs"], [data-do="playerLogs"]')) {
+      closeAboutLogsPanel(layer);
+    }
+  });
+  layer.addEventListener('click', (e) => {
+    if (aboutLogsPanel.hidden ||
+        e.target.closest('#aboutLogo, #aboutLogsPanel, [data-do="back"]')) return;
+    closeAboutLogsPanel(layer);
+  });
   const wireSwitch = (id, key, onChange) => {
     const el = $(id, layer);
     if (!el) return;
@@ -5511,8 +5550,10 @@ document.addEventListener('click', async (e) => {
       openCatalogPage(k);
       break;
     case 'closeLayer':
-    case 'back':
       pop();
+      break;
+    case 'back':
+      if (!closeAboutLogsPanel()) pop();
       break;
     case 'settings':
       openSettings();
@@ -5791,6 +5832,7 @@ document.addEventListener('click', async (e) => {
 
 // Android lifecycle hooks
 window.handleAndroidBack = () => {
+  if (closeAboutLogsPanel()) return true;
   // Predictive commit exits from the peek spot; a main peek
   // falls through to the normal tab/search/root path.
   if (backPeek && commitBackPeek()) return true;
