@@ -29,7 +29,7 @@ window.addEventListener('unhandledrejection', (e) => {
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '2.2.18'; } catch (_) { return '2.2.18'; }
+  try { return native?.getAppVersion?.() || '2.3.0'; } catch (_) { return '2.3.0'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
