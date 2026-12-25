@@ -805,22 +805,23 @@
      does not fight a fling. */
   transition-delay: 0ms;
 }
-.strip .poster, .strip .rank, .strip .wide, .grid .poster {
-  animation: cardIn 210ms var(--ease-out) backwards;
+.strip .poster, .strip .rank, .strip .wide, .grid .poster,
+.strip .wideCard, .strip .cwCard {
+  animation: cardIn 340ms cubic-bezier(0.22, 1.18, 0.36, 1) backwards;
+  transform-origin: 50% 55%;
 }
-/* A touch deeper entrance, same 210ms: transform/opacity
-   only, so it stays on the compositor and adds no lag. */
+/* Pop-out entrance (small -> full) on compositor only. */
 @keyframes cardIn {
-  from { opacity: 0.45; transform: translateY(10px) scale(0.975); }
-  to { opacity: 1; transform: none; }
+  from { opacity: 0; transform: scale(0.84); }
+  to { opacity: 1; transform: scale(1); }
 }
-.strip > *:nth-child(2), .grid > *:nth-child(2) { animation-delay: 8ms; }
-.strip > *:nth-child(3), .grid > *:nth-child(3) { animation-delay: 16ms; }
-.strip > *:nth-child(4), .grid > *:nth-child(4) { animation-delay: 24ms; }
-.strip > *:nth-child(5), .grid > *:nth-child(5) { animation-delay: 32ms; }
-.strip > *:nth-child(6), .grid > *:nth-child(6) { animation-delay: 40ms; }
-.strip > *:nth-child(7), .grid > *:nth-child(7) { animation-delay: 48ms; }
-.strip > *:nth-child(8), .grid > *:nth-child(8) { animation-delay: 48ms; }
+.strip > *:nth-child(2), .grid > *:nth-child(2) { animation-delay: 18ms; }
+.strip > *:nth-child(3), .grid > *:nth-child(3) { animation-delay: 36ms; }
+.strip > *:nth-child(4), .grid > *:nth-child(4) { animation-delay: 54ms; }
+.strip > *:nth-child(5), .grid > *:nth-child(5) { animation-delay: 72ms; }
+.strip > *:nth-child(6), .grid > *:nth-child(6) { animation-delay: 90ms; }
+.strip > *:nth-child(7), .grid > *:nth-child(7) { animation-delay: 108ms; }
+.strip > *:nth-child(8), .grid > *:nth-child(8) { animation-delay: 120ms; }
 
 /* No content-visibility on home rows: the reserved size never
    matched the real row height (portrait/wide/ranking rows all
@@ -1334,8 +1335,14 @@ img.swapLogo, .dtTitle.swapTitle {
    Hero cover, detail art and logos keep their own entrances. */
 .poster img[data-img-kind], .wideCard img[data-img-kind]:not(.wideLogo),
 .cwCard img[data-img-kind], .epThumb[data-img-kind] {
+  transition: opacity 240ms ease, transform 340ms cubic-bezier(0.22, 1.16, 0.36, 1);
+}
+.poster img[data-img-kind]:not(.imgLoaded),
+.wideCard img[data-img-kind]:not(.wideLogo):not(.imgLoaded),
+.cwCard img[data-img-kind]:not(.imgLoaded),
+.epThumb[data-img-kind]:not(.imgLoaded) {
   opacity: 0;
-  transition: opacity 200ms ease, transform 240ms var(--ease-out);
+  transform: scale(0.88);
 }
 .poster img[data-img-kind].imgLoaded,
 .wideCard img[data-img-kind].imgLoaded,
