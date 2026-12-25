@@ -214,15 +214,16 @@ class MainActivity : AppCompatActivity() {
         }
         try {
             val req = androidx.work.PeriodicWorkRequestBuilder<ReleaseWorker>(
-                6, java.util.concurrent.TimeUnit.HOURS,
+                12, java.util.concurrent.TimeUnit.HOURS,
             ).setConstraints(
                 androidx.work.Constraints.Builder()
                     .setRequiredNetworkType(androidx.work.NetworkType.CONNECTED)
+                    .setRequiresBatteryNotLow(true)
                     .build(),
             ).build()
             androidx.work.WorkManager.getInstance(this).enqueueUniquePeriodicWork(
                 "strembox-releases",
-                androidx.work.ExistingPeriodicWorkPolicy.KEEP,
+                androidx.work.ExistingPeriodicWorkPolicy.UPDATE,
                 req,
             )
         } catch (_: Throwable) {}

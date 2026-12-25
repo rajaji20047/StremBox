@@ -248,6 +248,9 @@ class PlayerActivity : AppCompatActivity() {
     private val mpvExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "StremBoxLibmpv").apply { isDaemon = true }
     }
+    private val progressExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "StremBoxProgressSave").apply { isDaemon = true }
+    }
     @Volatile private var mpv: MPVLib? = null
     // Use lighter vo=gpu (OpenGL ES) instead of libplacebo vo=gpu-next
     // to shrink GPU/FBO/DMA-BUF baseline memory during playback.
@@ -2901,10 +2904,10 @@ class PlayerActivity : AppCompatActivity() {
                         }
                     }
                     if (hasReportedStart && !userPaused && lastPositionMs > 3000L &&
-                        now - lastProgressSaveAtMs >= 5_000L
+                        now - lastProgressSaveAtMs >= 10_000L
                     ) {
                         lastProgressSaveAtMs = now
-                        saveCurrentProgress()
+                        saveCurrentProgress(capture = true, async = true, updateLastLink = false)
                     }
                 }
                 } catch (t: Throwable) {
@@ -3215,23 +3218,47 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
-    private fun saveCurrentProgress(capture: Boolean = true) {
+    private fun saveCurrentProgress(
+        capture: Boolean = true,
+        async: Boolean = false,
+        updateLastLink: Boolean = true,
+    ) {
         if (capture) captureCurrentPosition()
-        // Never overwrite a real saved resume position with 0s if user exited while still loading.
-        val existingMs = PlayerPrefs.getPositionMs(this, streamKey)
-        if (!hasReportedStart && lastPositionMs < 3000L && existingMs >= 3000L) {
-            return
+        val key = streamKey
+        val posMs = lastPositionMs
+        val durMs = lastDurationMs
+        val title = streamTitle
+        val poster = streamPoster
+        val url = streamUrl
+        val label = activeSourceLabel()
+        val started = hasReportedStart
+        val appCtx = applicationContext
+        val write = Runnable {
+            // Never overwrite a real saved resume position with 0s if user exited while still loading.
+            val existingMs = PlayerPrefs.getPositionMs(appCtx, key)
+            if (!started && posMs < 3000L && existingMs >= 3000L) {
+                return@Runnable
+            }
+            PlayerPrefs.saveProgress(
+                appCtx,
+                key,
+                posMs,
+                durMs,
+                title,
+                poster,
+                url,
+                label,
+                updateLastLink,
+            )
         }
-        PlayerPrefs.saveProgress(
-            this,
-            streamKey,
-            lastPositionMs,
-            lastDurationMs,
-            streamTitle,
-            streamPoster,
-            streamUrl,
-            activeSourceLabel(),
-        )
+        if (async) {
+            try {
+                progressExecutor.execute(write)
+            } catch (_: Throwable) {
+            }
+        } else {
+            write.run()
+        }
     }
 
     private fun updateBackCallback() {
@@ -3430,6 +3457,7 @@ class PlayerActivity : AppCompatActivity() {
             mpvExecutor.shutdown()
         } catch (_: Throwable) {
         }
+        try { progressExecutor.shutdown() } catch (_: Throwable) {}
         if (::overlay.isInitialized) overlay.destroy()
         super.onDestroy()
     }

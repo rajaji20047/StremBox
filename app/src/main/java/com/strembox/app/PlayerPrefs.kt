@@ -72,6 +72,7 @@ object PlayerPrefs {
     }
 
     private const val KEY_LAST_VOLUME = "lastVolumePct"
+    private val ioLock = Any()
 
     fun getLastVolumePct(ctx: Context): Int =
         prefs(ctx, PREFS_NAME)
@@ -85,19 +86,23 @@ object PlayerPrefs {
 
     fun saveLastLink(ctx: Context, key: String, url: String, label: String = "") {
         if (key.isBlank() || url.isBlank()) return
-        val prefs = prefs(ctx, LAST_LINK_NAME)
-        val prevLabel = try {
-            val raw = prefs.getString(key, null)
-            if (raw != null) {
-                val p = JSONObject(raw)
-                if (p.optString("url") == url) p.optString("label", "") else ""
-            } else ""
-        } catch (_: Throwable) { "" }
-        val obj = JSONObject()
-            .put("url", url)
-            .put("label", label.ifBlank { prevLabel })
-            .put("at", System.currentTimeMillis())
-        prefs.edit().putString(key, obj.toString()).commit()
+        synchronized(ioLock) {
+            val prefs = prefs(ctx, LAST_LINK_NAME)
+            val prev = try {
+                val raw = prefs.getString(key, null)
+                if (raw != null) JSONObject(raw) else null
+            } catch (_: Throwable) { null }
+            val prevUrl = prev?.optString("url").orEmpty()
+            val prevLabel = if (prevUrl == url) prev?.optString("label").orEmpty() else ""
+            val finalLabel = label.ifBlank { prevLabel }
+            // Skip redundant synchronous flash commit when link is unchanged.
+            if (prevUrl == url && prev?.optString("label").orEmpty() == finalLabel) return
+            val obj = JSONObject()
+                .put("url", url)
+                .put("label", finalLabel)
+                .put("at", System.currentTimeMillis())
+            prefs.edit().putString(key, obj.toString()).commit()
+        }
     }
 
     fun getLastLinkJson(ctx: Context, key: String): String {
@@ -159,35 +164,38 @@ object PlayerPrefs {
         poster: String = "",
         url: String = "",
         label: String = "",
+        updateLastLink: Boolean = true,
     ) {
         if (key.isBlank()) return
-        if (url.isNotBlank()) saveLastLink(ctx, key, url, label)
-        val prefs = prefs(ctx, PROGRESS_NAME)
-        val existing = try {
-            val raw = prefs.getString(key, null)
-            if (raw != null) JSONObject(raw) else JSONObject()
-        } catch (_: Throwable) {
-            JSONObject()
-        }
-        if (durationMs > 0L) {
-            val pct = (positionMs.toDouble() / durationMs.toDouble()).coerceIn(0.0, 1.0)
-            if (pct >= 0.96) {
-                prefs.edit().remove(key).commit()
-                return
+        if (updateLastLink && url.isNotBlank()) saveLastLink(ctx, key, url, label)
+        synchronized(ioLock) {
+            val prefs = prefs(ctx, PROGRESS_NAME)
+            val existing = try {
+                val raw = prefs.getString(key, null)
+                if (raw != null) JSONObject(raw) else JSONObject()
+            } catch (_: Throwable) {
+                JSONObject()
+            }
+            if (durationMs > 0L) {
+                val pct = (positionMs.toDouble() / durationMs.toDouble()).coerceIn(0.0, 1.0)
+                if (pct >= 0.96) {
+                    prefs.edit().remove(key).commit()
+                    return
+                }
+                existing
+                    .put("t", positionMs / 1000.0)
+                    .put("d", durationMs / 1000.0)
+                    .put("p", pct)
             }
             existing
-                .put("t", positionMs / 1000.0)
-                .put("d", durationMs / 1000.0)
-                .put("p", pct)
+                .put("title", title.ifBlank { existing.optString("title", "") })
+                .put("poster", poster.ifBlank { existing.optString("poster", "") })
+                .put("url", url.ifBlank { existing.optString("url", "") })
+                .put("label", label.ifBlank { existing.optString("label", "") })
+                .put("started", true)
+                .put("at", System.currentTimeMillis())
+            prefs.edit().putString(key, existing.toString()).commit()
         }
-        existing
-            .put("title", title.ifBlank { existing.optString("title", "") })
-            .put("poster", poster.ifBlank { existing.optString("poster", "") })
-            .put("url", url.ifBlank { existing.optString("url", "") })
-            .put("label", label.ifBlank { existing.optString("label", "") })
-            .put("started", true)
-            .put("at", System.currentTimeMillis())
-        prefs.edit().putString(key, existing.toString()).commit()
     }
 
     fun getPositionMs(ctx: Context, key: String): Long {
