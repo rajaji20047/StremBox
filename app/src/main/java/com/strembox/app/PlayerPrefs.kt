@@ -60,10 +60,15 @@ object PlayerPrefs {
     }
 
     // mpv hwdec value for the picked mode.
+    // On vo=gpu/gpu-next, zero-copy "mediacodec" always fails with
+    // "Both surface and native_window are NULL" before falling back
+    // to mediacodec-copy; picking mediacodec-copy directly avoids
+    // that wasted codec init/teardown while still falling back to SW
+    // automatically if a codec is unsupported.
     fun hwdecValue(ctx: Context): String = when (getDecoderMode(ctx)) {
-        DECODER_HW -> "mediacodec,mediacodec-copy"
+        DECODER_HW -> "mediacodec-copy"
         DECODER_SW -> "no"
-        else -> "auto-safe"
+        else -> "mediacodec-copy"
     }
 
     private const val KEY_LAST_VOLUME = "lastVolumePct"

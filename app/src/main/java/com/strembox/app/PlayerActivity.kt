@@ -249,6 +249,9 @@ class PlayerActivity : AppCompatActivity() {
         Thread(runnable, "StremBoxLibmpv").apply { isDaemon = true }
     }
     @Volatile private var mpv: MPVLib? = null
+    // Use lighter vo=gpu (OpenGL ES) instead of libplacebo vo=gpu-next
+    // to shrink GPU/FBO/DMA-BUF baseline memory during playback.
+    private val mpvVo = "gpu"
     @Volatile private var mpvActive = false
     @Volatile private var mpvActiveGen = -1
     @Volatile private var mpvSurfaceReady = false
@@ -388,6 +391,7 @@ class PlayerActivity : AppCompatActivity() {
                 "resumeMs=$pendingResumeMs player=MPV " +
                 "headers=${parseStreamHeaders(streamHeadersJson).size} episode=S$curSeason E$curEpisode",
         )
+        PlayerKeepAliveService.start(this, streamTitle)
         buildViews()
         loadPosterFreeze()
         applyImmersive()
@@ -497,10 +501,9 @@ class PlayerActivity : AppCompatActivity() {
                         }
                     }
                     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                        if (mpvActive && mpvSurfaceAttached && width > 0 && height > 0 &&
-                            sendSurfaceSize(width, height)
-                        ) {
-                            applyMpvAspect()
+                        if (mpvActive && mpvSurfaceAttached && width > 0 && height > 0) {
+                            val (rw, rh) = renderSize(width, height)
+                            if (sendSurfaceSize(rw, rh)) applyMpvAspect()
                         }
                     }
                     override fun surfaceDestroyed(holder: SurfaceHolder) {
@@ -1485,18 +1488,16 @@ class PlayerActivity : AppCompatActivity() {
         val m = MPVLib.create(applicationContext)
             ?: throw IllegalStateException("MPV create failed")
         m.setOptionString("gpu-context", "android")
-        // Smooth fix (KING 2026-12-21: playback was stuttering):
-        // plain vo=gpu with mpv's default scalers (spline36 etc.)
-        // drops frames on phone GPU at 1080p/4K. gpu-next
-        // (libplacebo is in this AAR, verified) + mpv's own fast
-        // profile (bilinear scalers, no dither/peak compute) is
-        // the minimum needed for smooth playback; everything
-        // else stays Stremio/default. Config/cache dirs let
-        // gpu-next keep its shader cache instead of recompiling
-        // shaders on every start.
+        val apiRc = m.setOptionString("gpu-api", "opengl")
+        if (apiRc != 0) plog("gpu-api=opengl rejected rc=$apiRc")
+        // Use vo=gpu (GLES) + profile=fast + bilinear scalers
+        // instead of libplacebo vo=gpu-next to reduce GPU/FBO
+        // memory while keeping frame pacing smooth. Config/cache
+        // dirs let mpv keep its shader cache across starts.
         m.setOptionString("config-dir", filesDir.path)
         m.setOptionString("cache-dir", cacheDir.path)
-        m.setOptionString("vo", "gpu-next")
+        val voRc = m.setOptionString("vo", mpvVo)
+        if (voRc != 0) plog("vo=$mpvVo rejected rc=$voRc")
         m.setOptionString("profile", "fast")
         // Explicit cheap scalers + no peak/tone passes:
         // gfx is the biggest pool at every kill (88MB
@@ -2059,7 +2060,7 @@ class PlayerActivity : AppCompatActivity() {
                         m.attachSurface(surface)
                         mpvSurfaceAttached = true
                         m.setPropertyString("force-window", "yes")
-                        m.setPropertyString("vo", "gpu-next")
+                        m.setPropertyString("vo", mpvVo)
                     }
                     if (mpvSurfaceAttached) {
                         if (w > 0 && h > 0 && lastSurfaceSize != "${w}x${h}") {
@@ -2101,7 +2102,7 @@ class PlayerActivity : AppCompatActivity() {
                             // Surface recreated by rotation: rebind
                             // VO and undo the surfaceDestroyed pause,
                             // else landscape stays frozen/black.
-                            m.setPropertyString("vo", "gpu-next")
+                            m.setPropertyString("vo", mpvVo)
                             m.setPropertyBoolean("pause", userPaused)
                         }
                     }
@@ -2849,6 +2850,7 @@ class PlayerActivity : AppCompatActivity() {
                                     ?.filter { it.isDigit() }?.toLongOrNull()
                             }?.div(1024) ?: 0L
                         } catch (_: Throwable) { 0L }
+                        val procSnap = readProcMemSnapshot()
                         plog(
                             "memory pssMb=$pssMb rssMb=$rssMb " +
                                 "otherMb=${mi.otherPss / 1024} " +
@@ -2861,7 +2863,10 @@ class PlayerActivity : AppCompatActivity() {
                                 "lowMem=${sys.lowMemory} " +
                                 "hwdec=${mpvHwdecCurrent ?: "-"} " +
                                 "cacheAheadSec=$aheadSec " +
-                                "video=${mpvDisplayW}x${mpvDisplayH}",
+                                "video=${mpvDisplayW}x${mpvDisplayH} " +
+                                "pip=$isInPictureInPictureMode " +
+                                "paused=$activityPaused " +
+                                procSnap,
                         )
                         if (pssMb >= 260 && mpvActive &&
                             now - lastMemShedAtMs >= 30_000L
@@ -3278,10 +3283,8 @@ class PlayerActivity : AppCompatActivity() {
             if (mpvActive && surf?.isValid == true && !mpvSurfaceAttached) {
                 attachMpvSurfaceAndLoad(surf, mpvSurface.width, mpvSurface.height)
             } else if (mpvActive) {
-                mpvExec {
-                    it.setPropertyString("vo", "gpu-next")
-                    if (!userPaused) it.setPropertyBoolean("pause", false)
-                }
+                // Surface stayed attached; avoid redundant VO reconfigure.
+                if (!userPaused) mpvExec { it.setPropertyBoolean("pause", false) }
             }
         }, 350)
         if (wasPlayingBeforePause && !userPaused) {
@@ -3339,7 +3342,52 @@ class PlayerActivity : AppCompatActivity() {
         super.onStop()
     }
 
+    private fun readProcMemSnapshot(): String {
+        val oomAdj = try {
+            java.io.File("/proc/self/oom_score_adj").readText().trim()
+        } catch (_: Throwable) { "?" }
+        var vmSwapMb = -1L
+        var threads = -1
+        try {
+            java.io.File("/proc/self/status").useLines { lines ->
+                for (line in lines) {
+                    if (line.startsWith("VmSwap:")) {
+                        vmSwapMb = line.filter { it.isDigit() }.toLongOrNull()?.div(1024) ?: -1L
+                    } else if (line.startsWith("Threads:")) {
+                        threads = line.filter { it.isDigit() }.toIntOrNull() ?: -1
+                    }
+                }
+            }
+        } catch (_: Throwable) {}
+        var memFreeMb = -1L
+        var cachedMb = -1L
+        var shmemMb = -1L
+        var swapFreeMb = -1L
+        var swapTotalMb = -1L
+        try {
+            java.io.File("/proc/meminfo").useLines { lines ->
+                for (line in lines) {
+                    fun kb() = line.substringAfter(':').trim().substringBefore(' ').toLongOrNull()?.div(1024) ?: -1L
+                    when {
+                        line.startsWith("MemFree:") -> memFreeMb = kb()
+                        line.startsWith("Cached:") -> cachedMb = kb()
+                        line.startsWith("Shmem:") -> shmemMb = kb()
+                        line.startsWith("SwapFree:") -> swapFreeMb = kb()
+                        line.startsWith("SwapTotal:") -> swapTotalMb = kb()
+                    }
+                }
+            }
+        } catch (_: Throwable) {}
+        val fds = try {
+            java.io.File("/proc/self/fd").list()?.size ?: -1
+        } catch (_: Throwable) { -1 }
+        return "oomAdj=$oomAdj vmSwapMb=$vmSwapMb threads=$threads fds=$fds " +
+            "memFreeMb=$memFreeMb cachedMb=$cachedMb shmemMb=$shmemMb " +
+            "swapFreeMb=$swapFreeMb/${swapTotalMb}"
+    }
+
     override fun onDestroy() {
+        PlayerKeepAliveService.stop(this)
         releaseMediaSession()
         abandonAudioFocus()
         plog("onDestroy finishing=$isFinishing")
