@@ -844,7 +844,9 @@
    the copy here was overridden by it). Stagger kept short
    so the page settles fast instead of trailing (KING
    2026-12-24 animation not working well). */
-.dtPlayBtn { animation: heroTextIn 300ms var(--ease-out) 30ms backwards; }
+.dtPlayBtn {
+  animation: detailTextIn 420ms cubic-bezier(0.22, 0.61, 0.36, 1) 30ms backwards;
+}
 /* Play tap (details + hero, both data-do=playTitle): quick
    soft press, smooth settle back on release. */
 .dtPlayBtn[data-do='playTitle'],
@@ -858,7 +860,9 @@
   opacity: 0.94;
   transition-duration: 110ms;
 }
-.dtActionBar { animation: heroTextIn 300ms var(--ease-out) 60ms backwards; }
+.dtActionBar {
+  animation: detailTextIn 420ms cubic-bezier(0.22, 0.61, 0.36, 1) 60ms backwards;
+}
 .dtTabBtn { transition: color 200ms ease, background-color 200ms ease, transform 160ms var(--ease-out); }
 .dtTabBtn:active { transform: scale(0.95); }
 
@@ -951,11 +955,11 @@
    move in the first frames, then crept, which read as a
    jump-then-drift from the poster tap. */
 @keyframes detailIn {
-  from { transform: translate3d(0, 18px, 0); }
+  from { transform: translate3d(0, 8px, 0); }
   to { transform: none; }
 }
 .layer.detail {
-  animation: detailIn 360ms cubic-bezier(0.32, 0.72, 0, 1) backwards;
+  animation: detailIn 460ms cubic-bezier(0.22, 0.61, 0.36, 1) backwards;
   transform-origin: 50% 100%;
   backface-visibility: hidden;
 }
@@ -970,14 +974,74 @@
 .artTop { overflow: hidden; }
 .artTop > img:first-child {
   opacity: 0;
-  transition: opacity 300ms ease;
+  transition: opacity 560ms cubic-bezier(0.22, 0.61, 0.36, 1);
 }
 .artTop > img:first-child.imgLoaded { opacity: 1; }
-.dtLogo, .dtTitle { animation: logoGrow 300ms var(--ease-out) backwards; }
-.dtMetaLine { animation: heroTextIn 280ms var(--ease-out) 50ms backwards; }
-.dtGenreText { animation: heroTextIn 280ms var(--ease-out) 70ms backwards; }
-.dtOverview { animation: heroTextIn 280ms var(--ease-out) 90ms backwards; }
-.dtTabPane > * { animation: viewIn 240ms var(--ease-out) backwards; }
+/* Old details hero art stays over the decoded new art and
+   fades out gently; metadata landing no longer hard-cuts
+   the backdrop or dips through black. */
+.artTop > img.dtArtFadeOut {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center 22%;
+  opacity: 1;
+  pointer-events: none;
+  transition: opacity 560ms cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+.artTop > img.dtArtFadeOut.fading { opacity: 0; }
+@keyframes detailTitleIn {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes detailTextIn {
+  from { opacity: 0; transform: translateY(3px); }
+  to { opacity: 1; transform: none; }
+}
+.dtLogo, .dtTitle {
+  animation: detailTitleIn 520ms cubic-bezier(0.22, 0.61, 0.36, 1) backwards;
+}
+/* Old title/logo clone fading out over its replacement. */
+.dtTitleWrap > .dtTitleFadeOut {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  z-index: 1;
+  pointer-events: none;
+  animation: none !important;
+  opacity: 1;
+  transition: opacity 480ms cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+.dtTitleWrap > .dtTitleFadeOut.fading { opacity: 0; }
+.dtMetaLine {
+  animation: detailTextIn 420ms cubic-bezier(0.22, 0.61, 0.36, 1) 40ms backwards;
+  transition: opacity 150ms ease;
+}
+.dtGenreText {
+  animation: detailTextIn 420ms cubic-bezier(0.22, 0.61, 0.36, 1) 70ms backwards;
+  transition: opacity 150ms ease;
+}
+.dtOverview {
+  animation: detailTextIn 420ms cubic-bezier(0.22, 0.61, 0.36, 1) 100ms backwards;
+  transition: opacity 150ms ease;
+}
+#dtCreditsBox { transition: opacity 150ms ease; }
+.dtCredits {
+  animation: detailTextIn 420ms cubic-bezier(0.22, 0.61, 0.36, 1) backwards;
+}
+.dtContentFading { opacity: 0 !important; }
+.dtTabPane > * {
+  animation: detailTextIn 360ms cubic-bezier(0.22, 0.61, 0.36, 1) backwards;
+}
+@keyframes detailPaneFade {
+  from { opacity: 0.25; }
+  to { opacity: 1; }
+}
+.dtTabPane.dtPaneFade {
+  animation: detailPaneFade 420ms cubic-bezier(0.22, 0.61, 0.36, 1) backwards;
+}
 .dtActBtn { transition: transform 180ms var(--ease-out), color 200ms ease; }
 .dtActBtn:active { transform: scale(0.9); }
 
@@ -1215,10 +1279,13 @@
   animation: none;
 }
 .heroWrap.settled .banner:first-child::after { animation: none; }
-/* A logo swapped in after metadata lands fades gently instead
-   of restarting the grow-from-invisible entrance. */
-img.swapLogo { animation: logoSwapIn 200ms ease-out backwards; }
-@keyframes logoSwapIn { from { opacity: 0.15; } to { opacity: 1; } }
+/* A logo/title swapped in after metadata lands fades in
+   under the old one fading out, instead of restarting a
+   grow entrance or popping over a vanished title. */
+img.swapLogo, .dtTitle.swapTitle {
+  animation: logoSwapIn 480ms cubic-bezier(0.22, 0.61, 0.36, 1) backwards;
+}
+@keyframes logoSwapIn { from { opacity: 0; } to { opacity: 1; } }
 /* Card artwork fades in when it actually loads instead of
    popping in mid-scroll; JS adds .imgLoaded on the load event.
    Hero cover, detail art and logos keep their own entrances. */
@@ -1252,7 +1319,8 @@ img.swapLogo { animation: logoSwapIn 200ms ease-out backwards; }
 .playLoadingPoster.imgLoaded, .playLoadingLogo.imgLoaded { opacity: 1; }
 /* Hero/detail logos: entrance animation first; if the logo
    file lands after it, fade in instead of popping. */
-.stremHeroLogo, .dtLogo { transition: opacity 200ms ease; }
+.stremHeroLogo { transition: opacity 200ms ease; }
+.dtLogo { transition: opacity 480ms cubic-bezier(0.22, 0.61, 0.36, 1); }
 .stremHeroLogo:not(.imgLoaded):not(.swapLogo),
 .dtLogo:not(.imgLoaded):not(.swapLogo) { opacity: 0; }
 /* CW menu / play loading: fade in place, never slide the

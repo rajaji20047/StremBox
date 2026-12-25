@@ -2528,14 +2528,16 @@ async function openCs3Detail(key, opts = {}) {
         setImgSrc(bg0, normalizeImgUrl(currentMeta.background),
           [normalizeImgUrl(currentMeta.poster)].filter(Boolean), currentMeta.imdbId);
       }
-      const tw0 = $('.dtTitleWrap', layer);
-      if (tw0) tw0.innerHTML = `<h1 class="dtTitle">${html(item.name)}</h1>`;
+      swapDetailTitle(layer, '', item.name);
       const ml0 = $('#dtMetaLine', layer);
-      if (ml0) ml0.innerHTML = formatMetaRow(currentMeta);
+      if (ml0) fadeSwapDetailContent(ml0, formatMetaRow(currentMeta), true);
       const desc0 = $('#dtDesc', layer);
-      if (desc0) desc0.textContent = currentMeta.description || 'Loading details…';
+      if (desc0) {
+        fadeSwapDetailContent(desc0,
+          currentMeta.description || 'Loading details…');
+      }
       const credits0 = $('#dtCreditsBox', layer);
-      if (credits0) credits0.innerHTML = '';
+      if (credits0) fadeSwapDetailContent(credits0, '', true);
       return;
     }
     const imdbId = meta.imdbId || (/^tt\d+$/.test(String(meta.id)) ? String(meta.id) : currentMeta.imdbId);
@@ -2561,36 +2563,26 @@ async function openCs3Detail(key, opts = {}) {
       setImgSrc(bgImg, normalizeImgUrl(currentMeta.background),
         [normalizeImgUrl(currentMeta.poster)].filter(Boolean), imdbId);
     }
-    const logoEl0 = $('.dtLogo', layer);
-    if (currentMeta.logo &&
-        (!logoEl0 || logoEl0.getAttribute('src') !== currentMeta.logo)) {
-      const tw = $('.dtTitleWrap', layer);
-      if (tw) {
-        const logoUrl = currentMeta.logo;
-        const probe = new Image();
-        // The probe is the real logo download (the swapped-in
-        // img then hits cache), so it carries the priority.
-        probe.fetchPriority = 'high';
-        probe.onload = () => {
-          if (layer.isConnected) {
-            tw.innerHTML = `<img class="dtLogo swapLogo" alt="${html(item.name)}" data-title="${html(item.name)}" fetchpriority="high" decoding="async" data-img-kind="logo" src="${html(logoUrl)}">`;
-          }
-        };
-        probe.src = logoUrl;
-      }
+    if (currentMeta.logo) {
+      swapDetailTitle(layer, currentMeta.logo, item.name);
     }
     const ml = $('#dtMetaLine', layer);
-    if (ml) ml.innerHTML = formatMetaRow(currentMeta);
+    if (ml) fadeSwapDetailContent(ml, formatMetaRow(currentMeta), true);
     const gt = $('#dtGenreText', layer);
-    if (gt && currentMeta.genres.length) gt.innerHTML = currentMeta.genres.slice(0, 4).map(html).join(' &bull; ');
+    if (gt && currentMeta.genres.length) {
+      fadeSwapDetailContent(gt,
+        currentMeta.genres.slice(0, 4).map(html).join(' &bull; '), true);
+    }
     const descEl = $('#dtDesc', layer);
-    if (descEl && currentMeta.description) descEl.textContent = currentMeta.description;
+    if (descEl && currentMeta.description) {
+      fadeSwapDetailContent(descEl, currentMeta.description);
+    }
     const credits = $('#dtCreditsBox', layer);
     if (credits && (currentMeta.cast.length || currentMeta.director.length)) {
-      credits.innerHTML = [
+      fadeSwapDetailContent(credits, [
         currentMeta.cast.length ? `<div class="dtCredits"><b>Cast</b>${html(currentMeta.cast.slice(0, 6).join(', '))}</div>` : '',
         currentMeta.director.length ? `<div class="dtCredits"><b>Directed by</b>${html(currentMeta.director.slice(0, 3).join(', '))}</div>` : '',
-      ].join('');
+      ].join(''), true);
     }
     // Meta that lands after the plugin detail (settled /
     // cross-fill / seasons partials) also carries episode
@@ -2604,7 +2596,10 @@ async function openCs3Detail(key, opts = {}) {
     if (!layer.isConnected) return;
     currentMeta._pending = false;
     const d0 = $('#dtDesc', layer);
-    if (d0) d0.textContent = e.message || 'Details not available for this title yet.';
+    if (d0) {
+      fadeSwapDetailContent(d0,
+        e.message || 'Details not available for this title yet.');
+    }
     renderDetailTab(layer, currentMeta, activeTab);
     return;
   }
@@ -2641,33 +2636,21 @@ async function openCs3Detail(key, opts = {}) {
       setImgSrc(topImg, bg, bgFb, bgImdb);
     }
   }
-  const logoEl = $('.dtLogo', layer);
-  if (currentMeta.logo && (!logoEl || logoEl.getAttribute('src') !== currentMeta.logo)) {
-    const tw = $('.dtTitleWrap', layer);
-    if (tw) {
-      const probe = new Image();
-      probe.fetchPriority = 'high';
-      probe.onload = () => {
-        if (layer.isConnected) {
-          tw.innerHTML = `<img class="dtLogo swapLogo" alt="${html(currentMeta.name)}" data-title="${html(currentMeta.name)}" fetchpriority="high" decoding="async" data-img-kind="logo" src="${html(currentMeta.logo)}">`;
-        }
-      };
-      probe.src = currentMeta.logo;
-    }
-  } else if (!currentMeta.logo) {
-    const t = $('.dtTitle', layer);
-    if (t) t.textContent = currentMeta.name;
+  if (currentMeta.logo) {
+    swapDetailTitle(layer, currentMeta.logo, currentMeta.name);
+  } else {
+    swapDetailTitle(layer, '', currentMeta.name);
   }
   const ml = $('#dtMetaLine', layer);
-  if (ml && ml.innerHTML !== formatMetaRow(currentMeta)) ml.innerHTML = formatMetaRow(currentMeta);
+  if (ml) fadeSwapDetailContent(ml, formatMetaRow(currentMeta), true);
   const gt = $('#dtGenreText', layer);
   if (gt && currentMeta.genres.length) {
     const gHtml = currentMeta.genres.slice(0, 4).map(html).join(' &bull; ');
-    if (gt.innerHTML !== gHtml) gt.innerHTML = gHtml;
+    fadeSwapDetailContent(gt, gHtml, true);
   }
   const descEl = $('#dtDesc', layer);
   const descText = currentMeta.description || 'No description available.';
-  if (descEl && descEl.textContent !== descText) descEl.textContent = descText;
+  if (descEl) fadeSwapDetailContent(descEl, descText);
   const credits = $('#dtCreditsBox', layer);
   if (credits) {
     const cast = currentMeta.cast.slice(0, 6).join(', ');
@@ -2676,7 +2659,7 @@ async function openCs3Detail(key, opts = {}) {
       cast ? `<div class="dtCredits"><b>Cast</b>${html(cast)}</div>` : '',
       dirs ? `<div class="dtCredits"><b>Directed by</b>${html(dirs)}</div>` : '',
     ].join('');
-    if (credits.innerHTML !== creditsHtml) credits.innerHTML = creditsHtml;
+    fadeSwapDetailContent(credits, creditsHtml, true);
   }
   renderTabs();
   renderDetailTab(layer, currentMeta, activeTab);

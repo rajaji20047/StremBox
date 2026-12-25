@@ -95,8 +95,7 @@ class MainActivity : AppCompatActivity() {
         // to Player Logs, everything else to App Logs (KING
         // 2026-12-24: Player Logs only player).
         // Kill/restart vs normal cold start (KING
-        // 2026-12-25): no splash logo on any launch --
-        // straight to home. If the last main process was
+        // 2026-12-25): straight to home on any launch. If the last main process was
         // killed (system low-memory/signal/crash/ANR, or
         // the task was removed) the launch is flagged
         // #kill so home lands settled, no intro replay.
@@ -136,11 +135,8 @@ class MainActivity : AppCompatActivity() {
                         // recents swipe / force stop / update
                         // install is the user closing the app
                         // himself, so the next launch is a
-                        // normal cold start and the splash
-                        // animation must play (KING
-                        // 2026-12-25: animation never showed
-                        // because every close counted as a
-                        // kill). Only system kills skip it.
+                        // normal cold start, not a kill.
+                        // Only system kills count.
                         android.app.ApplicationExitInfo.REASON_DEPENDENCY_DIED,
                     )
                 }
@@ -381,7 +377,7 @@ class MainActivity : AppCompatActivity() {
                                 webView = createWebView()
                                 setContentView(webView)
                                 // Renderer was killed: home
-                                // directly, no splash logo.
+                                // directly.
                                 webView.loadUrl("file:///android_asset/index.html#kill")
                             } else {
                                 // Player is on top (the memory
@@ -406,9 +402,8 @@ class MainActivity : AppCompatActivity() {
             homeRendererDead = false
             webView = createWebView()
             setContentView(webView)
-            // Return from the player (KING 2026-12-25): no
-            // logo splash on the way back -- the page skips
-            // it and paints cached home/details directly.
+            // Return from the player (KING 2026-12-25):
+            // cached home/details paint directly.
             // Only a renderer the system killed mid-playback
             // lands here; the normal return reattaches the
             // surviving page below.

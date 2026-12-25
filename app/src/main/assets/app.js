@@ -29,7 +29,7 @@ window.addEventListener('unhandledrejection', (e) => {
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '2.2.13'; } catch (_) { return '2.2.13'; }
+  try { return native?.getAppVersion?.() || '2.2.14'; } catch (_) { return '2.2.14'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -771,15 +771,43 @@ function setImgSrc(img, src, fallbacks, imdb) {
   img.classList.remove('imgDead');
   // Probe first when art is already showing: swapping src
   // directly blanks the frame until the new art downloads,
-  // which flickered on details when metadata landed.
+  // which flickered on details when metadata landed. Once
+  // the new art is decoded, keep the old art over it and
+  // fade that copy out, so the hero crossfades gently
+  // instead of hard-cutting from one backdrop to another.
   const cur = img.getAttribute('src') || '';
   if (cur && cur !== src) {
     img.dataset.pendingSrc = src;
     const probe = new Image();
-    probe.onload = () => {
+    const swap = () => {
       if (img.dataset.pendingSrc !== src) return;
       delete img.dataset.pendingSrc;
-      if (img.isConnected) img.src = src;
+      if (!img.isConnected) return;
+      const oldSrc = img.getAttribute('src') || '';
+      const canFade = oldSrc && oldSrc !== src &&
+        img.classList.contains('imgLoaded') &&
+        img.closest('.artTop') &&
+        !document.body.classList.contains('reduce-motion');
+      let fadeOut = null;
+      if (canFade) {
+        fadeOut = document.createElement('img');
+        fadeOut.className = 'dtArtFadeOut';
+        fadeOut.alt = '';
+        fadeOut.setAttribute('aria-hidden', 'true');
+        fadeOut.src = oldSrc;
+        img.after(fadeOut);
+      }
+      img.src = src;
+      if (fadeOut) {
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+          fadeOut.classList.add('fading');
+        }));
+        setTimeout(() => fadeOut.remove(), 620);
+      }
+    };
+    probe.onload = () => {
+      if (probe.decode) probe.decode().then(swap).catch(swap);
+      else swap();
     };
     probe.onerror = () => {
       if (img.dataset.pendingSrc !== src) return;
@@ -791,6 +819,93 @@ function setImgSrc(img, src, fallbacks, imdb) {
     return;
   }
   img.src = src;
+}
+
+// Details title/logo change: probe and decode the logo
+// first, then fade the old title/logo out over the new
+// one. Replacing innerHTML alone made the old title vanish
+// in one frame while the logo faded in from near-invisible,
+// which read as a flash on the details hero.
+function swapDetailTitle(layer, logoUrl, title) {
+  const tw = $('.dtTitleWrap', layer);
+  if (!tw || !layer.isConnected) return;
+  // Bump first: asking for the title already showing must
+  // also cancel an older logo probe still in flight.
+  const token = (tw._dtTitleToken || 0) + 1;
+  tw._dtTitleToken = token;
+  const curLogo = $('.dtLogo', tw);
+  if (logoUrl && curLogo && curLogo.getAttribute('src') === logoUrl) return;
+  if (!logoUrl) {
+    const curTitle = $('.dtTitle', tw);
+    if (curTitle && curTitle.textContent === title) return;
+  }
+  const apply = () => {
+    if (!layer.isConnected || !tw.isConnected ||
+        tw._dtTitleToken !== token) return;
+    const old = tw.firstElementChild
+      ? tw.firstElementChild.cloneNode(true) : null;
+    tw.innerHTML = logoUrl
+      ? `<img class="dtLogo swapLogo" alt="${html(title)}" data-title="${html(title)}" fetchpriority="high" decoding="async" data-img-kind="logo" src="${html(logoUrl)}">`
+      : `<h1 class="dtTitle swapTitle">${html(title)}</h1>`;
+    if (!old || document.body.classList.contains('reduce-motion')) return;
+    old.classList.add('dtTitleFadeOut');
+    old.removeAttribute('id');
+    if (old.tagName === 'IMG') {
+      old.removeAttribute('data-img-kind');
+      old.removeAttribute('data-title');
+      old.setAttribute('aria-hidden', 'true');
+    }
+    tw.appendChild(old);
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      old.classList.add('fading');
+    }));
+    setTimeout(() => old.remove(), 560);
+  };
+  if (!logoUrl) { apply(); return; }
+  const probe = new Image();
+  probe.fetchPriority = 'high';
+  probe.onload = () => {
+    if (probe.decode) probe.decode().then(apply).catch(apply);
+    else apply();
+  };
+  probe.src = logoUrl;
+}
+
+// Details meta/description/credits that land after first
+// paint fade out, swap, then fade back in instead of
+// popping over the hero in one frame. Empty-to-content
+// swaps fade in the same way, so late rating/credits do
+// not pop just because the slot started empty.
+function fadeSwapDetailContent(el, content, asHtml = false) {
+  if (!el) return;
+  const next = String(content ?? '');
+  const cur = asHtml ? el.innerHTML : el.textContent;
+  if (el._dtFadePending === next) return;
+  if (cur === next) {
+    // Back to what is already showing: cancel the pending
+    // swap instead of letting it land over this content.
+    el._dtFadeToken = (el._dtFadeToken || 0) + 1;
+    delete el._dtFadePending;
+    el.classList.remove('dtContentFading');
+    return;
+  }
+  const token = (el._dtFadeToken || 0) + 1;
+  el._dtFadeToken = token;
+  el._dtFadePending = next;
+  const apply = () => {
+    if (el._dtFadeToken !== token) return;
+    delete el._dtFadePending;
+    if (asHtml) el.innerHTML = next;
+    else el.textContent = next;
+    el.classList.remove('dtContentFading');
+  };
+  if (!el.isConnected ||
+      document.body.classList.contains('reduce-motion')) {
+    apply();
+    return;
+  }
+  el.classList.add('dtContentFading');
+  setTimeout(apply, 150);
 }
 
 function rememberDeadImg(url) {
@@ -3286,8 +3401,15 @@ function renderDetailTab(layer, meta, activeTab) {
            meta.country || '', meta.imdbId || ''].join('|'));
   if (layer._dtTabSig === sig && pane.innerHTML) return;
   // Same tab re-painted because metadata landed: content swaps
-  // in place, episode/card entrances must not replay.
+  // in place, episode/card entrances must not replay. The
+  // pane itself crossfades gently so the swap is not a flash.
+  const repaint = layer._dtTabName === activeTab && !!pane.innerHTML;
   pane.classList.toggle('noEnter', layer._dtTabName === activeTab);
+  pane.classList.remove('dtPaneFade');
+  if (repaint) {
+    void pane.offsetWidth;
+    pane.classList.add('dtPaneFade');
+  }
   layer._dtTabName = activeTab;
   layer._dtTabSig = sig;
   if (activeTab === 'episodes') {
@@ -3421,17 +3543,7 @@ async function openDetail(key, opts = {}) {
   // blank the title.
   const applyLogo = (m) => {
     if (!m?.logo || !layer.isConnected) return;
-    const cur = $('.dtLogo', layer);
-    if (cur && cur.getAttribute('src') === m.logo) return;
-    const tw = $('.dtTitleWrap', layer);
-    if (!tw) return;
-    const probe = new Image();
-    probe.onload = () => {
-      if (layer.isConnected) {
-        tw.innerHTML = `<img class="dtLogo swapLogo" alt="${html(m.name || base.name)}" data-title="${html(m.name || base.name)}" fetchpriority="high" decoding="async" data-img-kind="logo" src="${html(m.logo)}">`;
-      }
-    };
-    probe.src = m.logo;
+    swapDetailTitle(layer, m.logo, m.name || base.name);
   };
   const metaStartedAt = Date.now();
   const meta = returnCached || await Stremio.fetchMeta(S.addons, type, id, base.name,
@@ -3444,7 +3556,9 @@ async function openDetail(key, opts = {}) {
     // No meta anywhere: stop the loading text, keep catalog data.
     currentMeta._pending = false;
     const d0 = $('#dtDesc', layer);
-    if (d0 && !base.description) d0.textContent = 'Details not available for this title yet.';
+    if (d0 && !base.description) {
+      fadeSwapDetailContent(d0, 'Details not available for this title yet.');
+    }
     renderDetailTab(layer, currentMeta,
       $('.dtTabBtn.on', layer)?.dataset.dtab || initialTab);
     return;
@@ -3478,15 +3592,15 @@ async function openDetail(key, opts = {}) {
   }
   applyLogo(meta);
   const ml = $('#dtMetaLine', layer);
-  if (ml && ml.innerHTML !== formatMetaRow(meta)) ml.innerHTML = formatMetaRow(meta);
+  if (ml) fadeSwapDetailContent(ml, formatMetaRow(meta), true);
   const gt = $('#dtGenreText', layer);
   if (gt && Array.isArray(meta.genres) && meta.genres.length) {
     const gHtml = meta.genres.slice(0, 4).map(html).join(' &bull; ');
-    if (gt.innerHTML !== gHtml) gt.innerHTML = gHtml;
+    fadeSwapDetailContent(gt, gHtml, true);
   }
   const descEl = $('#dtDesc', layer);
   const descText = meta.description || base.description || 'No description available.';
-  if (descEl && descEl.textContent !== descText) descEl.textContent = descText;
+  if (descEl) fadeSwapDetailContent(descEl, descText);
 
   const credits = $('#dtCreditsBox', layer);
   if (credits) {
@@ -3496,7 +3610,7 @@ async function openDetail(key, opts = {}) {
       cast ? `<div class="dtCredits"><b>Cast</b>${html(cast)}</div>` : '',
       dirs ? `<div class="dtCredits"><b>Directed by</b>${html(dirs)}</div>` : '',
     ].join('');
-    if (credits.innerHTML !== creditsHtml) credits.innerHTML = creditsHtml;
+    fadeSwapDetailContent(credits, creditsHtml, true);
   }
 
   const curTab = $('.dtTabBtn.on', layer)?.dataset.dtab || initialTab;
@@ -5974,6 +6088,49 @@ window.onAppResume = () => {
   }
 };
 
+// Cold-start splash fade (KING 2026-12-25): home has
+// already painted behind the logo and the catalog fetch
+// is already running. With cached rows, fade as soon as
+// that paint lands; with no cache, hold the logo only
+// until the first fresh rows arrive (capped, so a slow
+// network never traps the user on the splash -- the
+// skeleton is underneath either way). Kill/return boots
+// have no splash element shown at all (#kill/#return).
+function dismissSplash(cachedPainted) {
+  const sp = document.getElementById('splash');
+  if (!sp || document.documentElement.classList.contains('nosplash')) {
+    if (sp) sp.remove();
+    return;
+  }
+  const startedAt = Date.now();
+  const fade = () => {
+    appLog('APP', 'splash fade ms=' + Math.round(performance.now()) +
+      ' rows=' + homeRows.length);
+    sp.classList.add('gone');
+    setTimeout(() => sp.remove(), 380);
+  };
+  const check = () => {
+    // Minimum hold (KING 2026-12-25): with cached home the
+    // splash could fade before the logo entrance (520ms)
+    // finished, cutting the opening animation mid-flight.
+    // Hold until 650ms from navigation start so the logo
+    // settles briefly, then fades into home. Home loading
+    // behind the splash is unaffected -- it already ran.
+    const ready = cachedPainted || homeRows.length ||
+      Date.now() - startedAt > 1500;
+    const minHold = document.body.classList.contains('reduce-motion')
+      ? 0 : 650;
+    if (ready && performance.now() >= minHold) {
+      // Two frames: the home paint behind the splash must
+      // actually land before the logo starts fading.
+      requestAnimationFrame(() => requestAnimationFrame(fade));
+    } else {
+      setTimeout(check, 50);
+    }
+  };
+  check();
+}
+
 // Boot. Home paints first, dock with it (KING 2026-12-23):
 // the nav bar used to show alone on launch while home was
 // still coming up. The dock stays hidden (index.html) until
@@ -6003,9 +6160,13 @@ try {
 if (!homePainted) renderHomeShell(true);
 renderDock();
 document.body.classList.add('booted');
-// Catalog fetch starts NOW: cached home is already
-// painted and fresh rows stream in over it.
+// Catalog fetch starts NOW, behind the cold-start splash
+// (KING 2026-12-25): cached home is already painted under
+// it and fresh rows stream in while the logo shows, so
+// home is ready the moment the splash fades -- the splash
+// never blocks or delays home loading.
 loadHomeCatalogs(false);
+dismissSplash(homePainted);
 // Return-to-details (KING 2026-12-24): this boot is the
 // return from the player (home WebView was destroyed
 // during playback), so reopen the played title's details
