@@ -344,6 +344,13 @@ class PlayerActivity : AppCompatActivity() {
         )
 
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= 34) {
+            overrideActivityTransition(
+                android.app.Activity.OVERRIDE_TRANSITION_CLOSE,
+                R.anim.player_fade_in,
+                R.anim.player_fade_out,
+            )
+        }
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         // Mute-restore level survives app restarts; a fresh
         // session used to restore 50% even if the user had
@@ -3242,6 +3249,10 @@ class PlayerActivity : AppCompatActivity() {
         if (mpvActive) mpvExec { it.setPropertyBoolean("pause", true); it.command(arrayOf("stop")) }
         try { abandonAudioFocus() } catch (_: Throwable) {}
         finish()
+        if (Build.VERSION.SDK_INT < 34) {
+            @Suppress("DEPRECATION")
+            overridePendingTransition(R.anim.player_fade_in, R.anim.player_fade_out)
+        }
     }
 
     override fun onUserLeaveHint() {

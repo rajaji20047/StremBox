@@ -29,7 +29,7 @@ window.addEventListener('unhandledrejection', (e) => {
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '2.3.0'; } catch (_) { return '2.3.0'; }
+  try { return native?.getAppVersion?.() || '2.3.1'; } catch (_) { return '2.3.1'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -3496,7 +3496,7 @@ async function openDetail(key, opts = {}) {
     : (isSeries ? 'TV Series' : 'Movie');
 
   const layer = document.createElement('section');
-  layer.className = 'layer detail';
+  layer.className = opts.fromPlayer ? 'layer detail fromPlayer' : 'layer detail';
   layer.dataset.detailKey = key;
   layer.innerHTML = `<div class="dtFloating">
       ${tool('back', 'closeLayer', 'Back', '', 'dtBack', 24)}
@@ -6157,22 +6157,22 @@ try {
 if (!homePainted) renderHomeShell(true);
 renderDock();
 document.body.classList.add('booted');
-// Catalog fetch starts NOW, behind the cold-start splash
-// (KING 2026-12-25): cached home is already painted under
-// it and fresh rows stream in while the logo shows, so
-// home is ready the moment the splash fades -- the splash
-// never blocks or delays home loading.
-loadHomeCatalogs(false);
-dismissSplash(homePainted);
-// Return-to-details (KING 2026-12-24): this boot is the
-// return from the player (home WebView was destroyed
-// during playback), so reopen the played title's details
-// page over home instead of landing on home. Flag clears
-// first so a crash here cannot loop it.
+let returnKeyBoot = '';
 try {
-  const returnKey = localStorage.getItem('strembox_return_detail');
-  if (returnKey) {
-    localStorage.removeItem('strembox_return_detail');
-    openDetail(returnKey, { fromPlayer: true });
-  }
+  returnKeyBoot = localStorage.getItem('strembox_return_detail') || '';
+  if (returnKeyBoot) localStorage.removeItem('strembox_return_detail');
 } catch (_) {}
+if (returnKeyBoot) {
+  // Open details first so the return settle plays immediately
+  // without competing against home catalog fetch/DOM churn.
+  openDetail(returnKeyBoot, { fromPlayer: true });
+  setTimeout(() => loadHomeCatalogs(false), 700);
+} else {
+  // Catalog fetch starts NOW, behind the cold-start splash
+  // (KING 2026-12-25): cached home is already painted under
+  // it and fresh rows stream in while the logo shows, so
+  // home is ready the moment the splash fades -- the splash
+  // never blocks or delays home loading.
+  loadHomeCatalogs(false);
+}
+dismissSplash(homePainted);

@@ -1094,6 +1094,45 @@
   opacity: 1;
   pointer-events: none;
 }
+/* Return from player: one unified, opaque-backed settle with
+   no staggered text/button replay so closing the player feels
+   seamless and never flashes or stutters. */
+@keyframes detailReturnIn {
+  from { transform: translate3d(0, 12px, 0) scale(0.986); }
+  to { transform: none; }
+}
+@keyframes detailReturnScroll {
+  from { opacity: 0.72; }
+  to { opacity: 1; }
+}
+.layer.detail.fromPlayer {
+  animation: detailReturnIn 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  transform-origin: 50% 35%;
+  backface-visibility: hidden;
+}
+.layer.detail.fromPlayer > .scroll {
+  animation: detailReturnScroll 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.layer.detail.fromPlayer .dtLogo,
+.layer.detail.fromPlayer .dtTitle,
+.layer.detail.fromPlayer .dtMetaLine,
+.layer.detail.fromPlayer .dtGenreText,
+.layer.detail.fromPlayer .dtPlayBtn,
+.layer.detail.fromPlayer .dtOverview,
+.layer.detail.fromPlayer .dtActionBar,
+.layer.detail.fromPlayer .dtCredits,
+.layer.detail.fromPlayer .dtTabPane > * {
+  animation: none;
+}
+.layer.detail.fromPlayer .artTop > img:first-child {
+  transition: opacity 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.layer.detail.fromPlayer.closing {
+  animation: none;
+}
+.layer.detail.fromPlayer.closing > .scroll {
+  animation: none;
+}
 
 /* Home top-corner CS3 search (KING 2026-12-23): only a round
    search button at the right end of the home bar; tapping it
