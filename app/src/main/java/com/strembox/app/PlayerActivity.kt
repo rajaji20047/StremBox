@@ -401,7 +401,6 @@ class PlayerActivity : AppCompatActivity() {
                 "resumeMs=$pendingResumeMs player=MPV " +
                 "headers=${parseStreamHeaders(streamHeadersJson).size} episode=S$curSeason E$curEpisode",
         )
-        PlayerKeepAliveService.start(this, streamTitle)
         buildViews()
         loadPosterFreeze()
         applyImmersive()
@@ -3423,7 +3422,6 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        PlayerKeepAliveService.stop(this)
         releaseMediaSession()
         abandonAudioFocus()
         plog("onDestroy finishing=$isFinishing")
