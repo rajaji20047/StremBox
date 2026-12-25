@@ -4027,11 +4027,11 @@ function makePlayLoading(displayTitle, playKey) {
   const logoUrl = baseItem?.logo || '';
   sheetLayer.innerHTML = `${!logoUrl && posterUrl ? `<img class="playLoadingPoster" alt="" src="${html(posterUrl)}">` : ''}
     <div class="playLoadingShade"></div>
-    <div class="playLoadingInner">${spin}
+    <div class="playLoadingInner">
     ${logoUrl
       ? `<img class="playLoadingLogo" alt="${html(displayTitle)}" src="${html(logoUrl)}" onerror="this.outerHTML='<p class=playLoadingTitle>${html(displayTitle)}</p>'">`
       : `<p class="playLoadingTitle">${html(displayTitle)}</p>`}
-    <small id="autoPlayMsg">Finding the fastest link…</small></div>`;
+    <small id="autoPlayMsg">Finding the fastest link…</small>${spin}</div>`;
   $('#layers').appendChild(sheetLayer);
   return sheetLayer;
 }
@@ -4226,11 +4226,11 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   const logoUrl = baseItem?.logo || '';
   sheetLayer.innerHTML = `${!logoUrl && posterUrl ? `<img class="playLoadingPoster" alt="" src="${html(posterUrl)}">` : ''}
     <div class="playLoadingShade"></div>
-    <div class="playLoadingInner">${spin}
+    <div class="playLoadingInner">
     ${logoUrl
       ? `<img class="playLoadingLogo" alt="${html(displayTitle)}" src="${html(logoUrl)}" onerror="this.outerHTML='<p class=playLoadingTitle>${html(displayTitle)}</p>'">`
       : `<p class="playLoadingTitle">${html(displayTitle)}</p>`}
-    <small id="autoPlayMsg">Finding the fastest link…</small></div>`;
+    <small id="autoPlayMsg">Finding the fastest link…</small>${spin}</div>`;
   $('#layers').appendChild(sheetLayer);
   const obs = new MutationObserver(() => {
     if (!sheetLayer.isConnected) {
