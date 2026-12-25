@@ -29,7 +29,7 @@ window.addEventListener('unhandledrejection', (e) => {
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '2.2.8'; } catch (_) { return '2.2.8'; }
+  try { return native?.getAppVersion?.() || '2.2.9'; } catch (_) { return '2.2.9'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -199,9 +199,10 @@ let catalogRefreshing = false; // catalog refresh in flight: refresh button spin
 const seriesEpisodesMap = new Map(); // 'series:<id>' -> { seriesId, seriesName, background, videos }
 let heroItems = [];
 let heroIdx = 0;
-// Player return (#return): home paints settled, no intro
-// replay -- the logo/intro is for a cold start only.
-let heroIntroShown = location.hash === '#return';
+// Home always paints settled, no intro replay (KING
+// 2026-12-25): kill/cold restart lands straight on home,
+// same as player return -- no logo, no intro.
+let heroIntroShown = true;
 let heroTimer = null;
 let searchTimer = null;
 let homeCs3SearchTimer = null;
@@ -3288,12 +3289,12 @@ function detailAlreadyOpen(key) {
   return false;
 }
 
-async function openDetail(key) {
+async function openDetail(key, opts = {}) {
   if (detailAlreadyOpen(key)) return;
-  const base = getItem(key);
+  let base = getItem(key);
   if (!base) return;
   appLog('DETAILS', 'open ' + (base.type || 'movie') + ' "' + String(base.name || '').slice(0, 60) + '"');
-  if (base.cs3Plugin) { openCs3Detail(key); return; }
+  if (base.cs3Plugin) { openCs3Detail(key, opts); return; }
   if (!S.pauseHistory) {
     if (!Array.isArray(S.history)) S.history = [];
     S.history = [base.name, ...S.history.filter((h) => h !== base.name)].slice(0, 30);
@@ -3301,13 +3302,26 @@ async function openDetail(key) {
   }
   const type = base.type || 'movie';
   const id = base.id;
+  // Player return (KING 2026-12-25): paint from the
+  // persistent meta cache in the first frame and do not
+  // refetch at all. First paint used to be the thin
+  // catalog item with episodes "loading", then the meta
+  // landed and everything repainted -- and a logo-less /
+  // incomplete meta refetched over the network, so the
+  // whole details page visibly loaded again.
+  const returnCached = opts.fromPlayer
+    ? Stremio.cachedMeta(type, id, base.name) : null;
+  if (returnCached) {
+    base = { ...base, ...returnCached, id, type,
+      name: base.name || returnCached.name };
+  }
   const { src: cover, imdb: coverImdb, fallbacks: coverFb } = resolveInitialImg(base.background, base.poster, `${id || ''} ${base.imdb_id || ''}`, 'bg');
   const saved = isSaved(key);
   const liked = isLiked(key);
   const watched = isWatched(key);
   const isSeries = type === 'series';
   const initialTab = isSeries ? 'episodes' : 'similar';
-  let currentMeta = Object.assign({}, base, { _pending: true });
+  let currentMeta = Object.assign({}, base, { _pending: !returnCached });
 
   const genreText = Array.isArray(base.genres) && base.genres.length
     ? base.genres.slice(0, 4).map(html).join(' &bull; ')
@@ -3374,7 +3388,7 @@ async function openDetail(key) {
     probe.src = m.logo;
   };
   const metaStartedAt = Date.now();
-  const meta = await Stremio.fetchMeta(S.addons, type, id, base.name,
+  const meta = returnCached || await Stremio.fetchMeta(S.addons, type, id, base.name,
     { onPartial: applyLogo });
   appLog('DETAILS', 'meta ' + (meta ? 'matched' : 'no match') + ' ' +
     type + ' "' + String(base.name || '').slice(0, 60) + '" ms=' +
@@ -4743,6 +4757,12 @@ function launchStream(idx) {
     try {
       if (baseKey && isDirect) localStorage.setItem('strembox_return_detail', baseKey);
     } catch (_) {}
+    // Land the debounced detail/meta cache writes now:
+    // the home WebView is destroyed during playback, and
+    // a pending timer would lose the cache the return
+    // details page paints from.
+    try { Stremio.flushMetaCache(); } catch (_) {}
+    try { Cs3.flushDetailCache(); } catch (_) {}
     // Last link is recorded natively only when a source
     // actually starts, so a dead pick is not remembered.
     native.playStream(entry.playKey, !isDirect, targetUrl, entry.displayTitle, JSON.stringify(directRows), entry.imdbId || '', episodesJson, poster, headersJson, titleLogo);
@@ -4902,11 +4922,6 @@ function openSettings() {
     <h2 class="sub">CS3 Plugins</h2>
     <div class="group">
       ${btn('cs3Plugins', 'CS3 Plugins', icon('link', 22) + `<span class="flex">CS3 Plugins<small>${Cs3.installed().length} installed · ${Cs3.state().repos.length} repos</small></span>` + icon('right', 16), 'setting')}
-      <button type="button" class="setting" id="tgAdult" role="switch" aria-checked="${adultOn()}">
-        ${icon('info', 22)}
-        <span class="flex">Adult content<small>Allow CS3 plugins to show adult-flagged titles.</small></span>
-        <i class="switch${adultOn() ? ' yes' : ''}"></i>
-      </button>
     </div>
 
     <h2 class="sub">Playback</h2>
@@ -4958,10 +4973,23 @@ function openSettings() {
   const layer = openPage('Settings', body);
   const aboutLogo = $('#aboutLogo', layer);
   const aboutLogsPanel = $('#aboutLogsPanel', layer);
+  // Pointer-up, not click: WebView can delay/swallow the
+  // second click of a double tap (double-tap zoom wait),
+  // and 400ms was too tight on the phone (KING 2026-12-25:
+  // panel never opened). The panel also sits below the
+  // fold at the page end, so scroll it into view on open.
   let aboutLogoTapAt = 0;
-  aboutLogo?.addEventListener('click', () => {
+  let aboutLogoDown = null;
+  aboutLogo?.addEventListener('pointerdown', (e) => {
+    aboutLogoDown = { x: e.clientX, y: e.clientY, at: Date.now() };
+  });
+  aboutLogo?.addEventListener('pointerup', (e) => {
+    const down = aboutLogoDown;
+    aboutLogoDown = null;
+    if (!down || Date.now() - down.at > 500 ||
+        Math.hypot(e.clientX - down.x, e.clientY - down.y) > 12) return;
     const now = Date.now();
-    if (now - aboutLogoTapAt > 400) {
+    if (now - aboutLogoTapAt > 700) {
       aboutLogoTapAt = now;
       return;
     }
@@ -4972,6 +5000,7 @@ function openSettings() {
     }
     aboutLogsPanel.hidden = false;
     aboutLogo.setAttribute('aria-expanded', 'true');
+    aboutLogsPanel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   });
   aboutLogsPanel?.addEventListener('click', (e) => {
     if (e.target.closest('[data-do="appLogs"], [data-do="playerLogs"]')) {
@@ -5000,19 +5029,6 @@ function openSettings() {
     const sub = $('#hwMpvSub', layer);
     if (sub) sub.textContent = decoderSubText();
     notify(on ? 'Decoder Auto' : 'Decoder SW');
-  });
-  const tgAdult = $('#tgAdult', layer);
-  if (tgAdult) tgAdult.addEventListener('click', () => {
-    const on = !adultOn();
-    let ok = false;
-    try { ok = !!native?.setAdultContent?.(on); } catch (_) {}
-    if (!ok) {
-      appLog('SETTINGS', 'adult content change fail');
-      notify('Could not change Adult content'); return;
-    }
-    tgAdult.setAttribute('aria-checked', String(on));
-    $('.switch', tgAdult).classList.toggle('yes', on);
-    notify(on ? 'Adult content on' : 'Adult content off');
   });
   wireSwitch('#tgMotion', 'reduceMotion', (on) => notify(on ? 'Reduced motion enabled' : 'Animations enabled'));
   wireSwitch('#tgHistory', 'pauseHistory', (on) => notify(on ? 'History paused' : 'History resumed'));
@@ -5909,7 +5925,7 @@ try {
   }
 } catch (_) {}
 // No cache: home skeleton goes up now, so the dock never
-// appears over the bare splash.
+// appears over the bare black shell.
 if (!homePainted) renderHomeShell(true);
 renderDock();
 document.body.classList.add('booted');
@@ -5923,6 +5939,6 @@ try {
   const returnKey = localStorage.getItem('strembox_return_detail');
   if (returnKey) {
     localStorage.removeItem('strembox_return_detail');
-    openDetail(returnKey);
+    openDetail(returnKey, { fromPlayer: true });
   }
 } catch (_) {}

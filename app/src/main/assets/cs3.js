@@ -44,18 +44,26 @@ const Cs3 = (() => {
       }
     }
   } catch (_) {}
+  function writeDetailCache() {
+    try {
+      const out = {};
+      for (const [k, v] of [...detailCache.entries()].slice(-40)) {
+        const { metaPromise, metaReady, plugin, ...rest } = v;
+        out[k] = rest;
+      }
+      localStorage.setItem(DETAIL_CACHE_KEY, JSON.stringify(out));
+    } catch (_) {}
+  }
   function persistDetailCache() {
     clearTimeout(detailPersistTimer);
-    detailPersistTimer = setTimeout(() => {
-      try {
-        const out = {};
-        for (const [k, v] of [...detailCache.entries()].slice(-40)) {
-          const { metaPromise, metaReady, plugin, ...rest } = v;
-          out[k] = rest;
-        }
-        localStorage.setItem(DETAIL_CACHE_KEY, JSON.stringify(out));
-      } catch (_) {}
-    }, 800);
+    detailPersistTimer = setTimeout(writeDetailCache, 800);
+  }
+  // Same launch flush as the meta cache: the debounced
+  // write must land before the home WebView is destroyed,
+  // or player return reloads the whole CS3 detail.
+  function flushDetailCache() {
+    clearTimeout(detailPersistTimer);
+    if (detailCache.size) writeDetailCache();
   }
   const linksCache = new Map();
   const linksInflight = new Map();
@@ -1100,7 +1108,7 @@ const Cs3 = (() => {
     }
     detailMetaSubs.get(cacheKey)?.forEach((fn) => { try { fn(meta); } catch (_) {} });
   }
-  function loadDetail(item, force = false, onMeta = null) {
+  function loadDetail(item, force = false, onMeta = null, opts = {}) {
     const cacheKey = item.type + ':' + item.id;
     if (onMeta) {
       if (!detailMetaSubs.has(cacheKey)) {
@@ -1122,7 +1130,7 @@ const Cs3 = (() => {
     if (!providerOn(plugin, item.cs3Provider)) {
       return Promise.reject(new Error('Provider is off'));
     }
-    if (onMeta && detailMetaLast.has(cacheKey)) {
+    if (onMeta && !opts.cacheOnly && detailMetaLast.has(cacheKey)) {
       try { onMeta(detailMetaLast.get(cacheKey)); } catch (_) {}
     }
     const cachedDetail = detailCache.get(cacheKey);
@@ -1133,6 +1141,15 @@ const Cs3 = (() => {
       // Reattach the live plugin/provider on every return.
       cachedDetail.plugin = plugin;
       if (!cachedDetail.provider) cachedDetail.provider = item.cs3Provider;
+    }
+    // Player return (KING 2026-12-25): the cached detail
+    // is the page, full stop. Stale/logo-less SWR below
+    // reloaded the plugin detail + metadata behind the
+    // return paint and re-applied everything, which read
+    // as the whole details page loading again. No cache
+    // still falls through to a normal load.
+    if (opts.cacheOnly && cachedDetail) {
+      return Promise.resolve(cachedDetail);
     }
     // Fresh cached detail returns at once only with a logo:
     // logo-less cache goes through stale-while-revalidate so
@@ -1794,13 +1811,20 @@ const Cs3 = (() => {
   return {
     call, state, installed, activePlugin, addRepo, refreshRepos, removeRepo, pluginRepos,
     installPlugin, removePlugin, homeRows, homeRowPage, searchAll, searchActive,
-    loadDetail, linkEntries, mergedEntries, crossEntries, getCrossLaunch, toItem, cleanItems, clearCaches, trimMemory, providersOf, providersFresh, warmSwitch, cachedHomeRows, providerEnabled, activeProvider, normName, dedupeProviders, providerOn,
+    loadDetail, flushDetailCache, linkEntries, mergedEntries, crossEntries, getCrossLaunch, toItem, cleanItems, clearCaches, trimMemory, providersOf, providersFresh, warmSwitch, cachedHomeRows, providerEnabled, activeProvider, normName, dedupeProviders, providerOn,
   };
 })();
 
 // --- Settings: CS3 Plugins page ---
 function openCs3Page() {
   const body = `<div class="pad">
+    <div class="group">
+      <button type="button" class="setting" id="tgAdult" role="switch" aria-checked="${adultOn()}">
+        ${icon('info', 22)}
+        <span class="flex">Adult content<small>Allow CS3 plugins to show adult-flagged titles.</small></span>
+        <i class="switch${adultOn() ? ' yes' : ''}"></i>
+      </button>
+    </div>
     <h2 class="sub">Repositories</h2>
     <div class="group" id="cs3Repos"></div>
     <div style="display:flex;gap:10px;margin:14px 0;">
@@ -1812,6 +1836,19 @@ function openCs3Page() {
     <div class="group" id="cs3List"></div>
   </div>`;
   const layer = openPage('CS3 Plugins', body);
+  const tgAdult = $('#tgAdult', layer);
+  if (tgAdult) tgAdult.addEventListener('click', () => {
+    const on = !adultOn();
+    let ok = false;
+    try { ok = !!native?.setAdultContent?.(on); } catch (_) {}
+    if (!ok) {
+      appLog('SETTINGS', 'adult content change fail');
+      notify('Could not change Adult content'); return;
+    }
+    tgAdult.setAttribute('aria-checked', String(on));
+    $('.switch', tgAdult).classList.toggle('yes', on);
+    notify(on ? 'Adult content on' : 'Adult content off');
+  });
   const renderRepos = () => {
     const box = $('#cs3Repos', layer);
     if (!box) return;
@@ -2321,7 +2358,7 @@ async function playCs3EpisodeByKey(epKey, manual) {
   });
 }
 
-async function openCs3Detail(key) {
+async function openCs3Detail(key, opts = {}) {
   const item = getItem(key);
   if (!item) return;
   if (!S.pauseHistory) {
@@ -2510,7 +2547,8 @@ async function openCs3Detail(key) {
     // instead of waiting for the whole meta promise.
     if (detail && applyDetailFn) applyDetailFn();
   };
-  try { detail = await Cs3.loadDetail(item, false, paintMetaEarly); }
+  try { detail = await Cs3.loadDetail(item, false, paintMetaEarly,
+    { cacheOnly: !!opts.fromPlayer }); }
   catch (e) {
     if (!layer.isConnected) return;
     currentMeta._pending = false;

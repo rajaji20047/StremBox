@@ -85,20 +85,29 @@ const Stremio = (() => {
     } catch (_) { savedMetaCache = {}; }
     return savedMetaCache;
   }
+  function writeSavedMeta() {
+    const saved = loadSavedMeta();
+    try {
+      localStorage.setItem('strembox_meta_cache', JSON.stringify(saved));
+    } catch (_) {
+      // Quota full must not silently lose every later save:
+      // drop the oldest half and retry once.
+      const keys = Object.keys(saved);
+      keys.slice(0, Math.ceil(keys.length / 2)).forEach((k) => delete saved[k]);
+      try { localStorage.setItem('strembox_meta_cache', JSON.stringify(saved)); } catch (_) {}
+    }
+  }
   function persistSavedMeta() {
     clearTimeout(savedMetaTimer);
-    savedMetaTimer = setTimeout(() => {
-      const saved = loadSavedMeta();
-      try {
-        localStorage.setItem('strembox_meta_cache', JSON.stringify(saved));
-      } catch (_) {
-        // Quota full must not silently lose every later save:
-        // drop the oldest half and retry once.
-        const keys = Object.keys(saved);
-        keys.slice(0, Math.ceil(keys.length / 2)).forEach((k) => delete saved[k]);
-        try { localStorage.setItem('strembox_meta_cache', JSON.stringify(saved)); } catch (_) {}
-      }
-    }, 800);
+    savedMetaTimer = setTimeout(writeSavedMeta, 800);
+  }
+  // Player launch destroys the home WebView: a pending
+  // debounced write dies with it and the return details
+  // page refetched metadata it already had (KING
+  // 2026-12-25). Flush synchronously before launch.
+  function flushMetaCache() {
+    clearTimeout(savedMetaTimer);
+    if (savedMetaCache) writeSavedMeta();
   }
   let metaCacheGen = 0;
 
@@ -1807,6 +1816,7 @@ const Stremio = (() => {
     fetchCatalog,
     fetchMeta,
     cachedMeta,
+    flushMetaCache,
     yearHint,
     fetchStreamsFromAddon,
     buildMagnet,
