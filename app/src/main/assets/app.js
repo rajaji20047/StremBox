@@ -29,7 +29,7 @@ window.addEventListener('unhandledrejection', (e) => {
 
 // Real app version from native; hardcode is only a fallback.
 function appVersion() {
-  try { return native?.getAppVersion?.() || '2.2.15'; } catch (_) { return '2.2.15'; }
+  try { return native?.getAppVersion?.() || '2.2.17'; } catch (_) { return '2.2.17'; }
 }
 function appAbi() {
   try { return native?.getAppAbi?.() || 'ARM64'; } catch (_) { return 'ARM64'; }
@@ -6097,35 +6097,32 @@ window.onAppResume = () => {
 // skeleton is underneath either way). Kill/return boots
 // have no splash element shown at all (#kill/#return).
 function dismissSplash(cachedPainted) {
-  const sp = document.getElementById('splash');
-  if (!sp || document.documentElement.classList.contains('nosplash')) {
-    if (sp) sp.remove();
+  const skip =
+    location.hash === '#return' ||
+    location.hash === '#kill' ||
+    document.body.classList.contains('reduce-motion');
+  const notifyNative = (immediate) => {
+    try {
+      if (native && typeof native.splashReady === 'function') {
+        native.splashReady(!!immediate);
+      }
+    } catch (_) {}
+  };
+  if (skip) {
+    notifyNative(true);
     return;
   }
-  const startedAt = Date.now();
-  const fade = () => {
-    appLog('APP', 'splash fade ms=' + Math.round(performance.now()) +
-      ' rows=' + homeRows.length);
-    sp.classList.add('gone');
-    setTimeout(() => sp.remove(), 380);
-  };
+  const bootAt = Date.now();
   const check = () => {
-    // Minimum hold (KING 2026-12-25): with cached home the
-    // splash could fade before the logo entrance (520ms)
-    // finished, cutting the opening animation mid-flight.
-    // Hold until 650ms from navigation start so the logo
-    // settles briefly, then fades into home. Home loading
-    // behind the splash is unaffected -- it already ran.
-    const ready = cachedPainted || homeRows.length ||
-      Date.now() - startedAt > 1500;
-    const minHold = document.body.classList.contains('reduce-motion')
-      ? 0 : 650;
-    if (ready && performance.now() >= minHold) {
-      // Two frames: the home paint behind the splash must
-      // actually land before the logo starts fading.
-      requestAnimationFrame(() => requestAnimationFrame(fade));
+    const ready = cachedPainted || homeRows.length > 0 || (Date.now() - bootAt > 1400);
+    if (ready) {
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        appLog('APP', 'splash ready ms=' + Math.round(performance.now()) +
+          ' rows=' + homeRows.length);
+        notifyNative(false);
+      }));
     } else {
-      setTimeout(check, 50);
+      setTimeout(check, 40);
     }
   };
   check();

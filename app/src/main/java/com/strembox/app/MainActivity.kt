@@ -11,7 +11,9 @@ import android.os.Build
 import android.os.Bundle
 import android.view.Choreographer
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowInsetsController
+import android.widget.FrameLayout
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
@@ -41,6 +43,7 @@ import java.util.concurrent.TimeUnit
 class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
+    private var splashOverlay: PulseSplashOverlay? = null
     // In-flight JS fetch calls (DNS bridge), by request id,
     // so an AbortSignal in the page cancels the real call.
     private val httpFetchCalls =
@@ -165,8 +168,42 @@ class MainActivity : AppCompatActivity() {
                 View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
         }
 
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                splashScreen.setOnExitAnimationListener { splashView ->
+                    splashView.remove()
+                }
+            } catch (_: Throwable) {}
+        }
+
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#070708"))
+        }
+        setContentView(root)
+        if (!killRestart) {
+            val splash = PulseSplashOverlay(this) {
+                splashOverlay = null
+            }
+            splashOverlay = splash
+            root.addView(
+                splash,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                ),
+            )
+            splash.start()
+        }
+
         webView = createWebView()
-        setContentView(webView)
+        root.addView(
+            webView,
+            0,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
         // Background + notification permission (KING 2026-12-22):
         // poster notification on a new release.
         if (Build.VERSION.SDK_INT >= 33 &&
@@ -505,6 +542,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        splashOverlay?.cancel()
+        splashOverlay = null
         clearPendingBackProgress()
         if (::webView.isInitialized && !homeRendererDead) {
             try { webView.destroy() } catch (_: Throwable) {}
@@ -1020,6 +1059,13 @@ class MainActivity : AppCompatActivity() {
         fun finishApp() {
             AppLogs.log("APP", "finish requested")
             runOnUiThread { finish() }
+        }
+
+        @JavascriptInterface
+        fun splashReady(immediate: Boolean) {
+            runOnUiThread {
+                splashOverlay?.markReady(immediate)
+            }
         }
 
         // CS3 repo/plugin state is also saved natively: if the WebView
