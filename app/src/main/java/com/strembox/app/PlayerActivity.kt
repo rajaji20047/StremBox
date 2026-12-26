@@ -2155,24 +2155,33 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
-    // Runs inside mpvExecutor only. Header rule: User-Agent
-    // split out, the rest sorted into http-header-fields.
+    // Runs inside mpvExecutor only. Header rule: User-Agent and
+    // Referer split to their native mpv properties (so curl and
+    // lavf/dash/hls sub-requests all forward them); the rest go
+    // sorted into http-header-fields.
     private fun applyMpvHeadersLocked(m: MPVLib, isLocalProxy: Boolean = false) {
         if (isLocalProxy) {
             m.setPropertyString("user-agent", DEFAULT_UA)
+            m.setPropertyString("referrer", "")
             m.setPropertyString("http-header-fields", "")
             return
         }
         val hdrs = parseStreamHeaders(streamHeadersJson)
         var ua: String? = null
+        var ref: String? = null
         val other = LinkedHashMap<String, String>()
         hdrs.forEach { (rawKey, rawValue) ->
             val key = rawKey.trim()
             val value = rawValue.trim()
             if (key.isEmpty() || value.isEmpty()) return@forEach
-            if (key.equals("User-Agent", ignoreCase = true)) ua = value else other[key] = value
+            when {
+                key.equals("User-Agent", ignoreCase = true) -> ua = value
+                key.equals("Referer", ignoreCase = true) -> ref = value
+                else -> other[key] = value
+            }
         }
         m.setPropertyString("user-agent", ua ?: DEFAULT_UA)
+        m.setPropertyString("referrer", ref ?: "")
         val fields = other.entries
             .sortedWith(compareBy({ it.key.lowercase(Locale.ROOT) }, { it.value }))
             .joinToString(",") { (key, value) ->
@@ -2377,11 +2386,16 @@ class PlayerActivity : AppCompatActivity() {
     private fun readMpvVideoTracksLocked(m: MPVLib): Pair<List<MpvTrackChoice>, Boolean> {
         val count = m.getPropertyInt("track-list/count") ?: 0
         val video = mutableListOf<MpvTrackChoice>()
+        val heightRe = Regex("(\\d{3,4})p\\b", RegexOption.IGNORE_CASE)
         for (i in 0 until count) {
             if (m.getPropertyString("track-list/$i/type") != "video") continue
             val id = m.getPropertyInt("track-list/$i/id") ?: continue
             val selected = m.getPropertyBoolean("track-list/$i/selected") ?: false
-            val h = m.getPropertyInt("track-list/$i/demux-h") ?: 0
+            var h = m.getPropertyInt("track-list/$i/demux-h") ?: 0
+            if (h <= 0) {
+                val title = m.getPropertyString("track-list/$i/title").orEmpty()
+                h = heightRe.find(title)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            }
             if (h <= 0) continue
             video.add(MpvTrackChoice(id, "${h}p", selected, h))
         }
@@ -3061,64 +3075,64 @@ class PlayerActivity : AppCompatActivity() {
     }
 
 
-    // Background probe: only a master playlist body
-    // (#EXTM3U + #EXT-X-STREAM-INF) yields variants; a media
-    // playlist, a direct file or a dead link yields none and
-    // the button stays hidden, as it should. Range-capped so
-    // probing a direct file never pulls the whole thing.
+    // Background probe via app DoH DNS client: only a master
+    // playlist body (#EXTM3U + #EXT-X-STREAM-INF) yields variants.
+    // Avoids forcing Range (some HLS hosts reject it) and caps read
+    // at 256 KB so probing a direct file never pulls the whole body.
     private fun discoverHlsVariants(url: String, headersJson: String) {
         if (!url.startsWith("http://") && !url.startsWith("https://")) return
         Thread {
-            var conn: HttpURLConnection? = null
             try {
                 val hdrs = parseStreamHeaders(headersJson)
-                conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 6000
-                    readTimeout = 8000
-                    requestMethod = "GET"
-                    instanceFollowRedirects = true
-                    setRequestProperty("Range", "bytes=0-262143")
-                    setRequestProperty(
+                val client = DnsSettings.client(this).newBuilder()
+                    .connectTimeout(6, java.util.concurrent.TimeUnit.SECONDS)
+                    .readTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+                    .followRedirects(true)
+                    .followSslRedirects(true)
+                    .cache(null)
+                    .build()
+                val req = okhttp3.Request.Builder()
+                    .url(url)
+                    .header("Accept", "*/*")
+                    .header(
                         "User-Agent",
                         hdrs.entries.firstOrNull {
                             it.key.equals("User-Agent", ignoreCase = true)
                         }?.value ?: DEFAULT_UA,
                     )
-                    hdrs.forEach { (k, v) ->
-                        if (!k.equals("User-Agent", ignoreCase = true) &&
-                            !k.equals("Range", ignoreCase = true)
-                        ) {
-                            setRequestProperty(k, v)
-                        }
+                hdrs.forEach { (k, v) ->
+                    val lk = k.trim().lowercase(Locale.ROOT)
+                    if (lk.isNotEmpty() && v.isNotBlank() &&
+                        lk !in setOf("user-agent", "range", "host", "content-length", "connection", "transfer-encoding")
+                    ) {
+                        runCatching { req.header(k.trim(), v.trim()) }
                     }
                 }
-                val code = conn.responseCode
-                if (code !in 200..299) return@Thread
-                val body = conn.inputStream.use { input ->
+                client.newCall(req.build()).execute().use { resp ->
+                    if (!resp.isSuccessful) return@Thread
+                    val stream = resp.body?.byteStream() ?: return@Thread
                     val buf = ByteArray(262144)
                     var total = 0
                     while (total < buf.size) {
-                        val n = input.read(buf, total, buf.size - total)
+                        val n = stream.read(buf, total, buf.size - total)
                         if (n < 0) break
                         total += n
                     }
-                    String(buf, 0, total, Charsets.UTF_8)
-                }
-                val variants = parseHlsMaster(body, conn.url.toString())
-                if (variants.size < 2) return@Thread
-                handler.post {
-                    if (!destroyed && hlsMasterUrl == url) {
-                        hlsVariants = variants
-                        plog(
-                            "hls variants heights=" +
-                                variants.joinToString(",") { "${it.height}p" },
-                        )
-                        sendState()
+                    val body = String(buf, 0, total, Charsets.UTF_8)
+                    val variants = parseHlsMaster(body, resp.request.url.toString())
+                    if (variants.size < 2) return@Thread
+                    handler.post {
+                        if (!destroyed && hlsMasterUrl == url) {
+                            hlsVariants = variants
+                            plog(
+                                "hls variants heights=" +
+                                    variants.joinToString(",") { "${it.height}p" },
+                            )
+                            sendState()
+                        }
                     }
                 }
             } catch (_: Throwable) {
-            } finally {
-                try { conn?.disconnect() } catch (_: Throwable) {}
             }
         }.apply { isDaemon = true; start() }
     }
