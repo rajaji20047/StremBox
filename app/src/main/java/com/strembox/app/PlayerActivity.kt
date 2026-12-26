@@ -405,6 +405,7 @@ class PlayerActivity : AppCompatActivity() {
         loadPosterFreeze()
         applyImmersive()
         setupMediaSession()
+        PlayerKeepAliveService.start(this, streamTitle)
         startPlayback(pendingResumeMs)
         startTicker()
 
@@ -3320,6 +3321,7 @@ class PlayerActivity : AppCompatActivity() {
         // On close, sound stops too: pause+stop immediately.
         if (mpvActive) mpvExec { it.setPropertyBoolean("pause", true); it.command(arrayOf("stop")) }
         try { abandonAudioFocus() } catch (_: Throwable) {}
+        PlayerKeepAliveService.stop(this)
         finish()
         if (Build.VERSION.SDK_INT < 34) {
             @Suppress("DEPRECATION")
@@ -3499,6 +3501,7 @@ class PlayerActivity : AppCompatActivity() {
         tickRunnable?.let { handler.removeCallbacks(it) }
         stopPlayback()
         TorrentEngine.stopAsync(applicationContext)
+        PlayerKeepAliveService.stop(this)
         // Destroy libmpv on its own thread after the
         // stop/detach queued above.
         try {
@@ -4240,6 +4243,7 @@ class PlayerActivity : AppCompatActivity() {
                 overlayHideReload()
                 overlaySetup(buildSetupConfig())
                 overlayToast("S$nextSeason E$nextEp · $safeEpTitle", 1800L)
+                PlayerKeepAliveService.start(this, streamTitle)
                 startPlayback(pendingResumeMs)
             }
         }.start()
