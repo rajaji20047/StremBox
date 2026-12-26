@@ -306,6 +306,41 @@ const Cs3 = (() => {
     detailMetaSubs.clear(); detailMetaLast.clear();
     searchCache.clear(); crossLaunch.clear();
     try { localStorage.removeItem(DETAIL_CACHE_KEY); } catch (_) {}
+    try { localStorage.removeItem('strembox_cs3_home_fresh'); } catch (_) {}
+  }
+  // Provider on/off clears only that plugin/provider
+  // (KING log 2026-12-26): clearCaches() wiped every
+  // cache + the whole disk home cache, so one toggle
+  // re-fetched mainPage three times in 20s and every
+  // other provider lost its rows too.
+  function clearProviderCaches(p, provName) {
+    if (!p) return;
+    alog('CS3', 'provider caches cleared ' + p.name + '/' + provName);
+    const prefix = p.id + '|';
+    for (const map of [homeRowsInflight, homeRowsFreshAt, homeRowsMemory]) {
+      for (const k of [...map.keys()]) {
+        if (k.startsWith(prefix)) map.delete(k);
+      }
+    }
+    for (const [k, v] of [...detailCache.entries()]) {
+      if (v?.plugin?.id === p.id &&
+          normName(v.provider) === normName(provName)) {
+        detailCache.delete(k);
+      }
+    }
+    for (const k of [...linksCache.keys()]) {
+      if (k.startsWith(p.id + '|' + provName + '|')) linksCache.delete(k);
+    }
+    try {
+      for (const storeKey of [HOME_CACHE_KEY, HOME_FRESH_KEY]) {
+        const raw = JSON.parse(localStorage.getItem(storeKey) || 'null');
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+        for (const k of Object.keys(raw)) {
+          if (k.startsWith(prefix)) delete raw[k];
+        }
+        localStorage.setItem(storeKey, JSON.stringify(raw));
+      }
+    } catch (_) {}
   }
 
   // Repo URL canonicalizer moved above normalizeState().
@@ -696,6 +731,19 @@ const Cs3 = (() => {
     if (rows.length) homeRowsMemory.set(key, rows);
     return rows;
   }
+  // Disk fresh stamp per pick (KING log 2026-12-26): rows
+  // already persisted and painted on restart, but the
+  // fresh stamp lived only in memory, so every kill/
+  // cold restart still ran the full ~10.6s catalog fetch
+  // behind the cached paint. Persist the stamp with the
+  // rows; a recent pick serves from disk, refresh forces.
+  const HOME_FRESH_KEY = 'strembox_cs3_home_fresh';
+  function homeCacheFreshAt(key) {
+    try {
+      const raw = JSON.parse(localStorage.getItem(HOME_FRESH_KEY) || 'null');
+      return (raw && typeof raw === 'object' && Number(raw[key])) || 0;
+    } catch (_) { return 0; }
+  }
   function writeHomeCache(rows, pluginId) {
     if (!rows?.length || !pluginId) return;
     const trimmed = rows.slice(0, 14);
@@ -710,10 +758,25 @@ const Cs3 = (() => {
       const raw = JSON.parse(localStorage.getItem(HOME_CACHE_KEY) || 'null');
       const map = raw && !Array.isArray(raw) && typeof raw === 'object' ? raw : {};
       delete map[key];
-      map[key] = trimmed;
+      // Disk copy trims items per row: full rows could
+      // blow the localStorage quota and the write failed
+      // silently, leaving restart with no cache at all.
+      map[key] = trimmed.map((r) => ({ ...r, items: (r.items || []).slice(0, 40) }));
       while (Object.keys(map).length > 4) delete map[Object.keys(map)[0]];
       localStorage.setItem(HOME_CACHE_KEY, JSON.stringify(map));
-    } catch (_) {}
+      const freshRaw = JSON.parse(localStorage.getItem(HOME_FRESH_KEY) || 'null');
+      const fresh = freshRaw && typeof freshRaw === 'object' ? freshRaw : {};
+      fresh[key] = Date.now();
+      // Legacy all-providers pick key alias, same rows.
+      if (provs.size === 1) fresh[pluginId + '|'] = fresh[key];
+      for (const k of Object.keys(fresh)) {
+        if (k === pluginId + '|') continue;
+        if (!(k in map)) delete fresh[k];
+      }
+      localStorage.setItem(HOME_FRESH_KEY, JSON.stringify(fresh));
+    } catch (e) {
+      alog('CATALOG', 'cs3 home cache write fail ' + ((e && e.message) || e));
+    }
   }
   // Live catalog rows (KING 2026-12-23): native streams each
   // mainPage section as it lands, so the first rows paint in
@@ -873,6 +936,23 @@ const Cs3 = (() => {
         Date.now() - (homeRowsFreshAt.get(key) || 0) < 5 * 60 * 1000) {
       const cached = cachedHomeRows();
       if (cached.length) return Promise.resolve(cached);
+    }
+    // Restart within 15 minutes of the last fetch: disk
+    // rows are the catalog, no 10s re-scrape behind them.
+    // Older than that, cached rows paint and fresh rows
+    // stream in behind as before; refresh always forces.
+    if (!force) {
+      const diskFreshAt = homeCacheFreshAt(key);
+      const ageMs = Date.now() - diskFreshAt;
+      if (diskFreshAt && ageMs < 15 * 60 * 1000) {
+        const cached = cachedHomeRows();
+        if (cached.length) {
+          homeRowsFreshAt.set(key, diskFreshAt);
+          alog('CATALOG', 'cs3 home cache fresh ageMs=' + ageMs +
+            ' rows=' + cached.length);
+          return Promise.resolve(cached);
+        }
+      }
     }
     const seq = (homeRowsSeq.get(key) || 0) + 1;
     homeRowsSeq.set(key, seq);
@@ -1411,7 +1491,9 @@ const Cs3 = (() => {
     try {
       r = await call(
         { op: 'load', id: p.id, name: p.name, provider: item.cs3Provider, url: item.cs3Url, ...(isPrefetch ? { prefetch: true } : {}) },
-        isPrefetch ? 10000 : 120000,
+        // Native detail cap is 15s (8s prefetch); JS budget
+        // only adds queue headroom, not another minute.
+        isPrefetch ? 10000 : 25000,
       );
     } catch (e) {
       if (isPrefetch) { markPrefetchSkip(cacheKey); notePrefetchPluginFail(p.id); }
@@ -1933,7 +2015,15 @@ const Cs3 = (() => {
         const item = matches[cursor++];
         await (async () => {
       try {
-        const detail = await loadDetail(item, !!force);
+        let detail = await loadDetail(item, !!force);
+        // Empty episodes lost the cross links (KING log
+        // 2026-12-26, Movies4u episodes=0 -> cross skip
+        // ep): one forced reload before giving up, a
+        // transient empty load must not lose the
+        // provider's links for the whole picker.
+        if (type === 'series' && !(detail.episodes || []).length && !force) {
+          detail = await loadDetail(item, true).catch(() => detail);
+        }
         if (!titleFits(detail.name, detail.year) &&
             !titleFits(item.name, item.year)) {
           alog('LINKS', 'cs3 cross skip title ' + item.cs3Provider + ' "' + String(detail.name || item.name).slice(0, 40) + '" y=' + (detail.year || 0));
@@ -2081,7 +2171,7 @@ const Cs3 = (() => {
   return {
     call, state, installed, allInstalled, activePlugin, addRepo, refreshRepos, removeRepo, pluginRepos, canonicalRepoUrl, dedupeRepos, dedupePlugins,
     installPlugin, removePlugin, homeRows, homeRowPage, searchAll, searchActive,
-    loadDetail, flushDetailCache, linkEntries, mergedEntries, crossEntries, getCrossLaunch, toItem, cleanItems, clearCaches, trimMemory, cancelPrefetch, providersOf, providersFresh, warmSwitch, cachedHomeRows, providerEnabled, activeProvider, normName, normId, dedupeProviders, providerOn,
+    loadDetail, flushDetailCache, linkEntries, mergedEntries, crossEntries, getCrossLaunch, toItem, cleanItems, clearCaches, clearProviderCaches, trimMemory, cancelPrefetch, providersOf, providersFresh, warmSwitch, cachedHomeRows, providerEnabled, activeProvider, normName, normId, dedupeProviders, providerOn,
   };
 })();
 
@@ -2322,8 +2412,7 @@ async function openCs3PluginSettings(p) {
         Cs3.state().activeProvider = next ? next.name : '';
       }
       appLog('CS3', 'provider ' + p.name + '/' + prov.name + ' on=' + !wasOn);
-      save(); Cs3.clearCaches();
-      try { localStorage.removeItem('strembox_cs3_home_cache'); } catch (_) {}
+      save(); Cs3.clearProviderCaches(p, prov.name);
       render(); loadHomeCatalogs(false);
     }));
   };

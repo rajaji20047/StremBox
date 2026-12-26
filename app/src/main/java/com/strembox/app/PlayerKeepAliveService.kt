@@ -38,6 +38,10 @@ class PlayerKeepAliveService : Service() {
                 0
             }
             ServiceCompat.startForeground(this, NOTIF_ID, notif, fgsType)
+            // Success evidence (KING log 2026-12-26): only
+            // failure logged, so an oom_kill at PSS 141MB
+            // could not tell whether the FGS ever ran.
+            PlayerLogs.log("APP", "fgs started type=$fgsType")
         } catch (t: Throwable) {
             PlayerLogs.log("APP", "fgs start failed: ${t.javaClass.simpleName}: ${t.message}")
             stopSelf()
@@ -70,11 +74,17 @@ class PlayerKeepAliveService : Service() {
         try {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             runCatching { nm.deleteNotificationChannel(OLD_CHANNEL_ID) }
+            runCatching { nm.deleteNotificationChannel(MIN_CHANNEL_ID) }
             if (nm.getNotificationChannel(CHANNEL_ID) != null) return
+            // IMPORTANCE_LOW, not MIN (KING log 2026-12-26):
+            // a MIN/SECRET notification lets ColorOS demote
+            // the FGS, and the player was oom_killed at PSS
+            // 141MB with RAM free. Channel importance is
+            // immutable once created, hence the new id.
             val ch = NotificationChannel(
                 CHANNEL_ID,
                 "Video Playback",
-                NotificationManager.IMPORTANCE_MIN,
+                NotificationManager.IMPORTANCE_LOW,
             ).apply {
                 description = "Keeps active video playback running"
                 setSound(null, null)
@@ -105,14 +115,15 @@ class PlayerKeepAliveService : Service() {
             .setOnlyAlertOnce(true)
             .setSilent(true)
             .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
-            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
-            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
     }
 
     companion object {
         private const val OLD_CHANNEL_ID = "strembox_playback"
-        private const val CHANNEL_ID = "strembox_playback_min"
+        private const val MIN_CHANNEL_ID = "strembox_playback_min"
+        private const val CHANNEL_ID = "strembox_playback_low"
         private const val NOTIF_ID = 4201
         private const val EXTRA_TITLE = "title"
 

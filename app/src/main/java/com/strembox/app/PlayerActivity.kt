@@ -228,6 +228,13 @@ class PlayerActivity : AppCompatActivity() {
     @Volatile private var seekRecoveryForSeekAtMs = 0L
     @Volatile private var mpvLastHttpErrorAtMs = 0L
     @Volatile private var mpvLastHttpErrorCode = 0
+    // Far-seek coalesce + 429 streak (KING log 2026-12-26):
+    // rapid far seeks each fired a range request and the
+    // host answered 429, then recovery reload waited only
+    // 1.5s inside the same rate-limit window.
+    private var pendingFarSeek: Runnable? = null
+    @Volatile private var seek429Streak = 0
+    @Volatile private var seek429LastAtMs = 0L
     private lateinit var backCallback: OnBackPressedCallback
     @Volatile private var destroyed = false
 
@@ -945,6 +952,10 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun startPlayback(seekToMs: Long) {
         if (destroyed) return
+        // A coalesced far seek must not land on the new
+        // source after a switch/reconnect.
+        pendingFarSeek?.let { handler.removeCallbacks(it) }
+        pendingFarSeek = null
         requestAudioFocus()
         val safeSeek = if (lastDurationMs > 0L && seekToMs > lastDurationMs - 2000L) 0L else max(0L, seekToMs)
         // Restart (source switch, reconnect, retry): keep the
@@ -1943,7 +1954,21 @@ class PlayerActivity : AppCompatActivity() {
                         seekRecoveryForSeekAtMs = lastUserSeekAtMs
                         val targetMs = lastUserSeekTargetMs
                         val gen = playbackGeneration
-                        val delayMs = if (mpvLastHttpErrorCode == 429) 1_500L else 400L
+                        // 429 backoff grows per consecutive
+                        // rate-limited seek (3s/6s/12s cap) so
+                        // the reload lands after the host
+                        // window instead of inside it again.
+                        val delayMs = if (mpvLastHttpErrorCode == 429) {
+                            // Streak only counts 429s inside a
+                            // minute; a lone one later starts
+                            // back at 3s.
+                            if (nowMs - seek429LastAtMs > 60_000L) seek429Streak = 0
+                            seek429LastAtMs = nowMs
+                            seek429Streak++
+                            minOf(12_000L, 3_000L shl (seek429Streak - 1).coerceAtMost(2))
+                        } else {
+                            400L
+                        }
                         plog(
                             "seek failed HTTP $mpvLastHttpErrorCode, " +
                                 "position jumped to end; reload at targetMs=$targetMs delayMs=$delayMs",
@@ -3808,8 +3833,38 @@ class PlayerActivity : AppCompatActivity() {
                     // exact. Position may sit a GOP before target.
                     val farSeek = !inBuffer &&
                         kotlin.math.abs(targetMs - lastPositionMs) > 60_000L
-                    val flags = if (farSeek) "absolute+keyframes" else "absolute"
-                    mpvExec { it.command(arrayOf("seek", seekSec, flags)) }
+                    // Coalesce rapid far seeks (KING log
+                    // 2026-12-26): each one fired its own
+                    // range request and the host 429'd.
+                    // Only the last target inside 300ms is
+                    // sent; in-buffer/small seeks stay
+                    // immediate and cancel any pending far
+                    // seek. Tradeoff: a lone far seek waits
+                    // 300ms before the request goes out.
+                    val hadPendingFarSeek = pendingFarSeek != null
+                    pendingFarSeek?.let { handler.removeCallbacks(it) }
+                    pendingFarSeek = null
+                    val flags = if (farSeek || hadPendingFarSeek) {
+                        "absolute+keyframes"
+                    } else {
+                        "absolute"
+                    }
+                    if (farSeek || (!inBuffer && hadPendingFarSeek)) {
+                        val seekTargetMs = targetMs
+                        val runnable = Runnable {
+                            pendingFarSeek = null
+                            if (!destroyed && mpvActive && mpvFileLoaded &&
+                                lastUserSeekTargetMs == seekTargetMs
+                            ) {
+                                plog("far seek coalesced targetMs=$seekTargetMs")
+                                mpvExec { it.command(arrayOf("seek", seekSec, flags)) }
+                            }
+                        }
+                        pendingFarSeek = runnable
+                        handler.postDelayed(runnable, 300L)
+                    } else {
+                        mpvExec { it.command(arrayOf("seek", seekSec, flags)) }
+                    }
                 } else {
                     mpvPendingSeekMs = targetMs
                 }

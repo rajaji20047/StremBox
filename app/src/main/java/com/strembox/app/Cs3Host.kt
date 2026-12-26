@@ -85,14 +85,28 @@ object Cs3Host {
             priority = Thread.NORM_PRIORITY - 1
         }
     }
+    // Links/search get their own priority pool (KING log
+    // 2026-12-26): detail loads of titles browsed earlier
+    // ran 40-48s on the shared pool and the link picker
+    // queued 28s behind them (picker 42s total). Four
+    // threads matches the JS cross-link worker cap, so a
+    // picker/search never waits on a detail scrape.
+    private val priorityIo = Executors.newFixedThreadPool(4) { r ->
+        Thread(r, "cs3-priority").apply { isDaemon = true }
+    }
     private val linkScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private class ActiveLink(val job: Job, val done: CompletableDeferred<Unit>)
     private val activeLinkJobs = ConcurrentHashMap<String, ActiveLink>()
     private val prefetchGen = java.util.concurrent.atomic.AtomicInteger(0)
     private val activePrefetchJobs = ConcurrentHashMap.newKeySet<ActiveLink>()
+    // Non-prefetch detail loads, tracked so a picker/tab
+    // switch can cancel the stale ones (titles browsed
+    // earlier) instead of only prefetch-flagged loads.
+    private val activeDetailJobs = ConcurrentHashMap.newKeySet<ActiveLink>()
     private val loaded = linkedMapOf<String, Loaded>()
     private val loadLocks = ConcurrentHashMap<String, Any>()
-    private var hostReady = false
+    @Volatile private var hostReady = false
+    private val prepareLock = Any()
     private var activityRef: WeakReference<Activity>? = null
     // Strong reference to the identity context is essential:
     // CloudStreamApp and setContext both keep a WeakReference, so
@@ -133,7 +147,22 @@ object Cs3Host {
         if (list.isNotEmpty()) {
             AppLogs.log("CS3", "prefetch cancelled count=" + list.size)
         }
-        return list.size
+        // Stale detail loads too (KING log 2026-12-26): the
+        // loads that starved the picker were touch-down /
+        // detail loads, not prefetch-flagged, so cancelling
+        // prefetch alone freed nothing. Snapshot only: cross
+        // detail loads started after the picker opened are
+        // not in this list and keep running.
+        val stale = activeDetailJobs.toList()
+        activeDetailJobs.clear()
+        stale.forEach {
+            it.done.complete(Unit)
+            runCatching { it.job.cancel() }
+        }
+        if (stale.isNotEmpty()) {
+            AppLogs.log("CS3", "stale detail cancelled count=" + stale.size)
+        }
+        return list.size + stale.size
     }
 
     fun cancelNetwork() {
@@ -146,6 +175,18 @@ object Cs3Host {
             runCatching { it.job.cancel() }
         }
         runCatching { app.baseClient.dispatcher.cancelAll() }
+        // Unload loaded plugins for playback (KING log
+        // 2026-12-26): they stayed resident in this process
+        // through playback and the vendor cap counts the
+        // whole app, player included. Episode-switch links
+        // run in the player process on its own host, so
+        // this only sheds the home copy; the next op after
+        // return reloads on demand.
+        val ids = synchronized(loaded) { loaded.keys.toList() }
+        ids.forEach { runCatching { unload(it) } }
+        if (ids.isNotEmpty()) {
+            AppLogs.log("CS3", "plugins unloaded for playback count=" + ids.size)
+        }
     }
 
     // DNS pick changed in Settings (KING 2026-12-23): the
@@ -210,6 +251,10 @@ object Cs3Host {
         val identity = identity(ctx)
         CloudStreamApp.context = identity
         setContext(WeakReference(identity))
+        // Double-checked under lock (KING log 2026-12-26):
+        // parallel first ops both saw hostReady=false and
+        // initClient ran twice on restart.
+        if (!hostReady) synchronized(prepareLock) {
         if (!hostReady) {
             // If init fails, do not set hostReady true; otherwise
             // the NiceHttp client is never created and every
@@ -231,6 +276,7 @@ object Cs3Host {
             // their own timeout keep it.
             runCatching { app.defaultTimeOut = 30L }
             hostReady = ok
+        }
         }
     }
 
@@ -260,6 +306,7 @@ object Cs3Host {
         val pool = when {
             op == "mainPage" || op == "providers" -> catalogIo
             isPrefetch -> prefetchIo
+            op == "links" || op == "search" -> priorityIo
             else -> io
         }
         // The JS timeout starts when the call is made, not
@@ -833,9 +880,20 @@ object Cs3Host {
         val startedAt = System.currentTimeMillis()
         val api = api(ctx, req)
         val isPrefetch = req.optBoolean("prefetch", false)
+        // 15s cap (KING log 2026-12-26): detail loads ran
+        // 40-48s under a 60-110s budget and starved the
+        // link picker; a load that slow serves nobody.
+        // Prefetch stays tighter at 8s.
         val baseTimeout = (api.loadTimeoutMs ?: 60000L).coerceIn(10000L, 110000L)
-        val loadTimeout = if (isPrefetch) minOf(baseTimeout, 8000L) else baseTimeout
-        val resp: LoadResponse = if (isPrefetch) {
+        val loadTimeout = if (isPrefetch) minOf(baseTimeout, 8000L)
+            else minOf(baseTimeout, 15000L)
+        // Every load runs detached + tracked, not only
+        // prefetch: a stale detail load must be cancellable
+        // from cancelPrefetch (picker/tab switch) so its
+        // pool thread frees at once. A plugin scrape blocked
+        // in native HTTP may still finish behind; the reply
+        // and the thread no longer wait for it.
+        val resp: LoadResponse = run {
             val resultRef = java.util.concurrent.atomic.AtomicReference<Result<LoadResponse>?>(null)
             val done = CompletableDeferred<Unit>()
             val job = linkScope.launch {
@@ -853,7 +911,8 @@ object Cs3Host {
                 done.complete(Unit)
             }
             val entry = ActiveLink(job, done)
-            activePrefetchJobs.add(entry)
+            if (isPrefetch) activePrefetchJobs.add(entry)
+            else activeDetailJobs.add(entry)
             try {
                 runBlocking {
                     withTimeoutOrNull(loadTimeout + 500L) { done.await() }
@@ -866,12 +925,8 @@ object Cs3Host {
                 r.getOrThrow()
             } finally {
                 activePrefetchJobs.remove(entry)
+                activeDetailJobs.remove(entry)
             }
-        } else {
-            runBlocking {
-                withTimeout(loadTimeout) { api.load(req.getString("url")) }
-            }
-                ?: error("Nothing found")
         }
         val out = JSONObject()
             .put("ok", true)
