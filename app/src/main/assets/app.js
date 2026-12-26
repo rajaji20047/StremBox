@@ -4112,6 +4112,11 @@ function streamHeight(s) {
   const m = txt.match(/\b(1440|1080|720|576|480|360)p\b/i);
   return m ? Number(m[1]) : 0;
 }
+function isAv1Stream(s) {
+  const txt = [s?.name, s?.title, s?.description, s?.behaviorHints?.filename]
+    .filter(Boolean).join(' ');
+  return /\bav1\b/i.test(txt);
+}
 function autoPlayScore(s) {
   const txt = [s.name, s.title, s.description, s.behaviorHints?.filename].filter(Boolean).join(' ');
   const h = streamHeight(s);
@@ -4124,6 +4129,7 @@ function autoPlayScore(s) {
     else if (/\b1080p\b/i.test(txt)) score += 4;
     else if (/\b720p\b/i.test(txt)) score += 10;
     if (/\b(hindi|hin|dual[- .]?audio|multi[- .]?audio)\b/i.test(txt)) score += 15;
+    if (isAv1Stream(s)) score -= 45;
     if (CAM_RE.test(txt)) score -= 100;
     return score;
   }
@@ -4132,6 +4138,7 @@ function autoPlayScore(s) {
   else if (/\b1080p\b/i.test(txt)) score += 20;
   else if (/\b720p\b/i.test(txt)) score += 10;
   if (/\b(hindi|hin|dual[- .]?audio|multi[- .]?audio)\b/i.test(txt)) score += 15;
+  if (isAv1Stream(s)) score -= 45;
   if (CAM_RE.test(txt)) score -= 100;
   return score;
 }
@@ -4547,6 +4554,10 @@ async function pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, o
   // CAM only when nothing else exists, however fast it answers.
   if (candidates.some(({ e }) => !isCamStream(e.stream))) {
     candidates = candidates.filter(({ e }) => !isCamStream(e.stream));
+  }
+  // Prefer HW-decodable codecs over AV1 (SW decode uses high native RAM).
+  if (candidates.some(({ e }) => !isAv1Stream(e.stream))) {
+    candidates = candidates.filter(({ e }) => !isAv1Stream(e.stream));
   }
   // Over-cap (4K) only when nothing at/under the cap exists;
   // resume last link exempt like the size cap below.

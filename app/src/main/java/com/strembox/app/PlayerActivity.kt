@@ -2121,6 +2121,35 @@ class PlayerActivity : AppCompatActivity() {
             }
             if (property == "hwdec-current") {
                 mpvHwdecCurrent = value
+                if (value == "no" && mpvActive) {
+                    // SW decode fallback (e.g. AV1) holds ~100MB+ extra native
+                    // decoder RAM; tighten demuxer and decoded-frame queues now.
+                    mpvExec { m ->
+                        try {
+                            m.setPropertyString("demuxer-max-bytes", "4MiB")
+                            m.setPropertyString("demuxer-max-back-bytes", "512KiB")
+                            m.setPropertyString("vd-queue-max-samples", "2")
+                            m.setPropertyString("vd-queue-max-bytes", "4MiB")
+                        } catch (_: Throwable) {}
+                    }
+                    handler.post {
+                        if (!destroyed) {
+                            if (::overlay.isInitialized) {
+                                try { overlay.clearCache(false) } catch (_: Throwable) {}
+                            }
+                            if (realFrameShown) clearPosterBitmap()
+                        }
+                    }
+                } else if (value.startsWith("mediacodec") && mpvActive) {
+                    mpvExec { m ->
+                        try {
+                            m.setPropertyString("demuxer-max-bytes", "8MiB")
+                            m.setPropertyString("demuxer-max-back-bytes", "1MiB")
+                            m.setPropertyString("vd-queue-max-samples", "4")
+                            m.setPropertyString("vd-queue-max-bytes", "8MiB")
+                        } catch (_: Throwable) {}
+                    }
+                }
                 handler.post { if (!destroyed) sendState() }
             }
         }
@@ -2982,10 +3011,15 @@ class PlayerActivity : AppCompatActivity() {
                             // the ceilings lets the bank drain as
                             // playback consumes it, no seek.
                             val ceil = if (pssMb >= 285) "4MiB" else "6MiB"
+                            val back = if (pssMb >= 285) "512KiB" else "1MiB"
+                            val qSamples = if (pssMb >= 285) "2" else "4"
+                            val qBytes = if (pssMb >= 285) "4MiB" else "8MiB"
                             mpvExec { m ->
                                 try {
                                     m.setPropertyString("demuxer-max-bytes", ceil)
-                                    m.setPropertyString("demuxer-max-back-bytes", "1MiB")
+                                    m.setPropertyString("demuxer-max-back-bytes", back)
+                                    m.setPropertyString("vd-queue-max-samples", qSamples)
+                                    m.setPropertyString("vd-queue-max-bytes", qBytes)
                                 } catch (_: Throwable) {}
                             }
                         }
