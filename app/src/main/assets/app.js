@@ -1130,9 +1130,9 @@ function getAllCatalogEntries() {
   const cs3Plugins = Array.isArray(S.cs3?.plugins) ? S.cs3.plugins : [];
   const cs3Catalogs = Array.isArray(S.cs3?.catalogs) ? S.cs3.catalogs : [];
   for (const c of cs3Catalogs) {
-    const plugin = cs3Plugins.find((x) => x.id === c.pluginId);
+    const plugin = cs3Plugins.find((x) => Cs3.normId(x.id) === Cs3.normId(c.pluginId));
     if (!plugin?.installed || plugin.enabled === false) continue;
-    if ((plugin.disabledProviders || []).includes(c.provider)) continue;
+    if (!Cs3.providerOn(plugin, c.provider)) continue;
     if (seen.has(c.key)) continue;
     seen.add(c.key);
     raw.push({
@@ -5378,7 +5378,7 @@ function openSettings() {
 
     <h2 class="sub">CS3 Plugins</h2>
     <div class="group">
-      ${btn('cs3Plugins', 'CS3 Plugins', icon('link', 22) + `<span class="flex">CS3 Plugins<small>${Cs3.installed().length} installed · ${Cs3.state().repos.length} repos</small></span>` + icon('right', 16), 'setting')}
+      ${btn('cs3Plugins', 'CS3 Plugins', icon('link', 22) + `<span class="flex">CS3 Plugins<small id="cs3SummarySub">${(() => { const all = Cs3.allInstalled(); const off = all.filter((p) => p.enabled === false).length; const rc = Cs3.dedupeRepos(Cs3.state().repos).length; return `${all.length} installed${off ? ` (${off} off)` : ''} · ${rc} repo${rc === 1 ? '' : 's'}`; })()}</small></span>` + icon('right', 16), 'setting')}
     </div>
 
     <h2 class="sub">Playback</h2>

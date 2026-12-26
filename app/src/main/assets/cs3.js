@@ -143,14 +143,117 @@ const Cs3 = (() => {
   // Same as addon enabled/disabled: a disabled plugin will not
   // appear anywhere in home/search/sources.
   const normName = (n) => String(n || '').trim().toLowerCase();
-  // Old state can hold the same plugin twice (same repo added
-  // in two URL forms before canonicalising); the switch box
-  // showed both copies (KING 2026-12-23). One id = one plugin.
+  const normId = (id) => normName(String(id || '').replace(/[^A-Za-z0-9._-]/g, '_'));
+  // Canonicalize repo URLs consistently: cloudstreamrepo://, refs/heads/,
+  // trailing slashes, #fragments, and scheme/host case collapse to one entry.
+  function canonicalRepoUrl(rawUrl) {
+    let url = String(rawUrl || '').trim()
+      .replace(/^cloudstreamrepo:\/\//i, 'https://')
+      .replace(/#.*$/, '');
+    if (url && !/^https?:\/\//i.test(url)) url = 'https://' + url;
+    if (!url) return '';
+    url = url.replace(
+      /^(https:\/\/raw\.githubusercontent\.com\/[^/]+\/[^/]+)\/refs\/heads\//i, '$1/');
+    try {
+      const u = new URL(url);
+      u.hash = '';
+      let path = u.pathname.replace(/\/+$/, '');
+      if (!path) path = '';
+      return u.protocol.toLowerCase() + '//' + u.host.toLowerCase() + path + u.search;
+    } catch (_) {
+      return url.replace(/\/+$/, '');
+    }
+  }
+  const dedupeRepos = (list) => {
+    const byUrl = new Map();
+    for (const r of list || []) {
+      if (!r || !r.url) continue;
+      const cu = canonicalRepoUrl(r.url);
+      if (!cu) continue;
+      const old = byUrl.get(cu);
+      if (!old) byUrl.set(cu, { url: cu, name: String(r.name || cu).trim() || cu });
+      else if ((!old.name || old.name === cu) && r.name && r.name !== cu) old.name = String(r.name).trim();
+    }
+    return [...byUrl.values()];
+  };
+  const dedupePlugins = (list) => {
+    const byKey = new Map();
+    for (const p of list || []) {
+      if (!p || (!p.id && !p.name)) continue;
+      const k = normId(p.id || p.name);
+      const repoSet = new Set(
+        (Array.isArray(p.repoUrls) && p.repoUrls.length ? p.repoUrls : (p.repoUrl ? [p.repoUrl] : []))
+          .map(canonicalRepoUrl).filter(Boolean),
+      );
+      const old = byKey.get(k);
+      if (!old) {
+        p.repoUrls = [...repoSet];
+        if (p.repoUrl) p.repoUrl = canonicalRepoUrl(p.repoUrl) || p.repoUrls[0] || '';
+        else if (p.repoUrls.length) p.repoUrl = p.repoUrls[0];
+        p.providers = dedupeProviders(p.providers);
+        byKey.set(k, p);
+      } else {
+        // Prefer installed copy and merge metadata/repoUrls/providers cleanly.
+        const keep = (!old.installed && p.installed) ? p : old;
+        const drop = keep === old ? p : old;
+        const mergedRepos = new Set([...(old.repoUrls || []), ...repoSet]);
+        keep.repoUrls = [...mergedRepos];
+        keep.repoUrl = keep.repoUrl ? canonicalRepoUrl(keep.repoUrl) : (keep.repoUrls[0] || '');
+        if (!keep.providers?.length && drop.providers?.length) keep.providers = dedupeProviders(drop.providers);
+        else keep.providers = dedupeProviders(keep.providers);
+        if (keep.enabled === undefined && drop.enabled !== undefined) keep.enabled = drop.enabled;
+        if (Number(drop.version || 0) > Number(keep.version || 0)) {
+          keep.version = drop.version;
+          if (drop.url) keep.url = drop.url;
+        }
+        byKey.set(k, keep);
+      }
+    }
+    return [...byKey.values()];
+  };
+  // Normalize saved CS3 state once per load / mutation so duplicates from
+  // older versions or two repo URL forms never skew counts or switch box.
+  let _cs3Normalized = false;
+  function normalizeState() {
+    if (!S.cs3 || typeof S.cs3 !== 'object') S.cs3 = { repos: [], plugins: [], active: '', activeProvider: '', catalogs: [] };
+    if (typeof S.cs3.activeProvider !== 'string') S.cs3.activeProvider = '';
+    if (!Array.isArray(S.cs3.repos)) S.cs3.repos = [];
+    if (!Array.isArray(S.cs3.plugins)) S.cs3.plugins = [];
+    if (!Array.isArray(S.cs3.catalogs)) S.cs3.catalogs = [];
+    if (!_cs3Normalized) {
+      _cs3Normalized = true;
+      const beforeR = S.cs3.repos.length;
+      const beforeP = S.cs3.plugins.length;
+      S.cs3.repos = dedupeRepos(S.cs3.repos);
+      S.cs3.plugins = dedupePlugins(S.cs3.plugins);
+      if (S.cs3.active) {
+        const match = S.cs3.plugins.find((x) => normId(x.id) === normId(S.cs3.active));
+        if (match) S.cs3.active = match.id;
+      }
+      if (S.cs3.repos.length !== beforeR || S.cs3.plugins.length !== beforeP) {
+        try { save(); } catch (_) {}
+      }
+    }
+    return S.cs3;
+  }
+  function state() { return normalizeState(); }
+  // Installed & enabled plugins (used for home/search/sources/switch box).
   const installed = () => {
     const seen = new Set();
     return state().plugins.filter((p) => {
-      if (!p.installed || p.enabled === false || seen.has(p.id)) return false;
-      seen.add(p.id);
+      const k = normId(p.id || p.name);
+      if (!p.installed || p.enabled === false || seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+  };
+  // All installed plugins (including disabled) for Settings / Installed counts.
+  const allInstalled = () => {
+    const seen = new Set();
+    return state().plugins.filter((p) => {
+      const k = normId(p.id || p.name);
+      if (!p.installed || seen.has(k)) return false;
+      seen.add(k);
       return true;
     });
   };
@@ -205,18 +308,7 @@ const Cs3 = (() => {
     try { localStorage.removeItem(DETAIL_CACHE_KEY); } catch (_) {}
   }
 
-  // Repo URL: both plugins.json and repo.json work.
-  // cloudstreamrepo:// links and the refs/heads form of a
-  // raw GitHub URL are the same repo as the plain https form,
-  // so canonicalise before storing or the same repo lands
-  // twice and its plugins point at two repo entries.
-  function canonicalRepoUrl(rawUrl) {
-    let url = String(rawUrl || '').trim()
-      .replace(/^cloudstreamrepo:\/\//i, 'https://');
-    if (url && !/^https?:\/\//i.test(url)) url = 'https://' + url;
-    return url.replace(
-      /^(https:\/\/raw\.githubusercontent\.com\/[^/]+\/[^/]+)\/refs\/heads\//i, '$1/');
-  }
+  // Repo URL canonicalizer moved above normalizeState().
   async function fetchRepoJson(url) {
     // One 15s deadline for both attempts: without a timeout a
     // dead repo host held the native fetch for its full 60s,
@@ -307,34 +399,36 @@ const Cs3 = (() => {
       throw e;
     }
     const st = state();
-    // The same repo will not be added again (addon dedupe rule).
-    if (!st.repos.some((r) => r.url === url)) st.repos.push({ url, name: repo.name });
+    st.repos = dedupeRepos(st.repos);
+    st.plugins = dedupePlugins(st.plugins);
+    // The same repo will not be added again (canonical URL match).
+    const existingRepo = st.repos.find((r) => canonicalRepoUrl(r.url) === url);
+    if (!existingRepo) st.repos.push({ url, name: repo.name });
+    else if ((!existingRepo.name || existingRepo.name === url) && repo.name && repo.name !== url) {
+      existingRepo.name = repo.name;
+    }
     const seenIds = new Set();
     for (const raw of repo.plugins) {
       const p = normalizePlugin(raw, url);
-      if (seenIds.has(p.id)) continue;
-      seenIds.add(p.id);
-      const old = st.plugins.find((x) => x.id === p.id);
+      const pk = normId(p.id);
+      if (seenIds.has(pk)) continue;
+      seenIds.add(pk);
+      const old = st.plugins.find((x) => normId(x.id) === pk);
       if (old) {
-        // On refresh, installed/enabled/active state stays intact,
-        // only new information comes in (addon refresh rule).
         old.version = p.version; old.url = p.url; old.name = p.name;
         old.iconUrl = p.iconUrl; old.description = p.description;
         old.language = p.language;
-        // A plugin can sit in two repos; remember both so
-        // removing one repo only deletes plugins that live
-        // in that repo alone. Capture the old repo before
-        // repoUrl moves to this one.
-        const known = Array.isArray(old.repoUrls) && old.repoUrls.length
-          ? old.repoUrls : (old.repoUrl ? [old.repoUrl] : []);
+        const known = (Array.isArray(old.repoUrls) && old.repoUrls.length
+          ? old.repoUrls : (old.repoUrl ? [old.repoUrl] : []))
+          .map(canonicalRepoUrl).filter(Boolean);
         old.repoUrls = [...new Set([...known, url])];
         old.repoUrl = url;
       } else st.plugins.push(p);
     }
     save();
-    alog('CS3', 'repo ' + repo.name + ' plugins=' + repo.plugins.length +
+    alog('CS3', 'repo ' + repo.name + ' plugins=' + seenIds.size +
       ' ms=' + (Date.now() - startedAt));
-    return repo.plugins.length;
+    return seenIds.size;
   }
 
   async function refreshRepos() {
@@ -348,17 +442,21 @@ const Cs3 = (() => {
       repos.length + ' ms=' + (Date.now() - startedAt));
   }
 
-  const pluginRepos = (p) => (Array.isArray(p.repoUrls) && p.repoUrls.length
-    ? p.repoUrls : (p.repoUrl ? [p.repoUrl] : []));
+  const pluginRepos = (p) => [...new Set(
+    (Array.isArray(p.repoUrls) && p.repoUrls.length
+      ? p.repoUrls : (p.repoUrl ? [p.repoUrl] : []))
+      .map(canonicalRepoUrl).filter(Boolean),
+  )];
 
   // Remove a repository (KING 2026-12-23): plugins that live
   // only in this repo go with it — native files, list entry,
   // catalogs, active pick. A plugin also present in another
   // repo stays, pointed at the remaining repo.
-  async function removeRepo(url) {
+  async function removeRepo(rawUrl) {
+    const url = canonicalRepoUrl(rawUrl);
     const st = state();
-    st.repos = st.repos.filter((r) => r.url !== url);
-    const remaining = new Set(st.repos.map((r) => r.url));
+    st.repos = dedupeRepos(st.repos).filter((r) => canonicalRepoUrl(r.url) !== url);
+    const remaining = new Set(st.repos.map((r) => canonicalRepoUrl(r.url)));
     const doomed = [];
     for (const p of st.plugins) {
       const mine = pluginRepos(p);
@@ -366,15 +464,15 @@ const Cs3 = (() => {
       const left = mine.filter((u) => remaining.has(u));
       if (left.length) {
         p.repoUrls = left;
-        if (p.repoUrl === url) p.repoUrl = left[0];
+        if (canonicalRepoUrl(p.repoUrl) === url) p.repoUrl = left[0];
       } else doomed.push(p);
     }
     await Promise.allSettled(doomed.filter((p) => p.installed)
       .map((p) => call({ op: 'remove', id: p.id })));
-    const gone = new Set(doomed.map((p) => p.id));
-    st.plugins = st.plugins.filter((p) => !gone.has(p.id));
-    st.catalogs = st.catalogs.filter((c) => !gone.has(c.pluginId));
-    if (gone.has(st.active)) {
+    const gone = new Set(doomed.map((p) => normId(p.id)));
+    st.plugins = st.plugins.filter((p) => !gone.has(normId(p.id)));
+    st.catalogs = st.catalogs.filter((c) => !gone.has(normId(c.pluginId)));
+    if (gone.has(normId(st.active))) {
       st.active = installed()[0]?.id || '';
       st.activeProvider = '';
     }
@@ -1977,9 +2075,9 @@ const Cs3 = (() => {
   }
 
   return {
-    call, state, installed, activePlugin, addRepo, refreshRepos, removeRepo, pluginRepos,
+    call, state, installed, allInstalled, activePlugin, addRepo, refreshRepos, removeRepo, pluginRepos, canonicalRepoUrl, dedupeRepos, dedupePlugins,
     installPlugin, removePlugin, homeRows, homeRowPage, searchAll, searchActive,
-    loadDetail, flushDetailCache, linkEntries, mergedEntries, crossEntries, getCrossLaunch, toItem, cleanItems, clearCaches, trimMemory, providersOf, providersFresh, warmSwitch, cachedHomeRows, providerEnabled, activeProvider, normName, dedupeProviders, providerOn,
+    loadDetail, flushDetailCache, linkEntries, mergedEntries, crossEntries, getCrossLaunch, toItem, cleanItems, clearCaches, trimMemory, providersOf, providersFresh, warmSwitch, cachedHomeRows, providerEnabled, activeProvider, normName, normId, dedupeProviders, providerOn,
   };
 })();
 
@@ -2022,7 +2120,8 @@ function openCs3Page() {
   const renderRepos = () => {
     const box = $('#cs3Repos', layer);
     if (!box) return;
-    const repos = Cs3.state().repos;
+    const repos = Cs3.dedupeRepos(Cs3.state().repos);
+    Cs3.state().repos = repos;
     box.innerHTML = repos.length ? repos.map((r, i) => `
       <div class="setting">${icon('link', 22)}
         <span class="flex"><span class="cs3RepoName">${html(r.name)}</span><small>${html(r.url)}</small></span>
@@ -2031,12 +2130,13 @@ function openCs3Page() {
       </div>`).join('')
       : '<div class="setting"><span class="flex">No repository added<small>Add a CS3 repo URL below</small></span></div>';
     $$('[data-cs3-remove-repo]', box).forEach((b) => b.addEventListener('click', () => {
-      const repo = Cs3.state().repos[Number(b.dataset.cs3RemoveRepo)];
+      const repo = repos[Number(b.dataset.cs3RemoveRepo)];
       if (!repo) return;
-      const others = new Set(Cs3.state().repos.filter((r) => r.url !== repo.url).map((r) => r.url));
-      const gone = Cs3.state().plugins.filter((p) => {
+      const repoKey = Cs3.canonicalRepoUrl(repo.url);
+      const others = new Set(repos.map((r) => Cs3.canonicalRepoUrl(r.url)).filter((u) => u !== repoKey));
+      const gone = Cs3.dedupePlugins(Cs3.state().plugins).filter((p) => {
         const mine = Cs3.pluginRepos(p);
-        return mine.includes(repo.url) && !mine.some((u) => others.has(u));
+        return mine.includes(repoKey) && !mine.some((u) => others.has(u));
       }).length;
       const sheet = openSheet('Remove repository?', `
         <p style="font-size:14px;line-height:1.55;margin:2px 2px 0;">
@@ -2064,9 +2164,16 @@ function openCs3Page() {
     const availHead = $('#cs3AvailHead', layer);
     const availBox = $('#cs3List', layer);
     if (!availBox) return;
-    const plugins = Cs3.state().plugins;
+    const plugins = Cs3.dedupePlugins(Cs3.state().plugins);
+    Cs3.state().plugins = plugins;
     const installedList = plugins.filter((p) => p.installed);
     const availableList = plugins.filter((p) => !p.installed);
+    const cs3Sub = document.getElementById('cs3SummarySub');
+    if (cs3Sub) {
+      const offCount = installedList.filter((p) => p.enabled === false).length;
+      const repoCount = Cs3.dedupeRepos(Cs3.state().repos).length;
+      cs3Sub.textContent = `${installedList.length} installed${offCount ? ` (${offCount} off)` : ''} · ${repoCount} repo${repoCount === 1 ? '' : 's'}`;
+    }
 
     if (instHead && instBox) {
       const hasInst = installedList.length > 0;
@@ -2099,7 +2206,8 @@ function openCs3Page() {
           : '<div class="setting"><span class="flex">No plugins yet<small>Add a repository first</small></span></div>');
 
     $$('[data-cs3-install]', availBox).forEach((b) => b.addEventListener('click', async () => {
-      const p = Cs3.state().plugins.find((x) => x.id === b.dataset.cs3Install);
+      const p = Cs3.state().plugins.find((x) => Cs3.normId(x.id) === Cs3.normId(b.dataset.cs3Install));
+      if (!p || b.disabled) return;
       b.textContent = 'Installing…'; b.disabled = true;
       try { await Cs3.installPlugin(p); notify(p.name + ' installed'); loadHomeCatalogs(false); }
       catch (e) { notify(e.message); }
@@ -2107,21 +2215,23 @@ function openCs3Page() {
     }));
     const bindInst = instBox || layer;
     $$('[data-cs3-toggle]', bindInst).forEach((b) => b.addEventListener('click', () => {
-      const p = Cs3.state().plugins.find((x) => x.id === b.dataset.cs3Toggle);
+      const p = Cs3.state().plugins.find((x) => Cs3.normId(x.id) === Cs3.normId(b.dataset.cs3Toggle));
+      if (!p) return;
       p.enabled = p.enabled === false;
       appLog('CS3', 'plugin ' + p.name + ' enabled=' + p.enabled);
-      if (!p.enabled && Cs3.state().active === p.id) {
+      if (!p.enabled && Cs3.normId(Cs3.state().active) === Cs3.normId(p.id)) {
         Cs3.state().active = Cs3.installed()[0]?.id || '';
         Cs3.state().activeProvider = '';
       }
       save(); Cs3.clearCaches(); renderList(); loadHomeCatalogs(false);
     }));
     $$('[data-cs3-remove]', bindInst).forEach((b) => b.addEventListener('click', async () => {
-      const p = Cs3.state().plugins.find((x) => x.id === b.dataset.cs3Remove);
+      const p = Cs3.state().plugins.find((x) => Cs3.normId(x.id) === Cs3.normId(b.dataset.cs3Remove));
+      if (!p) return;
       await Cs3.removePlugin(p); notify(p.name + ' removed'); loadHomeCatalogs(false); renderList();
     }));
     $$('[data-cs3-settings]', bindInst).forEach((b) => b.addEventListener('click', () => {
-      const p = Cs3.state().plugins.find((x) => x.id === b.dataset.cs3Settings);
+      const p = Cs3.state().plugins.find((x) => Cs3.normId(x.id) === Cs3.normId(b.dataset.cs3Settings));
       if (p) openCs3PluginSettings(p);
     }));
   };
@@ -2161,7 +2271,7 @@ function openCs3Page() {
       .map((p) => Cs3.installPlugin(p)));
     Cs3.clearCaches();
     appLog('CS3', 'check updates done');
-    notify('Updated'); renderList(); loadHomeCatalogs(false);
+    notify('Updated'); renderRepos(); renderList(); loadHomeCatalogs(false);
   });
 }
 
@@ -2178,12 +2288,13 @@ async function openCs3PluginSettings(p) {
       An off provider will not appear in catalog, search or sources.</p>
     <button type="button" class="cta" id="cs3OwnSettings"
       style="width:100%;padding:0 20px;margin-top:14px;">Plugin settings</button>`);
-  let providers = p.providers || [];
+  let providers = Cs3.dedupeProviders(p.providers || []);
   const render = () => {
     const box = $('#cs3ProvList', layer);
     if (!box) return;
+    providers = Cs3.dedupeProviders(providers);
     box.innerHTML = providers.length ? providers.map((prov, i) => {
-      const on = !(p.disabledProviders || []).includes(prov.name);
+      const on = Cs3.providerOn(p, prov.name);
       return `<div class="setting">
         <span class="flex">${html(prov.name)}<small>${on ? 'On' : 'Off'}</small></span>
         <button type="button" class="addonToggle" data-cs3-prov="${i}" role="switch"
@@ -2196,17 +2307,17 @@ async function openCs3PluginSettings(p) {
       const prov = providers[Number(b.dataset.cs3Prov)];
       if (!prov) return;
       if (!Array.isArray(p.disabledProviders)) p.disabledProviders = [];
-      p.disabledProviders = p.disabledProviders.includes(prov.name)
-        ? p.disabledProviders.filter((n) => n !== prov.name)
-        : [...p.disabledProviders, prov.name];
-      if (Cs3.state().active === p.id && Cs3.activeProvider() === prov.name &&
-          p.disabledProviders.includes(prov.name)) {
-        const next = providers.find((x) => x.hasMainPage &&
-          !p.disabledProviders.includes(x.name));
+      const pNorm = Cs3.normName(prov.name);
+      const wasOn = Cs3.providerOn(p, prov.name);
+      p.disabledProviders = wasOn
+        ? [...new Set([...p.disabledProviders.filter((n) => Cs3.normName(n) !== pNorm), prov.name])]
+        : p.disabledProviders.filter((n) => Cs3.normName(n) !== pNorm);
+      if (Cs3.normId(Cs3.state().active) === Cs3.normId(p.id) &&
+          Cs3.normName(Cs3.activeProvider()) === pNorm && wasOn) {
+        const next = providers.find((x) => x.hasMainPage && Cs3.providerOn(p, x.name));
         Cs3.state().activeProvider = next ? next.name : '';
       }
-      appLog('CS3', 'provider ' + p.name + '/' + prov.name + ' on=' +
-        !p.disabledProviders.includes(prov.name));
+      appLog('CS3', 'provider ' + p.name + '/' + prov.name + ' on=' + !wasOn);
       save(); Cs3.clearCaches();
       try { localStorage.removeItem('strembox_cs3_home_cache'); } catch (_) {}
       render(); loadHomeCatalogs(false);
@@ -2249,11 +2360,11 @@ async function openCs3Switch() {
     const entries = [];
     const seenEntry = new Set();
     const pushEntry = (p, prov) => {
-      // Same plugin/provider twice (duplicate state copy or a
-      // duplicate provider from native) shows once.
+      // Deduplicate by normalized plugin id, plugin name, and provider name.
+      const pn = prov ? Cs3.normName(prov.name) : '';
       const keys = [
-        p.id + '|' + (prov ? Cs3.normName(prov.name) : ''),
-        Cs3.normName(p.name) + '|' + (prov ? Cs3.normName(prov.name) : ''),
+        Cs3.normId(p.id) + '|' + pn,
+        Cs3.normName(p.name) + '|' + pn,
       ];
       if (keys.some((k) => seenEntry.has(k))) return;
       keys.forEach((k) => seenEntry.add(k));
@@ -2276,24 +2387,24 @@ async function openCs3Switch() {
       else if (!(p.providers || []).length) pushEntry(p, null);
     }
     const sig = entries.map(({ p, prov }) =>
-      p.id + '|' + (prov ? prov.name : '') + '|' +
-      (Cs3.state().active === p.id &&
-        Cs3.activeProvider() === (prov ? prov.name : '') ? '1' : '0')
+      Cs3.normId(p.id) + '|' + (prov ? Cs3.normName(prov.name) : '') + '|' +
+      (Cs3.normId(Cs3.state().active) === Cs3.normId(p.id) &&
+        Cs3.normName(Cs3.activeProvider()) === (prov ? Cs3.normName(prov.name) : '') ? '1' : '0')
     ).join(';');
     if (sig === lastSig) return;
     lastSig = sig;
     box.innerHTML = entries.map(({ p, prov }) => {
       const title = prov ? prov.name : p.name;
-      const sub = prov && prov.name !== p.name ? p.name : '';
-      const on = Cs3.state().active === p.id &&
-        Cs3.activeProvider() === (prov ? prov.name : '');
+      const sub = prov && Cs3.normName(prov.name) !== Cs3.normName(p.name) ? p.name : '';
+      const on = Cs3.normId(Cs3.state().active) === Cs3.normId(p.id) &&
+        Cs3.normName(Cs3.activeProvider()) === (prov ? Cs3.normName(prov.name) : '');
       return `<button type="button" class="setting" data-cs3-pick="${html(p.id)}" data-cs3-provider="${html(prov ? prov.name : '')}"><span class="flex">${html(title)}${sub ? `<small>${html(sub)}</small>` : ''}</span>${on ? '<strong>✓</strong>' : ''}</button>`;
     }).join('');
     $$('[data-cs3-pick]', box).forEach((b) => b.addEventListener('click', () => {
       const pickId = b.dataset.cs3Pick;
       const pickProv = b.dataset.cs3Provider || '';
-      const same = Cs3.state().active === pickId &&
-        Cs3.activeProvider() === pickProv;
+      const same = Cs3.normId(Cs3.state().active) === Cs3.normId(pickId) &&
+        Cs3.normName(Cs3.activeProvider()) === Cs3.normName(pickProv);
       pop(true);
       if (same) {
         // Already on this provider: just go home, no reload.
