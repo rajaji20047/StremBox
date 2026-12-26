@@ -53,6 +53,8 @@ const Stremio = (() => {
   let catalogCacheGen = 0;
   const metaCache = new Map();
   const metaInflight = new Map();
+  const customPosterCache = new Map();
+  const customPosterInflight = new Map();
   const logoRetry = new Map();
   const streamCache = new Map();
   const inflight = new Map();
@@ -1121,15 +1123,98 @@ const Stremio = (() => {
     }
     return task;
   }
+  function isCustomMetaAddon(a) {
+    return !!a && a.enabled !== false && !a.isDefault &&
+      a.id !== 'com.linvo.cinemeta' &&
+      !/cinemeta\.strem\.io/i.test(String(a.baseUrl || a.url || ''));
+  }
+
+  function hasCustomMetaAddon(addons) {
+    return (addons || []).some((a) => isCustomMetaAddon(a) &&
+      (Array.isArray(a.resources)
+        ? a.resources.some((r) => r === 'meta' || (r && r.name === 'meta'))
+        : false));
+  }
+
+  function customMetaAddons(addons, type, id) {
+    return (addons || []).filter((a) => isCustomMetaAddon(a) && addonSupports(a, 'meta', type, id));
+  }
+
+  async function fetchCustomPoster(addons, type, idOrIds) {
+    if (!hasCustomMetaAddon(addons)) return '';
+    const ids = [...new Set((Array.isArray(idOrIds) ? idOrIds : [idOrIds])
+      .map((x) => String(x || '').trim()).filter(Boolean))];
+    if (!ids.length) return '';
+    const addonSig = (addons || []).filter(isCustomMetaAddon)
+      .map((a) => a.id || a.baseUrl).sort().join(',');
+    const ck = `${type}:${ids.join('|')}:${addonSig}`;
+    const hit = customPosterCache.get(ck);
+    if (hit && (!hit.expiresAt || Date.now() < hit.expiresAt)) return hit.poster;
+    if (customPosterInflight.has(ck)) return customPosterInflight.get(ck);
+    const task = (async () => {
+      const attempts = [];
+      for (const cid of ids) {
+        for (const addon of customMetaAddons(addons, type, cid)) {
+          attempts.push((async () => {
+            const urls = [...new Set([
+              `${addon.baseUrl}/meta/${encodeURIComponent(type)}/${cid}.json`,
+              `${addon.baseUrl}/meta/${encodeURIComponent(type)}/${encodeURIComponent(cid)}.json`,
+            ])];
+            for (const u of urls) {
+              try {
+                const data = await fetchJson(u, 6000);
+                const poster = data?.meta?.poster;
+                if (typeof poster === 'string' && /^https?:\/\//i.test(poster)) return poster;
+              } catch (_) {}
+            }
+            throw new Error('no custom poster');
+          })());
+        }
+      }
+      if (!attempts.length) return '';
+      let poster = '';
+      try { poster = await Promise.any(attempts); } catch (_) { poster = ''; }
+      cacheSet(customPosterCache, ck, {
+        at: Date.now(),
+        poster,
+        expiresAt: poster ? (Date.now() + 6 * 60 * 60 * 1000) : (Date.now() + 10 * 60 * 1000),
+      }, 300);
+      return poster;
+    })().finally(() => {
+      if (customPosterInflight.get(ck) === task) customPosterInflight.delete(ck);
+    });
+    customPosterInflight.set(ck, task);
+    return task;
+  }
+
   async function fetchMetaOnce(addons, type, id, nameHint, opts, cacheKey) {
     const gen = metaCacheGen;
+    const useCustomPoster = hasCustomMetaAddon(addons);
+    const earlyCustomPosterP = (useCustomPoster && !opts.strict)
+      ? fetchCustomPoster(addons, type, [id]).catch(() => '')
+      : null;
+    const withCustomPoster = async (out) => {
+      if (!out || !useCustomPoster) return out;
+      const imdb = out.imdbId || (/^tt\d+$/.test(String(out.id || '')) ? String(out.id) : '');
+      const tmdbId = /^tmdb:\d+$/i.test(String(id || ''))
+        ? String(id)
+        : (out._tmdbId ? `tmdb:${out._tmdbId}` : '');
+      let cp = earlyCustomPosterP ? await earlyCustomPosterP : '';
+      if (!cp) {
+        const ids = [imdb, tmdbId, String(id || '')].filter(Boolean);
+        if (ids.length) cp = await fetchCustomPoster(addons, type, ids).catch(() => '');
+      }
+      return cp ? { ...out, poster: cp } : out;
+    };
     const hit = opts._force ? null : metaCache.get(cacheKey);
     // Complete positive hit: forever. Incomplete/transient
     // results carry an expiry so a later open can finish them
     // instead of being stuck with half metadata forever.
     if (hit && (!hit.expiresAt || Date.now() < hit.expiresAt)) {
       if (!hit.data || !opts.strict ||
-          validStrictMeta(hit.data, type, id, nameHint, opts)) return hit.data;
+          validStrictMeta(hit.data, type, id, nameHint, opts)) {
+        return hit.data ? await withCustomPoster(hit.data) : hit.data;
+      }
       metaCache.delete(cacheKey);
     }
     // Once fetched, never background-refetch (KING 2026-12-22):
@@ -1139,7 +1224,7 @@ const Stremio = (() => {
       if (!opts._force && saved[cacheKey]) {
         if (!opts.strict || validStrictMeta(saved[cacheKey], type, id, nameHint, opts)) {
           cacheSet(metaCache, cacheKey, { at: Date.now(), data: saved[cacheKey] }, 60);
-          return saved[cacheKey];
+          return await withCustomPoster(saved[cacheKey]);
         }
         delete saved[cacheKey];
         persistSavedMeta();
@@ -1432,7 +1517,8 @@ const Stremio = (() => {
         (sourceFailed && (!imdbOf(out) ||
           (type === 'series' && !out.videos?.length) ||
           (!out.logo && !out.background && !out.poster)));
-      return incomplete ? saveIncomplete(out) : saveMeta(out);
+      const savedStrict = incomplete ? saveIncomplete(out) : saveMeta(out);
+      return await withCustomPoster(savedStrict);
     }
     let tmdb = null; let imdbMeta = null; let meta = null;
     // Recheck 2026-12-22: even if first reply is null (addon
@@ -1456,7 +1542,7 @@ const Stremio = (() => {
       const rest = await Promise.all([pImdb, pAddon]);
       imdbMeta = rest[0].v; meta = rest[1].v;
     }
-    const finishMeta = (out) => {
+    const finishMeta = async (out) => {
       if (!out) return null;
       const deadLogos = new Set(opts._deadLogos || []);
       if (out.logo && deadLogos.has(out.logo)) out = { ...out, logo: '' };
@@ -1469,18 +1555,19 @@ const Stremio = (() => {
       }
       // Logo-less metadata is never cached forever: the logo
       // retry (and the next open) must be able to complete it.
-      return out.logo ? saveMeta(out) : saveIncomplete(out);
+      const saved = out.logo ? saveMeta(out) : saveIncomplete(out);
+      return await withCustomPoster(saved);
     };
     if (tmdb) {
       if (type === 'series' && !tmdb.videos?.length) {
         const eps = imdbMeta?.videos?.length ? imdbMeta : meta;
         if (eps?.videos?.length) tmdb.videos = eps.videos;
       }
-      return finishMeta(tmdb);
+      return await finishMeta(tmdb);
     }
-    if (imdbMeta) return finishMeta(imdbMeta);
+    if (imdbMeta) return await finishMeta(imdbMeta);
     if (!meta) return null;
-    return finishMeta(meta);
+    return await finishMeta(meta);
   }
 
   function sanitizeStream(s) {
@@ -1808,6 +1895,8 @@ const Stremio = (() => {
     catalogCache.clear();
     metaCache.clear();
     metaInflight.clear();
+    customPosterCache.clear();
+    customPosterInflight.clear();
     streamCache.clear();
     streamInflight.clear();
   }
@@ -1827,6 +1916,8 @@ const Stremio = (() => {
     fetchManifest,
     fetchCatalog,
     fetchMeta,
+    hasCustomMetaAddon,
+    fetchCustomPoster,
     cachedMeta,
     validStrictMeta,
     flushMetaCache,

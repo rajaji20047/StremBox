@@ -1303,6 +1303,61 @@ function enrichHeroLogos() {
   }
 }
 
+const customPosterTried = new Set();
+let customPosterRunning = 0;
+const customPosterQueue = [];
+function enrichCustomPosters() {
+  if (tab !== 'home' || playerOpen) return;
+  const addons = S.addons.filter((a) => a.enabled !== false);
+  if (!Stremio.hasCustomMetaAddon(addons)) return;
+  document.querySelectorAll('#main [data-do="detail"][data-id]').forEach((btnEl) => {
+    const k = btnEl.dataset.id || '';
+    if (!k || customPosterTried.has(k)) return;
+    const item = getItem(k);
+    if (!item) return;
+    const type = item.type === 'series' ? 'series' : 'movie';
+    const imdb = extractImdbId(`${item.id || ''} ${item.imdb_id || ''} ${item.imdbId || ''}`);
+    const tmdb = /^tmdb:\d+$/i.test(String(item.id || '')) ? String(item.id) : '';
+    const ids = [imdb, tmdb, (!item.cs3Plugin ? String(item.id || '') : '')].filter(Boolean);
+    if (!ids.length) return;
+    customPosterTried.add(k);
+    if (customPosterTried.size > 400) customPosterTried.delete(customPosterTried.values().next().value);
+    customPosterQueue.push({ k, item, type, ids });
+  });
+  const pump = () => {
+    while (customPosterRunning < 4 && customPosterQueue.length) {
+      if (playerOpen || tab !== 'home') {
+        for (const rem of customPosterQueue) customPosterTried.delete(rem.k);
+        customPosterQueue.length = 0;
+        return;
+      }
+      const job = customPosterQueue.shift();
+      customPosterRunning++;
+      Stremio.fetchCustomPoster(addons, job.type, job.ids)
+        .then((posterUrl) => {
+          if (!posterUrl || job.item.poster === posterUrl) return;
+          const probe = new Image();
+          probe.onload = () => {
+            job.item.poster = posterUrl;
+            rememberItem(job.item);
+            document.querySelectorAll(`#main [data-do="detail"][data-id="${CSS.escape(job.k)}"] img[data-img-kind="poster"]`).forEach((img) => {
+              if (img.getAttribute('src') !== posterUrl) {
+                img.setAttribute('src', posterUrl);
+              }
+            });
+          };
+          probe.src = posterUrl;
+        })
+        .catch(() => {})
+        .finally(() => {
+          customPosterRunning--;
+          pump();
+        });
+    }
+  };
+  pump();
+}
+
 function renderHeroHtml() {
   if (!heroItems.length) return '';
   const slides = heroItems.slice(0, HERO_MAX);
@@ -2092,6 +2147,7 @@ function updateHomeRowsInPlace() {
   syncHomeRowsInPlace();
   syncHomeCs3SearchBar();
   enrichHeroLogos();
+  enrichCustomPosters();
   return true;
 }
 
@@ -2503,6 +2559,7 @@ function renderHomeShell(loading = false) {
   wireHomeCs3Search(searchWasFocused, searchSelStart, searchSelEnd);
   startHeroRotation();
   enrichHeroLogos();
+  enrichCustomPosters();
   // Top logo bar scrolls away on scroll down, returns on
   // scroll up (KING 2026-12-22).
   const scroller = $('#main .view.scroll');
@@ -3008,6 +3065,7 @@ async function loadHomeCatalogsInner(force, gen) {
     const chips = $('#main .chips');
     if (chips && chips.querySelector('[data-do]')) chips.outerHTML = homeChipsHtml();
     enrichHeroLogos();
+    enrichCustomPosters();
   }
 }
 
@@ -3234,12 +3292,20 @@ function dedupeSearchItems(list) {
       if (score > g.score) {
         const old = g.m;
         g.m = { ...m };
+        if (old._customPoster && old.poster && !(m._customPoster && m.poster)) {
+          g.m.poster = old.poster;
+          g.m._customPoster = true;
+        }
         for (const f of ['poster', 'background', 'logo', 'releaseInfo', 'imdbRating', 'description']) {
           if (!g.m[f] && old[f]) g.m[f] = old[f];
         }
         g.score = score;
         g.type = type;
       } else {
+        if (m._customPoster && m.poster && !g.m._customPoster) {
+          g.m.poster = m.poster;
+          g.m._customPoster = true;
+        }
         for (const f of ['poster', 'background', 'logo', 'releaseInfo', 'imdbRating', 'description']) {
           if (!g.m[f] && m[f]) g.m[f] = m[f];
         }
@@ -3306,7 +3372,7 @@ async function runSearch(query) {
     // Pending is not part of the grid signature: a source
     // finishing with no new titles used to rebuild the whole
     // grid, replaying card entrances and blinking posters.
-    const sig = all.map(({ m }) => itemKey(m)).join('|');
+    const sig = all.map(({ m }) => itemKey(m) + '|' + (m.poster || '')).join(',');
     if (sig === lastSig) {
       const foot = $('#searchMoreFoot', box);
       if (foot) foot.hidden = pending <= 0;
@@ -3324,8 +3390,9 @@ async function runSearch(query) {
     paintedOnce = true;
   };
   const paintSoon = rafCoalesce(paint);
-  const addItems = (items) => {
-    for (const m of items || []) {
+  const addItems = (items, customPoster = false) => {
+    for (const raw of items || []) {
+      const m = customPoster && raw?.poster ? { ...raw, _customPoster: true } : raw;
       const name = norm(m.name);
       // Year in the query ("dune 2021") matches the result's
       // year field; the title alone rarely carries it, so the
@@ -3338,7 +3405,7 @@ async function runSearch(query) {
   };
   await Promise.allSettled([
     ...targets.map(({ addon, cat }) => Stremio.fetchCatalog(addon, cat.type, cat.id, { search: query }, true)
-      .then((items) => { addItems(items); })
+      .then((items) => { addItems(items, Stremio.hasCustomMetaAddon([addon])); })
       .catch(() => {})
       .finally(() => { pending--; paintSoon(); })),
     Cs3.searchAll(query)
@@ -5575,6 +5642,7 @@ function openAddonsPage() {
       }
       save();
       Stremio.clearCaches();
+      customPosterTried.clear();
       inp.value = '';
       msg.textContent = 'Installed: ' + addon.name;
       renderAddonsList(layer);
@@ -6018,6 +6086,7 @@ document.addEventListener('click', async (e) => {
       appLog('ADDON', a.name + ' enabled=' + (a.enabled !== false));
       save();
       Stremio.clearCaches();
+      customPosterTried.clear();
       // In place: list rebuild made the switch knob jump.
       $('.switch', b)?.classList.toggle('yes', a.enabled !== false);
       loadHomeCatalogs(true);
@@ -6030,6 +6099,7 @@ document.addEventListener('click', async (e) => {
       appLog('ADDON', 'removed ' + a.name);
       save();
       Stremio.clearCaches();
+      customPosterTried.clear();
       renderAddonsList(topLayer());
       notify('Removed ' + a.name);
       loadHomeCatalogs(true);
@@ -6046,6 +6116,7 @@ document.addEventListener('click', async (e) => {
         S.addons[Number(k)] = fresh;
         save();
         Stremio.clearCaches();
+        customPosterTried.clear();
         renderAddonsList(topLayer());
         appLog('ADDON', 'refreshed ' + fresh.name);
         notify('Refreshed ' + fresh.name);
