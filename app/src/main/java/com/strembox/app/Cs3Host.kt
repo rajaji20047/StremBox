@@ -806,9 +806,14 @@ object Cs3Host {
             recs.put(itemJson(it, req.getString("id"), api.name))
         }
         out.put("recommendations", recs)
+        val epCount = out.optJSONArray("episodes")?.length() ?: 0
+        if (resp.name.isBlank() && out.optString("data").isBlank() && epCount == 0) {
+            AppLogs.log("CS3", "load " + api.name + " empty response ms=" +
+                (System.currentTimeMillis() - startedAt))
+            error("Empty details from " + api.name)
+        }
         AppLogs.log("CS3", "load " + api.name + " " + typeName(resp.type) +
-            " \"" + resp.name.take(60) + "\" episodes=" +
-            (out.optJSONArray("episodes")?.length() ?: 0) +
+            " \"" + resp.name.take(60) + "\" episodes=" + epCount +
             " recs=" + recs.length() + " ms=" +
             (System.currentTimeMillis() - startedAt))
         return out
@@ -935,7 +940,14 @@ object Cs3Host {
         val open = plugin?.openSettings
             ?: return JSONObject().put("ok", false).put("error", "No plugin settings")
         AppLogs.log("CS3", "plugin settings open " + req.optString("name"))
-        activity.runOnUiThread { runCatching { open(activity) } }
+        activity.runOnUiThread {
+            runCatching { open(activity) }
+                .onFailure {
+                    AppLogs.log("CS3", "plugin settings fail " + req.optString("name") +
+                        ": " + (it.message ?: it.javaClass.simpleName))
+                    CommonActivity.showToast("Plugin settings unavailable")
+                }
+        }
         return JSONObject().put("ok", true)
     }
 }

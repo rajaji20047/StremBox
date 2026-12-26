@@ -24,6 +24,9 @@ const Cs3 = (() => {
   const detailLoadGen = new Map();
   const prefetchSkip = new Map();
   const PREFETCH_SKIP_MS = 10 * 60 * 1000;
+  const prefetchPluginFails = new Map();
+  const prefetchPluginSkip = new Map();
+  const PREFETCH_PLUGIN_SKIP_MS = 5 * 60 * 1000;
   function markPrefetchSkip(k) {
     if (!k) return;
     if (!prefetchSkip.has(k)) {
@@ -32,6 +35,16 @@ const Cs3 = (() => {
       }
     }
     prefetchSkip.set(k, Date.now());
+  }
+  function notePrefetchPluginFail(pluginId) {
+    if (!pluginId) return;
+    const n = (prefetchPluginFails.get(pluginId) || 0) + 1;
+    if (n >= 2) {
+      prefetchPluginFails.delete(pluginId);
+      prefetchPluginSkip.set(pluginId, Date.now());
+    } else {
+      prefetchPluginFails.set(pluginId, n);
+    }
   }
   // Detail cache survives restart (KING 2026-12-23 CS3 details
   // slow): reopening a title paints episodes/description from
@@ -1170,6 +1183,10 @@ const Cs3 = (() => {
       if (skippedAt && Date.now() - skippedAt < PREFETCH_SKIP_MS) {
         return Promise.resolve(cachedDetail || null);
       }
+      const pSkipAt = prefetchPluginSkip.get(plugin.id);
+      if (pSkipAt && Date.now() - pSkipAt < PREFETCH_PLUGIN_SKIP_MS) {
+        return Promise.resolve(cachedDetail || null);
+      }
     }
     // Fresh cached detail returns at once only with a logo:
     // logo-less cache goes through stale-while-revalidate so
@@ -1278,16 +1295,23 @@ const Cs3 = (() => {
       ? Stremio.fetchMeta(addons, item.type, ttInUrl, item.name, matchOpts)
       : Stremio.fetchMeta(addons, item.type, item.id, item.name, matchOpts))
       .catch(() => null);
-    const r = await call(
-      { op: 'load', id: p.id, name: p.name, provider: item.cs3Provider, url: item.cs3Url, ...(isPrefetch ? { prefetch: true } : {}) },
-      isPrefetch ? 10000 : 120000,
-    );
+    let r;
+    try {
+      r = await call(
+        { op: 'load', id: p.id, name: p.name, provider: item.cs3Provider, url: item.cs3Url, ...(isPrefetch ? { prefetch: true } : {}) },
+        isPrefetch ? 10000 : 120000,
+      );
+    } catch (e) {
+      if (isPrefetch) { markPrefetchSkip(cacheKey); notePrefetchPluginFail(p.id); }
+      throw e;
+    }
     detailRef = r;
     r.metaReady = metaReady;
     if (!r.ok) {
-      if (isPrefetch) markPrefetchSkip(cacheKey);
+      if (isPrefetch) { markPrefetchSkip(cacheKey); notePrefetchPluginFail(p.id); }
       throw new Error(r.error || 'Load failed');
     }
+    if (isPrefetch) prefetchPluginFails.delete(p.id);
     r.plugin = p;
     r.provider = item.cs3Provider;
     r.recommendations = cleanItems(r.recommendations)

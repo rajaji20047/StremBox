@@ -4361,12 +4361,13 @@ class PlayerActivity : AppCompatActivity() {
             // the pause state belonged to the old source; the new link plays on its own.
             userPaused = false
             startPlayback(if (lastDurationMs > 0L) min(resume, lastDurationMs) else resume)
+            val switchGen = playbackGeneration
             // Guaranteed play: remove pause as soon as the new link loads
             // (KING 2026-12-22: play did not happen on manual change).
             for (delayMs in longArrayOf(600L, 2_000L, 4_000L)) {
                 handler.postDelayed({
                     try {
-                        if (destroyed || userPaused) return@postDelayed
+                        if (destroyed || userPaused || switchGen != playbackGeneration || torrentWaitingMeta) return@postDelayed
                         plog("source switch force play delay=$delayMs")
                         if (mpvActive) mpvExec { it.setPropertyBoolean("pause", false) }
                         sendState()
