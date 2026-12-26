@@ -43,21 +43,52 @@ import java.util.concurrent.TimeUnit
 class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
+    private var rootLayout: FrameLayout? = null
     private var splashOverlay: PulseSplashOverlay? = null
+    private var pageReady = false
     private var notifPrompted = false
+    private var notifPromptInFlight = false
+    private var notifPending = false
+
+    private fun scheduleNotificationPrompt(delayMs: Long) {
+        if (notifPrompted || isFinishing || isDestroyed) return
+        notifPending = true
+        val target = rootLayout ?: return
+        target.postDelayed({ maybeRequestNotifications() }, delayMs)
+    }
 
     private fun maybeRequestNotifications() {
         if (notifPrompted || isFinishing || isDestroyed) return
-        if (Build.VERSION.SDK_INT < 33) return
+        if (!resumed || splashOverlay != null || playerLaunching) return
+        if (Build.VERSION.SDK_INT < 33) {
+            notifPrompted = true
+            notifPending = false
+            return
+        }
         if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
             android.content.pm.PackageManager.PERMISSION_GRANTED
         ) {
             notifPrompted = true
+            notifPending = false
             return
         }
         notifPrompted = true
-        runCatching {
+        notifPending = false
+        notifPromptInFlight = true
+        val ok = runCatching {
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 41)
+        }.isSuccess
+        if (!ok) notifPromptInFlight = false
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 41) {
+            notifPromptInFlight = false
         }
     }
     // In-flight JS fetch calls (DNS bridge), by request id,
@@ -195,11 +226,19 @@ class MainActivity : AppCompatActivity() {
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#000000"))
         }
+        rootLayout = root
         setContentView(root)
         if (!killRestart) {
             val splash = PulseSplashOverlay(this) {
                 splashOverlay = null
-                root.postDelayed({ maybeRequestNotifications() }, 250L)
+                notifPending = true
+                if (pageReady) {
+                    scheduleNotificationPrompt(250L)
+                } else {
+                    // Fallback so the prompt still runs if splashReady is slow,
+                    // while preferring to wait for the visible home screen.
+                    scheduleNotificationPrompt(1500L)
+                }
             }
             splashOverlay = splash
             root.addView(
@@ -221,10 +260,14 @@ class MainActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
             ),
         )
-        // Ask for notification permission once the home screen is visible
-        // (after the opening splash completes, not over it).
+        // Ask for notification permission once the current screen is visible
+        // (after splash and initial page paint, never over a blank black view).
         if (splashOverlay == null) {
-            root.postDelayed({ maybeRequestNotifications() }, 500L)
+            notifPending = true
+            root.postDelayed({
+                if (!notifPrompted && pageReady) maybeRequestNotifications()
+                else if (!notifPrompted) scheduleNotificationPrompt(1500L)
+            }, 600L)
         }
         // Defer WorkManager scheduling off the cold-start splash window so
         // its SQLite/IPC setup never steals opening animation frames.
@@ -442,6 +485,7 @@ class MainActivity : AppCompatActivity() {
                             if (webView !== dead) return@post
                             if (resumed) {
                                 webView = createWebView()
+                                rootLayout = null
                                 setContentView(webView)
                                 // Renderer was killed: home
                                 // directly.
@@ -464,10 +508,12 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         resumed = true
+        notifPromptInFlight = false
         AppLogs.log("APP", "resume homeRendererDead=" + homeRendererDead)
         if (homeRendererDead) {
             homeRendererDead = false
             webView = createWebView()
+            rootLayout = null
             setContentView(webView)
             // Return from the player (KING 2026-12-25):
             // cached home/details paint directly, no logo.
@@ -477,10 +523,27 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (::webView.isInitialized) {
-            if (webView.parent == null) setContentView(webView)
+            if (webView.parent == null) {
+                val root = rootLayout
+                if (root != null) {
+                    root.addView(
+                        webView,
+                        0,
+                        FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                        ),
+                    )
+                } else {
+                    setContentView(webView)
+                }
+            }
             setRendererBound(true)
             webView.onResume()
             webView.evaluateJavascript("window.onAppResume&&window.onAppResume()", null)
+        }
+        if (notifPending && !notifPrompted && pageReady && splashOverlay == null && !playerLaunching) {
+            scheduleNotificationPrompt(300L)
         }
     }
 
@@ -503,28 +566,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
-        AppLogs.log("APP", "pause playerLaunching=" + playerLaunching)
+        AppLogs.log("APP", "pause playerLaunching=" + playerLaunching +
+            " notifInFlight=" + notifPromptInFlight)
         resumed = false
         if (::webView.isInitialized && !homeRendererDead) {
-            setRendererBound(false)
-            webView.onPause()
-            // Player on top = memory peak: drop the WebView
-            // HTTP cache from RAM (disk cache stays, posters
-            // reload from it on return).
-            try { webView.clearCache(false) } catch (_: Throwable) {}
-            // Detach from the window while covered: gfx was
-            // 126MB of the 358MB PSS at the fourth oom_kill
-            // (KING 2026-12-23 16:01 log, avail 1909MB,
-            // lowMem=false -- vendor per-app cap). The home
-            // page's GPU tiles/textures are the part of gfx
-            // we can shed without losing page state; the
-            // WebView object and its JS survive detached and
-            // reattach on return.
-            try {
-                (webView.parent as? android.view.ViewGroup)
-                    ?.removeView(webView)
-            } catch (_: Throwable) {}
             if (playerLaunching) {
+                setRendererBound(false)
+                webView.onPause()
+                try { webView.clearCache(false) } catch (_: Throwable) {}
+                try {
+                    (webView.parent as? android.view.ViewGroup)
+                        ?.removeView(webView)
+                } catch (_: Throwable) {}
                 // Destroy the home WebView outright while the
                 // player is up. Keeping the page shell alive
                 // light (2026-12-25) brought the crash back:
@@ -551,9 +604,30 @@ class MainActivity : AppCompatActivity() {
                 // failing mid-playback). Cancel them; the
                 // deferred catalog load runs on return.
                 Cs3Host.cancelNetwork()
+            } else if (!notifPromptInFlight) {
+                // Keep WebView attached during onPause so translucent
+                // permission popups and dialogs appear directly over the
+                // current screen instead of a black root background.
+                // Full background detach happens in onStop().
+                webView.onPause()
             }
         }
         super.onPause()
+    }
+
+    override fun onStop() {
+        if (::webView.isInitialized && !homeRendererDead &&
+            !playerLaunching && !isChangingConfigurations
+        ) {
+            setRendererBound(false)
+            webView.onPause()
+            try { webView.clearCache(false) } catch (_: Throwable) {}
+            try {
+                (webView.parent as? android.view.ViewGroup)
+                    ?.removeView(webView)
+            } catch (_: Throwable) {}
+        }
+        super.onStop()
     }
 
     override fun onTrimMemory(level: Int) {
@@ -1094,7 +1168,11 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun splashReady(immediate: Boolean) {
             runOnUiThread {
+                pageReady = true
                 splashOverlay?.markReady(immediate)
+                if (notifPending && !notifPrompted && splashOverlay == null && resumed) {
+                    scheduleNotificationPrompt(300L)
+                }
             }
         }
 
