@@ -4626,6 +4626,19 @@ async function pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, o
       launchStream(0);
     return;
   }
+  if (candidates.length === 1 && probeSet.length === 1) {
+    const only = candidates[0].e;
+    const tail = entries.filter((e) => e !== only &&
+      !(epReq && episodeMismatch(e.stream, epReq.season, epReq.episode)));
+    streamChoices = dedupeEntries([
+      only,
+      ...tail.filter((e) => !isCamStream(e.stream)),
+      ...tail.filter((e) => isCamStream(e.stream)),
+    ]);
+    appLog('LINKS', 'pick single candidate, skip probe');
+    launchStream(0);
+    return;
+  }
   const msg = $('#autoPlayMsg', sheetLayer);
   if (msg) msg.textContent = 'Checking fastest link…';
   appLog('LINKS', 'pick candidates=' + candidates.length +

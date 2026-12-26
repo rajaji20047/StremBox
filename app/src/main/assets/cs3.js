@@ -864,14 +864,16 @@ const Cs3 = (() => {
   // Search: all enabled plugins/providers in parallel (addon rule),
   // dead poster + duplicates out. Matching/ranking happens in runSearch
   // together with addon results under one rule.
-  async function searchAll(query, keepNoPoster = false) {
+  async function searchAll(query, keepNoPoster = false, exclude = null) {
     const searchStartedAt = Date.now();
     // 60s cache + inflight share: cross-link search runs on
     // every Play tap otherwise. Key carries plugin/provider
-    // on-off state so a disabled provider never leaks back in.
+    // on-off state (and excluded own provider) so a disabled
+    // or excluded provider never leaks back in.
+    const exclKey = exclude?.pluginId ? `|x:${exclude.pluginId}:${exclude.provider || ''}` : '';
     const sig = installed().map((p) =>
       p.id + ':' + (p.disabledProviders || []).join(',')).join('|');
-    const cacheKey = sig + '|' + keepNoPoster + '|' + query;
+    const cacheKey = sig + '|' + keepNoPoster + exclKey + '|' + query;
     const hit = searchCache.get(cacheKey);
     if (hit && Date.now() - hit.at < 60000) return hit.items;
     if (hit?.promise) return hit.promise;
@@ -895,7 +897,9 @@ const Cs3 = (() => {
             .catch(() => { incomplete = true; return []; });
         }
         if (!providers.length) incomplete = true;
-        return providers.filter((x) => providerOn(p, x.name))
+        return providers.filter((x) =>
+            providerOn(p, x.name) &&
+            !(exclude && p.id === exclude.pluginId && x.name === exclude.provider))
           .map((prov) => ({ p, prov }));
       }));
       // Dispatch gate: native search runs on a 4-thread pool,
@@ -904,6 +908,10 @@ const Cs3 = (() => {
       // cross links silently never came. Queue here instead:
       // the timeout starts when a worker actually sends it.
       const jobs = perPlugin.flat();
+      if (!jobs.length) {
+        if (searchCache.get(cacheKey)?.promise === task) searchCache.delete(cacheKey);
+        return [];
+      }
       const found = new Array(jobs.length).fill(null);
       let cursor = 0;
       await Promise.all(Array.from(
@@ -1711,6 +1719,15 @@ const Cs3 = (() => {
   async function crossEntries(opts) {
     const { type, title, year, yearEnd, season, episode, playKey, displayTitle, imdbId, force, onPartial, exclude } = opts || {};
     if (!installed().length || !title) return [];
+    if (exclude) {
+      const hasOther = installed().some((p) => {
+        const provs = p.providers || [];
+        if (!provs.length) return p.id !== exclude.pluginId;
+        return provs.some((x) => providerOn(p, x.name) &&
+          !(p.id === exclude.pluginId && x.name === exclude.provider));
+      });
+      if (!hasOther) return [];
+    }
     const clean = cleanT(title);
     const want = normT(clean);
     if (!want) return [];
@@ -1747,13 +1764,13 @@ const Cs3 = (() => {
       return short.length >= 6 && long.startsWith(short + ' ') &&
         !!year && !!Number(y) && yearGate(y);
     };
-    let found = await searchAll(clean, true).catch(() => []);
+    let found = await searchAll(clean, true, exclude).catch(() => []);
     let matches = found.filter((m) =>
       m.type === type && titleFits(m.name, m.year));
     if (!matches.length && want !== clean.toLowerCase()) {
       // Punctuation/year in the Stremio title can make plugin
       // search miss; one retry with the plain normalized title.
-      const more = await searchAll(want, true).catch(() => []);
+      const more = await searchAll(want, true, exclude).catch(() => []);
       const seenIds = new Set(found.map((m) => m.type + ':' + m.id));
       found = found.concat(more.filter((m) => !seenIds.has(m.type + ':' + m.id)));
       matches = found.filter((m) => m.type === type && titleFits(m.name, m.year));
