@@ -4112,9 +4112,8 @@ function setSmartStreamCfg(patch) {
   const next = normalizeSmartStreams({ ...cur, ...patch });
   if (Object.prototype.hasOwnProperty.call(patch, 'persist')) {
     if (patch.persist === false) {
+      // Keep saved S.smartStreams untouched on disk so next app launch restores saved defaults.
       smartStreamsSession = { ...next, persist: false };
-      S.smartStreams = normalizeSmartStreams({ ...S.smartStreams, persist: false });
-      saveSoon();
     } else {
       smartStreamsSession = null;
       S.smartStreams = { ...next, persist: true };
@@ -4147,7 +4146,7 @@ function classifyStream(eOrStream) {
   const res = h >= 2160 ? '4k' : (h >= 1000 ? '1080p' : (h >= 700 ? '720p' : (h > 0 ? 'sd' : '')));
   const hdr = [];
   if (/\b(dolby[ ._-]?vision|dovi|dv)\b/i.test(txtNoDvd)) hdr.push('dv');
-  if (/\b(hdr(?:10\+?|10plus|10)?|hlg)\b/i.test(txt)) hdr.push('hdr10');
+  if (/\bhdr(?:10\+|10plus|10)?(?![a-z0-9])|\bhlg\b/i.test(txt)) hdr.push('hdr10');
   if (!hdr.length || /\bsdr\b/i.test(txt)) hdr.push('sdr');
   const video = [];
   if (/\b(hevc|h\.?265|x265)\b/i.test(txt)) video.push('hevc');
@@ -4193,108 +4192,140 @@ function smartQualityRank(c) {
   return [resR, hdrR, srcR, audR, c.sizeBytes || 0];
 }
 function openSmartStreamsSheet(onChange = null) {
-  const body = `<div class="ssWrap" id="ssWrap"></div>`;
+  const resSegs = [['auto', 'Auto'], ['1080', '1080p'], ['2160', '4K']];
+  const mobSegs = [['save', 'Save data'], ['best', 'Best quality']];
+  const sizeSegs = [[0, 'Any'], [5, '< 5 GB'], [10, '< 10 GB'], [20, '< 20 GB'], [30, '< 30 GB']];
+  const body = `<div class="ssWrap" id="ssWrap">
+    <p class="ssDesc">How streams are sorted, filtered and picked as the best for this device</p>
+    <div class="ssSectionLabel">SORT</div>
+    <div class="ssCard">
+      ${SMART_SORT_MODES.map((m) => `
+        <button type="button" class="ssRadioRow" data-ss-sort="${m.id}" role="radio" aria-checked="false">
+          <span class="flex"><strong>${html(m.title)}</strong><small>${html(m.desc)}</small></span>
+          <span class="ssCheck">${icon('tick', 20)}</span>
+        </button>`).join('')}
+    </div>
+    <div class="ssCard">
+      <div class="ssRow">
+        <div class="ssRowLabel"><strong>Highest resolution</strong></div>
+        <div class="ssSeg" role="group" aria-label="Highest resolution">
+          ${resSegs.map(([v, lbl]) => `<button type="button" class="ssSegBtn" data-ss-maxres="${v}">${lbl}</button>`).join('')}
+        </div>
+      </div>
+      <div class="ssRow">
+        <div class="ssRowLabel"><strong>On mobile data</strong></div>
+        <div class="ssSeg" role="group" aria-label="On mobile data">
+          ${mobSegs.map(([v, lbl]) => `<button type="button" class="ssSegBtn" data-ss-mobile="${v}">${lbl}</button>`).join('')}
+        </div>
+      </div>
+      <button type="button" class="ssRowBtn" data-ss-toggle="persist" role="switch" aria-checked="true">
+        <div class="ssRowLabel"><strong>Use for every title</strong><small>Remember this sort and your filters next time</small></div>
+        <i class="ssSwitch"></i>
+      </button>
+    </div>
+    ${SMART_FILTER_GROUPS.map((g) => `
+      <div class="ssSectionLabel">${g.label}</div>
+      <div class="ssChips" role="group" aria-label="${html(g.label)}">
+        ${g.options.map(([v, lbl]) => `<button type="button" class="ssChip" data-ss-group="${g.key}" data-ss-val="${v}" aria-pressed="false">${html(lbl)}</button>`).join('')}
+      </div>`).join('')}
+    <div class="ssSectionLabel">FILE SIZE</div>
+    <div class="ssSeg full" role="group" aria-label="File size">
+      ${sizeSegs.map(([v, lbl]) => `<button type="button" class="ssSegBtn" data-ss-size="${v}">${html(lbl)}</button>`).join('')}
+    </div>
+    <div class="ssCard">
+      <button type="button" class="ssRowBtn" data-ss-toggle="instantOnly" role="switch" aria-checked="false">
+        <div class="ssRowLabel"><strong>Instant only</strong><small>Streams that start with no waiting</small></div>
+        <i class="ssSwitch"></i>
+      </button>
+      <button type="button" class="ssRowBtn" data-ss-toggle="hideLowQuality" role="switch" aria-checked="true">
+        <div class="ssRowLabel"><strong>Hide low quality</strong><small>CAM, telesync and screener copies</small></div>
+        <i class="ssSwitch"></i>
+      </button>
+    </div>
+    <button type="button" class="ssResetBtn" id="ssResetBtn">Reset</button>
+  </div>`;
   const layer = openSheet('Smart Streams', body, 'smartStreamsSheet');
   const wrap = $('#ssWrap', layer);
   const notifyChange = () => {
-    if (onChange) {
+    // syncSmartStreamsUi() already invokes window.__repaintStreamSheet; skip duplicate paint.
+    if (onChange && onChange !== window.__repaintStreamSheet) {
       try { onChange(smartStreamCfg()); } catch (_) {}
     }
   };
-  const render = () => {
+  const syncUi = () => {
     if (!layer.isConnected || !wrap) return;
     const cfg = smartStreamCfg();
-    const resSegs = [['auto', 'Auto'], ['1080', '1080p'], ['2160', '4K']];
-    const mobSegs = [['save', 'Save data'], ['best', 'Best quality']];
-    const sizeSegs = [[0, 'Any'], [5, '< 5 GB'], [10, '< 10 GB'], [20, '< 20 GB'], [30, '< 30 GB']];
-    wrap.innerHTML = `
-      <p class="ssDesc">How streams are sorted, filtered and picked as the best for this device</p>
-      <div class="ssSectionLabel">SORT</div>
-      <div class="ssCard">
-        ${SMART_SORT_MODES.map((m) => `
-          <button type="button" class="ssRadioRow${cfg.sort === m.id ? ' on' : ''}" data-ss-sort="${m.id}" role="radio" aria-checked="${cfg.sort === m.id}">
-            <span class="flex"><strong>${html(m.title)}</strong><small>${html(m.desc)}</small></span>
-            <span class="ssCheck">${icon('tick', 20)}</span>
-          </button>`).join('')}
-      </div>
-      <div class="ssCard">
-        <div class="ssRow">
-          <div class="ssRowLabel"><strong>Highest resolution</strong></div>
-          <div class="ssSeg" role="group" aria-label="Highest resolution">
-            ${resSegs.map(([v, lbl]) => `<button type="button" class="ssSegBtn${cfg.maxRes === v ? ' on' : ''}" data-ss-maxres="${v}">${lbl}</button>`).join('')}
-          </div>
-        </div>
-        <div class="ssRow">
-          <div class="ssRowLabel"><strong>On mobile data</strong></div>
-          <div class="ssSeg" role="group" aria-label="On mobile data">
-            ${mobSegs.map(([v, lbl]) => `<button type="button" class="ssSegBtn${cfg.mobileData === v ? ' on' : ''}" data-ss-mobile="${v}">${lbl}</button>`).join('')}
-          </div>
-        </div>
-        <button type="button" class="ssRowBtn" data-ss-toggle="persist" role="switch" aria-checked="${!!cfg.persist}">
-          <div class="ssRowLabel"><strong>Use for every title</strong><small>Remember this sort and your filters next time</small></div>
-          <i class="ssSwitch${cfg.persist ? ' yes' : ''}"></i>
-        </button>
-      </div>
-      ${SMART_FILTER_GROUPS.map((g) => `
-        <div class="ssSectionLabel">${g.label}</div>
-        <div class="ssChips" role="group" aria-label="${html(g.label)}">
-          ${g.options.map(([v, lbl]) => `<button type="button" class="ssChip${cfg[g.key].includes(v) ? ' on' : ''}" data-ss-group="${g.key}" data-ss-val="${v}" aria-pressed="${cfg[g.key].includes(v)}">${html(lbl)}</button>`).join('')}
-        </div>`).join('')}
-      <div class="ssSectionLabel">FILE SIZE</div>
-      <div class="ssSeg full" role="group" aria-label="File size">
-        ${sizeSegs.map(([v, lbl]) => `<button type="button" class="ssSegBtn${cfg.maxSizeGb === v ? ' on' : ''}" data-ss-size="${v}">${html(lbl)}</button>`).join('')}
-      </div>
-      <div class="ssCard">
-        <button type="button" class="ssRowBtn" data-ss-toggle="instantOnly" role="switch" aria-checked="${!!cfg.instantOnly}">
-          <div class="ssRowLabel"><strong>Instant only</strong><small>Streams that start with no waiting</small></div>
-          <i class="ssSwitch${cfg.instantOnly ? ' yes' : ''}"></i>
-        </button>
-        <button type="button" class="ssRowBtn" data-ss-toggle="hideLowQuality" role="switch" aria-checked="${!!cfg.hideLowQuality}">
-          <div class="ssRowLabel"><strong>Hide low quality</strong><small>CAM, telesync and screener copies</small></div>
-          <i class="ssSwitch${cfg.hideLowQuality ? ' yes' : ''}"></i>
-        </button>
-      </div>
-      <button type="button" class="ssResetBtn" id="ssResetBtn">Reset</button>
-    `;
-    $$('[data-ss-sort]', wrap).forEach((el) => el.addEventListener('click', () => {
-      setSmartStreamCfg({ sort: el.dataset.ssSort });
-      appLog('SETTINGS', 'smart sort=' + el.dataset.ssSort);
-      render(); notifyChange();
-    }));
-    $$('[data-ss-maxres]', wrap).forEach((el) => el.addEventListener('click', () => {
-      setSmartStreamCfg({ maxRes: el.dataset.ssMaxres });
-      render(); notifyChange();
-    }));
-    $$('[data-ss-mobile]', wrap).forEach((el) => el.addEventListener('click', () => {
-      setSmartStreamCfg({ mobileData: el.dataset.ssMobile });
-      render(); notifyChange();
-    }));
-    $$('[data-ss-size]', wrap).forEach((el) => el.addEventListener('click', () => {
-      setSmartStreamCfg({ maxSizeGb: Number(el.dataset.ssSize) || 0 });
-      render(); notifyChange();
-    }));
-    $$('[data-ss-toggle]', wrap).forEach((el) => el.addEventListener('click', () => {
-      const k = el.dataset.ssToggle;
-      setSmartStreamCfg({ [k]: !smartStreamCfg()[k] });
-      render(); notifyChange();
-    }));
-    $$('[data-ss-group]', wrap).forEach((el) => el.addEventListener('click', () => {
-      const gk = el.dataset.ssGroup;
-      const val = el.dataset.ssVal;
-      const curList = [...(smartStreamCfg()[gk] || [])];
-      const idx = curList.indexOf(val);
-      if (idx >= 0) curList.splice(idx, 1);
-      else curList.push(val);
-      setSmartStreamCfg({ [gk]: curList });
-      render(); notifyChange();
-    }));
-    $('#ssResetBtn', wrap)?.addEventListener('click', () => {
-      resetSmartStreams();
-      notify('Smart Streams reset');
-      render(); notifyChange();
+    $$('[data-ss-sort]', wrap).forEach((el) => {
+      const on = cfg.sort === el.dataset.ssSort;
+      el.classList.toggle('on', on);
+      el.setAttribute('aria-checked', String(on));
+    });
+    $$('[data-ss-maxres]', wrap).forEach((el) => {
+      const on = cfg.maxRes === el.dataset.ssMaxres;
+      el.classList.toggle('on', on);
+      el.setAttribute('aria-pressed', String(on));
+    });
+    $$('[data-ss-mobile]', wrap).forEach((el) => {
+      const on = cfg.mobileData === el.dataset.ssMobile;
+      el.classList.toggle('on', on);
+      el.setAttribute('aria-pressed', String(on));
+    });
+    $$('[data-ss-size]', wrap).forEach((el) => {
+      const on = cfg.maxSizeGb === (Number(el.dataset.ssSize) || 0);
+      el.classList.toggle('on', on);
+      el.setAttribute('aria-pressed', String(on));
+    });
+    $$('[data-ss-toggle]', wrap).forEach((el) => {
+      const on = !!cfg[el.dataset.ssToggle];
+      el.setAttribute('aria-checked', String(on));
+      const sw = $('.ssSwitch', el);
+      if (sw) sw.classList.toggle('yes', on);
+    });
+    $$('[data-ss-group]', wrap).forEach((el) => {
+      const list = cfg[el.dataset.ssGroup] || [];
+      const on = list.includes(el.dataset.ssVal);
+      el.classList.toggle('on', on);
+      el.setAttribute('aria-pressed', String(on));
     });
   };
-  render();
+  $$('[data-ss-sort]', wrap).forEach((el) => el.addEventListener('click', () => {
+    setSmartStreamCfg({ sort: el.dataset.ssSort });
+    appLog('SETTINGS', 'smart sort=' + el.dataset.ssSort);
+    syncUi(); notifyChange();
+  }));
+  $$('[data-ss-maxres]', wrap).forEach((el) => el.addEventListener('click', () => {
+    setSmartStreamCfg({ maxRes: el.dataset.ssMaxres });
+    syncUi(); notifyChange();
+  }));
+  $$('[data-ss-mobile]', wrap).forEach((el) => el.addEventListener('click', () => {
+    setSmartStreamCfg({ mobileData: el.dataset.ssMobile });
+    syncUi(); notifyChange();
+  }));
+  $$('[data-ss-size]', wrap).forEach((el) => el.addEventListener('click', () => {
+    setSmartStreamCfg({ maxSizeGb: Number(el.dataset.ssSize) || 0 });
+    syncUi(); notifyChange();
+  }));
+  $$('[data-ss-toggle]', wrap).forEach((el) => el.addEventListener('click', () => {
+    const k = el.dataset.ssToggle;
+    setSmartStreamCfg({ [k]: !smartStreamCfg()[k] });
+    syncUi(); notifyChange();
+  }));
+  $$('[data-ss-group]', wrap).forEach((el) => el.addEventListener('click', () => {
+    const gk = el.dataset.ssGroup;
+    const val = el.dataset.ssVal;
+    const curList = [...(smartStreamCfg()[gk] || [])];
+    const idx = curList.indexOf(val);
+    if (idx >= 0) curList.splice(idx, 1);
+    else curList.push(val);
+    setSmartStreamCfg({ [gk]: curList });
+    syncUi(); notifyChange();
+  }));
+  $('#ssResetBtn', wrap)?.addEventListener('click', () => {
+    resetSmartStreams();
+    notify('Smart Streams reset');
+    syncUi(); notifyChange();
+  });
+  syncUi();
 }
 
 // Explicit episode in the link text vs the requested one.
@@ -4730,7 +4761,7 @@ async function openEntriesPicker(displayTitle, playKey, fetchEntries) {
             <button type="button" class="cta full" id="streamRetryBtn">Retry</button>
           </div></div>`;
         $('#streamOpenSmartBtn', content)?.addEventListener('click', () => openSmartStreamsSheet(paint));
-        $('#streamResetSmartBtn', content)?.addEventListener('click', () => { resetSmartStreams(); paint(); });
+        $('#streamResetSmartBtn', content)?.addEventListener('click', () => { resetSmartStreams(); });
       } else {
         content.innerHTML = `<div class="addonEmpty"><p>No streams found${activeFilter ? ' for ' + html(activeFilter.replace(/^(cs3|addon):/, '')) : ''}.</p>
           ${errorMsg ? `<small class="streamErr">${html(errorMsg)}</small>` : '<small>Try another title or source.</small>'}
@@ -5412,7 +5443,7 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
           </div>
         </div>`;
         $('#streamOpenSmartBtn', content)?.addEventListener('click', () => openSmartStreamsSheet(paintSheet));
-        $('#streamResetSmartBtn', content)?.addEventListener('click', () => { resetSmartStreams(); paintSheet(); });
+        $('#streamResetSmartBtn', content)?.addEventListener('click', () => { resetSmartStreams(); });
       } else {
         content.innerHTML = `<div class="addonEmpty">
           <p>No streams found${activeAddonFilter ? ' for ' + html(activeAddonFilter.replace(/^(cs3|addon):/, '')) : ''}.</p>
