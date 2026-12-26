@@ -5467,9 +5467,13 @@ function renderAddonsList(root) {
         <button type="button" class="addonToggle" data-do="addonToggle" data-key="${idx}" aria-label="Toggle ${html(a.name)}"><i class="switch${on ? ' yes' : ''}"></i></button>
       </div>
       ${a.description ? `<p class="addonDesc">${html(a.description)}</p>` : ''}
-      <div class="addonActions">
+      <div class="addonActions" style="align-items:center;">
         <button type="button" class="addonAct" data-do="addonRefresh" data-key="${idx}">Refresh</button>
         <button type="button" class="addonAct danger" data-do="addonRemove" data-key="${idx}">Remove</button>
+        <div class="catOrderBtns" style="margin-left:auto;">
+          <button type="button" class="catMoveBtn" data-do="addonMoveUp" data-key="${idx}" ${idx === 0 ? 'disabled' : ''} aria-label="Move up">&#8593;</button>
+          <button type="button" class="catMoveBtn" data-do="addonMoveDown" data-key="${idx}" ${idx === S.addons.length - 1 ? 'disabled' : ''} aria-label="Move down">&#8595;</button>
+        </div>
       </div>
     </div>`;
   }).join('');
@@ -6117,6 +6121,22 @@ document.addEventListener('click', async (e) => {
       customPosterTried.clear();
       // In place: list rebuild made the switch knob jump.
       $('.switch', b)?.classList.toggle('yes', a.enabled !== false);
+      loadHomeCatalogs(true);
+      break;
+    }
+    case 'addonMoveUp':
+    case 'addonMoveDown': {
+      const idx = Number(k);
+      const target = act === 'addonMoveUp' ? idx - 1 : idx + 1;
+      if (idx < 0 || idx >= S.addons.length || target < 0 || target >= S.addons.length) break;
+      const tmp = S.addons[idx];
+      S.addons[idx] = S.addons[target];
+      S.addons[target] = tmp;
+      appLog('ADDON', 'moved ' + tmp.name + ' ' + (act === 'addonMoveUp' ? 'up' : 'down'));
+      save();
+      Stremio.clearCaches();
+      customPosterTried.clear();
+      renderAddonsList(topLayer());
       loadHomeCatalogs(true);
       break;
     }
