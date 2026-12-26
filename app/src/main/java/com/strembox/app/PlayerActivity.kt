@@ -2173,7 +2173,16 @@ class PlayerActivity : AppCompatActivity() {
                         if (mpvPendingUrl.isNotBlank()) {
                             val u = mpvPendingUrl
                             mpvPendingUrl = ""
-                            applyMpvHeadersLocked(m, u.startsWith("http://127.0.0.1:"))
+                            val isLocalProxy = u.startsWith("http://127.0.0.1:")
+                            applyMpvHeadersLocked(m, isLocalProxy)
+                            // Fast-start probe for local P2P proxy only (normal HTTP streams keep MPV defaults).
+                            if (isLocalProxy) {
+                                m.setPropertyString("demuxer-lavf-probesize", "1048576")
+                                m.setPropertyString("demuxer-lavf-analyzeduration", "1.5")
+                            } else {
+                                m.setPropertyString("demuxer-lavf-probesize", "0")
+                                m.setPropertyString("demuxer-lavf-analyzeduration", "0")
+                            }
                             m.setPropertyString("hwdec", PlayerPrefs.hwdecValue(this))
                             m.setPropertyBoolean("pause", userPaused)
                             m.setPropertyBoolean("mute", muted)

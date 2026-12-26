@@ -234,7 +234,9 @@ object TorrentEngine {
                         val settings = SettingsPack.defaultSettings().apply {
                             setEnableDht(true)
                             setEnableLsd(true)
-                            connectionsLimit(80)
+                            connectionsLimit(120)
+                            activeDhtLimit(120)
+                            activeTrackerLimit(20)
                             activeDownloads(2)
                             activeLimit(4)
                             uploadRateLimit(256 * 1024)
@@ -389,16 +391,16 @@ object TorrentEngine {
         runCatching { h.resume() }
 
         // Warm head (headers/first frames) + tail (MKV cues / MP4 moov atom) pieces immediately.
-        for (p in fPiece..min(fPiece + 6, lPiece)) {
+        for (p in fPiece..min(fPiece + 7, lPiece)) {
             runCatching {
                 h.piecePriority(p, Priority.TOP_PRIORITY)
-                h.setPieceDeadline(p, (p - fPiece) * 180)
+                h.setPieceDeadline(p, (p - fPiece) * 100)
             }
         }
         for (p in max(fPiece, lPiece - 1)..lPiece) {
             runCatching {
                 h.piecePriority(p, Priority.TOP_PRIORITY)
-                h.setPieceDeadline(p, 450)
+                h.setPieceDeadline(p, 250)
             }
         }
 
@@ -529,7 +531,7 @@ object TorrentEngine {
 
         var pos = startPos
         var remaining = totalBytes
-        val buf = ByteArray(64 * 1024)
+        val buf = ByteArray(128 * 1024)
         var raf: RandomAccessFile? = null
         var lastPrioPiece = -1
 
@@ -618,7 +620,7 @@ object TorrentEngine {
                 smLock.readLock().unlock()
             }
             if (hasPiece && file.isFile) return true
-            Thread.sleep(120L)
+            Thread.sleep(60L)
         }
         return false
     }
@@ -665,7 +667,7 @@ object TorrentEngine {
 
     private fun augmentTrackers(magnet: String): String {
         val trCount = magnet.split("&tr=").size - 1
-        if (trCount >= 3) return magnet
+        if (trCount >= 6) return magnet
         val sb = StringBuilder(magnet)
         for (tr in FALLBACK_TRACKERS) {
             if (!magnet.contains(Uri.encode(tr)) && !magnet.contains(tr)) {
