@@ -447,7 +447,7 @@ const Stremio = (() => {
     // cache: a slow pre-refresh reply landing after the
     // refresh button's fetch used to restore stale rows.
     if (gen === catalogCacheGen && catalogFetchSeq.get(url) === seq) {
-      cacheSet(catalogCache, url, { at: Date.now(), data: metas }, 40);
+      cacheSet(catalogCache, url, { at: Date.now(), data: metas }, 24);
     }
     alog('CATALOG', 'fetch ' + addon.name + ' ' + type + '/' + catalogId +
       (extraObj?.search ? ' search="' + extraObj.search + '"' : '') +
@@ -907,7 +907,7 @@ const Stremio = (() => {
       type,
       name: d.title || d.name || nameHint || '',
       altName: d.original_title || d.original_name || '',
-      poster: img(posterArt?.file_path || d.poster_path, 'w780'),
+      poster: img(posterArt?.file_path || d.poster_path, 'w500'),
       background: img(backdropArt?.file_path || d.backdrop_path, 'w1280'),
       logo: logo ? img(logo.file_path, logo.file_path.endsWith('.svg') ? 'original' : 'w500') : '',
       description: overview,
@@ -1075,7 +1075,7 @@ const Stremio = (() => {
       if (meta?.logo && await probeLogo(meta.logo)) {
         // Persist the working logo so restart paints it at once.
         cacheSet(metaCache, cacheKey,
-          { at: Date.now(), data: meta }, 60);
+          { at: Date.now(), data: meta }, 40);
         try {
           const saved = loadSavedMeta();
           saved[cacheKey] = meta;
@@ -1092,7 +1092,7 @@ const Stremio = (() => {
         cacheSet(metaCache, cacheKey, {
           at: Date.now(), data: kept,
           expiresAt: Date.now() + 30 * 60 * 1000,
-        }, 60);
+        }, 40);
         try {
           const saved = loadSavedMeta();
           saved[cacheKey] = kept;
@@ -1223,7 +1223,7 @@ const Stremio = (() => {
         at: Date.now(),
         poster,
         expiresAt: poster ? (Date.now() + 6 * 60 * 60 * 1000) : (Date.now() + 10 * 60 * 1000),
-      }, 300);
+      }, 150);
       return poster;
     })().finally(() => {
       if (customPosterInflight.get(ck) === task) customPosterInflight.delete(ck);
@@ -1268,7 +1268,7 @@ const Stremio = (() => {
       const saved = loadSavedMeta();
       if (!opts._force && saved[cacheKey]) {
         if (!opts.strict || validStrictMeta(saved[cacheKey], type, id, nameHint, opts)) {
-          cacheSet(metaCache, cacheKey, { at: Date.now(), data: saved[cacheKey] }, 60);
+          cacheSet(metaCache, cacheKey, { at: Date.now(), data: saved[cacheKey] }, 40);
           return await withCustomPoster(saved[cacheKey]);
         }
         delete saved[cacheKey];
@@ -1291,12 +1291,12 @@ const Stremio = (() => {
     const saveMeta = (out) => {
       const cleanOut = stripInternal(out);
       if (gen !== metaCacheGen) return cleanOut;
-      cacheSet(metaCache, cacheKey, { at: Date.now(), data: cleanOut }, 60);
+      cacheSet(metaCache, cacheKey, { at: Date.now(), data: cleanOut }, 40);
       try {
         const saved = loadSavedMeta();
         saved[cacheKey] = cleanOut;
         const keys = Object.keys(saved);
-        while (keys.length > 300) delete saved[keys.shift()];
+        while (keys.length > 200) delete saved[keys.shift()];
         persistSavedMeta();
       } catch (_) {}
       return cleanOut;
@@ -1305,7 +1305,7 @@ const Stremio = (() => {
       if (gen === metaCacheGen) {
         cacheSet(metaCache, cacheKey, {
           at: Date.now(), data: out, expiresAt: Date.now() + 30 * 60 * 1000,
-        }, 60);
+        }, 40);
       }
       return out;
     };
@@ -1553,7 +1553,7 @@ const Stremio = (() => {
           cacheSet(metaCache, cacheKey, {
             at: Date.now(), data: null,
             expiresAt: Date.now() + (sourceFailed ? 45 * 1000 : 10 * 60 * 1000),
-          }, 60);
+          }, 40);
         }
         return null;
       }
@@ -1837,7 +1837,7 @@ const Stremio = (() => {
       if (!streams.length && prev?.streams.length &&
           Date.now() - prev.at < STREAM_CACHE_TTL_MS) return;
       cacheSet(streamCache, cacheKey,
-        { at: Date.now(), streams, error }, 60);
+        { at: Date.now(), streams, error }, 30);
     };
     const ctrl = new AbortController();
     const task = (async () => {
@@ -2043,7 +2043,7 @@ const Stremio = (() => {
         type,
         name: title,
         description: r.overview || '',
-        poster: r.poster_path ? `https://image.tmdb.org/t/p/w500${r.poster_path}` : '',
+        poster: r.poster_path ? `https://image.tmdb.org/t/p/w342${r.poster_path}` : '',
         background: r.backdrop_path ? `https://image.tmdb.org/t/p/w780${r.backdrop_path}` : '',
         releaseInfo: rel ? rel.slice(0, 4) : '',
         releaseDate: rel,

@@ -217,4 +217,9 @@ object DnsSettings {
         }
         return built
     }
+
+    fun evictIdleConnections() {
+        val c = synchronized(this) { sharedClient } ?: return
+        runCatching { c.connectionPool.evictAll() }
+    }
 }

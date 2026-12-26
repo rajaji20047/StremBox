@@ -626,6 +626,7 @@ class MainActivity : AppCompatActivity() {
                 (webView.parent as? android.view.ViewGroup)
                     ?.removeView(webView)
             } catch (_: Throwable) {}
+            DnsSettings.evictIdleConnections()
         }
         super.onStop()
     }
@@ -639,6 +640,7 @@ class MainActivity : AppCompatActivity() {
         if (level >= TRIM_MEMORY_RUNNING_MODERATE && ::webView.isInitialized && !homeRendererDead) {
             AppLogs.log("APP", "trim memory level=$level")
             try { webView.clearCache(false) } catch (_: Throwable) {}
+            DnsSettings.evictIdleConnections()
             webView.evaluateJavascript(
                 "window.onTrimMemory&&window.onTrimMemory()", null,
             )

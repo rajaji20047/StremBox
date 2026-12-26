@@ -702,8 +702,8 @@ function rememberItem(m) {
   // not on every card render.
   if (!hadKey) {
     const keys = Object.keys(S.metaMap);
-    if (keys.length > 600) {
-      for (const old of keys.slice(0, keys.length - 450)) delete S.metaMap[old];
+    if (keys.length > 360) {
+      for (const old of keys.slice(0, keys.length - 250)) delete S.metaMap[old];
     }
   }
 }
@@ -1095,10 +1095,15 @@ document.addEventListener('error', (ev) => {
   img.setAttribute('src', cands[0]);
 }, true);
 
+function thumbPosterUrl(url) {
+  const s = String(url || '');
+  if (!s.includes('image.tmdb.org/t/p/')) return s;
+  return s.replace(/image\.tmdb\.org\/t\/p\/(?:w\d+|original)\//, 'image.tmdb.org/t/p/w342/');
+}
 function posterCard(m, rank = 0, eager = false) {
   rememberItem(m);
   const k = itemKey(m);
-  const { src: imgSrc, imdb, fallbacks } = resolveInitialImg(m.poster, m.background, `${m.id || ''} ${m.imdb_id || ''}`, 'poster');
+  const { src: imgSrc, imdb, fallbacks } = resolveInitialImg(thumbPosterUrl(m.poster), m.background, `${m.id || ''} ${m.imdb_id || ''}`, 'poster');
   const imgHtml = imgSrc
     ? `<img alt="${html(m.name)}" ${eager ? 'loading="eager"' : 'loading="lazy"'} fetchpriority="low" decoding="async" data-img-kind="poster" ${imdb ? `data-imdb="${html(imdb)}"` : ''}${imgFbAttr(fallbacks)} src="${html(imgSrc)}">`
     : `<div style="aspect-ratio:2/3;background:#19191f;width:100%"></div>`;
@@ -5945,7 +5950,7 @@ function openSettings() {
     try { native?.setHwDecodeMpv?.(on); } catch (_) {}
     const sub = $('#hwMpvSub', layer);
     if (sub) sub.textContent = decoderSubText();
-    notify(on ? 'Decoder Auto' : 'Decoder SW');
+    notify(on ? 'Decoder HW+ (Zero-Copy)' : 'Decoder SW');
   });
   wireSwitch('#tgMotion', 'reduceMotion', (on) => notify(on ? 'Reduced motion enabled' : 'Animations enabled'));
   wireSwitch('#tgHistory', 'pauseHistory', (on) => notify(on ? 'History paused' : 'History resumed'));

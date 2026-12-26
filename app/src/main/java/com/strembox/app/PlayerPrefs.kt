@@ -44,7 +44,7 @@ object PlayerPrefs {
         if (mode == DECODER_AUTO || mode == DECODER_HW || mode == DECODER_HW_PLUS || mode == DECODER_SW) {
             return mode
         }
-        return if (prefs.getBoolean(KEY_HW_DECODE_MPV, true)) DECODER_AUTO else DECODER_SW
+        return if (prefs.getBoolean(KEY_HW_DECODE_MPV, true)) DECODER_HW_PLUS else DECODER_SW
     }
 
     fun setDecoderMode(ctx: Context, mode: String) {
@@ -64,7 +64,7 @@ object PlayerPrefs {
     fun getHwDecodeMpv(ctx: Context): Boolean = getDecoderMode(ctx) != DECODER_SW
 
     fun setHwDecodeMpv(ctx: Context, on: Boolean) {
-        setDecoderMode(ctx, if (on) DECODER_AUTO else DECODER_SW)
+        setDecoderMode(ctx, if (on) DECODER_HW_PLUS else DECODER_SW)
     }
 
     // mpv hwdec value for the picked mode.

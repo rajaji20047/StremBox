@@ -1654,9 +1654,13 @@ class PlayerActivity : AppCompatActivity() {
         m.setOptionString("vd-lavc-dr", "no")
         m.setOptionString("force-window", "no")
         m.setOptionString("idle", "yes")
-        // Decoder switch: Auto = auto-safe (based on the
-        // source), HW = mediacodec chain, SW = no.
-        m.setOptionString("hwdec", PlayerPrefs.hwdecValue(this))
+        // Decoder switch: keep hwdec aligned with the chosen/fallback VO.
+        m.setOptionString(
+            "hwdec",
+            if (mpvVo == "mediacodec_embed") "mediacodec"
+            else if (PlayerPrefs.getDecoderMode(this) == PlayerPrefs.DECODER_SW) "no"
+            else "mediacodec-copy",
+        )
         m.setOptionString("hr-seek", "yes")
         m.setOptionString("hr-seek-framedrop", "yes")
         m.setOptionString("framedrop", "decoder+vo")
@@ -1740,8 +1744,8 @@ class PlayerActivity : AppCompatActivity() {
         // seconds shrink on fat streams -- re-buffer beats
         // process death.
         m.setOptionString("cache", "yes")
-        m.setOptionString("cache-secs", "30")
-        m.setOptionString("demuxer-readahead-secs", "30")
+        m.setOptionString("cache-secs", "18")
+        m.setOptionString("demuxer-readahead-secs", "18")
         // Seventh/eighth kills (19:31/19:37 log): HEVC
         // 1920x960 jumped PSS 244->306MB in 3s and died
         // at 315MB despite the shed; a second kill landed
@@ -1750,6 +1754,8 @@ class PlayerActivity : AppCompatActivity() {
         m.setOptionString("demuxer-max-bytes", "8MiB")
         m.setOptionString("demuxer-max-back-bytes", "1MiB")
         m.setOptionString("user-agent", DEFAULT_UA)
+        // Avoid upscaling bitmap subs (PGS/VobSub) to full 4K/1080p textures.
+        m.setOptionString("image-subs-video-resolution", "no")
         // Zoom must not move subtitle position.
         m.setOptionString("sub-use-margins", "yes")
         m.setOptionString("sub-ass-force-margins", "yes")
@@ -2251,7 +2257,12 @@ class PlayerActivity : AppCompatActivity() {
                                 m.setPropertyString("demuxer-lavf-probesize", "5000000")
                                 m.setPropertyString("demuxer-lavf-analyzeduration", "0")
                             }
-                            m.setPropertyString("hwdec", PlayerPrefs.hwdecValue(this))
+                            m.setPropertyString(
+                                "hwdec",
+                                if (mpvVo == "mediacodec_embed") "mediacodec"
+                                else if (PlayerPrefs.getDecoderMode(this) == PlayerPrefs.DECODER_SW) "no"
+                                else "mediacodec-copy",
+                            )
                             m.setPropertyBoolean("pause", userPaused)
                             m.setPropertyBoolean("mute", muted)
                             m.setPropertyString("alang", "hi,hin,hindi")
@@ -3519,6 +3530,7 @@ class PlayerActivity : AppCompatActivity() {
             if (::overlay.isInitialized) {
                 try { overlay.clearCache(false) } catch (_: Throwable) {}
             }
+            DnsSettings.evictIdleConnections()
             if (realFrameShown) clearPosterBitmap()
         }
         // Drop the bank at RUNNING_LOW, not CRITICAL: at
@@ -3552,6 +3564,12 @@ class PlayerActivity : AppCompatActivity() {
     override fun onStop() {
         plog("onStop finishing=$isFinishing")
         saveCurrentProgress()
+        if (!isInPictureInPictureMode && !isChangingConfigurations) {
+            if (::overlay.isInitialized) {
+                try { overlay.clearCache(false) } catch (_: Throwable) {}
+            }
+            DnsSettings.evictIdleConnections()
+        }
         super.onStop()
     }
 
