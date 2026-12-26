@@ -938,15 +938,33 @@ object Cs3Host {
         val lp = loadPlugin(activity.applicationContext, req.getString("id"), req.optString("name"), null)
         val plugin = lp.instance as? Plugin
         val open = plugin?.openSettings
-            ?: return JSONObject().put("ok", false).put("error", "No plugin settings")
+        if (open == null) {
+            AppLogs.log("CS3", "plugin settings none " + req.optString("name"))
+            return JSONObject().put("ok", false).put("error", "No plugin settings")
+        }
         AppLogs.log("CS3", "plugin settings open " + req.optString("name"))
         activity.runOnUiThread {
-            runCatching { open(activity) }
-                .onFailure {
-                    AppLogs.log("CS3", "plugin settings fail " + req.optString("name") +
-                        ": " + (it.message ?: it.javaClass.simpleName))
-                    CommonActivity.showToast("Plugin settings unavailable")
-                }
+            // Plugins read CommonActivity.activity for their
+            // dialog host; after playback it can still point
+            // at the player activity.
+            CommonActivity.setActivityInstance(activity)
+            runCatching {
+                open(activity)
+                // Plugin settings are usually a dialog
+                // fragment shown with an async commit: force
+                // it now so the dialog actually appears and a
+                // view-build failure is caught/logged here
+                // instead of crashing later on the main thread.
+                (activity as? androidx.fragment.app.FragmentActivity)
+                    ?.supportFragmentManager?.executePendingTransactions()
+            }.onFailure {
+                val chain = generateSequence(it) { e -> e.cause }.take(3)
+                    .map { e -> e.message ?: e.javaClass.simpleName }
+                    .distinct().joinToString(" <- ")
+                AppLogs.log("CS3", "plugin settings fail " +
+                    req.optString("name") + ": " + chain)
+                CommonActivity.showToast("Plugin settings unavailable")
+            }
         }
         return JSONObject().put("ok", true)
     }

@@ -2163,13 +2163,17 @@ async function openCs3PluginSettings(p) {
     }));
   };
   render();
-  providers = await Cs3.providersOf(p, true).catch(() => providers);
-  if (layer.isConnected) render();
+  // Attach before the providers fetch: the button used to
+  // stay dead until that native call returned (plugin load
+  // can take seconds), so tapping Plugin settings did
+  // nothing (KING 2026-12-26).
   $('#cs3OwnSettings', layer)?.addEventListener('click', async () => {
     const r = await Cs3.call({ op: 'settings', id: p.id, name: p.name });
     appLog('CS3', 'plugin own settings ' + p.name + ' ok=' + !!r.ok);
     if (!r.ok) notify(r.error || 'No plugin settings');
   });
+  providers = await Cs3.providersOf(p, true).catch(() => providers);
+  if (layer.isConnected) render();
 }
 
 // --- Home button long press: provider switch list (no button) ---

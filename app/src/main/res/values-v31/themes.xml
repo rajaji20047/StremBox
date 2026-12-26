@@ -3,7 +3,7 @@
     <!-- Same as values/themes.xml, plus a blank system splash
          (KING 2026-12-25): kill/cold restart goes straight to
          home, no logo splash in between. -->
-    <style name="Theme.StremBox" parent="Theme.AppCompat.NoActionBar">
+    <style name="Theme.StremBox" parent="Theme.Material3.Dark.NoActionBar">
         <item name="android:windowBackground">@color/bg_black</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>

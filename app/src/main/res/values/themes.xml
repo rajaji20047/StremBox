@@ -1,6 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.StremBox" parent="Theme.AppCompat.NoActionBar">
+    <!-- Material3 parent: CS3 plugin settings dialogs use
+         Material widgets, which throw without a Material
+         theme descendant (KING 2026-12-26 plugin settings
+         not opening). Player theme stays AppCompat. -->
+    <style name="Theme.StremBox" parent="Theme.Material3.Dark.NoActionBar">
         <item name="android:windowBackground">@color/bg_black</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>

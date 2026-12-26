@@ -61,11 +61,15 @@
 -keep interface kotlinx.** { *; }
 -keep class androidx.** { *; }
 -keep interface androidx.** { *; }
-# Plugin UI classes extend Material bottom-sheet widgets and
-# look them up by name; keep only that package (plus the one
-# R.id they reference) so the rest of Material still shrinks.
--keep class com.google.android.material.bottomsheet.** { *; }
--keep class com.google.android.material.R$id { int design_bottom_sheet; }
+# Plugin UI classes extend Material widgets and look them up
+# by name at runtime. Keeping only bottomsheet shrank the
+# rest of Material (switches, buttons, text fields, dialogs)
+# that plugin settings screens build with, so those screens
+# failed resolution and never opened (KING 2026-12-26).
+# Plugin-visible library: keep all of Material, like the
+# other shared libs above.
+-keep class com.google.android.material.** { *; }
+-keep interface com.google.android.material.** { *; }
 -dontwarn com.google.android.material.**
 -keep class org.jetbrains.annotations.** { *; }
 -dontwarn okhttp3.**
