@@ -69,11 +69,12 @@ class PlayerKeepAliveService : Service() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         try {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            runCatching { nm.deleteNotificationChannel(OLD_CHANNEL_ID) }
             if (nm.getNotificationChannel(CHANNEL_ID) != null) return
             val ch = NotificationChannel(
                 CHANNEL_ID,
                 "Video Playback",
-                NotificationManager.IMPORTANCE_LOW,
+                NotificationManager.IMPORTANCE_MIN,
             ).apply {
                 description = "Keeps active video playback running"
                 setSound(null, null)
@@ -104,13 +105,14 @@ class PlayerKeepAliveService : Service() {
             .setOnlyAlertOnce(true)
             .setSilent(true)
             .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
             .build()
     }
 
     companion object {
-        private const val CHANNEL_ID = "strembox_playback"
+        private const val OLD_CHANNEL_ID = "strembox_playback"
+        private const val CHANNEL_ID = "strembox_playback_min"
         private const val NOTIF_ID = 4201
         private const val EXTRA_TITLE = "title"
 
