@@ -115,6 +115,9 @@ object Cs3Host {
     // run in the player process on its own client, untouched.
     fun cancelNetwork() {
         AppLogs.log("CS3", "network cancel (player open)")
+        val jobs = activeLinkJobs.values.toList()
+        activeLinkJobs.clear()
+        jobs.forEach { runCatching { it.cancel() } }
         runCatching { app.baseClient.dispatcher.cancelAll() }
     }
 

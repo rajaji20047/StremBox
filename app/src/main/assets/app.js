@@ -3066,7 +3066,7 @@ async function loadHomeCatalogsInner(force, gen) {
     // starts (running ones finish), resume on close/stop.
     let pfResumeTimer = 0;
     const pfPaused = () => tab !== 'home' ||
-      !!document.querySelector('.layer.detail, .layer.streamSheet, .layer.playLoading') ||
+      !!document.querySelector('.layer.detail, .layer.page, .layer.streamSheet, .layer.playLoading, .layer.smartStreamsSheet') ||
       performance.now() - homeLastScrollAt < 400;
     const pfResumeSoon = () => {
       if (pfResumeTimer) return;

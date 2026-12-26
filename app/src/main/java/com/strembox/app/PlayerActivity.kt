@@ -35,10 +35,6 @@ import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
-import android.webkit.JavascriptInterface
-import android.webkit.WebSettings
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import android.widget.ImageView
 import androidx.activity.OnBackPressedCallback
@@ -117,7 +113,7 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var videoContainer: FrameLayout
     private lateinit var mpvSurface: SurfaceView
     private lateinit var freezeView: ImageView
-    private lateinit var overlay: WebView
+    private lateinit var overlay: NativePlayerOverlay
 
     // Loading starting frame (KING 2026-12-23): blurred
     // poster + breathing logo before the first real frame,
@@ -425,8 +421,8 @@ class PlayerActivity : AppCompatActivity() {
         backCallback = object : OnBackPressedCallback(false) {
             override fun handleOnBackPressed() {
                 try {
-                    if (overlayReady && (panelOpen || screenLocked)) {
-                        evalJs("UI.back&&UI.back()")
+                    if (overlayReady && overlay.handleBack()) {
+                        // Handled inside native overlay (close sheet / unlock)
                     } else {
                         plog("system back")
                         saveProgressAndFinish()
@@ -543,70 +539,15 @@ class PlayerActivity : AppCompatActivity() {
         }
         videoContainer.addView(mpvSurface)
 
-        overlay = WebView(this).apply {
-            // Renderer bound to the player, NOT expendable:
-            // waived priority backfired (KING log 2026-12-23
-            // 22:53) -- LMK took the overlay renderer 6 times
-            // in 9s, every recreate spiked code/other PSS
-            // (codeMb 11->50, PSS 212->245), controls churned,
-            // and the player process was oom_killed anyway at
-            // PSS 235MB. Important keeps the small overlay
-            // renderer with the foreground player.
+        overlay = NativePlayerOverlay(this) { cmd, value ->
             try {
-                setRendererPriorityPolicy(
-                    WebView.RENDERER_PRIORITY_IMPORTANT, false,
-                )
-            } catch (_: Throwable) {}
-            setBackgroundColor(Color.TRANSPARENT)
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
-            )
-            settings.apply {
-                javaScriptEnabled = true
-                // The overlay is only its own page + poster img; no need for storage,
-                // file/content/universal access.
-                domStorageEnabled = false
-                allowFileAccess = true
-                allowContentAccess = false
-                @Suppress("DEPRECATION")
-                allowFileAccessFromFileURLs = true
-                @Suppress("DEPRECATION")
-                allowUniversalAccessFromFileURLs = false
-                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                cacheMode = android.webkit.WebSettings.LOAD_NO_CACHE
-            }
-            addJavascriptInterface(DeckBridge(), "Deck")
-            webViewClient = object : WebViewClient() {
-                override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
-                    // The player overlay will never navigate outside.
-                    return !(url?.startsWith("file:///android_asset/") ?: false)
-                }
-
-                override fun onRenderProcessGone(
-                    view: WebView?,
-                    detail: android.webkit.RenderProcessGoneDetail?,
-                ): Boolean {
-                    // When the overlay renderer died, the whole app used to
-                    // close (auto-close). Keep the video playing,
-                    // recreate the overlay.
-                    val delayMs = overlayRecreateDelayMs()
-                    plog("overlay render gone crashed=${detail?.didCrash()} recreateDelayMs=$delayMs")
-                    overlayReady = false
-                    handler.postDelayed({
-                        if (destroyed) return@postDelayed
-                        try {
-                            (this@PlayerActivity.overlay.parent as? ViewGroup)?.removeView(this@PlayerActivity.overlay)
-                            this@PlayerActivity.overlay.destroy()
-                        } catch (_: Throwable) {}
-                        buildOverlayAgain()
-                    }, delayMs)
-                    return true
-                }
+                handleCommand(cmd, value)
+            } catch (t: Throwable) {
+                playerErrorToast(cmd, t)
             }
         }
 
-        // Freeze frame sits above the video but below the overlay WebView,
+        // Freeze frame sits above the video but below the native overlay,
         // so the loading logo and controls always draw over it.
         freezeView = ImageView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
@@ -631,86 +572,15 @@ class PlayerActivity : AppCompatActivity() {
             ),
         )
         root.addView(freezeView)
-        root.addView(overlay)
+        root.addView(
+            overlay,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
         setContentView(root)
-        overlay.loadUrl("file:///android_asset/player.html")
-    }
-
-    // Renderer-death timestamps: repeated deaths in a short
-    // window back the recreate off instead of churning a new
-    // WebView (and its code pages) every second (KING log
-    // 2026-12-23 22:53, 6 deaths in 9s before the kill).
-    private val overlayGoneAt = mutableListOf<Long>()
-    private fun overlayRecreateDelayMs(): Long {
-        val now = System.currentTimeMillis()
-        overlayGoneAt.removeAll { now - it > 20000L }
-        overlayGoneAt.add(now)
-        return if (overlayGoneAt.size >= 3) 2000L else 0L
-    }
-
-    private fun buildOverlayAgain() {
-        overlay = WebView(this).apply {
-            // Renderer bound to the player, NOT expendable:
-            // waived priority backfired (KING log 2026-12-23
-            // 22:53) -- LMK took the overlay renderer 6 times
-            // in 9s, every recreate spiked code/other PSS
-            // (codeMb 11->50, PSS 212->245), controls churned,
-            // and the player process was oom_killed anyway at
-            // PSS 235MB. Important keeps the small overlay
-            // renderer with the foreground player.
-            try {
-                setRendererPriorityPolicy(
-                    WebView.RENDERER_PRIORITY_IMPORTANT, false,
-                )
-            } catch (_: Throwable) {}
-            setBackgroundColor(Color.TRANSPARENT)
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
-            )
-            settings.apply {
-                javaScriptEnabled = true
-                domStorageEnabled = false
-                allowFileAccess = true
-                allowContentAccess = false
-                // The loading logo comes from an asset.
-                @Suppress("DEPRECATION")
-                allowFileAccessFromFileURLs = true
-                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                cacheMode = android.webkit.WebSettings.LOAD_NO_CACHE
-            }
-            addJavascriptInterface(DeckBridge(), "Deck")
-            webViewClient = object : WebViewClient() {
-                override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
-                    return !(url?.startsWith("file:///android_asset/") ?: false)
-                }
-
-                override fun onRenderProcessGone(
-                    view: WebView?,
-                    detail: android.webkit.RenderProcessGoneDetail?,
-                ): Boolean {
-                    // The recreated overlay must handle a
-                    // second renderer death too; without this
-                    // the default kills the whole app process
-                    // mid-playback (KING 2026-12-23).
-                    val delayMs = overlayRecreateDelayMs()
-                    plog("overlay render gone crashed=${detail?.didCrash()} recreateDelayMs=$delayMs")
-                    overlayReady = false
-                    handler.postDelayed({
-                        if (destroyed) return@postDelayed
-                        try {
-                            (this@PlayerActivity.overlay.parent as? ViewGroup)
-                                ?.removeView(this@PlayerActivity.overlay)
-                            this@PlayerActivity.overlay.destroy()
-                        } catch (_: Throwable) {}
-                        buildOverlayAgain()
-                    }, delayMs)
-                    return true
-                }
-            }
-        }
-        root.addView(overlay)
-        overlay.loadUrl("file:///android_asset/player.html")
+        handler.post { if (!destroyed) handleCommand("ready", 0.0) }
     }
 
     private fun applyImmersive() {
@@ -1032,7 +902,7 @@ class PlayerActivity : AppCompatActivity() {
                                     if (!userPaused && mpvActive) {
                                         focusPaused = true
                                         mpvExec { it.setPropertyBoolean("pause", true) }
-                                        evalJs("UI.buffering(false)")
+                                        overlayBuffering(false)
                                         sendState()
                                     }
                                 }
@@ -1041,7 +911,7 @@ class PlayerActivity : AppCompatActivity() {
                                         focusPaused = false
                                         userPaused = true
                                         mpvExec { it.setPropertyBoolean("pause", true) }
-                                        evalJs("UI.buffering(false)")
+                                        overlayBuffering(false)
                                         sendState()
                                     }
                                 }
@@ -1109,7 +979,7 @@ class PlayerActivity : AppCompatActivity() {
                 lastPosAdvanceAtMs = playbackStartedAtMs
                 lastPosAdvancePosMs = -1L
                 plog("start torrent gen=$gen seekMs=$safeSeek")
-                evalJs("UI.buffering(${!userPaused})")
+                overlayBuffering(!userPaused)
                 showFreezeFrame()
                 sendState()
                 var lastToastAt = 0L
@@ -1123,7 +993,7 @@ class PlayerActivity : AppCompatActivity() {
                             val safe = msg.replace("'", "")
                             handler.post {
                                 if (!destroyed && gen == playbackGeneration) {
-                                    evalJs("window._showToast&&window._showToast('$safe')")
+                                    overlayToast(safe)
                                 }
                             }
                         }
@@ -1148,10 +1018,10 @@ class PlayerActivity : AppCompatActivity() {
                             plog("torrent error gen=$gen: $err")
                             val safe = err.replace("'", "").take(64)
                             if (!tryNextSource(safeSeek, gen)) {
-                                evalJs("window._showToast&&window._showToast('$safe')")
+                                overlayToast(safe)
                                 isBuffering = false
                                 playbackStopped = true
-                                evalJs("UI.buffering(false)")
+                                overlayBuffering(false)
                                 showFreezeFrame()
                             }
                         }
@@ -1197,7 +1067,7 @@ class PlayerActivity : AppCompatActivity() {
             "start gen=$gen sameLive=$sameLive " +
                 "seekMs=$safeSeek paused=$userPaused source=${PlayerLogs.safeUrl(streamUrl)}",
         )
-        evalJs("UI.buffering(${!userPaused})")
+        overlayBuffering(!userPaused)
         showFreezeFrame()
         startMpv(safeSeek, gen)
         sendState()
@@ -1319,7 +1189,7 @@ class PlayerActivity : AppCompatActivity() {
             // Saved resume is past this cut's end: start from 0 instead
             // of reconnect-looping at a position that cannot play.
             plog("decision: resume past end, restart from 0")
-            evalJs("window._showToast&&window._showToast('Starting from beginning')")
+            overlayToast("Starting from beginning")
             startPlayback(0L)
         } else if (!hasReportedStart && qualityLoadUrl != null &&
             qualityLoadUrl != streamUrl
@@ -1329,9 +1199,7 @@ class PlayerActivity : AppCompatActivity() {
             plog("decision: quality variant failed, back to master")
             qualityLoadUrl = null
             hlsPickedHeight = 0
-            evalJs(
-                "window._showToast&&window._showToast('Quality unavailable — Auto')",
-            )
+            overlayToast("Quality unavailable — Auto")
             startPlayback(resumeMs)
         } else if (!hasReportedStart && tryNextSource(resumeMs, gen)) {
             // Failed before the first frame: this source is dead
@@ -1345,9 +1213,9 @@ class PlayerActivity : AppCompatActivity() {
             mpvRetryCount++
             mpvRetryAtPosMs = resumeMs
             isBuffering = true
-            evalJs("UI.buffering(${!userPaused})")
+            overlayBuffering(!userPaused)
             showFreezeFrame()
-            evalJs("window._showToast&&window._showToast('Reconnecting…')")
+            overlayToast("Reconnecting…")
             val resume = resumeMs
             handler.postDelayed({
                 if (!destroyed && gen == playbackGeneration) startPlayback(resume)
@@ -1366,7 +1234,7 @@ class PlayerActivity : AppCompatActivity() {
                 plog("decision: every source failed at resumeMs=$resumeMs, restart from 0")
                 triedZeroRestart = true
                 mpvRetryCount = 0
-                evalJs("window._showToast&&window._showToast('Starting from beginning')")
+                overlayToast("Starting from beginning")
                 startPlayback(0L)
                 return
             }
@@ -1379,15 +1247,15 @@ class PlayerActivity : AppCompatActivity() {
             )
             playbackStopped = true
             isBuffering = false
-            evalJs("UI.buffering(false)")
+            overlayBuffering(false)
             // Never black: last frame/poster stays behind toast.
             showFreezeFrame()
             val why = mpvLastErrorLog?.replace("'", "")?.take(90)?.let { ": $it" } ?: ""
-            evalJs(
+            overlayToast(
                 if (hasReportedStart) {
-                    "window._showToast&&window._showToast('MPV stopped$why — try another Source')"
+                    "MPV stopped$why — try another Source"
                 } else {
-                    "window._showToast&&window._showToast('All sources failed — try another Source')"
+                    "All sources failed — try another Source"
                 },
             )
         }
@@ -1461,9 +1329,7 @@ class PlayerActivity : AppCompatActivity() {
         mpvRetryAtPosMs = -1L
         triedZeroRestart = false
         lastDurationMs = 0L
-        evalJs(
-            "window._showToast&&window._showToast('Source failed — trying next source')",
-        )
+        overlayToast("Source failed — trying next source")
         // Fallback is source-only: same MPV, next source.
         startPlayback(resumeMs)
         return true
@@ -1837,7 +1703,7 @@ class PlayerActivity : AppCompatActivity() {
                     isBuffering = true
                     handler.post {
                         if (!destroyed && gen == playbackGeneration) {
-                            evalJs("UI.buffering(true)")
+                            overlayBuffering(true)
                             showFreezeFrame()
                         }
                     }
@@ -1899,7 +1765,7 @@ class PlayerActivity : AppCompatActivity() {
                                     "surroundBoost=$mpvSurroundBoost subChoice=${subChoiceLabel ?: "off"}",
                             )
                             isBuffering = true
-                            evalJs("UI.buffering(${!userPaused})")
+                            overlayBuffering(!userPaused)
                             syncFreezeFrame()
                             onPlaybackReadyCommon(gen)
                         }
@@ -1920,7 +1786,7 @@ class PlayerActivity : AppCompatActivity() {
                                 handler.post {
                                     if (!destroyed && gen == playbackGeneration) {
                                         isBuffering = true
-                                        evalJs("UI.buffering(true)")
+                                        overlayBuffering(true)
                                         showFreezeFrame()
                                     }
                                 }
@@ -1944,7 +1810,7 @@ class PlayerActivity : AppCompatActivity() {
                             isBuffering = stillCaching
                             onRealFrameShown()
                             applyLivePreferences()
-                            evalJs("UI.buffering($stillCaching)")
+                            overlayBuffering(stillCaching)
                             syncFreezeFrame()
                             sendState()
                         }
@@ -1998,7 +1864,7 @@ class PlayerActivity : AppCompatActivity() {
                     isBuffering = false
                     handler.post {
                         if (!destroyed && mpvActiveGen == playbackGeneration) {
-                            evalJs("UI.buffering(false)")
+                            overlayBuffering(false)
                             hideFreezeFrame()
                         }
                     }
@@ -2082,11 +1948,9 @@ class PlayerActivity : AppCompatActivity() {
                                 seekRecoveryForSeekAtMs == lastUserSeekAtMs
                             ) {
                                 isBuffering = true
-                                evalJs("UI.buffering(${!userPaused})")
+                                overlayBuffering(!userPaused)
                                 showFreezeFrame()
-                                evalJs(
-                                    "window._showToast&&window._showToast('Seek failed — reconnecting…')",
-                                )
+                                overlayToast("Seek failed — reconnecting…")
                                 startPlayback(targetMs)
                             }
                         }, delayMs)
@@ -2127,7 +1991,7 @@ class PlayerActivity : AppCompatActivity() {
                             handler.post {
                                 if (!destroyed && mpvActiveGen == playbackGeneration) {
                                     isBuffering = false
-                                    evalJs("UI.buffering(false)")
+                                    overlayBuffering(false)
                                     hideFreezeFrame()
                                 }
                             }
@@ -2140,7 +2004,7 @@ class PlayerActivity : AppCompatActivity() {
                     handler.post {
                         if (!destroyed && mpvActiveGen == playbackGeneration) {
                             if (value) captureFreezeNow()
-                            evalJs("UI.buffering(${value && !userPaused})")
+                            overlayBuffering(value && !userPaused)
                             syncFreezeFrame()
                         }
                     }
@@ -2168,9 +2032,7 @@ class PlayerActivity : AppCompatActivity() {
                     }
                     handler.post {
                         if (!destroyed) {
-                            if (::overlay.isInitialized) {
-                                try { overlay.clearCache(false) } catch (_: Throwable) {}
-                            }
+                            if (::overlay.isInitialized) overlay.trimCaches()
                             if (realFrameShown) clearPosterBitmap()
                         }
                     }
@@ -2304,10 +2166,10 @@ class PlayerActivity : AppCompatActivity() {
                     handler.post {
                         if (destroyed || gen != playbackGeneration) return@post
                         if (!tryNextSource(lastPositionMs, gen)) {
-                            evalJs("window._showToast&&window._showToast('MPV: $reason')")
+                            overlayToast("MPV: $reason")
                             isBuffering = false
                             playbackStopped = true
-                            evalJs("UI.buffering(false)")
+                            overlayBuffering(false)
                             showFreezeFrame()
                         }
                     }
@@ -2654,7 +2516,7 @@ class PlayerActivity : AppCompatActivity() {
                 applyLivePreferences()
                 sendState()
             }
-            handler.postDelayed({ evalJs("UI.update(${getSystemVolumePct()})") }, 60)
+            handler.postDelayed({ overlayUpdateVolume(getSystemVolumePct()) }, 60)
         }
         return super.onKeyDown(keyCode, event)
     }
@@ -3054,9 +2916,7 @@ class PlayerActivity : AppCompatActivity() {
                         ) {
                             lastMemShedAtMs = now
                             plog("memory shed pssMb=$pssMb")
-                            if (::overlay.isInitialized) {
-                                try { overlay.clearCache(false) } catch (_: Throwable) {}
-                            }
+                            if (::overlay.isInitialized) overlay.trimCaches()
                             if (realFrameShown) clearPosterBitmap()
                             // No drop-buffers: it seeks, and in
                             // KING log 2026-12-23 17:19-17:22 every
@@ -3321,22 +3181,29 @@ class PlayerActivity : AppCompatActivity() {
             )
             .put("started", mpvFirstFrameRendered)
             .put("sourceIndex", activeSourceIndex())
-        evalJs("UI.update($obj)")
+        overlayUpdateState(obj)
     }
 
-
-    private fun evalJs(js: String) {
+    private fun runOnOverlay(block: NativePlayerOverlay.() -> Unit) {
         if (destroyed || !::overlay.isInitialized) return
         try {
             handler.post {
                 try {
-                    if (!destroyed) overlay.evaluateJavascript(js, null)
+                    if (!destroyed && ::overlay.isInitialized) overlay.block()
                 } catch (_: Throwable) {
                 }
             }
         } catch (_: Throwable) {
         }
     }
+
+    private fun overlaySetup(cfg: JSONObject) = runOnOverlay { setup(cfg) }
+    private fun overlayUpdateState(st: JSONObject) = runOnOverlay { updateState(st) }
+    private fun overlayUpdateVolume(pct: Int) = runOnOverlay { updateVolume(pct) }
+    private fun overlayBuffering(buffering: Boolean) = runOnOverlay { setBuffering(buffering) }
+    private fun overlayShowReload() = runOnOverlay { showReload() }
+    private fun overlayHideReload() = runOnOverlay { hideReload() }
+    private fun overlayToast(msg: String, durationMs: Long = 2200L) = runOnOverlay { showToast(msg, durationMs) }
 
     // No button may crash/close the player (KING 2026-12-23):
     // a failing command shows an error message, playback keeps
@@ -3345,7 +3212,7 @@ class PlayerActivity : AppCompatActivity() {
         plog("command failed cmd=$cmd error=${t.javaClass.simpleName}: ${t.message}")
         val safe = (t.message ?: t.javaClass.simpleName)
             .replace("\\", " ").replace("'", " ").replace("\n", " ").take(120)
-        evalJs("window._showToast&&window._showToast('Error: $safe', 2600)")
+        overlayToast("Error: $safe", 2600L)
         try { sendState() } catch (_: Throwable) {}
     }
 
@@ -3478,10 +3345,7 @@ class PlayerActivity : AppCompatActivity() {
         newConfig: Configuration,
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
-        overlay.visibility = if (isInPictureInPictureMode) View.GONE else View.VISIBLE
-        try {
-            if (isInPictureInPictureMode) overlay.onPause() else overlay.onResume()
-        } catch (_: Throwable) {}
+        if (::overlay.isInitialized) overlay.setPipMode(isInPictureInPictureMode)
         // PiP window shows only the video; never the freeze frame.
         if (isInPictureInPictureMode) {
             hideFreezeFrame()
@@ -3527,9 +3391,7 @@ class PlayerActivity : AppCompatActivity() {
         // re-buffers from the network instead of dying.
         if (level >= TRIM_MEMORY_RUNNING_MODERATE) {
             plog("trim memory level=$level pssMb=${android.os.Debug.getPss() / 1024}")
-            if (::overlay.isInitialized) {
-                try { overlay.clearCache(false) } catch (_: Throwable) {}
-            }
+            if (::overlay.isInitialized) overlay.trimCaches()
             DnsSettings.evictIdleConnections()
             if (realFrameShown) clearPosterBitmap()
         }
@@ -3565,9 +3427,7 @@ class PlayerActivity : AppCompatActivity() {
         plog("onStop finishing=$isFinishing")
         saveCurrentProgress()
         if (!isInPictureInPictureMode && !isChangingConfigurations) {
-            if (::overlay.isInitialized) {
-                try { overlay.clearCache(false) } catch (_: Throwable) {}
-            }
+            if (::overlay.isInitialized) overlay.trimCaches()
             DnsSettings.evictIdleConnections()
         }
         super.onStop()
@@ -3655,20 +3515,8 @@ class PlayerActivity : AppCompatActivity() {
         } catch (_: Throwable) {
         }
         try { progressExecutor.shutdown() } catch (_: Throwable) {}
-        if (::overlay.isInitialized) overlay.destroy()
+        if (::overlay.isInitialized) overlay.release()
         super.onDestroy()
-    }
-
-    inner class DeckBridge {
-
-        @JavascriptInterface
-        fun act(cmd: String, value: Double) {
-            try {
-                handler.post { handleCommand(cmd, value) }
-            } catch (t: Throwable) {
-                playerErrorToast(cmd, t)
-            }
-        }
     }
 
     private fun buildSetupConfig(): JSONObject = JSONObject()
@@ -3748,9 +3596,9 @@ class PlayerActivity : AppCompatActivity() {
             "ready" -> {
                 overlayReady = true
                 updateBackCallback()
-                evalJs("UI.setup(${buildSetupConfig()})")
-                evalJs("UI.update(${getSystemVolumePct()})")
-                evalJs("UI.buffering($isBuffering)")
+                overlaySetup(buildSetupConfig())
+                overlayUpdateVolume(getSystemVolumePct())
+                overlayBuffering(isBuffering)
                 sendState()
             }
 
@@ -3837,6 +3685,7 @@ class PlayerActivity : AppCompatActivity() {
                     return
                 }
                 if (playbackStopped) {
+                    overlayHideReload()
                     userPaused = false
                     triedSourceUrls.clear()
                     triedSourceUrls.add(streamUrl)
@@ -3846,7 +3695,7 @@ class PlayerActivity : AppCompatActivity() {
                     return
                 }
                 userPaused = false
-                evalJs("UI.buffering(${isBuffering || !hasReportedStart})")
+                overlayBuffering(isBuffering || !hasReportedStart)
                 syncFreezeFrame()
                 if (mpvActive) mpvExec { it.setPropertyBoolean("pause", false) }
                 sendState()
@@ -3858,7 +3707,7 @@ class PlayerActivity : AppCompatActivity() {
                 focusPaused = false
                 userPaused = true
                 saveCurrentProgress()
-                evalJs("UI.buffering(false)")
+                overlayBuffering(false)
                 hideFreezeFrame()
                 if (mpvActive) mpvExec { it.setPropertyBoolean("pause", true) }
                 sendState()
@@ -3877,7 +3726,7 @@ class PlayerActivity : AppCompatActivity() {
                 lastPosAdvancePosMs = targetMs
                 if (!inBuffer) captureFreezeNow()
                 isBuffering = !userPaused && !inBuffer
-                evalJs("UI.buffering(${isBuffering})")
+                overlayBuffering(isBuffering)
                 if (mpvActive && mpvFileLoaded) {
                     val seekSec = value.toString()
                     // Far out-of-buffer seek: land on the nearest
@@ -3916,7 +3765,7 @@ class PlayerActivity : AppCompatActivity() {
                 muted = value >= 0.5
                 if (!muted && getSystemVolumePct() <= 0) {
                     setSystemVolumePct(lastVolumePct)
-                    evalJs("UI.update(${getSystemVolumePct()})")
+                    overlayUpdateVolume(getSystemVolumePct())
                 }
                 applyLivePreferences()
                 sendState()
@@ -3934,7 +3783,7 @@ class PlayerActivity : AppCompatActivity() {
             "volume" -> {
                 val v = value.roundToInt()
                 if (v == -999) {
-                    evalJs("UI.update(${getSystemVolumePct()})")
+                    overlayUpdateVolume(getSystemVolumePct())
                 } else {
                     setSystemVolumePct(v)
                     // Slider to zero is mute: without this the
@@ -4006,6 +3855,7 @@ class PlayerActivity : AppCompatActivity() {
 
             "reconnect", "refresh" -> {
                 plog("user reconnect/refresh")
+                overlayHideReload()
                 requestAudioFocus()
                 if (failedEpisodeIdx >= 0) {
                     val retryEp = failedEpisodeIdx
@@ -4061,9 +3911,7 @@ class PlayerActivity : AppCompatActivity() {
                     // the frame as it is -- no source change.
                     val variant = hlsVariants.firstOrNull { it.height == h }
                     if (h > 0 && variant == null) {
-                        evalJs(
-                            "window._showToast&&window._showToast('Quality unavailable')",
-                        )
+                        overlayToast("Quality unavailable")
                     } else if (h != hlsPickedHeight) {
                         hlsPickedHeight = if (h <= 0) 0 else h
                         qualityLoadUrl = variant?.url
@@ -4098,12 +3946,12 @@ class PlayerActivity : AppCompatActivity() {
         val nextEpTitle = row.optString(2, "Episode $nextEp")
         val nextEpId = row.optString(6, "")
         if (nextEpId.isBlank()) {
-            evalJs("window._showToast&&window._showToast('Episode ID unavailable')")
+            overlayToast("Episode ID unavailable")
             return
         }
         val cs3 = cs3Launch
         if (cs3 == null && streamAddons.length() == 0) {
-            evalJs("window._showToast&&window._showToast('No streaming addons available')")
+            overlayToast("No streaming addons available")
             return
         }
 
@@ -4120,8 +3968,8 @@ class PlayerActivity : AppCompatActivity() {
         isBuffering = true
         showFreezeFrame()
         sendState()
-        evalJs("UI.buffering(true)")
-        evalJs("window._showToast&&window._showToast('Loading S$nextSeason E$nextEp…', 2500)")
+        overlayBuffering(true)
+        overlayToast("Loading S$nextSeason E$nextEp…", 2500L)
 
         val addonsSnapshot = JSONArray(streamAddons.toString())
         val baseId = seriesId.ifBlank { imdbId }
@@ -4350,11 +4198,11 @@ class PlayerActivity : AppCompatActivity() {
                     // Reload/Play retries this episode fetch.
                     userPaused = true
                     failedEpisodeIdx = epIdx
-                    evalJs("UI.buffering(false)")
+                    overlayBuffering(false)
                     showFreezeFrame()
                     sendState()
-                    evalJs("UI.showReload&&UI.showReload()")
-                    evalJs("window._showToast&&window._showToast('No direct streams found for S$nextSeason E$nextEp', 2600)")
+                    overlayShowReload()
+                    overlayToast("No direct streams found for S$nextSeason E$nextEp", 2600L)
                     return@post
                 }
                 curSeason = nextSeason
@@ -4389,8 +4237,9 @@ class PlayerActivity : AppCompatActivity() {
                     loadPosterFreeze(nextThumb, replaceExisting = true)
                 }
                 val safeEpTitle = nextEpTitle.replace("\\", "").replace("'", "").replace("\n", " ").take(42)
-                evalJs("UI.setup(${buildSetupConfig()})")
-                evalJs("window._showToast&&window._showToast('S$nextSeason E$nextEp · $safeEpTitle', 1800)")
+                overlayHideReload()
+                overlaySetup(buildSetupConfig())
+                overlayToast("S$nextSeason E$nextEp · $safeEpTitle", 1800L)
                 startPlayback(pendingResumeMs)
             }
         }.start()
