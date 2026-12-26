@@ -6586,6 +6586,7 @@ function installSheetSwipeDismiss() {
   let layer = null;
   let sheet = null;
   let body = null;
+  let innerScroller = null;
   let fromHeader = false;
   let startX = 0;
   let startY = 0;
@@ -6600,6 +6601,16 @@ function installSheetSwipeDismiss() {
 
   const isControl = (el) =>
     !!(el && el.closest && el.closest('button, a, input, textarea, select, [type="range"]'));
+
+  const findInnerScroller = (el, sh, sb) => {
+    let cur = el && el.nodeType === 1 ? el : el?.parentElement || null;
+    while (cur && sh.contains(cur)) {
+      if (cur.scrollHeight > cur.clientHeight + 1) return cur;
+      if (cur === sb) break;
+      cur = cur.parentElement;
+    }
+    return sb;
+  };
 
   const applyDrag = () => {
     rafId = 0;
@@ -6622,6 +6633,7 @@ function installSheetSwipeDismiss() {
     layer = null;
     sheet = null;
     body = null;
+    innerScroller = null;
     fromHeader = false;
     dragging = false;
     axis = '';
@@ -6657,11 +6669,13 @@ function installSheetSwipeDismiss() {
     if (isControl(e.target)) return;
     const onHead = !!(e.target.closest('.handle, .sheetHead'));
     const sb = sh.querySelector('.sheetBody');
-    if (!onHead && (!sb || !sb.contains(e.target) || sb.scrollTop > 1)) return;
+    const sc = !onHead && sb ? findInnerScroller(e.target, sh, sb) : sb;
+    if (!onHead && (!sb || !sb.contains(e.target) || (sc && sc.scrollTop > 1))) return;
     clearTimeout(clearTimer);
     layer = l;
     sheet = sh;
     body = sb;
+    innerScroller = sc;
     fromHeader = onHead;
     startX = e.touches[0].clientX;
     startY = lastY = e.touches[0].clientY;
@@ -6682,7 +6696,7 @@ function installSheetSwipeDismiss() {
     if (!axis) {
       if (Math.abs(dx) < 5 && Math.abs(dy) < 5) return;
       axis = Math.abs(dx) > Math.abs(dy) * 1.1 ? 'x' : 'y';
-      if (axis === 'x') { layer = null; sheet = null; body = null; return; }
+      if (axis === 'x') { layer = null; sheet = null; body = null; innerScroller = null; return; }
     }
     const now = performance.now();
     const dt = Math.max(1, now - lastT);
@@ -6691,11 +6705,12 @@ function installSheetSwipeDismiss() {
     lastT = now;
 
     if (!dragging) {
-      if (dy > 4 && (fromHeader || !body || body.scrollTop <= 1)) {
+      const scTop = innerScroller ? innerScroller.scrollTop : (body ? body.scrollTop : 0);
+      if (dy > 4 && (fromHeader || scTop <= 1)) {
         dragging = true;
         startY = y - 1;
       } else if (dy < -4 && !fromHeader) {
-        layer = null; sheet = null; body = null;
+        layer = null; sheet = null; body = null; innerScroller = null;
         return;
       } else {
         return;
@@ -6717,7 +6732,7 @@ function installSheetSwipeDismiss() {
       sheet.style.transition = '';
       sheet.style.transform = '';
       sheet.style.willChange = '';
-      layer = null; sheet = null; body = null;
+      layer = null; sheet = null; body = null; innerScroller = null;
     }
   }, { passive: false });
 
