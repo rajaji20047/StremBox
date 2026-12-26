@@ -15,11 +15,14 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 
 /**
- * Keeps the ":player" process at foreground-service priority
- * while video playback is active (including PiP / brief focus
- * loss) so OxygenOS/ColorOS/lmkd kill sweeps do not terminate
- * the player with reason=2 status=9 desc=oom_kill while RAM is
- * still available.
+ * Normal background-playback notification (KING
+ * 2026-12-27): a regular ongoing mediaPlayback
+ * foreground-service notification that stays active
+ * for the whole playback -- foreground, PiP and
+ * background alike -- and only goes away when the
+ * player closes. Player and home share one process
+ * now, so this also holds the whole app at
+ * foreground-service priority while playing.
  */
 class PlayerKeepAliveService : Service() {
 
@@ -75,16 +78,19 @@ class PlayerKeepAliveService : Service() {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             runCatching { nm.deleteNotificationChannel(OLD_CHANNEL_ID) }
             runCatching { nm.deleteNotificationChannel(MIN_CHANNEL_ID) }
+            runCatching { nm.deleteNotificationChannel(LOW_CHANNEL_ID) }
             if (nm.getNotificationChannel(CHANNEL_ID) != null) return
-            // IMPORTANCE_LOW, not MIN (KING log 2026-12-26):
-            // a MIN/SECRET notification lets ColorOS demote
-            // the FGS, and the player was oom_killed at PSS
-            // 141MB with RAM free. Channel importance is
-            // immutable once created, hence the new id.
+            // IMPORTANCE_DEFAULT: a normal playback
+            // notification, visible in the shade like any
+            // other player's, not a demoted MIN/LOW one
+            // (KING 2026-12-27). Silent channel (no sound/
+            // vibration below), so normal importance does
+            // not alert. Channel importance is immutable
+            // once created, hence the new id.
             val ch = NotificationChannel(
                 CHANNEL_ID,
                 "Video Playback",
-                NotificationManager.IMPORTANCE_LOW,
+                NotificationManager.IMPORTANCE_DEFAULT,
             ).apply {
                 description = "Keeps active video playback running"
                 setSound(null, null)
@@ -116,14 +122,15 @@ class PlayerKeepAliveService : Service() {
             .setSilent(true)
             .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .build()
     }
 
     companion object {
         private const val OLD_CHANNEL_ID = "strembox_playback"
         private const val MIN_CHANNEL_ID = "strembox_playback_min"
-        private const val CHANNEL_ID = "strembox_playback_low"
+        private const val LOW_CHANNEL_ID = "strembox_playback_low"
+        private const val CHANNEL_ID = "strembox_playback_normal"
         private const val NOTIF_ID = 4201
         private const val EXTRA_TITLE = "title"
 

@@ -176,12 +176,12 @@ object Cs3Host {
         }
         runCatching { app.baseClient.dispatcher.cancelAll() }
         // Unload loaded plugins for playback (KING log
-        // 2026-12-26): they stayed resident in this process
-        // through playback and the vendor cap counts the
-        // whole app, player included. Episode-switch links
-        // run in the player process on its own host, so
-        // this only sheds the home copy; the next op after
-        // return reloads on demand.
+        // 2026-12-26): they stayed resident through
+        // playback while the vendor cap counts the whole
+        // app. Player and home share one process now
+        // (KING 2026-12-27); an episode-switch link fetch
+        // reloads its plugin on demand in this same host,
+        // and the next op after return does the same.
         val ids = synchronized(loaded) { loaded.keys.toList() }
         ids.forEach { runCatching { unload(it) } }
         if (ids.isNotEmpty()) {

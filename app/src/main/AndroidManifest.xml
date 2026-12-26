@@ -63,18 +63,19 @@
             </intent-filter>
         </activity>
 
-        <!-- Player runs in its own process (KING 2026-12-23,
-             memory kill permanent fix): home/CS3 memory and
-             the player peak no longer share one process, so
-             the low-memory killer takes the stopped home
-             process first and playback keeps running. Same
-             taskAffinity, so back stack / recents stay one
-             task. Cross-process data: intent extras,
-             launch-episodes file, multi-process prefs,
-             locked log file. -->
+        <!-- Player and home run in ONE process (KING
+             2026-12-27): the separate ":player" process
+             plus main-process-exit still got oom_killed
+             at PSS 133MB with RAM free, so the duplicate
+             per-process overhead goes. The home WebView
+             is still destroyed for playback (renderer/JS
+             heap shed) and recreated on return through
+             the #return cached details path. The
+             mediaPlayback FGS below keeps its normal
+             ongoing notification active for the whole
+             playback (background/PiP included). -->
         <activity
             android:name=".PlayerActivity"
-            android:process=":player"
             android:exported="false"
             android:launchMode="singleTop"
             android:screenOrientation="sensorLandscape"
@@ -84,7 +85,6 @@
 
         <service
             android:name=".PlayerKeepAliveService"
-            android:process=":player"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
 

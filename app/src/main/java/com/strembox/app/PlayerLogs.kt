@@ -55,9 +55,11 @@ object PlayerLogs {
             // Auto-close evidence: a Java/Kotlin crash must land
             // in a log before the process dies, so the next log
             // shows crash vs finish instead of just stopping.
-            // Player process crash -> Player Logs, home crash ->
-            // App Logs (KING 2026-12-24: Player Logs only player).
-            val playerProcess = context is PlayerActivity
+            // Player crash -> Player Logs, home crash ->
+            // App Logs (KING 2026-12-24: Player Logs only
+            // player). One shared process now (KING
+            // 2026-12-27), so route by the stack instead
+            // of by which process died.
             val previous = Thread.getDefaultUncaughtExceptionHandler()
             Thread.setDefaultUncaughtExceptionHandler { thread, error ->
                 try {
@@ -65,7 +67,13 @@ object PlayerLogs {
                         .joinToString(" <- ") { "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}" }
                     val msg = "uncaught ${error.javaClass.simpleName}: " +
                         "${error.message ?: "-"} thread=${thread.name} at $frames"
-                    if (playerProcess) log("CRASH", msg)
+                    val fromPlayer = error.stackTrace.any {
+                        it.className.startsWith(
+                            "com.strembox.app.PlayerActivity") ||
+                            it.className.startsWith(
+                                "com.strembox.app.NativePlayerOverlay")
+                    }
+                    if (fromPlayer) log("CRASH", msg)
                     else AppLogs.log("CRASH", msg)
                 } catch (_: Throwable) {
                 }
@@ -76,11 +84,10 @@ object PlayerLogs {
 
     @Synchronized
     fun log(tag: String, message: String) {
-        // Home and player processes append to the same
-        // file (player in its own process, KING
-        // 2026-12-23): a cross-process file lock keeps
-        // lines whole and the trim rewrite from racing
-        // an append in the other process.
+        // Home and player append to the same file from
+        // many threads: the file lock (plus @Synchronized)
+        // keeps lines whole and the trim rewrite from
+        // racing an append.
         withFileLock { logLocked(tag, message) }
     }
 
