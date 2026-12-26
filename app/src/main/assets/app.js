@@ -929,10 +929,11 @@ document.addEventListener('load', (ev) => {
 // scroll frames and poster decode. Capture phase catches
 // rail scrolls (they do not bubble); layers sit outside
 // #main and never count. One timestamp write per event.
+const _mainElForScroll = document.getElementById('main');
 document.addEventListener('scroll', (ev) => {
   if (tab !== 'home') return;
   const t = ev.target;
-  if (t && t.nodeType === 1 && !t.closest('#main')) return;
+  if (t && t.nodeType === 1 && _mainElForScroll && !_mainElForScroll.contains(t)) return;
   homeLastScrollAt = performance.now();
 }, { capture: true, passive: true });
 

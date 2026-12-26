@@ -451,6 +451,7 @@
   display: flex; align-items: stretch; gap: 0; box-sizing: border-box;
   background: #1f1f24; border-radius: 12px;
   border: 1px solid rgba(255,255,255,.08);
+  contain: layout style;
 }
 .streamOrigin {
   position: absolute; top: 0; left: 50%; transform: translate(-50%, -50%);
@@ -951,8 +952,15 @@ body.reduce-motion .banner.heroActive .heroInfo .actions { animation: none !impo
   -webkit-overflow-scrolling: touch;
   overflow-anchor: none;
 }
+.view.scroll, .layer.detail > .scroll {
+  transform: translateZ(0);
+  will-change: scroll-position;
+}
 /* Rail end must not chain the swipe into the page/edge glow. */
-.rail { overscroll-behavior-x: contain; }
+.rail {
+  overscroll-behavior-x: contain;
+  contain: layout style;
+}
 
 /* Cinematic app motion (KING 2026-12-23): billboard hero,
    expanding detail page, staggered sheets and lists.
@@ -1400,6 +1408,8 @@ img.swapLogo, .dtTitle.swapTitle {
 .poster img[data-img-kind], .wideCard img[data-img-kind]:not(.wideLogo),
 .cwCard img[data-img-kind], .epThumb[data-img-kind] {
   transition: opacity 240ms ease, transform 340ms cubic-bezier(0.22, 1.16, 0.36, 1);
+  backface-visibility: hidden;
+  transform: translateZ(0);
 }
 .poster img[data-img-kind]:not(.imgLoaded),
 .wideCard img[data-img-kind]:not(.wideLogo):not(.imgLoaded),
