@@ -44,6 +44,22 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
     private var splashOverlay: PulseSplashOverlay? = null
+    private var notifPrompted = false
+
+    private fun maybeRequestNotifications() {
+        if (notifPrompted || isFinishing || isDestroyed) return
+        if (Build.VERSION.SDK_INT < 33) return
+        if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPrompted = true
+            return
+        }
+        notifPrompted = true
+        runCatching {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 41)
+        }
+    }
     // In-flight JS fetch calls (DNS bridge), by request id,
     // so an AbortSignal in the page cancels the real call.
     private val httpFetchCalls =
@@ -183,6 +199,7 @@ class MainActivity : AppCompatActivity() {
         if (!killRestart) {
             val splash = PulseSplashOverlay(this) {
                 splashOverlay = null
+                root.postDelayed({ maybeRequestNotifications() }, 250L)
             }
             splashOverlay = splash
             root.addView(
@@ -204,13 +221,10 @@ class MainActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
             ),
         )
-        // Background + notification permission (KING 2026-12-22):
-        // poster notification on a new release.
-        if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
-            android.content.pm.PackageManager.PERMISSION_GRANTED
-        ) {
-            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 41)
+        // Ask for notification permission once the home screen is visible
+        // (after the opening splash completes, not over it).
+        if (splashOverlay == null) {
+            root.postDelayed({ maybeRequestNotifications() }, 500L)
         }
         // Defer WorkManager scheduling off the cold-start splash window so
         // its SQLite/IPC setup never steals opening animation frames.
