@@ -1962,7 +1962,7 @@ class NativePlayerOverlay(
             text = "0%"
         }
         box.addView(ic, LinearLayout.LayoutParams(dp(18), dp(18)).apply { bottomMargin = dp(8) })
-        box.addView(track, LinearLayout.LayoutParams(dp(5), dp(100), Gravity.CENTER_HORIZONTAL))
+        box.addView(track, LinearLayout.LayoutParams(dp(5), dp(100)).apply { gravity = Gravity.CENTER_HORIZONTAL })
         box.addView(pct, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
         ).apply { topMargin = dp(8) })
