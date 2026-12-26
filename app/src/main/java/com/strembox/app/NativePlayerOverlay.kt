@@ -208,15 +208,16 @@ class NativePlayerOverlay(
 
     // Gesture state
     private val gestureActive = AtomicBoolean(false)
-    private var dragMode = 0 // 0=none, 1=seek, 2=bright, 3=vol, 4=pan
+    private var dragMode = 0 // 0=none, 1=seek, 2=bright, 3=vol
     private var downX = 0f
     private var downY = 0f
     private var startSeekSec = 0.0
     private var startBright = 75f
     private var startVol = 50f
-    private var startPanX = 0f
-    private var startPanY = 0f
     private var isPinching = false
+    private var waitPinchLift = false
+    private var lastFocusX = 0f
+    private var lastFocusY = 0f
     private var logoPulseAnim: ObjectAnimator? = null
 
     private val formatNames = arrayOf("Original", "Fill", "Stretch", "16:9", "4:3")
@@ -1059,6 +1060,8 @@ class NativePlayerOverlay(
             override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
                 if (screenLocked || panelOpen) return false
                 isPinching = true
+                lastFocusX = detector.focusX
+                lastFocusY = detector.focusY
                 dragMode = 0
                 return true
             }
@@ -1066,16 +1069,30 @@ class NativePlayerOverlay(
             override fun onScale(detector: ScaleGestureDetector): Boolean {
                 if (screenLocked || panelOpen) return false
                 val next = (zoomScale * detector.scaleFactor).coerceIn(1.0f, 3.0f)
-                if (abs(next - zoomScale) > 0.004f) {
+                val zoomed = abs(next - zoomScale) > 0.004f
+                if (zoomed) {
                     zoomScale = next
-                    if (zoomScale <= 1.01f) {
+                    onCommand("zoom", zoomScale.toDouble())
+                    showGestureToast(String.format(Locale.US, "%.1f×", zoomScale), 900L)
+                }
+                val dfx = detector.focusX - lastFocusX
+                val dfy = detector.focusY - lastFocusY
+                lastFocusX = detector.focusX
+                lastFocusY = detector.focusY
+                if (zoomScale <= 1.01f) {
+                    if (panXFrac != 0f || panYFrac != 0f) {
                         panXFrac = 0f
                         panYFrac = 0f
                         onCommand("panX", 0.0)
                         onCommand("panY", 0.0)
                     }
-                    onCommand("zoom", zoomScale.toDouble())
-                    showGestureToast(String.format(Locale.US, "%.1f×", zoomScale), 900L)
+                } else if (abs(dfx) > 0.5f || abs(dfy) > 0.5f) {
+                    val nx = (panXFrac + dfx / max(1f, width.toFloat())).coerceIn(-0.5f, 0.5f)
+                    val ny = (panYFrac + dfy / max(1f, height.toFloat())).coerceIn(-0.5f, 0.5f)
+                    panXFrac = nx
+                    panYFrac = ny
+                    onCommand("panX", nx.toDouble())
+                    onCommand("panY", ny.toDouble())
                 }
                 return true
             }
@@ -1137,7 +1154,18 @@ class NativePlayerOverlay(
             if (panelOpen) return@setOnTouchListener false
             scaleDetector.onTouchEvent(ev)
             if (ev.pointerCount >= 2 || isPinching) {
+                waitPinchLift = true
                 dragMode = 0
+                draggingSeek = false
+                gestureActive.set(false)
+                return@setOnTouchListener true
+            }
+            if (waitPinchLift) {
+                if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
+                    waitPinchLift = false
+                    dragMode = 0
+                    gestureActive.set(false)
+                }
                 return@setOnTouchListener true
             }
             if (!screenLocked) tapDetector.onTouchEvent(ev) else {
@@ -1159,8 +1187,6 @@ class NativePlayerOverlay(
                     startSeekSec = posSec
                     startBright = brightnessPct.toFloat()
                     startVol = volumePct.toFloat()
-                    startPanX = panXFrac
-                    startPanY = panYFrac
                     gestureActive.set(false)
                 }
 
@@ -1170,9 +1196,7 @@ class NativePlayerOverlay(
                     val slop = dpF(16f)
                     if (dragMode == 0 && (abs(dx) > slop || abs(dy) > slop)) {
                         gestureActive.set(true)
-                        if (zoomScale > 1.03f) {
-                            dragMode = 4
-                        } else if (abs(dx) > abs(dy) * 1.15f && durSec > 0.0) {
+                        if (abs(dx) > abs(dy) * 1.15f && durSec > 0.0) {
                             dragMode = 1
                             draggingSeek = true
                             mainHandler.removeCallbacks(autoHideRun)
@@ -1215,15 +1239,6 @@ class NativePlayerOverlay(
                                 showMeter(volMeter, hideVolRun)
                                 onCommand("volume", next.toDouble())
                             }
-                        }
-
-                        4 -> {
-                            val nx = (startPanX + dx / max(1f, width.toFloat())).coerceIn(-0.5f, 0.5f)
-                            val ny = (startPanY + dy / max(1f, height.toFloat())).coerceIn(-0.5f, 0.5f)
-                            panXFrac = nx
-                            panYFrac = ny
-                            onCommand("panX", nx.toDouble())
-                            onCommand("panY", ny.toDouble())
                         }
                     }
                 }
