@@ -24,7 +24,7 @@ object CommonActivity {
         showToast(message, Toast.LENGTH_SHORT)
     }
 
-    fun showToast(message: String?, duration: Int?) {
+    fun showToast(message: String?, duration: Int? = Toast.LENGTH_SHORT) {
         val text = message?.takeIf { it.isNotBlank() } ?: return
         val currentContext = activity ?: CloudStreamApp.context ?: return
         val toastDuration = if (duration == Toast.LENGTH_LONG) Toast.LENGTH_LONG else Toast.LENGTH_SHORT

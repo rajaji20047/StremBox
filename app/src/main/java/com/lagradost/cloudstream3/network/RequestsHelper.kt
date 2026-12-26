@@ -62,10 +62,23 @@ fun buildDefaultClient(context: Context): OkHttpClient {
 }
 
 fun getHeaders(headers: Map<String, String>, cookie: Map<String, String>): Headers {
-    val cookieHeader = if (cookie.isEmpty()) {
-        emptyMap()
-    } else {
-        mapOf("Cookie" to cookie.entries.joinToString(" ") { "${it.key}=${it.value};" })
+    val merged = LinkedHashMap<String, Pair<String, String>>()
+    fun putAllNormalized(src: Map<String, String>) {
+        for ((k, v) in src) {
+            val key = k.trim()
+            if (key.isEmpty()) continue
+            merged[key.lowercase()] = key to v
+        }
     }
-    return (defaultHeaders + headers + cookieHeader).toHeaders()
+    putAllNormalized(defaultHeaders)
+    putAllNormalized(headers)
+    if (cookie.isNotEmpty()) {
+        val cookieValue = cookie.entries.joinToString("; ") { "${it.key}=${it.value}" }
+        merged["cookie"] = "Cookie" to cookieValue
+    }
+    val builder = Headers.Builder()
+    for ((_, entry) in merged) {
+        runCatching { builder.add(entry.first, entry.second) }
+    }
+    return builder.build()
 }

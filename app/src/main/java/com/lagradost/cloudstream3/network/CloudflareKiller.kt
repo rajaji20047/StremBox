@@ -30,6 +30,13 @@ class CloudflareKiller : Interceptor {
         private val errorCodes = setOf(403, 503)
         private val cloudflareServers = setOf("cloudflare-nginx", "cloudflare")
 
+        private fun isCloudflareChallenge(response: Response): Boolean {
+            if (response.code !in errorCodes) return false
+            val server = response.header("Server")?.lowercase()
+            if (server in cloudflareServers) return true
+            return response.header("cf-mitigated")?.equals("challenge", ignoreCase = true) == true
+        }
+
         // Solved cf_clearance cookies shared by every
         // instance (KING 2026-12-25): plugins create a new
         // CloudflareKiller per provider/op, so a per-instance
@@ -68,9 +75,7 @@ class CloudflareKiller : Interceptor {
         val request = chain.request()
         savedCookies[request.url.host]?.let { saved ->
             val solved = proceed(request, saved)
-            if (solved.header("Server") !in cloudflareServers ||
-                solved.code !in errorCodes
-            ) {
+            if (!isCloudflareChallenge(solved)) {
                 return@runBlocking solved
             }
             // Clearance expired/rejected: drop it and fall
@@ -81,7 +86,7 @@ class CloudflareKiller : Interceptor {
         }
 
         val response = chain.proceed(request)
-        if (response.header("Server") !in cloudflareServers || response.code !in errorCodes) {
+        if (!isCloudflareChallenge(response)) {
             return@runBlocking response
         }
         response.close()
