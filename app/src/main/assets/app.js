@@ -6435,3 +6435,152 @@ function installElasticOverscroll() {
   document.addEventListener('touchcancel', release, { passive: true });
 }
 installElasticOverscroll();
+
+// Swipe-down-to-dismiss on bottom sheets (.layer.veil > .sheet):
+// grab the top handle bar / header (excluding buttons) or pull down
+// when the sheet body is already scrolled to the very top.
+function installSheetSwipeDismiss() {
+  if (window.__sheetSwipeInstalled) return;
+  window.__sheetSwipeInstalled = true;
+  let layer = null;
+  let sheet = null;
+  let body = null;
+  let fromHeader = false;
+  let startX = 0;
+  let startY = 0;
+  let lastY = 0;
+  let lastT = 0;
+  let vy = 0;
+  let dragY = 0;
+  let dragging = false;
+  let axis = '';
+  let rafId = 0;
+  let clearTimer = 0;
+
+  const isControl = (el) =>
+    !!(el && el.closest && el.closest('button, a, input, textarea, select, [type="range"]'));
+
+  const applyDrag = () => {
+    rafId = 0;
+    if (!sheet || !sheet.isConnected) return;
+    sheet.style.willChange = 'transform';
+    sheet.style.transition = 'none';
+    sheet.style.transform = `translate3d(0, ${dragY.toFixed(1)}px, 0)`;
+  };
+
+  const reset = () => {
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    const curLayer = layer;
+    const curSheet = sheet;
+    const wasDragging = dragging;
+    const finalY = dragY;
+    const finalVy = vy;
+    layer = null;
+    sheet = null;
+    body = null;
+    fromHeader = false;
+    dragging = false;
+    axis = '';
+    dragY = 0;
+    vy = 0;
+    if (!curSheet || !curSheet.isConnected || !wasDragging) return;
+    const threshold = Math.min(110, Math.max(68, (curSheet.offsetHeight || 400) * 0.24));
+    const shouldClose = finalY > threshold || (finalY > 44 && finalVy > 0.55);
+    if (shouldClose && curLayer === topLayer() && !curLayer.classList.contains('closing')) {
+      curSheet.style.transition = '';
+      curSheet.style.willChange = '';
+      pop();
+      return;
+    }
+    curSheet.style.transition = 'transform 260ms cubic-bezier(0.22, 1.15, 0.36, 1)';
+    curSheet.style.transform = 'translate3d(0, 0, 0)';
+    clearTimeout(clearTimer);
+    clearTimer = setTimeout(() => {
+      if (sheet !== curSheet && curSheet.isConnected) {
+        curSheet.style.willChange = '';
+        curSheet.style.transition = '';
+        curSheet.style.transform = '';
+      }
+    }, 280);
+  };
+
+  document.addEventListener('touchstart', (e) => {
+    if (e.touches.length !== 1) { reset(); return; }
+    const l = e.target && e.target.closest ? e.target.closest('.layer.veil') : null;
+    if (!l || l !== topLayer() || l.classList.contains('closing')) return;
+    const sh = l.querySelector(':scope > .sheet');
+    if (!sh || !sh.contains(e.target)) return;
+    if (isControl(e.target)) return;
+    const onHead = !!(e.target.closest('.handle, .sheetHead'));
+    const sb = sh.querySelector('.sheetBody');
+    if (!onHead && (!sb || !sb.contains(e.target) || sb.scrollTop > 1)) return;
+    clearTimeout(clearTimer);
+    layer = l;
+    sheet = sh;
+    body = sb;
+    fromHeader = onHead;
+    startX = e.touches[0].clientX;
+    startY = lastY = e.touches[0].clientY;
+    lastT = performance.now();
+    vy = 0;
+    dragY = 0;
+    dragging = false;
+    axis = '';
+  }, { passive: true });
+
+  document.addEventListener('touchmove', (e) => {
+    if (!sheet || !layer || layer !== topLayer()) return;
+    if (e.touches.length !== 1) { reset(); return; }
+    const x = e.touches[0].clientX;
+    const y = e.touches[0].clientY;
+    const dx = x - startX;
+    const dy = y - startY;
+    if (!axis) {
+      if (Math.abs(dx) < 5 && Math.abs(dy) < 5) return;
+      axis = Math.abs(dx) > Math.abs(dy) * 1.1 ? 'x' : 'y';
+      if (axis === 'x') { layer = null; sheet = null; body = null; return; }
+    }
+    const now = performance.now();
+    const dt = Math.max(1, now - lastT);
+    vy = (y - lastY) / dt;
+    lastY = y;
+    lastT = now;
+
+    if (!dragging) {
+      if (dy > 4 && (fromHeader || !body || body.scrollTop <= 1)) {
+        dragging = true;
+        startY = y - 1;
+      } else if (dy < -4 && !fromHeader) {
+        layer = null; sheet = null; body = null;
+        return;
+      } else {
+        return;
+      }
+    }
+
+    const pull = y - startY;
+    if (pull >= 0) {
+      if (e.cancelable) e.preventDefault();
+      dragY = pull;
+      if (!rafId) rafId = requestAnimationFrame(applyDrag);
+    } else if (fromHeader) {
+      if (e.cancelable) e.preventDefault();
+      dragY = 0;
+      if (!rafId) rafId = requestAnimationFrame(applyDrag);
+    } else {
+      dragY = 0;
+      dragging = false;
+      sheet.style.transition = '';
+      sheet.style.transform = '';
+      sheet.style.willChange = '';
+      layer = null; sheet = null; body = null;
+    }
+  }, { passive: false });
+
+  document.addEventListener('touchend', reset, { passive: true });
+  document.addEventListener('touchcancel', reset, { passive: true });
+}
+installSheetSwipeDismiss();
