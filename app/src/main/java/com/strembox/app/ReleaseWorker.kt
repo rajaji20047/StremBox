@@ -118,7 +118,8 @@ class ReleaseWorker(
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val builder = NotificationCompat.Builder(ctx, "releases")
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setSmallIcon(R.drawable.ic_stat_strembox)
+            .setColor(0xFFE50914.toInt())
             .setContentTitle("New release: $title")
             .setContentText("Now available in StremBox")
             .setContentIntent(pending)
