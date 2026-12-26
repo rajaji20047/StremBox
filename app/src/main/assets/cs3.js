@@ -1909,7 +1909,9 @@ function openCs3Page() {
       <button type="button" class="cta primary" id="cs3AddRepo" style="padding:0 22px;flex:none;">Add</button>
     </div>
     <button type="button" class="cta" id="cs3Refresh" style="width:100%;padding:0 20px;">Check updates</button>
-    <h2 class="sub">Plugins</h2>
+    <h2 class="sub" id="cs3InstalledHead" hidden>Installed</h2>
+    <div class="group" id="cs3InstalledList" hidden></div>
+    <h2 class="sub" id="cs3AvailHead">Available</h2>
     <div class="group" id="cs3List"></div>
   </div>`;
   const layer = openPage('CS3 Plugins', body);
@@ -1966,29 +1968,54 @@ function openCs3Page() {
     }));
   };
   const renderList = () => {
-    const box = $('#cs3List', layer);
-    if (!box) return;
+    const instHead = $('#cs3InstalledHead', layer);
+    const instBox = $('#cs3InstalledList', layer);
+    const availHead = $('#cs3AvailHead', layer);
+    const availBox = $('#cs3List', layer);
+    if (!availBox) return;
     const plugins = Cs3.state().plugins;
-    box.innerHTML = plugins.length ? plugins.map((p) => `
+    const installedList = plugins.filter((p) => p.installed);
+    const availableList = plugins.filter((p) => !p.installed);
+
+    if (instHead && instBox) {
+      const hasInst = installedList.length > 0;
+      instHead.hidden = !hasInst;
+      instBox.hidden = !hasInst;
+      instHead.textContent = hasInst ? `Installed (${installedList.length})` : 'Installed';
+      instBox.innerHTML = hasInst ? installedList.map((p) => `
+        <div class="setting">
+          ${p.iconUrl ? `<img src="${html(p.iconUrl)}" alt="" loading="lazy" decoding="async" style="width:40px;height:40px;border-radius:10px;object-fit:cover;flex:none;">` : icon('link', 22)}
+          <span class="flex">${html(p.name)}<small>v${html(String(p.version))}${p.language ? ' · ' + html(p.language) : ''}${Cs3.state().active === p.id ? ' · Active' + (Cs3.activeProvider() ? ' · ' + html(Cs3.activeProvider()) : '') : ''}</small></span>
+        </div>
+        <div style="display:flex;align-items:center;gap:10px;padding:0 0 15px 53px;">
+          <button type="button" class="addonToggle" data-cs3-toggle="${html(p.id)}" role="switch" aria-checked="${p.enabled !== false}" aria-label="Toggle ${html(p.name)}"><i class="switch${p.enabled !== false ? ' yes' : ''}"></i></button>
+          <button type="button" class="cta" style="padding:0 16px;flex:1;" data-cs3-settings="${html(p.id)}">Settings</button>
+          <button type="button" class="cta" style="padding:0 16px;flex:1;" data-cs3-remove="${html(p.id)}">Remove</button>
+        </div>`).join('') : '';
+    }
+
+    if (availHead) {
+      availHead.textContent = availableList.length ? `Available (${availableList.length})` : 'Available';
+    }
+    availBox.innerHTML = availableList.length ? availableList.map((p) => `
       <div class="setting">
         ${p.iconUrl ? `<img src="${html(p.iconUrl)}" alt="" loading="lazy" decoding="async" style="width:40px;height:40px;border-radius:10px;object-fit:cover;flex:none;">` : icon('link', 22)}
-        <span class="flex">${html(p.name)}<small>v${html(String(p.version))}${p.language ? ' · ' + html(p.language) : ''}${p.installed ? ' · Installed' : ''}${Cs3.state().active === p.id ? ' · Active' + (Cs3.activeProvider() ? ' · ' + html(Cs3.activeProvider()) : '') : ''}</small></span>
-        ${p.installed ? '' : `<button type="button" class="cta primary" style="padding:0 20px;flex:none;" data-cs3-install="${html(p.id)}">Install</button>`}
-      </div>
-      ${p.installed ? `<div style="display:flex;align-items:center;gap:10px;padding:0 0 15px 53px;">
-        <button type="button" class="addonToggle" data-cs3-toggle="${html(p.id)}" role="switch" aria-checked="${p.enabled !== false}" aria-label="Toggle ${html(p.name)}"><i class="switch${p.enabled !== false ? ' yes' : ''}"></i></button>
-        <button type="button" class="cta" style="padding:0 16px;flex:1;" data-cs3-settings="${html(p.id)}">Settings</button>
-        <button type="button" class="cta" style="padding:0 16px;flex:1;" data-cs3-remove="${html(p.id)}">Remove</button>
-      </div>` : ''}`).join('')
-      : '<div class="setting"><span class="flex">No plugins yet<small>Add a repository first</small></span></div>';
-    $$('[data-cs3-install]', box).forEach((b) => b.addEventListener('click', async () => {
+        <span class="flex">${html(p.name)}<small>v${html(String(p.version))}${p.language ? ' · ' + html(p.language) : ''}</small></span>
+        <button type="button" class="cta primary" style="padding:0 20px;flex:none;" data-cs3-install="${html(p.id)}">Install</button>
+      </div>`).join('')
+      : (plugins.length
+          ? '<div class="setting"><span class="flex">All plugins installed<small>Installed plugins are listed above</small></span></div>'
+          : '<div class="setting"><span class="flex">No plugins yet<small>Add a repository first</small></span></div>');
+
+    $$('[data-cs3-install]', availBox).forEach((b) => b.addEventListener('click', async () => {
       const p = Cs3.state().plugins.find((x) => x.id === b.dataset.cs3Install);
       b.textContent = 'Installing…'; b.disabled = true;
       try { await Cs3.installPlugin(p); notify(p.name + ' installed'); loadHomeCatalogs(false); }
       catch (e) { notify(e.message); }
       renderList();
     }));
-    $$('[data-cs3-toggle]', box).forEach((b) => b.addEventListener('click', () => {
+    const bindInst = instBox || layer;
+    $$('[data-cs3-toggle]', bindInst).forEach((b) => b.addEventListener('click', () => {
       const p = Cs3.state().plugins.find((x) => x.id === b.dataset.cs3Toggle);
       p.enabled = p.enabled === false;
       appLog('CS3', 'plugin ' + p.name + ' enabled=' + p.enabled);
@@ -1998,11 +2025,11 @@ function openCs3Page() {
       }
       save(); Cs3.clearCaches(); renderList(); loadHomeCatalogs(false);
     }));
-    $$('[data-cs3-remove]', box).forEach((b) => b.addEventListener('click', async () => {
+    $$('[data-cs3-remove]', bindInst).forEach((b) => b.addEventListener('click', async () => {
       const p = Cs3.state().plugins.find((x) => x.id === b.dataset.cs3Remove);
       await Cs3.removePlugin(p); notify(p.name + ' removed'); loadHomeCatalogs(false); renderList();
     }));
-    $$('[data-cs3-settings]', box).forEach((b) => b.addEventListener('click', () => {
+    $$('[data-cs3-settings]', bindInst).forEach((b) => b.addEventListener('click', () => {
       const p = Cs3.state().plugins.find((x) => x.id === b.dataset.cs3Settings);
       if (p) openCs3PluginSettings(p);
     }));
