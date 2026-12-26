@@ -124,6 +124,59 @@ function dedupeAddons(list) {
   return out;
 }
 
+const SMART_SORT_MODES = [
+  { id: 'best', title: 'Best match', desc: 'Best for this device first · recommended' },
+  { id: 'quality', title: 'Highest quality', desc: '4K first, then HDR, then 1080p' },
+  { id: 'smallest', title: 'Smallest file', desc: 'Starts faster and uses less data' },
+  { id: 'largest', title: 'Largest file', desc: 'Usually the highest bitrate' },
+  { id: 'addon', title: 'Addon order', desc: 'Grouped by addon, like before' },
+];
+const SMART_VALID_SORT = new Set(SMART_SORT_MODES.map((m) => m.id));
+const SMART_VALID_MAX_RES = new Set(['auto', '1080', '2160']);
+const SMART_VALID_SIZE = new Set([0, 5, 10, 20, 30]);
+const SMART_FILTER_GROUPS = [
+  { key: 'res', label: 'RESOLUTION', options: [['4k', '4K'], ['1080p', '1080p'], ['720p', '720p'], ['sd', 'SD']] },
+  { key: 'hdr', label: 'HDR', options: [['dv', 'Dolby Vision'], ['hdr10', 'HDR10 / HDR10+'], ['sdr', 'SDR']] },
+  { key: 'video', label: 'VIDEO', options: [['hevc', 'HEVC'], ['h264', 'H.264'], ['av1', 'AV1']] },
+  { key: 'audio', label: 'AUDIO', options: [['atmos', 'Atmos'], ['dd', 'DD+ / DD 5.1'], ['dts', 'DTS / TrueHD'], ['stereo', 'Stereo']] },
+  { key: 'source', label: 'SOURCE', options: [['remux', 'Remux'], ['bluray', 'Blu-ray'], ['webdl', 'WEB-DL'], ['webrip', 'WEBRip']] },
+];
+function defaultSmartStreams() {
+  return {
+    sort: 'best',
+    maxRes: 'auto',
+    mobileData: 'save',
+    persist: true,
+    res: [],
+    hdr: [],
+    video: [],
+    audio: [],
+    source: [],
+    maxSizeGb: 0,
+    instantOnly: false,
+    hideLowQuality: true,
+  };
+}
+function normalizeSmartStreams(raw) {
+  const d = defaultSmartStreams();
+  if (!raw || typeof raw !== 'object') return d;
+  d.sort = SMART_VALID_SORT.has(raw.sort) ? raw.sort : 'best';
+  d.maxRes = SMART_VALID_MAX_RES.has(String(raw.maxRes)) ? String(raw.maxRes) : 'auto';
+  d.mobileData = raw.mobileData === 'best' ? 'best' : 'save';
+  d.persist = raw.persist !== false;
+  for (const g of SMART_FILTER_GROUPS) {
+    const allowed = new Set(g.options.map(([k]) => k));
+    d[g.key] = Array.isArray(raw[g.key])
+      ? [...new Set(raw[g.key].map(String).filter((v) => allowed.has(v)))]
+      : [];
+  }
+  const sz = Number(raw.maxSizeGb);
+  d.maxSizeGb = SMART_VALID_SIZE.has(sz) ? sz : 0;
+  d.instantOnly = !!raw.instantOnly;
+  d.hideLowQuality = raw.hideLowQuality !== false;
+  return d;
+}
+
 function loadState() {
   try {
     const raw = localStorage.getItem(STORE_KEY);
@@ -161,6 +214,7 @@ function loadState() {
         if (!s.metaMap || typeof s.metaMap !== 'object') s.metaMap = {};
         if (!s.lastSeason || typeof s.lastSeason !== 'object') s.lastSeason = {};
         if (!s.lastEpisode || typeof s.lastEpisode !== 'object') s.lastEpisode = {};
+        s.smartStreams = normalizeSmartStreams(s.smartStreams);
         // Only one player: MPV. Clear old player choices.
         delete s.autoFallback;
         delete s.engine;
@@ -187,10 +241,12 @@ function loadState() {
     metaMap: {},    // cached minimal item summaries by `${type}:${id}`
     lastSeason: {}, // remembered selected season per `series:<id>`
     lastEpisode: {}, // remembered last played episode per `series:<id>`
+    smartStreams: defaultSmartStreams(),
   };
 }
 
 let S = loadState();
+let smartStreamsSession = null;
 let tab = 'home';
 let mode = ''; // '' | 'movie' | 'series'
 let selectedGenre = ''; // '' | genre name
@@ -3993,6 +4049,249 @@ function isCamStream(st) {
     st.behaviorHints?.filename, st.url].filter(Boolean).join(' '));
 }
 
+function smartStreamCfg() {
+  if (smartStreamsSession && smartStreamsSession.persist === false) {
+    return smartStreamsSession;
+  }
+  if (!S.smartStreams || typeof S.smartStreams !== 'object') {
+    S.smartStreams = defaultSmartStreams();
+  }
+  return S.smartStreams;
+}
+function smartStreamsActiveFilterCount(cfg = smartStreamCfg()) {
+  let n = 0;
+  for (const g of SMART_FILTER_GROUPS) {
+    if (Array.isArray(cfg[g.key]) && cfg[g.key].length) n += cfg[g.key].length;
+  }
+  if (cfg.maxSizeGb > 0) n++;
+  if (cfg.instantOnly) n++;
+  return n;
+}
+function smartStreamsIsDefault(cfg = smartStreamCfg()) {
+  return cfg.sort === 'best' &&
+    cfg.maxRes === 'auto' &&
+    cfg.mobileData === 'save' &&
+    cfg.hideLowQuality !== false &&
+    smartStreamsActiveFilterCount(cfg) === 0;
+}
+function smartStreamsSig(cfg = smartStreamCfg()) {
+  return [
+    cfg.sort, cfg.maxRes, cfg.mobileData, cfg.persist ? 1 : 0,
+    cfg.maxSizeGb, cfg.instantOnly ? 1 : 0, cfg.hideLowQuality ? 1 : 0,
+    ...SMART_FILTER_GROUPS.map((g) => (cfg[g.key] || []).join(',')),
+  ].join(';');
+}
+function smartStreamsSummary(cfg = smartStreamCfg()) {
+  const sortLabel = (SMART_SORT_MODES.find((m) => m.id === cfg.sort) || SMART_SORT_MODES[0]).title;
+  const parts = [sortLabel];
+  parts.push(cfg.maxRes === '2160' ? '4K' : (cfg.maxRes === '1080' ? '1080p' : 'Auto'));
+  if (cfg.maxSizeGb > 0) parts.push(`< ${cfg.maxSizeGb} GB`);
+  if (cfg.instantOnly) parts.push('Instant');
+  const fc = smartStreamsActiveFilterCount(cfg) - (cfg.maxSizeGb > 0 ? 1 : 0) - (cfg.instantOnly ? 1 : 0);
+  if (fc > 0) parts.push(`${fc} filter${fc === 1 ? '' : 's'}`);
+  else if (cfg.hideLowQuality) parts.push('No CAM');
+  if (!cfg.persist) parts.push('This session');
+  return parts.join(' · ');
+}
+function syncSmartStreamsUi() {
+  const sub = $('#smartStreamsSub');
+  if (sub) sub.textContent = smartStreamsSummary();
+  const fBtn = $('#streamFilterBtn');
+  if (fBtn) fBtn.classList.toggle('hasFilters', !smartStreamsIsDefault());
+  if (typeof window.__repaintStreamSheet === 'function') {
+    try { window.__repaintStreamSheet(); } catch (_) {}
+  }
+}
+function setSmartStreamCfg(patch) {
+  const cur = smartStreamCfg();
+  const next = normalizeSmartStreams({ ...cur, ...patch });
+  if (Object.prototype.hasOwnProperty.call(patch, 'persist')) {
+    if (patch.persist === false) {
+      smartStreamsSession = { ...next, persist: false };
+      S.smartStreams = normalizeSmartStreams({ ...S.smartStreams, persist: false });
+      saveSoon();
+    } else {
+      smartStreamsSession = null;
+      S.smartStreams = { ...next, persist: true };
+      saveSoon();
+    }
+  } else if (cur.persist === false) {
+    smartStreamsSession = { ...next, persist: false };
+  } else {
+    smartStreamsSession = null;
+    S.smartStreams = { ...next, persist: true };
+    saveSoon();
+  }
+  syncSmartStreamsUi();
+  return smartStreamCfg();
+}
+function resetSmartStreams() {
+  smartStreamsSession = null;
+  S.smartStreams = defaultSmartStreams();
+  saveSoon();
+  appLog('SETTINGS', 'smart streams reset');
+  syncSmartStreamsUi();
+}
+function classifyStream(eOrStream) {
+  const e = eOrStream && eOrStream.stream ? eOrStream : { stream: eOrStream || {} };
+  const s = e.stream || {};
+  const txt = [s.name, s.title, s.description, s.behaviorHints?.filename]
+    .filter(Boolean).join(' ');
+  const txtNoDvd = txt.replace(/\bdvd\b/gi, ' ');
+  const h = streamHeight(s);
+  const res = h >= 2160 ? '4k' : (h >= 1000 ? '1080p' : (h >= 700 ? '720p' : (h > 0 ? 'sd' : '')));
+  const hdr = [];
+  if (/\b(dolby[ ._-]?vision|dovi|dv)\b/i.test(txtNoDvd)) hdr.push('dv');
+  if (/\b(hdr(?:10\+?|10plus|10)?|hlg)\b/i.test(txt)) hdr.push('hdr10');
+  if (!hdr.length || /\bsdr\b/i.test(txt)) hdr.push('sdr');
+  const video = [];
+  if (/\b(hevc|h\.?265|x265)\b/i.test(txt)) video.push('hevc');
+  if (/\b(h\.?264|x264|avc)\b/i.test(txt)) video.push('h264');
+  if (/\bav1\b/i.test(txt)) video.push('av1');
+  const audio = [];
+  if (/\batmos\b/i.test(txt)) audio.push('atmos');
+  if (/\b(ddp\d*|dd\+|e-?ac-?3|ac-?3|dolby[ ._-]?digital|5\.1)\b|\bdd\+(?=\s|$|\d)/i.test(txt)) audio.push('dd');
+  if (/\b(dts(?:[- .]?(?:hd|ma|x))?|truehd)\b/i.test(txt)) audio.push('dts');
+  if (/\b(2\.0|stereo|aac)\b/i.test(txt)) audio.push('stereo');
+  let source = '';
+  if (/\bremux\b/i.test(txt)) source = 'remux';
+  else if (/\b(blu[- .]?ray|bdrip|brrip|bdmux)\b/i.test(txt)) source = 'bluray';
+  else if (/\bweb[- .]?dl\b/i.test(txt)) source = 'webdl';
+  else if (/\bweb[- .]?rip\b/i.test(txt)) source = 'webrip';
+  const instant = !!(s.url && /^https?:\/\//i.test(s.url) && !isLandingPageUrl(s.url));
+  const cam = isCamStream(s);
+  const sizeBytes = streamSizeBytes(s);
+  return { res, hdr, video, audio, source, instant, cam, sizeBytes, height: h, hasHdr: hdr.includes('dv') || hdr.includes('hdr10') };
+}
+function passesSmartFilters(e, cfg = smartStreamCfg(), opts = null) {
+  const c = classifyStream(e);
+  if (cfg.instantOnly && !c.instant) return false;
+  if (!opts?.ignoreLowQuality && cfg.hideLowQuality && c.cam) return false;
+  if (!opts?.ignoreMaxResForAuto && cfg.maxRes === '1080' && !cfg.res.includes('4k') && c.height > 1080) {
+    return false;
+  }
+  if (cfg.maxSizeGb > 0 && c.sizeBytes > cfg.maxSizeGb * 1024 * 1024 * 1024) {
+    return false;
+  }
+  if (cfg.res.length && !cfg.res.includes(c.res)) return false;
+  if (cfg.hdr.length && !cfg.hdr.some((x) => c.hdr.includes(x))) return false;
+  if (cfg.video.length && !cfg.video.some((x) => c.video.includes(x))) return false;
+  if (cfg.audio.length && !cfg.audio.some((x) => c.audio.includes(x))) return false;
+  if (cfg.source.length && !cfg.source.includes(c.source)) return false;
+  return true;
+}
+function smartQualityRank(c) {
+  const resR = c.height >= 2160 ? 5 : (c.height >= 1440 ? 4 : (c.height >= 1000 ? 3 : (c.height >= 700 ? 2 : (c.height > 0 ? 1 : 0))));
+  const hdrR = c.hdr.includes('dv') ? 2 : (c.hdr.includes('hdr10') ? 1 : 0);
+  const srcR = c.source === 'remux' ? 4 : (c.source === 'bluray' ? 3 : (c.source === 'webdl' ? 2 : (c.source === 'webrip' ? 1 : 0)));
+  const audR = c.audio.includes('atmos') ? 4 : (c.audio.includes('dts') ? 3 : (c.audio.includes('dd') ? 2 : (c.audio.includes('stereo') ? 1 : 0)));
+  return [resR, hdrR, srcR, audR, c.sizeBytes || 0];
+}
+function openSmartStreamsSheet(onChange = null) {
+  const body = `<div class="ssWrap" id="ssWrap"></div>`;
+  const layer = openSheet('Smart Streams', body, 'smartStreamsSheet');
+  const wrap = $('#ssWrap', layer);
+  const notifyChange = () => {
+    if (onChange) {
+      try { onChange(smartStreamCfg()); } catch (_) {}
+    }
+  };
+  const render = () => {
+    if (!layer.isConnected || !wrap) return;
+    const cfg = smartStreamCfg();
+    const resSegs = [['auto', 'Auto'], ['1080', '1080p'], ['2160', '4K']];
+    const mobSegs = [['save', 'Save data'], ['best', 'Best quality']];
+    const sizeSegs = [[0, 'Any'], [5, '< 5 GB'], [10, '< 10 GB'], [20, '< 20 GB'], [30, '< 30 GB']];
+    wrap.innerHTML = `
+      <p class="ssDesc">How streams are sorted, filtered and picked as the best for this device</p>
+      <div class="ssSectionLabel">SORT</div>
+      <div class="ssCard">
+        ${SMART_SORT_MODES.map((m) => `
+          <button type="button" class="ssRadioRow${cfg.sort === m.id ? ' on' : ''}" data-ss-sort="${m.id}" role="radio" aria-checked="${cfg.sort === m.id}">
+            <span class="flex"><strong>${html(m.title)}</strong><small>${html(m.desc)}</small></span>
+            <span class="ssCheck">${icon('tick', 20)}</span>
+          </button>`).join('')}
+      </div>
+      <div class="ssCard">
+        <div class="ssRow">
+          <div class="ssRowLabel"><strong>Highest resolution</strong></div>
+          <div class="ssSeg" role="group" aria-label="Highest resolution">
+            ${resSegs.map(([v, lbl]) => `<button type="button" class="ssSegBtn${cfg.maxRes === v ? ' on' : ''}" data-ss-maxres="${v}">${lbl}</button>`).join('')}
+          </div>
+        </div>
+        <div class="ssRow">
+          <div class="ssRowLabel"><strong>On mobile data</strong></div>
+          <div class="ssSeg" role="group" aria-label="On mobile data">
+            ${mobSegs.map(([v, lbl]) => `<button type="button" class="ssSegBtn${cfg.mobileData === v ? ' on' : ''}" data-ss-mobile="${v}">${lbl}</button>`).join('')}
+          </div>
+        </div>
+        <button type="button" class="ssRowBtn" data-ss-toggle="persist" role="switch" aria-checked="${!!cfg.persist}">
+          <div class="ssRowLabel"><strong>Use for every title</strong><small>Remember this sort and your filters next time</small></div>
+          <i class="ssSwitch${cfg.persist ? ' yes' : ''}"></i>
+        </button>
+      </div>
+      ${SMART_FILTER_GROUPS.map((g) => `
+        <div class="ssSectionLabel">${g.label}</div>
+        <div class="ssChips" role="group" aria-label="${html(g.label)}">
+          ${g.options.map(([v, lbl]) => `<button type="button" class="ssChip${cfg[g.key].includes(v) ? ' on' : ''}" data-ss-group="${g.key}" data-ss-val="${v}" aria-pressed="${cfg[g.key].includes(v)}">${html(lbl)}</button>`).join('')}
+        </div>`).join('')}
+      <div class="ssSectionLabel">FILE SIZE</div>
+      <div class="ssSeg full" role="group" aria-label="File size">
+        ${sizeSegs.map(([v, lbl]) => `<button type="button" class="ssSegBtn${cfg.maxSizeGb === v ? ' on' : ''}" data-ss-size="${v}">${html(lbl)}</button>`).join('')}
+      </div>
+      <div class="ssCard">
+        <button type="button" class="ssRowBtn" data-ss-toggle="instantOnly" role="switch" aria-checked="${!!cfg.instantOnly}">
+          <div class="ssRowLabel"><strong>Instant only</strong><small>Streams that start with no waiting</small></div>
+          <i class="ssSwitch${cfg.instantOnly ? ' yes' : ''}"></i>
+        </button>
+        <button type="button" class="ssRowBtn" data-ss-toggle="hideLowQuality" role="switch" aria-checked="${!!cfg.hideLowQuality}">
+          <div class="ssRowLabel"><strong>Hide low quality</strong><small>CAM, telesync and screener copies</small></div>
+          <i class="ssSwitch${cfg.hideLowQuality ? ' yes' : ''}"></i>
+        </button>
+      </div>
+      <button type="button" class="ssResetBtn" id="ssResetBtn">Reset</button>
+    `;
+    $$('[data-ss-sort]', wrap).forEach((el) => el.addEventListener('click', () => {
+      setSmartStreamCfg({ sort: el.dataset.ssSort });
+      appLog('SETTINGS', 'smart sort=' + el.dataset.ssSort);
+      render(); notifyChange();
+    }));
+    $$('[data-ss-maxres]', wrap).forEach((el) => el.addEventListener('click', () => {
+      setSmartStreamCfg({ maxRes: el.dataset.ssMaxres });
+      render(); notifyChange();
+    }));
+    $$('[data-ss-mobile]', wrap).forEach((el) => el.addEventListener('click', () => {
+      setSmartStreamCfg({ mobileData: el.dataset.ssMobile });
+      render(); notifyChange();
+    }));
+    $$('[data-ss-size]', wrap).forEach((el) => el.addEventListener('click', () => {
+      setSmartStreamCfg({ maxSizeGb: Number(el.dataset.ssSize) || 0 });
+      render(); notifyChange();
+    }));
+    $$('[data-ss-toggle]', wrap).forEach((el) => el.addEventListener('click', () => {
+      const k = el.dataset.ssToggle;
+      setSmartStreamCfg({ [k]: !smartStreamCfg()[k] });
+      render(); notifyChange();
+    }));
+    $$('[data-ss-group]', wrap).forEach((el) => el.addEventListener('click', () => {
+      const gk = el.dataset.ssGroup;
+      const val = el.dataset.ssVal;
+      const curList = [...(smartStreamCfg()[gk] || [])];
+      const idx = curList.indexOf(val);
+      if (idx >= 0) curList.splice(idx, 1);
+      else curList.push(val);
+      setSmartStreamCfg({ [gk]: curList });
+      render(); notifyChange();
+    }));
+    $('#ssResetBtn', wrap)?.addEventListener('click', () => {
+      resetSmartStreams();
+      notify('Smart Streams reset');
+      render(); notifyChange();
+    });
+  };
+  render();
+}
+
 // Explicit episode in the link text vs the requested one.
 // Ranges (S01E01-E05) count as containing the episode.
 function episodeMismatch(st, season, episode) {
@@ -4031,16 +4330,57 @@ function episodeVisible(indexed, epReq) {
     return m && Number(m[1]) === epReq.season;
   });
 }
-// Manual box order: last link first, CAM last, arrival order
-// otherwise (stable).
-function sortPickerEntries(indexed, lastUrl) {
+// Manual box order: last link first, CAM last, otherwise follows Smart Streams sort.
+function sortPickerEntries(indexed, lastUrl, cfg = smartStreamCfg()) {
+  const mode = cfg.sort || 'best';
+  const addonOrder = new Map();
+  if (mode === 'addon') {
+    for (const { e } of indexed) {
+      const k = entrySource(e).key || '';
+      if (!addonOrder.has(k)) addonOrder.set(k, addonOrder.size);
+    }
+  }
+  const meta = new Map();
+  const getMeta = (item) => {
+    let m = meta.get(item.i);
+    if (!m) {
+      const c = classifyStream(item.e);
+      m = { c, qr: smartQualityRank(c), score: mode === 'best' ? autoPlayScore(item.e.stream, cfg) : 0 };
+      meta.set(item.i, m);
+    }
+    return m;
+  };
   return [...indexed].sort((a, b) => {
-    const la = lastUrl && a.e.stream.url === lastUrl ? 0 : 1;
-    const lb = lastUrl && b.e.stream.url === lastUrl ? 0 : 1;
+    const la = lastUrl && a.e.stream.url && a.e.stream.url === lastUrl ? 0 : 1;
+    const lb = lastUrl && b.e.stream.url && b.e.stream.url === lastUrl ? 0 : 1;
     if (la !== lb) return la - lb;
-    const ca = isCamStream(a.e.stream) ? 1 : 0;
-    const cb = isCamStream(b.e.stream) ? 1 : 0;
-    return ca - cb;
+    const ma = getMeta(a);
+    const mb = getMeta(b);
+    const ca = ma.c.cam ? 1 : 0;
+    const cb = mb.c.cam ? 1 : 0;
+    if (ca !== cb) return ca - cb;
+    if (mode === 'addon') {
+      const ga = addonOrder.get(entrySource(a.e).key || '') ?? 9999;
+      const gb = addonOrder.get(entrySource(b.e).key || '') ?? 9999;
+      return ga - gb || a.i - b.i;
+    }
+    if (mode === 'quality') {
+      for (let j = 0; j < ma.qr.length; j++) {
+        if (mb.qr[j] !== ma.qr[j]) return mb.qr[j] - ma.qr[j];
+      }
+      return a.i - b.i;
+    }
+    if (mode === 'smallest') {
+      const sa = ma.c.sizeBytes > 0 ? ma.c.sizeBytes : Number.MAX_SAFE_INTEGER;
+      const sb = mb.c.sizeBytes > 0 ? mb.c.sizeBytes : Number.MAX_SAFE_INTEGER;
+      return sa - sb || a.i - b.i;
+    }
+    if (mode === 'largest') {
+      const sa = ma.c.sizeBytes > 0 ? ma.c.sizeBytes : -1;
+      const sb = mb.c.sizeBytes > 0 ? mb.c.sizeBytes : -1;
+      return sb - sa || a.i - b.i;
+    }
+    return mb.score - ma.score || a.i - b.i;
   });
 }
 // Addons keyed on the IMDb id count even when the title id is
@@ -4099,10 +4439,23 @@ function isSlowConnection() {
   return typeof c.downlink === 'number' && c.downlink > 0 && c.downlink < 2;
 }
 
-// Auto-pick cap: never above the display, never above
-// 1080p. 4K stays a manual link-box pick; auto only takes
-// it when nothing at/under the cap exists.
-function autoHeightCap() {
+function isMobileDataConnection() {
+  const c = navigator.connection;
+  if (!c) return false;
+  if (c.saveData) return true;
+  if (c.type === 'cellular') return true;
+  if (c.effectiveType === 'slow-2g' || c.effectiveType === '2g' || c.effectiveType === '3g') return true;
+  return typeof c.downlink === 'number' && c.downlink > 0 && c.downlink < 2;
+}
+function shouldSaveMobileData(cfg = smartStreamCfg()) {
+  if (cfg.mobileData === 'best') return false;
+  return isMobileDataConnection() || isSlowConnection();
+}
+
+// Auto-pick cap: obeys Smart Streams Highest resolution.
+function autoHeightCap(cfg = smartStreamCfg()) {
+  if (cfg.maxRes === '2160') return 2160;
+  if (cfg.maxRes === '1080') return 1080;
   const dpr = window.devicePixelRatio || 1;
   const shortSide = Math.min(screen.width || 0, screen.height || 0) * dpr;
   return shortSide > 0 ? Math.min(1080, Math.round(shortSide)) : 1080;
@@ -4119,29 +4472,58 @@ function isAv1Stream(s) {
     .filter(Boolean).join(' ');
   return /\bav1\b/i.test(txt);
 }
-function autoPlayScore(s) {
+function autoPlayScore(s, cfg = smartStreamCfg()) {
   const txt = [s.name, s.title, s.description, s.behaviorHints?.filename].filter(Boolean).join(' ');
-  const h = streamHeight(s);
-  const overCap = h > autoHeightCap();
-  if (isSlowConnection()) {
-    // Slow mobile data: smaller file first so it can actually stream;
-    // Hindi preference stays on top, CAM stays out.
-    let score = -(streamSizeBytes(s) / (1024 * 1024 * 1024)) * 4;
+  const c = classifyStream(s);
+  const gb = c.sizeBytes / (1024 * 1024 * 1024);
+  const allowAv1 = cfg.video.includes('av1');
+  const allow4k = cfg.maxRes === '2160' || cfg.res.includes('4k');
+  const cap = allow4k ? 2160 : autoHeightCap(cfg);
+  const overCap = c.height > cap;
+  const saveData = shouldSaveMobileData(cfg);
+  let score = 0;
+
+  if (cfg.sort === 'quality') {
+    score = (c.height >= 2160 ? 120 : (c.height >= 1440 ? 95 : (c.height >= 1000 ? 70 : (c.height >= 700 ? 40 : (c.height > 0 ? 15 : 25)))));
+    if (c.hdr.includes('dv')) score += 24;
+    else if (c.hdr.includes('hdr10')) score += 16;
+    if (c.source === 'remux') score += 12;
+    else if (c.source === 'bluray') score += 9;
+    else if (c.source === 'webdl') score += 6;
+    else if (c.source === 'webrip') score += 3;
+    if (c.audio.includes('atmos')) score += 7;
+    else if (c.audio.includes('dts')) score += 5;
+    else if (c.audio.includes('dd')) score += 3;
+    score += Math.min(gb, 25) * 0.6;
+  } else if (cfg.sort === 'smallest') {
+    score = c.sizeBytes > 0 ? -(gb * 12) : -40;
+    if (/\b720p\b/i.test(txt)) score += 3;
+    if (overCap) score -= 25;
+  } else if (cfg.sort === 'largest') {
+    score = c.sizeBytes > 0 ? gb * 4 : -40;
+    if (c.height >= 2160) score += 20;
+    else if (c.height >= 1000) score += 10;
+  } else if (cfg.sort === 'addon') {
+    score = 0;
+  } else if (saveData) {
+    // Save data on mobile/slow connection: smaller file first so it streams cleanly.
+    score = -gb * 4;
     if (overCap) score -= 60;
     else if (/\b1080p\b/i.test(txt)) score += 4;
     else if (/\b720p\b/i.test(txt)) score += 10;
-    if (/\b(hindi|hin|dual[- .]?audio|multi[- .]?audio)\b/i.test(txt)) score += 15;
-    if (isAv1Stream(s)) score -= 45;
-    if (CAM_RE.test(txt)) score -= 100;
-    return score;
+  } else {
+    score = Math.min(gb, 30); // bigger within the cap = better bitrate
+    if (overCap) score -= 60;
+    else if (c.height >= 2160 && allow4k) score += 28;
+    else if (/\b1080p\b/i.test(txt)) score += 20;
+    else if (/\b720p\b/i.test(txt)) score += 10;
+    if (c.hdr.includes('dv')) score += 4;
+    else if (c.hdr.includes('hdr10')) score += 2;
   }
-  let score = streamSizeBytes(s) / (1024 * 1024 * 1024); // bigger within the cap = better bitrate
-  if (overCap) score -= 60;
-  else if (/\b1080p\b/i.test(txt)) score += 20;
-  else if (/\b720p\b/i.test(txt)) score += 10;
-  if (/\b(hindi|hin|dual[- .]?audio|multi[- .]?audio)\b/i.test(txt)) score += 15;
-  if (isAv1Stream(s)) score -= 45;
-  if (CAM_RE.test(txt)) score -= 100;
+
+  if (cfg.sort !== 'addon' && /\b(hindi|hin|dual[- .]?audio|multi[- .]?audio)\b/i.test(txt)) score += 15;
+  if (!allowAv1 && isAv1Stream(s)) score -= 45;
+  if (c.cam) score -= 120;
   return score;
 }
 
@@ -4268,27 +4650,34 @@ async function openEntriesPicker(displayTitle, playKey, fetchEntries) {
     <small class="streamWarn streamWarnBar" id="streamWarnBar" hidden></small>
     <div class="streamScroll" id="streamContent"><div class="streamSkelList"><div class="streamSkelCard"></div><div class="streamSkelCard"></div><div class="streamSkelCard"></div></div></div>`,
     'streamSheet',
-    `<button type="button" class="streamRefresh spinning" id="streamRefreshBtn" aria-label="Refresh links" title="Refresh links">${icon('refresh', 19)}</button>`,
+    `<button type="button" class="streamFilterBtn${!smartStreamsIsDefault() ? ' hasFilters' : ''}" id="streamFilterBtn" aria-label="Smart Streams" title="Smart Streams">${icon('sliders', 17)}</button><button type="button" class="streamRefresh spinning" id="streamRefreshBtn" aria-label="Refresh links" title="Refresh links">${icon('refresh', 19)}</button>`,
   );
   const addonBar = $('#streamAddonBar', sheetLayer);
   const progRow = $('#streamProgRow', sheetLayer);
   const progText = $('#streamProgText', sheetLayer);
   const warnBar = $('#streamWarnBar', sheetLayer);
   const content = $('#streamContent', sheetLayer);
+  const filterBtn = $('#streamFilterBtn', sheetLayer);
   const skelHtml = '<div class="streamSkelList"><div class="streamSkelCard"></div><div class="streamSkelCard"></div><div class="streamSkelCard"></div></div>';
   let loading = true;
   let errorMsg = '';
   let errors = [];
   let prevFilter = '';
+  let prevSsSig = smartStreamsSig();
   const paint = () => {
     if (!sheetLayer.isConnected || !content) return;
+    const cfg = smartStreamCfg();
+    const ssSig = smartStreamsSig(cfg);
+    if (filterBtn) filterBtn.classList.toggle('hasFilters', !smartStreamsIsDefault(cfg));
     const refBtn = $('#streamRefreshBtn', sheetLayer);
     if (refBtn) refBtn.classList.toggle('spinning', loading);
     const epReq = playKeyEpisode(playKey);
     const indexed = episodeVisible(
       streamChoices.map((e, i) => ({ e, i })), epReq);
     const playable = indexed.filter(({ e }) => !isWebStream(e));
-    const visibleAll = playable.length || loading ? playable : indexed;
+    const baseVisible = playable.length || loading ? playable : indexed;
+    const visibleAll = baseVisible.filter(({ e }) => passesSmartFilters(e, cfg));
+    const hiddenBySmart = Math.max(0, baseVisible.length - visibleAll.length);
     const sources = [];
     for (const { e } of visibleAll) {
       const src = entrySource(e);
@@ -4310,28 +4699,41 @@ async function openEntriesPicker(displayTitle, playKey, fetchEntries) {
     addonBar.hidden = sources.length <= 0;
     const visible = sortPickerEntries(activeFilter
       ? visibleAll.filter(({ e }) => entrySource(e).key === activeFilter)
-      : visibleAll, lastUrl);
+      : visibleAll, lastUrl, cfg);
     if (progRow) progRow.hidden = !loading;
-    if (progText && loading) progText.textContent = `Fetching links… ${visibleAll.length} found`;
+    if (progText && loading) progText.textContent = `Fetching links… ${visibleAll.length} found${hiddenBySmart ? ` (${hiddenBySmart} hidden)` : ''}`;
     if (warnBar) {
       warnBar.hidden = !errors.length || !visible.length;
       if (!warnBar.hidden) warnBar.textContent = `Failed: ${errors.join(' · ')}`;
     }
-    const filterChanged = activeFilter !== prevFilter;
+    const filterChanged = activeFilter !== prevFilter || ssSig !== prevSsSig;
     prevFilter = activeFilter;
-    const sig = [loading ? 1 : 0, activeFilter, errorMsg,
-      errors.join(','), visible.map(({ i }) => i).join(',')].join('|');
+    prevSsSig = ssSig;
+    const sig = [loading ? 1 : 0, activeFilter, ssSig, errorMsg,
+      errors.join(','), hiddenBySmart, visible.map(({ i }) => i).join(',')].join('|');
     if (content.dataset.sig === sig) return;
     content.dataset.sig = sig;
     const keepScroll = content.scrollTop;
     if (loading && !visible.length) {
       if (!$('.streamSkelList', content)) content.innerHTML = skelHtml;
     } else if (!visible.length) {
-      content.innerHTML = `<div class="addonEmpty"><p>No streams found${activeFilter ? ' for ' + html(activeFilter.replace(/^(cs3|addon):/, '')) : ''}.</p>
-        ${errorMsg ? `<small class="streamErr">${html(errorMsg)}</small>` : '<small>Try another title or source.</small>'}
-        <div class="streamEmptyActs"><button type="button" class="cta primary full" id="streamRetryBtn">Retry</button>
-        ${btn('addons', 'Manage Addons', 'Manage Addons', 'cta full')}
-        ${btn('cs3Plugins', 'CS3 Plugins', 'CS3 Plugins', 'cta full')}</div></div>`;
+      if (hiddenBySmart > 0 && !activeFilter) {
+        content.innerHTML = `<div class="addonEmpty"><p>No streams match Smart Streams filters.</p>
+          <small>${hiddenBySmart} stream${hiddenBySmart === 1 ? '' : 's'} hidden by your current filter settings.</small>
+          <div class="streamEmptyActs">
+            <button type="button" class="cta primary full" id="streamOpenSmartBtn">Smart Streams</button>
+            <button type="button" class="cta full" id="streamResetSmartBtn">Reset Filters</button>
+            <button type="button" class="cta full" id="streamRetryBtn">Retry</button>
+          </div></div>`;
+        $('#streamOpenSmartBtn', content)?.addEventListener('click', () => openSmartStreamsSheet(paint));
+        $('#streamResetSmartBtn', content)?.addEventListener('click', () => { resetSmartStreams(); paint(); });
+      } else {
+        content.innerHTML = `<div class="addonEmpty"><p>No streams found${activeFilter ? ' for ' + html(activeFilter.replace(/^(cs3|addon):/, '')) : ''}.</p>
+          ${errorMsg ? `<small class="streamErr">${html(errorMsg)}</small>` : '<small>Try another title or source.</small>'}
+          <div class="streamEmptyActs"><button type="button" class="cta primary full" id="streamRetryBtn">Retry</button>
+          ${btn('addons', 'Manage Addons', 'Manage Addons', 'cta full')}
+          ${btn('cs3Plugins', 'CS3 Plugins', 'CS3 Plugins', 'cta full')}</div></div>`;
+      }
       $('#streamRetryBtn', content)?.addEventListener('click', () => load(true));
     } else {
       patchStreamList(content, visible, lastUrl, filterChanged);
@@ -4340,6 +4742,15 @@ async function openEntriesPicker(displayTitle, playKey, fetchEntries) {
     if (keepScroll > 0) content.scrollTop = keepScroll;
   };
   const paintSoon = rafCoalesce(paint);
+  window.__repaintStreamSheet = paint;
+  const obsClean = new MutationObserver(() => {
+    if (!sheetLayer.isConnected) {
+      obsClean.disconnect();
+      if (window.__repaintStreamSheet === paint) window.__repaintStreamSheet = null;
+    }
+  });
+  obsClean.observe($('#layers'), { childList: true });
+  filterBtn?.addEventListener('click', () => openSmartStreamsSheet(paint));
   let loadGen = 0;
   const load = async (force) => {
     const gen = ++loadGen;
@@ -4530,6 +4941,7 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   // meant one slow addon (18s timeout + retry) held playback
   // hostage even with a good link already found.
   const epReq0 = playKeyEpisode(playKey);
+  const smartCfg0 = smartStreamCfg();
   const hasPickable = () => entries.some((e) => {
     const st = e.stream;
     if (!st.url || !/^https?:\/\//i.test(st.url) || isLandingPageUrl(st.url)) return false;
@@ -4538,9 +4950,9 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
     // right links were still fetching.
     if (epReq0 && episodeMismatch(st, epReq0.season, epReq0.episode)) return false;
     if (isCamStream(st)) return false;
-    return true;
+    return passesSmartFilters(e, smartCfg0, { ignoreMaxResForAuto: true });
   });
-  const hasMagnet = () => entries.some((e) => !!e.stream?.infoHash && !e.stream?.url);
+  const hasMagnet = () => !smartCfg0.instantOnly && entries.some((e) => !!e.stream?.infoHash && !e.stream?.url);
   await Promise.race([
     allDone,
     new Promise((r) => setTimeout(r, 20000)),
@@ -4574,13 +4986,21 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
 // duplicates out, probe for least-buffering) KING 2026-12-22.
 async function pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, onNoCandidates) {
   const pickStartedAt = Date.now();
+  const cfg = smartStreamCfg();
   const lastInfo = getLastLink(playKey);
   const lastUrl = lastInfo?.url || '';
   const isResume = !!(progressMap[playKey] && progressMap[playKey].p > 0.01);
   const epReq = playKeyEpisode(playKey);
+  const addonOrder = new Map();
+  if (cfg.sort === 'addon') {
+    for (const e of entries) {
+      const k = entrySource(e).key || '';
+      if (!addonOrder.has(k)) addonOrder.set(k, addonOrder.size);
+    }
+  }
   entries = dedupeEntries(entries);
   const playable = entries
-    .map((e, i) => ({ e, i, score: autoPlayScore(e.stream) }))
+    .map((e, i) => ({ e, i, score: autoPlayScore(e.stream, cfg) }))
     .filter(({ e }) => {
       const st = e.stream;
       return st.url && /^https?:\/\//i.test(st.url) && !isLandingPageUrl(st.url);
@@ -4604,17 +5024,38 @@ async function pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, o
         /\b(pack|complete|full\s*(season|series))\b/i.test(txt);
     });
   }
-  // CAM only when nothing else exists, however fast it answers.
-  if (candidates.some(({ e }) => !isCamStream(e.stream))) {
+  // Low quality / CAM handling follows Smart Streams Hide low quality toggle.
+  if (cfg.hideLowQuality) {
+    const clean = candidates.filter(({ e }) => !isCamStream(e.stream));
+    if (clean.length) candidates = clean;
+    else if (candidates.length) {
+      sheetLayer.remove();
+      appLog('LINKS', 'pick blocked low quality only entries=' + entries.length);
+      notify('Only low-quality links found — pick manually');
+      if (onNoCandidates) onNoCandidates();
+      return;
+    }
+  } else if (candidates.some(({ e }) => !isCamStream(e.stream))) {
     candidates = candidates.filter(({ e }) => !isCamStream(e.stream));
   }
-  // Prefer HW-decodable codecs over AV1 (SW decode uses high native RAM).
-  if (candidates.some(({ e }) => !isAv1Stream(e.stream))) {
+  // Prefer HW-decodable codecs over AV1 unless the user explicitly selected AV1.
+  if (!cfg.video.includes('av1') && candidates.some(({ e }) => !isAv1Stream(e.stream))) {
     candidates = candidates.filter(({ e }) => !isAv1Stream(e.stream));
   }
-  // Over-cap (4K) only when nothing at/under the cap exists;
+  // Apply Smart Streams chip filters (with safe fallback if nothing matches on this title).
+  let smartFallbackUsed = false;
+  const hasChipOrInstant = cfg.instantOnly || cfg.res.length || cfg.hdr.length ||
+    cfg.video.length || cfg.audio.length || cfg.source.length;
+  if (hasChipOrInstant && candidates.length) {
+    const smartMatches = candidates.filter(({ e }) =>
+      passesSmartFilters(e, cfg, { ignoreMaxResForAuto: true, ignoreLowQuality: true }));
+    if (smartMatches.length) candidates = smartMatches;
+    else smartFallbackUsed = true;
+  }
+  // Over-cap resolution only when nothing at/under the cap exists;
   // resume last link exempt like the size cap below.
-  const heightCap = autoHeightCap();
+  const allow4k = cfg.maxRes === '2160' || cfg.res.includes('4k');
+  const heightCap = allow4k ? 2160 : autoHeightCap(cfg);
   const overHeight = candidates.filter(({ e }) =>
     streamHeight(e.stream) > heightCap && e.stream.url !== lastUrl);
   if (overHeight.length && overHeight.length < candidates.length) {
@@ -4622,23 +5063,26 @@ async function pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, o
   } else {
     overHeight.length = 0;
   }
-  // Play button: 3 GB superfast limit (KING 2026-12-22).
-  // Known-size files over 3 GB are out; unknown size stays.
-  // Nothing under the cap: smallest known file wins.
-  const CAP = 3 * 1024 * 1024 * 1024;
-  // CW/resume last link is exempt from cap (KING 2026-12-22):
-  // that link plays first, whatever its size.
+  // File size cap: explicit Smart Streams limit when set; otherwise
+  // Any = uncapped on Wi-Fi/quality modes, or 3 GB on mobile Save data.
+  const saveData = shouldSaveMobileData(cfg);
+  const CAP = cfg.maxSizeGb > 0
+    ? cfg.maxSizeGb * 1024 * 1024 * 1024
+    : (saveData && cfg.sort !== 'largest' && cfg.sort !== 'quality' ? 3 * 1024 * 1024 * 1024 : 0);
+  // CW/resume last link is exempt from cap: plays first, whatever its size.
   const lastBeforeCap = candidates.find(({ e }) => e.stream.url === lastUrl);
-  const underCap = candidates.filter(({ e }) => {
+  const underCap = CAP > 0 ? candidates.filter(({ e }) => {
     const sz = streamSizeBytes(e.stream);
     return !sz || sz <= CAP;
-  });
-  const overCap = underCap.length
+  }) : candidates;
+  const overCap = CAP > 0 && underCap.length
     ? candidates.filter((c) => !underCap.includes(c)) : [];
-  if (underCap.length) candidates = underCap;
-  else {
-    candidates = [...candidates].sort((a, b) =>
-      streamSizeBytes(a.e.stream) - streamSizeBytes(b.e.stream)).slice(0, 5);
+  if (CAP > 0) {
+    if (underCap.length) candidates = underCap;
+    else {
+      candidates = [...candidates].sort((a, b) =>
+        streamSizeBytes(a.e.stream) - streamSizeBytes(b.e.stream)).slice(0, 5);
+    }
   }
   // Exemption is a CW/resume rule only — a fresh Play does not
   // get the old oversize link back into the race.
@@ -4650,10 +5094,29 @@ async function pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, o
     if (onNoCandidates) onNoCandidates();
     return;
   }
+  if (smartFallbackUsed) {
+    notify('No streams matched Smart Streams — playing best available');
+  }
 
-  // Probe the strongest 10 by quality/Hindi/size (last link
-  // always included); latency decides among them.
-  const byScore = [...candidates].sort((a, b) => b.score - a.score);
+  // Probe the strongest 10 by active Smart Streams sort (last link always included).
+  const byScore = [...candidates].sort((a, b) => {
+    if (cfg.sort === 'addon') {
+      const ga = addonOrder.get(entrySource(a.e).key || '') ?? 9999;
+      const gb = addonOrder.get(entrySource(b.e).key || '') ?? 9999;
+      return ga - gb || a.i - b.i;
+    }
+    if (cfg.sort === 'smallest') {
+      const sa = streamSizeBytes(a.e.stream) || Number.MAX_SAFE_INTEGER;
+      const sb = streamSizeBytes(b.e.stream) || Number.MAX_SAFE_INTEGER;
+      return sa - sb || b.score - a.score;
+    }
+    if (cfg.sort === 'largest') {
+      const sa = streamSizeBytes(a.e.stream) || -1;
+      const sb = streamSizeBytes(b.e.stream) || -1;
+      return sb - sa || b.score - a.score;
+    }
+    return b.score - a.score;
+  });
   const probeSet = [];
   const addProbe = (c) => { if (c && !probeSet.includes(c) && probeSet.length < 10) probeSet.push(c); };
   byScore.slice(0, 6).forEach(addProbe);
@@ -4721,23 +5184,37 @@ async function pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, o
   // server feeding a huge file still buffers), latency added.
   const bufferCost = (c) => {
     const kbps = kbpsByIndex.get(c.i) || 0;
-    // Unknown size counts as cap-size, not tiny: assuming
-    // 0.3GB let a huge unknown file beat known good links.
-    const sizeGb = Math.max(0.3, (realSize(c) || CAP) / (1024 * 1024 * 1024));
+    const baseCap = CAP > 0 ? CAP : 3 * 1024 * 1024 * 1024;
+    const sizeGb = Math.max(0.3, (realSize(c) || baseCap) / (1024 * 1024 * 1024));
     const speedPerGb = kbps > 0 ? kbps / sizeGb : 0;
     return latencyByIndex.get(c.i) + (speedPerGb > 0 ? 400000 / speedPerGb : 4000);
   };
 
   let ordered;
   if (latencyByIndex.size) {
-    // Lowest latency wins; within 150ms it is a tie and
-    // quality/Hindi/size (then last link) decides.
     ordered = probeSet
       .filter(({ i }) => latencyByIndex.has(i))
       .sort((a, b) => {
-        const oa = realSize(a) > CAP ? 1 : 0;
-        const ob = realSize(b) > CAP ? 1 : 0;
-        if (oa !== ob) return oa - ob;
+        if (CAP > 0) {
+          const oa = realSize(a) > CAP ? 1 : 0;
+          const ob = realSize(b) > CAP ? 1 : 0;
+          if (oa !== ob) return oa - ob;
+        }
+        if (cfg.sort === 'quality' || cfg.sort === 'largest') {
+          if (b.score !== a.score) return b.score - a.score;
+          return bufferCost(a) - bufferCost(b);
+        }
+        if (cfg.sort === 'smallest') {
+          const sa = realSize(a) || Number.MAX_SAFE_INTEGER;
+          const sb = realSize(b) || Number.MAX_SAFE_INTEGER;
+          if (sa !== sb) return sa - sb;
+          return bufferCost(a) - bufferCost(b);
+        }
+        if (cfg.sort === 'addon') {
+          const ga = addonOrder.get(entrySource(a.e).key || '') ?? 9999;
+          const gb = addonOrder.get(entrySource(b.e).key || '') ?? 9999;
+          return ga - gb || a.i - b.i;
+        }
         const d = bufferCost(a) - bufferCost(b);
         if (Math.abs(d) > 150) return d;
         if (b.score !== a.score) return b.score - a.score;
@@ -4878,16 +5355,18 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
     <small class="streamWarn streamWarnBar" id="streamWarnBar" hidden></small>
     <div class="streamScroll" id="streamContent"><div class="streamSkelList"><div class="streamSkelCard"></div><div class="streamSkelCard"></div><div class="streamSkelCard"></div></div></div>`,
     'streamSheet',
-    // Refresh sits beside the title, before Close.
-    `<button type="button" class="streamRefresh spinning" id="streamRefreshBtn" aria-label="Refresh links" title="Refresh links">${icon('refresh', 19)}</button>`,
+    // Smart Streams + Refresh sit beside the title, before Close.
+    `<button type="button" class="streamFilterBtn${!smartStreamsIsDefault() ? ' hasFilters' : ''}" id="streamFilterBtn" aria-label="Smart Streams" title="Smart Streams">${icon('sliders', 17)}</button><button type="button" class="streamRefresh spinning" id="streamRefreshBtn" aria-label="Refresh links" title="Refresh links">${icon('refresh', 19)}</button>`,
   );
   const addonBar = $('#streamAddonBar', sheetLayer);
   const progRow = $('#streamProgRow', sheetLayer);
   const progText = $('#streamProgText', sheetLayer);
   const warnBar = $('#streamWarnBar', sheetLayer);
   const content = $('#streamContent', sheetLayer);
+  const filterBtn = $('#streamFilterBtn', sheetLayer);
   const skelHtml = '<div class="streamSkelList"><div class="streamSkelCard"></div><div class="streamSkelCard"></div><div class="streamSkelCard"></div></div>';
   let prevAddonFilter = '';
+  let prevSsSig = smartStreamsSig();
   // Refresh reloads links live inside this same box — it never closes/reopens.
   $('#streamRefreshBtn', sheetLayer).addEventListener('click', () => loadStreams(true));
 
@@ -4947,35 +5426,53 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
     // Hide WEB links whenever a playable link exists; if WEB is all there is,
     // show them (at the bottom) instead of an empty box. Original indexes are
     // kept so pick/external still point at the right stream.
+    const cfg = smartStreamCfg();
+    const ssSig = smartStreamsSig(cfg);
+    if (filterBtn) filterBtn.classList.toggle('hasFilters', !smartStreamsIsDefault(cfg));
     const epReq = playKeyEpisode(playKey);
     const indexed = episodeVisible(
       streamChoices.map((e, i) => ({ e, i })), epReq);
     const playable = indexed.filter(({ e }) => !isWebStream(e));
-    const visibleAll = playable.length || stillLoading ? playable : indexed;
+    const baseVisible = playable.length || stillLoading ? playable : indexed;
+    const visibleAll = baseVisible.filter(({ e }) => passesSmartFilters(e, cfg));
+    const hiddenBySmart = Math.max(0, baseVisible.length - visibleAll.length);
     renderAddonChips(visibleAll);
     const visible = sortPickerEntries(activeAddonFilter
       ? visibleAll.filter(({ e }) => entrySource(e).key === activeAddonFilter)
-      : visibleAll, lastUrl);
+      : visibleAll, lastUrl, cfg);
 
     if (progRow) progRow.hidden = !stillLoading;
-    if (progText && stillLoading) progText.textContent = `Loaded ${doneCount}/${totalJobs} sources…`;
+    if (progText && stillLoading) progText.textContent = `Loaded ${doneCount}/${totalJobs} sources…${hiddenBySmart ? ` (${hiddenBySmart} hidden)` : ''}`;
     if (warnBar) {
       warnBar.hidden = !errors.length || !visible.length;
       if (!warnBar.hidden) warnBar.textContent = `Failed: ${errors.join(' · ')}`;
     }
-    const filterChanged = activeAddonFilter !== prevAddonFilter;
+    const filterChanged = activeAddonFilter !== prevAddonFilter || ssSig !== prevSsSig;
     prevAddonFilter = activeAddonFilter;
+    prevSsSig = ssSig;
 
     // A source finishing only moves the progress counter; the
     // list itself updates incrementally with zero DOM reset flicker.
-    const sig = [stillLoading ? 1 : 0, activeAddonFilter,
-      errors.join(','), visible.map(({ i }) => i).join(',')].join('|');
+    const sig = [stillLoading ? 1 : 0, activeAddonFilter, ssSig,
+      errors.join(','), hiddenBySmart, visible.map(({ i }) => i).join(',')].join('|');
     if (content.dataset.sig === sig) return;
     content.dataset.sig = sig;
     const keepScroll = content.scrollTop;
     if (!visible.length) {
       if (stillLoading) {
         if (!$('.streamSkelList', content)) content.innerHTML = skelHtml;
+      } else if (hiddenBySmart > 0 && !activeAddonFilter) {
+        content.innerHTML = `<div class="addonEmpty">
+          <p>No streams match Smart Streams filters.</p>
+          <small>${hiddenBySmart} stream${hiddenBySmart === 1 ? '' : 's'} hidden by your current filter settings.</small>
+          <div class="streamEmptyActs">
+            <button type="button" class="cta primary full" id="streamOpenSmartBtn">Smart Streams</button>
+            <button type="button" class="cta full" id="streamResetSmartBtn">Reset Filters</button>
+            <button type="button" class="cta full" id="streamRetryBtn">Retry</button>
+          </div>
+        </div>`;
+        $('#streamOpenSmartBtn', content)?.addEventListener('click', () => openSmartStreamsSheet(paintSheet));
+        $('#streamResetSmartBtn', content)?.addEventListener('click', () => { resetSmartStreams(); paintSheet(); });
       } else {
         content.innerHTML = `<div class="addonEmpty">
           <p>No streams found${activeAddonFilter ? ' for ' + html(activeAddonFilter.replace(/^(cs3|addon):/, '')) : ''}.</p>
@@ -4999,11 +5496,14 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
     if (retryBtn) retryBtn.addEventListener('click', () => loadStreams(true));
   };
   const paintSheetSoon = rafCoalesce(paintSheet);
+  window.__repaintStreamSheet = paintSheet;
+  filterBtn?.addEventListener('click', () => openSmartStreamsSheet(paintSheet));
 
   // Abort pending addon fetches immediately if user closes the sheet
   const obs = new MutationObserver(() => {
     if (!sheetLayer.isConnected) {
       obs.disconnect();
+      if (window.__repaintStreamSheet === paintSheet) window.__repaintStreamSheet = null;
       if (abortCtrl && activeStreamAbort === abortCtrl) {
         activeStreamAbort = null;
         try { abortCtrl.abort(); } catch (_) {}
@@ -5383,6 +5883,7 @@ function openSettings() {
 
     <h2 class="sub">Playback</h2>
     <div class="group">
+      ${btn('smartStreams', 'Smart Streams', icon('sliders', 22) + `<span class="flex">Smart Streams<small id="smartStreamsSub">${html(smartStreamsSummary())}</small></span>` + icon('right', 16), 'setting')}
       <button type="button" class="setting" id="tgHwDecodeMpv" role="switch" aria-checked="${S.hwDecodeMpv !== false}">
         ${icon('play', 22)}
         <span class="flex">MPV hardware decoding<small id="hwMpvSub">${decoderSubText()}</small></span>
@@ -6091,6 +6592,9 @@ document.addEventListener('click', async (e) => {
       break;
     case 'dnsSettings':
       openDnsPicker();
+      break;
+    case 'smartStreams':
+      openSmartStreamsSheet();
       break;
     case 'clearCache': {
       const now = Date.now();

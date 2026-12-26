@@ -1676,3 +1676,154 @@ img.swapLogo, .dtTitle.swapTitle {
   margin: 0 6px;
   color: rgba(255,255,255,.42);
 }
+
+/* Smart Streams settings sheet & link-box trigger */
+.streamFilterBtn {
+  position: relative;
+  width: 34px; height: 34px; padding: 0; border-radius: 50%;
+  display: grid; place-items: center;
+  background: #242429; color: #fff;
+  border: 1px solid rgba(255,255,255,.1);
+  flex-shrink: 0;
+}
+.streamFilterBtn svg { display: block; }
+.streamFilterBtn.hasFilters::after {
+  content: '';
+  position: absolute; top: 4px; right: 4px;
+  width: 7px; height: 7px; border-radius: 50%;
+  background: #e50914;
+  box-shadow: 0 0 0 1.5px #17171a;
+}
+.ssWrap {
+  display: flex; flex-direction: column; gap: 14px;
+  padding: 2px 0 6px;
+}
+.ssDesc {
+  margin: 0; font-size: 13px; line-height: 1.42;
+  color: rgba(255,255,255,.64);
+}
+.ssSectionLabel {
+  font-size: 11px; font-weight: 760; letter-spacing: .09em;
+  text-transform: uppercase; color: rgba(255,255,255,.52);
+  margin: 4px 2px -6px;
+}
+.ssCard {
+  background: rgba(255,255,255,.055);
+  border: 1px solid rgba(255,255,255,.085);
+  border-radius: 16px;
+  overflow: hidden;
+}
+.ssRadioRow {
+  width: 100%; display: flex; align-items: center; gap: 12px;
+  padding: 13px 15px; text-align: left;
+  background: transparent; color: #fff;
+  transition: background-color 150ms ease;
+}
+.ssRadioRow + .ssRadioRow {
+  border-top: 1px solid rgba(255,255,255,.07);
+}
+.ssRadioRow.on {
+  background: rgba(229,9,20,.16);
+}
+.ssRadioRow .flex { min-width: 0; flex: 1; }
+.ssRadioRow strong {
+  display: block; font-size: 15px; font-weight: 720; color: #fff;
+}
+.ssRadioRow small {
+  display: block; font-size: 12.5px; color: rgba(255,255,255,.58);
+  margin-top: 2px; line-height: 1.32;
+}
+.ssRadioRow .ssCheck {
+  flex: none; color: #ff3b46; opacity: 0;
+  transition: opacity 150ms ease;
+}
+.ssRadioRow.on .ssCheck { opacity: 1; }
+.ssRow {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 12px; padding: 13px 14px;
+}
+.ssRow + .ssRow {
+  border-top: 1px solid rgba(255,255,255,.07);
+}
+.ssRowLabel {
+  flex: 1; min-width: 0;
+}
+.ssRowLabel strong {
+  display: block; font-size: 14.5px; font-weight: 700; color: #fff; line-height: 1.25;
+}
+.ssRowLabel small {
+  display: block; font-size: 12px; color: rgba(255,255,255,.56);
+  margin-top: 2px; line-height: 1.35;
+}
+.ssRowBtn {
+  width: 100%; display: flex; align-items: center; justify-content: space-between;
+  gap: 12px; padding: 13px 14px; text-align: left;
+  background: transparent; color: #fff;
+}
+.ssRowBtn + .ssRowBtn {
+  border-top: 1px solid rgba(255,255,255,.07);
+}
+.ssSeg {
+  display: flex; align-items: center; gap: 2px;
+  padding: 3px; border-radius: 12px;
+  background: rgba(255,255,255,.05);
+  border: 1px solid rgba(255,255,255,.09);
+  flex-shrink: 0;
+}
+.ssSeg.full {
+  width: 100%; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+.ssSegBtn {
+  height: 34px; padding: 0 11px; border-radius: 9px;
+  font-size: 12.5px; font-weight: 680; line-height: 1;
+  color: rgba(255,255,255,.72); background: transparent;
+  white-space: nowrap;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+.ssSeg.full .ssSegBtn {
+  padding: 0 4px; font-size: 11.5px; text-align: center;
+}
+.ssSegBtn.on {
+  background: #e50914; color: #fff;
+}
+.ssChips {
+  display: flex; flex-wrap: wrap; gap: 8px;
+}
+.ssChip {
+  height: 36px; padding: 0 15px; border-radius: 999px;
+  font-size: 13px; font-weight: 640; color: rgba(255,255,255,.84);
+  background: rgba(255,255,255,.045);
+  border: 1px solid rgba(255,255,255,.14);
+  white-space: nowrap;
+  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+.ssChip.on {
+  background: rgba(229,9,20,.24);
+  border-color: rgba(229,9,20,.78);
+  color: #fff;
+}
+.ssSwitch {
+  position: relative; flex-shrink: 0; display: block;
+  width: 44px; height: 26px; border-radius: 20px; padding: 3px;
+  background: #48484f;
+  transition: background-color 150ms ease;
+}
+.ssSwitch::before {
+  content: ''; display: block; width: 20px; height: 20px; border-radius: 50%;
+  background: #fff;
+  transition: transform 160ms var(--ease-out);
+}
+.ssSwitch.yes { background: #df0b21; }
+.ssSwitch.yes::before { transform: translateX(18px); }
+.ssResetBtn {
+  width: 100%; height: 48px; border-radius: 14px;
+  background: rgba(255,255,255,.05);
+  border: 1px solid rgba(255,255,255,.14);
+  color: #fff; font-size: 15px; font-weight: 720;
+  margin-top: 2px;
+  transition: background-color 150ms ease;
+}
+.ssResetBtn:active { background: rgba(255,255,255,.12); }
+.smartStreamsSheet .sheetBody {
+  padding-top: 10px;
+}
