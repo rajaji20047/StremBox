@@ -1170,7 +1170,7 @@ class MainActivity : AppCompatActivity() {
         ) {
             if (url.isBlank()) return
             val scheme = Uri.parse(url.trim()).scheme?.lowercase()
-            if (!isExternal && scheme !in setOf("http", "https", "rtsp")) {
+            if (!isExternal && scheme !in setOf("http", "https", "rtsp", "magnet")) {
                 AppLogs.log("LINKS", "launch blocked scheme=" + scheme +
                     " title=\"" + title.take(60) + "\"")
                 return

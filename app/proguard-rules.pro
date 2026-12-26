@@ -14,6 +14,10 @@
 -keep class dev.jdtech.mpv.** { *; }
 -dontwarn dev.jdtech.mpv.**
 
+# Built-in P2P/torrent engine (libtorrent4j JNI bindings)
+-keep class org.libtorrent4j.** { *; }
+-dontwarn org.libtorrent4j.**
+
 # CS3: plugin dex host classes ko naam se dhoondhta hai.
 -keep class com.lagradost.** { *; }
 -dontwarn com.lagradost.**

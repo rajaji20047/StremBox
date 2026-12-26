@@ -5027,7 +5027,8 @@ function launchStream(idx) {
     notify('Invalid stream link');
     return;
   }
-  const isDirect = !!s.url && /^(https?|rtsp):\/\//i.test(s.url) && !isLandingPageUrl(s.url);
+  const isMagnet = !s.url && !!s.infoHash;
+  const isDirect = (!!s.url && /^(https?|rtsp):\/\//i.test(s.url) && !isLandingPageUrl(s.url)) || isMagnet;
   const directRows = [];
   if (isDirect) {
     // Player source list rules, whatever path built the list:
@@ -5039,10 +5040,13 @@ function launchStream(idx) {
     const camTail = orderedChoices.filter((e) => e !== entry && isCamStream(e.stream));
     const mainChoices = orderedChoices.filter((e) => !camTail.includes(e));
     for (const e of [...mainChoices, ...camTail]) {
-      if (!e.stream?.url || !/^(https?|rtsp):\/\//i.test(e.stream.url) || isLandingPageUrl(e.stream.url)) continue;
+      const eHttp = !!e.stream?.url && /^(https?|rtsp):\/\//i.test(e.stream.url) && !isLandingPageUrl(e.stream.url);
+      const eMagnet = !e.stream?.url && !!e.stream?.infoHash;
+      if (!eHttp && !eMagnet) continue;
+      const rowUrl = eHttp ? e.stream.url : Stremio.buildMagnet(e.stream, e.displayTitle || entry.displayTitle);
       const lbl = String(e.stream.name || e.addonName || 'Source').replace(/\s+/g, ' ').trim().slice(0, 300);
       const sub = String(e.stream.title || e.stream.description || e.addonName || '').replace(/\s+/g, ' ').trim().slice(0, 500);
-      const hdrs = e.stream.behaviorHints?.proxyHeaders?.request;
+      const hdrs = eHttp ? e.stream.behaviorHints?.proxyHeaders?.request : null;
       // Origin rides along so the player source list shows the
       // same Stremio/CloudStream label as the link box
       // (KING 2026-12-23). Headers stay at index 4 (null when
@@ -5053,15 +5057,15 @@ function launchStream(idx) {
         .filter((x) => x && /^https?:\/\//i.test(x.url || ''))
         .slice(0, 20)
         .map((x) => ({ lang: String(x.lang || x.name || 'Subtitle'), url: x.url }));
-      const row = [lbl, sub, e.stream.url, e === entry ? 1 : 0,
+      const row = [lbl, sub, rowUrl, e === entry ? 1 : 0,
         (hdrs && typeof hdrs === 'object' && Object.keys(hdrs).length) ? hdrs : null,
-        e.cs3 ? 'CloudStream' : 'Stremio',
+        e.cs3 ? 'CloudStream' : (eMagnet ? 'P2P' : 'Stremio'),
         subs.length ? subs : null];
       directRows.push(row);
       if (directRows.length >= 60) break;
     }
   }
-  const activeHeaders = s.behaviorHints?.proxyHeaders?.request;
+  const activeHeaders = isMagnet ? null : s.behaviorHints?.proxyHeaders?.request;
   const headersJson = activeHeaders && typeof activeHeaders === 'object' ? JSON.stringify(activeHeaders) : '';
   // Loading screen into player (KING 2026-12-24): popping
   // the play-loading layer here flashed the details/home

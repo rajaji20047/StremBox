@@ -159,6 +159,8 @@ class PlayerActivity : AppCompatActivity() {
 
     @Volatile private var playbackGeneration = 0
     private var playbackStopped = false
+    @Volatile private var activeTorrentHttpUrl: String? = null
+    @Volatile private var torrentWaitingMeta = false
     @Volatile private var chapters: List<Pair<String, Double>> = emptyList()
     // Sources already tried in this title/episode session. When
     // playback fails before the first frame, the source itself
@@ -1083,12 +1085,92 @@ class PlayerActivity : AppCompatActivity() {
             showFreezeFrame()
         }
         val gen = playbackGeneration
+        if (TorrentEngine.isMagnet(streamUrl)) {
+            val readyProxy = TorrentEngine.activeProxyUrlFor(streamUrl)
+            if (readyProxy != null) {
+                activeTorrentHttpUrl = readyProxy
+                torrentWaitingMeta = false
+            } else {
+                activeTorrentHttpUrl = null
+                torrentWaitingMeta = true
+                hlsMasterUrl = streamUrl
+                hlsVariants = emptyList()
+                hlsPickedHeight = 0
+                qualityLoadUrl = null
+                lastPositionMs = safeSeek
+                lastDurationMs = 0L
+                mpvCacheTimeMs = 0L
+                isBuffering = true
+                hasReportedStart = false
+                chapters = emptyList()
+                playbackStopped = false
+                playbackStartedAtMs = System.currentTimeMillis()
+                lastPosAdvanceAtMs = playbackStartedAtMs
+                lastPosAdvancePosMs = -1L
+                plog("start torrent gen=$gen seekMs=$safeSeek")
+                evalJs("UI.buffering(${!userPaused})")
+                showFreezeFrame()
+                sendState()
+                var lastToastAt = 0L
+                TorrentEngine.start(
+                    applicationContext,
+                    streamUrl,
+                    onStatus = { msg ->
+                        val now = System.currentTimeMillis()
+                        if (now - lastToastAt >= 2500L) {
+                            lastToastAt = now
+                            val safe = msg.replace("'", "")
+                            handler.post {
+                                if (!destroyed && gen == playbackGeneration) {
+                                    evalJs("window._showToast&&window._showToast('$safe')")
+                                }
+                            }
+                        }
+                    },
+                    onReady = { localUrl ->
+                        handler.post {
+                            if (destroyed || gen != playbackGeneration) return@post
+                            torrentWaitingMeta = false
+                            activeTorrentHttpUrl = localUrl
+                            playbackStartedAtMs = System.currentTimeMillis()
+                            lastPosAdvanceAtMs = playbackStartedAtMs
+                            plog("torrent proxy ready gen=$gen")
+                            startMpv(safeSeek, gen)
+                            sendState()
+                        }
+                    },
+                    onError = { err ->
+                        handler.post {
+                            if (destroyed || gen != playbackGeneration) return@post
+                            torrentWaitingMeta = false
+                            activeTorrentHttpUrl = null
+                            plog("torrent error gen=$gen: $err")
+                            val safe = err.replace("'", "").take(64)
+                            if (!tryNextSource(safeSeek, gen)) {
+                                evalJs("window._showToast&&window._showToast('$safe')")
+                                isBuffering = false
+                                playbackStopped = true
+                                evalJs("UI.buffering(false)")
+                                showFreezeFrame()
+                            }
+                        }
+                    },
+                )
+                return
+            }
+        } else {
+            activeTorrentHttpUrl = null
+            torrentWaitingMeta = false
+            TorrentEngine.stopAsync(applicationContext)
+        }
         if (hlsMasterUrl != streamUrl) {
             hlsMasterUrl = streamUrl
             hlsVariants = emptyList()
             hlsPickedHeight = 0
             qualityLoadUrl = null
-            discoverHlsVariants(streamUrl, streamHeadersJson)
+            if (!TorrentEngine.isMagnet(streamUrl)) {
+                discoverHlsVariants(streamUrl, streamHeadersJson)
+            }
         }
         // Seek bar must show the resume point we are connecting at, not
         // a stale position from the previous source (full bar + 00:00 bug).
@@ -1356,7 +1438,8 @@ class PlayerActivity : AppCompatActivity() {
                     val url = row.optString(2).trim()
                     url.isNotBlank() && url !in triedSourceUrls &&
                         (url.startsWith("http://") || url.startsWith("https://") ||
-                            url.startsWith("rtsp://")) &&
+                            url.startsWith("rtsp://") ||
+                            url.startsWith("magnet:", ignoreCase = true)) &&
                         !isLandingPageUrl(url)
                 }
         } catch (_: Throwable) {
@@ -2045,7 +2128,12 @@ class PlayerActivity : AppCompatActivity() {
 
     // Runs inside mpvExecutor only. Header rule: User-Agent
     // split out, the rest sorted into http-header-fields.
-    private fun applyMpvHeadersLocked(m: MPVLib) {
+    private fun applyMpvHeadersLocked(m: MPVLib, isLocalProxy: Boolean = false) {
+        if (isLocalProxy) {
+            m.setPropertyString("user-agent", DEFAULT_UA)
+            m.setPropertyString("http-header-fields", "")
+            return
+        }
         val hdrs = parseStreamHeaders(streamHeadersJson)
         var ua: String? = null
         val other = LinkedHashMap<String, String>()
@@ -2085,7 +2173,7 @@ class PlayerActivity : AppCompatActivity() {
                         if (mpvPendingUrl.isNotBlank()) {
                             val u = mpvPendingUrl
                             mpvPendingUrl = ""
-                            applyMpvHeadersLocked(m)
+                            applyMpvHeadersLocked(m, u.startsWith("http://127.0.0.1:"))
                             m.setPropertyString("hwdec", PlayerPrefs.hwdecValue(this))
                             m.setPropertyBoolean("pause", userPaused)
                             m.setPropertyBoolean("mute", muted)
@@ -2149,7 +2237,7 @@ class PlayerActivity : AppCompatActivity() {
         mpvPendingSeekMs = seekToMs
         mpvStartTimeApplied = false
         mpvHwdecCurrent = null
-        mpvPendingUrl = qualityLoadUrl ?: streamUrl
+        mpvPendingUrl = activeTorrentHttpUrl ?: qualityLoadUrl ?: streamUrl
         mpvActive = true
         mpvActiveGen = gen
         val output = mpvSurface.holder.surface
@@ -2792,10 +2880,11 @@ class PlayerActivity : AppCompatActivity() {
                     // falls into the same reconnect/next-source
                     // path as a stream error instead of hanging.
                     if (mpvActive && !playbackStopped && !userPaused &&
-                        !focusPaused && watchdogGen != playbackGeneration
+                        !focusPaused && !torrentWaitingMeta && watchdogGen != playbackGeneration
                     ) {
+                        val noFrameLimitMs = if (activeTorrentHttpUrl != null) 90_000L else 40_000L
                         val noFrame = !mpvFirstFrameRendered &&
-                            nowMs - playbackStartedAtMs > 40_000L
+                            nowMs - playbackStartedAtMs > noFrameLimitMs
                         val stalled = hasReportedStart && isBuffering &&
                             lastPosAdvanceAtMs > 0L &&
                             nowMs - lastPosAdvanceAtMs > 45_000L &&
@@ -3444,6 +3533,7 @@ class PlayerActivity : AppCompatActivity() {
         episodeFetchGen++
         tickRunnable?.let { handler.removeCallbacks(it) }
         stopPlayback()
+        TorrentEngine.stopAsync(applicationContext)
         // Destroy libmpv on its own thread after the
         // stop/detach queued above.
         try {

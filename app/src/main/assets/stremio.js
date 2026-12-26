@@ -1955,6 +1955,9 @@ const Stremio = (() => {
   function buildMagnet(s, dn) {
     let uri = 'magnet:?xt=urn:btih:' + s.infoHash;
     if (dn) uri += '&dn=' + encodeURIComponent(dn);
+    if (Number.isInteger(s.fileIdx) && s.fileIdx >= 0) {
+      uri += '&so=' + encodeURIComponent(s.fileIdx);
+    }
     if (Array.isArray(s.sources)) {
       for (const src of s.sources) {
         if (typeof src === 'string' && src.startsWith('tracker:')) {
