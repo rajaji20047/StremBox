@@ -46,7 +46,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -183,6 +182,7 @@ class NativePlayerOverlay(
     private val volMeter: LinearLayout
     private val volFill: View
     private val volPctView: TextView
+    private val volGainView: TextView
 
     // Modal picker sheet
     private val modalScrim: FrameLayout
@@ -207,7 +207,6 @@ class NativePlayerOverlay(
     private val hideUnlockRun = Runnable { if (screenLocked) fadeOut(unlockPill) }
 
     // Gesture state
-    private val gestureActive = AtomicBoolean(false)
     private var dragMode = 0 // 0=none, 1=seek, 2=bright, 3=vol
     private var downX = 0f
     private var downY = 0f
@@ -584,7 +583,18 @@ class NativePlayerOverlay(
         volMeter = vTriple.first
         volFill = vTriple.second
         volPctView = vTriple.third
-        addView(volMeter, LayoutParams(dp(44), dp(176), Gravity.END or Gravity.CENTER_VERTICAL).apply {
+        volGainView = TextView(context).apply {
+            text = volumeGainLabel
+            setTextColor(Color.parseColor("#B8B8C0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            visibility = View.VISIBLE
+        }
+        volMeter.addView(volGainView, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(2) })
+        addView(volMeter, LayoutParams(dp(44), dp(190), Gravity.END or Gravity.CENTER_VERTICAL).apply {
             marginEnd = dp(24)
         })
 
@@ -737,6 +747,7 @@ class NativePlayerOverlay(
         sourcesList = try {
             JSONArray(cfg.optString("sources", "[]"))
         } catch (_: Throwable) { JSONArray() }
+        sourceIndex = cfg.optInt("sourceIndex", -1)
         episodesList = cfg.optJSONArray("episodes") ?: JSONArray()
         curSeason = cfg.optInt("s", 0)
         curEpisode = cfg.optInt("e", 0)
@@ -775,6 +786,10 @@ class NativePlayerOverlay(
         playbackRate = st.optDouble("rate", playbackRate).coerceIn(0.25, 3.0)
         isMuted = st.optBoolean("muted", isMuted)
         volumeGainLabel = st.optString("volumeGain", volumeGainLabel)
+        volGainView.text = volumeGainLabel
+        volGainView.setTextColor(
+            if (volumeGainLabel == "170%") Color.parseColor("#FFD166") else Color.parseColor("#B8B8C0"),
+        )
         formatMode = st.optInt("formatMode", formatMode)
         decoderMode = st.optString("decoderMode", decoderMode)
         decoderPick = st.optString("decoderPick", decoderPick)
@@ -935,12 +950,14 @@ class NativePlayerOverlay(
             controlsShown = false
             fadeOut(controlsLayer, 140L)
             mainHandler.removeCallbacks(autoHideRun)
+            syncSkipPill()
             showUnlockTemporarily()
         } else {
             fadeOut(unlockPill, 140L)
             mainHandler.removeCallbacks(hideUnlockRun)
             controlsShown = true
             fadeIn(controlsLayer, 160L)
+            syncSkipPill()
             scheduleAutoHide()
         }
     }
@@ -1156,14 +1173,12 @@ class NativePlayerOverlay(
                 waitPinchLift = true
                 dragMode = 0
                 draggingSeek = false
-                gestureActive.set(false)
                 return@setOnTouchListener true
             }
             if (waitPinchLift) {
                 if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
                     waitPinchLift = false
                     dragMode = 0
-                    gestureActive.set(false)
                 }
                 return@setOnTouchListener true
             }
@@ -1186,7 +1201,6 @@ class NativePlayerOverlay(
                     startSeekSec = posSec
                     startBright = brightnessPct.toFloat()
                     startVol = volumePct.toFloat()
-                    gestureActive.set(false)
                 }
 
                 MotionEvent.ACTION_MOVE -> {
@@ -1194,7 +1208,6 @@ class NativePlayerOverlay(
                     val dy = ev.y - downY
                     val slop = dpF(16f)
                     if (dragMode == 0 && (abs(dx) > slop || abs(dy) > slop)) {
-                        gestureActive.set(true)
                         if (abs(dx) > abs(dy) * 1.15f && durSec > 0.0) {
                             dragMode = 1
                             draggingSeek = true
@@ -1250,7 +1263,6 @@ class NativePlayerOverlay(
                         scheduleAutoHide()
                     }
                     dragMode = 0
-                    gestureActive.set(false)
                 }
             }
             true
@@ -1291,7 +1303,6 @@ class NativePlayerOverlay(
         when (id) {
             "decoder" -> renderDecoderPanel()
             "speed" -> renderSpeedPanel()
-            "format" -> renderFormatPanel()
             "resolution" -> renderQualityPanel()
             "sources" -> renderSourcesPanel()
             "audio" -> renderAudioPanel()
@@ -1370,17 +1381,6 @@ class NativePlayerOverlay(
                 playbackRate = v
                 syncSpeedLabel()
                 onCommand("rate", v)
-                closePanel()
-            }
-        }
-    }
-
-    private fun renderFormatPanel() {
-        formatNames.forEachIndexed { idx, name ->
-            addOptionRow(name, formatMode == idx) {
-                formatMode = idx
-                syncFormatLabel()
-                onCommand("format", idx.toDouble())
                 closePanel()
             }
         }

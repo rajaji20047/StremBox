@@ -152,6 +152,7 @@ class PlayerActivity : AppCompatActivity() {
     private var streamAddons = JSONArray()
     private var cs3Launch: JSONObject? = null
     private var episodeFetchGen = 0
+    @Volatile private var switchingEpisode = false
 
     @Volatile private var playbackGeneration = 0
     private var playbackStopped = false
@@ -3127,7 +3128,7 @@ class PlayerActivity : AppCompatActivity() {
             .put("t", posMs / 1000.0)
             .put("d", if (durMs > 0) durMs / 1000.0 else 0.0)
             .put("paused", paused)
-            .put("wait", (isBuffering || !hasReportedStart) && !userPaused)
+            .put("wait", switchingEpisode || ((isBuffering || !hasReportedStart) && !userPaused))
             .put("lost", false)
             .put("rate", currentSpeed.toDouble())
             .put("allowRate", true)
@@ -3967,6 +3968,7 @@ class PlayerActivity : AppCompatActivity() {
         // episode in place instead of stopping (stop tore the
         // surface down to black for the whole fetch).
         userPaused = true
+        switchingEpisode = true
         if (mpvActive) mpvExec { it.setPropertyBoolean("pause", true) }
         isBuffering = true
         showFreezeFrame()
@@ -4195,6 +4197,7 @@ class PlayerActivity : AppCompatActivity() {
                 if (destroyed || reqGen != episodeFetchGen) return@post
                 if (chosenUrl.isBlank()) {
                     plog("episode switch: no direct streams found S$nextSeason E$nextEp")
+                    switchingEpisode = false
                     isBuffering = false
                     playbackStopped = true
                     // Paused on the old frame + Reload at once;
@@ -4233,6 +4236,7 @@ class PlayerActivity : AppCompatActivity() {
                 mpvRetryAtPosMs = -1L
                 pendingResumeMs = PlayerPrefs.getPositionMs(this, streamKey)
                 userPaused = false
+                switchingEpisode = false
                 playbackStopped = false
                 // Loading sits on the old frame when one is up;
                 // poster only when no real frame has shown yet.
