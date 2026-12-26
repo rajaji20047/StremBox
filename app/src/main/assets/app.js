@@ -4521,9 +4521,8 @@ function autoPlayScore(s, cfg = smartStreamCfg()) {
     else if (c.hdr.includes('hdr10')) score += 2;
   }
 
-  if (cfg.sort !== 'addon' && /\b(hindi|hin|dual[- .]?audio|multi[- .]?audio)\b/i.test(txt)) score += 15;
-  if (!allowAv1 && isAv1Stream(s)) score -= 45;
-  if (c.cam) score -= 120;
+  if (!allowAv1 && cfg.sort === 'best' && isAv1Stream(s)) score -= 45;
+  if (cfg.hideLowQuality && c.cam) score -= 120;
   return score;
 }
 
@@ -4949,7 +4948,7 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
     // pick would filter them out and open the picker while the
     // right links were still fetching.
     if (epReq0 && episodeMismatch(st, epReq0.season, epReq0.episode)) return false;
-    if (isCamStream(st)) return false;
+    if (smartCfg0.hideLowQuality && isCamStream(st)) return false;
     return passesSmartFilters(e, smartCfg0, { ignoreMaxResForAuto: true });
   });
   const hasMagnet = () => !smartCfg0.instantOnly && entries.some((e) => !!e.stream?.infoHash && !e.stream?.url);
@@ -4981,15 +4980,11 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   await pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, () =>
     openStreamPicker(mediaType, stremioId, displayTitle, playKey, imdbId));
 }
-// Shared fastest-pick: same rules for addon and CS3 both
-// (3GB cap, CW last-link exempt/first, CAM last, PAGE out,
-// duplicates out, probe for least-buffering) KING 2026-12-22.
+// Shared stream pick driven strictly by Smart Streams settings
+// (plus safety guards: valid direct URL, dedupe, episode match, alive probe).
 async function pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, onNoCandidates) {
   const pickStartedAt = Date.now();
   const cfg = smartStreamCfg();
-  const lastInfo = getLastLink(playKey);
-  const lastUrl = lastInfo?.url || '';
-  const isResume = !!(progressMap[playKey] && progressMap[playKey].p > 0.01);
   const epReq = playKeyEpisode(playKey);
   const addonOrder = new Map();
   if (cfg.sort === 'addon') {
@@ -5009,22 +5004,16 @@ async function pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, o
     // Wrong episode never plays, however fast it answers.
     !(epReq && episodeMismatch(e.stream, epReq.season, epReq.episode)));
   if (!candidates.length && playable.length && epReq) {
-    // Every link labelled another episode (season-pack streams
-    // all carry S01E01): same-season links are the pack, keep
-    // those instead of a dead No playable link.
+    // Season-pack fallback: auto-play only explicitly pack-labelled links.
     candidates = playable.filter(({ e }) => {
       const txt = [e.stream.name, e.stream.title, e.stream.description,
         e.stream.behaviorHints?.filename].filter(Boolean).join(' ');
       const m = txt.match(/\bs(\d{1,2})[ ._-]?e\d{1,3}\b/i);
-      // Auto-play only a pack-labelled link: plain same-season
-      // links are other episodes, and playing one silently
-      // is a wrong-episode play. The manual box still shows
-      // them with their labels for the user to choose.
       return m && Number(m[1]) === epReq.season &&
         /\b(pack|complete|full\s*(season|series))\b/i.test(txt);
     });
   }
-  // Low quality / CAM handling follows Smart Streams Hide low quality toggle.
+  // Low quality / CAM filtering follows Smart Streams Hide low quality toggle only.
   if (cfg.hideLowQuality) {
     const clean = candidates.filter(({ e }) => !isCamStream(e.stream));
     if (clean.length) candidates = clean;
@@ -5035,14 +5024,8 @@ async function pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, o
       if (onNoCandidates) onNoCandidates();
       return;
     }
-  } else if (candidates.some(({ e }) => !isCamStream(e.stream))) {
-    candidates = candidates.filter(({ e }) => !isCamStream(e.stream));
   }
-  // Prefer HW-decodable codecs over AV1 unless the user explicitly selected AV1.
-  if (!cfg.video.includes('av1') && candidates.some(({ e }) => !isAv1Stream(e.stream))) {
-    candidates = candidates.filter(({ e }) => !isAv1Stream(e.stream));
-  }
-  // Apply Smart Streams chip filters (with safe fallback if nothing matches on this title).
+  // Apply Smart Streams chip/instant filters (safe fallback if nothing matches on this title).
   let smartFallbackUsed = false;
   const hasChipOrInstant = cfg.instantOnly || cfg.res.length || cfg.hdr.length ||
     cfg.video.length || cfg.audio.length || cfg.source.length;
@@ -5052,25 +5035,17 @@ async function pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, o
     if (smartMatches.length) candidates = smartMatches;
     else smartFallbackUsed = true;
   }
-  // Over-cap resolution only when nothing at/under the cap exists;
-  // resume last link exempt like the size cap below.
+  // Resolution cap strictly follows Smart Streams Highest resolution (or 4K chip).
   const allow4k = cfg.maxRes === '2160' || cfg.res.includes('4k');
   const heightCap = allow4k ? 2160 : autoHeightCap(cfg);
-  const overHeight = candidates.filter(({ e }) =>
-    streamHeight(e.stream) > heightCap && e.stream.url !== lastUrl);
+  const overHeight = candidates.filter(({ e }) => streamHeight(e.stream) > heightCap);
   if (overHeight.length && overHeight.length < candidates.length) {
     candidates = candidates.filter((c) => !overHeight.includes(c));
   } else {
     overHeight.length = 0;
   }
-  // File size cap: explicit Smart Streams limit when set; otherwise
-  // Any = uncapped on Wi-Fi/quality modes, or 3 GB on mobile Save data.
-  const saveData = shouldSaveMobileData(cfg);
-  const CAP = cfg.maxSizeGb > 0
-    ? cfg.maxSizeGb * 1024 * 1024 * 1024
-    : (saveData && cfg.sort !== 'largest' && cfg.sort !== 'quality' ? 3 * 1024 * 1024 * 1024 : 0);
-  // CW/resume last link is exempt from cap: plays first, whatever its size.
-  const lastBeforeCap = candidates.find(({ e }) => e.stream.url === lastUrl);
+  // File size cap strictly follows Smart Streams FILE SIZE (Any = uncapped).
+  const CAP = cfg.maxSizeGb > 0 ? cfg.maxSizeGb * 1024 * 1024 * 1024 : 0;
   const underCap = CAP > 0 ? candidates.filter(({ e }) => {
     const sz = streamSizeBytes(e.stream);
     return !sz || sz <= CAP;
@@ -5084,9 +5059,6 @@ async function pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, o
         streamSizeBytes(a.e.stream) - streamSizeBytes(b.e.stream)).slice(0, 5);
     }
   }
-  // Exemption is a CW/resume rule only — a fresh Play does not
-  // get the old oversize link back into the race.
-  if (isResume && lastBeforeCap && !candidates.includes(lastBeforeCap)) candidates.push(lastBeforeCap);
   if (!candidates.length) {
     sheetLayer.remove();
     appLog('LINKS', 'pick no playable entries=' + entries.length);
@@ -5098,7 +5070,7 @@ async function pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, o
     notify('No streams matched Smart Streams — playing best available');
   }
 
-  // Probe the strongest 10 by active Smart Streams sort (last link always included).
+  // Probe the top 10 strictly in Smart Streams order.
   const byScore = [...candidates].sort((a, b) => {
     if (cfg.sort === 'addon') {
       const ga = addonOrder.get(entrySource(a.e).key || '') ?? 9999;
@@ -5117,45 +5089,12 @@ async function pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, o
     }
     return b.score - a.score;
   });
-  const probeSet = [];
-  const addProbe = (c) => { if (c && !probeSet.includes(c) && probeSet.length < 10) probeSet.push(c); };
-  byScore.slice(0, 6).forEach(addProbe);
-  [...candidates].filter((c) => streamSizeBytes(c.e.stream) > 0)
-    .sort((a, b) => streamSizeBytes(a.e.stream) - streamSizeBytes(b.e.stream))
-    .slice(0, 2).forEach(addProbe);
-  for (const q of ['720p', '1080p']) {
-    addProbe(byScore.find((c) => new RegExp('\\b' + q + '\\b', 'i')
-      .test([c.e.stream.name, c.e.stream.title].filter(Boolean).join(' '))));
-  }
-  byScore.forEach(addProbe);
-  const lastCandidate = candidates.find(({ e }) => e.stream.url === lastUrl);
-  if (lastCandidate && !probeSet.includes(lastCandidate)) {
-    probeSet[probeSet.length - 1] = lastCandidate;
-  }
-  // Continue Watching / resume: the last used link plays
-  // first, no fastest-link race (KING 2026-12-22).
-  if (isResume && lastCandidate) {
-    const resumeTail = entries.filter((e) => e !== lastCandidate.e &&
-      !byScore.some((c) => c.e === e) &&
-      !(epReq && episodeMismatch(e.stream, epReq.season, epReq.episode)));
-    streamChoices = dedupeEntries([
-      lastCandidate.e,
-      ...byScore.filter((c) => c !== lastCandidate).map(({ e }) => e),
-      ...resumeTail.filter((e) => !isCamStream(e.stream)),
-      ...resumeTail.filter((e) => isCamStream(e.stream)),
-    ]);
-      launchStream(0);
-    return;
-  }
+  const probeSet = byScore.slice(0, 10);
   if (candidates.length === 1 && probeSet.length === 1) {
     const only = candidates[0].e;
     const tail = entries.filter((e) => e !== only &&
       !(epReq && episodeMismatch(e.stream, epReq.season, epReq.episode)));
-    streamChoices = dedupeEntries([
-      only,
-      ...tail.filter((e) => !isCamStream(e.stream)),
-      ...tail.filter((e) => isCamStream(e.stream)),
-    ]);
+    streamChoices = dedupeEntries([only, ...tail]);
     appLog('LINKS', 'pick single candidate, skip probe');
     launchStream(0);
     return;
@@ -5163,7 +5102,7 @@ async function pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, o
   const msg = $('#autoPlayMsg', sheetLayer);
   if (msg) msg.textContent = 'Checking fastest link…';
   appLog('LINKS', 'pick candidates=' + candidates.length +
-    ' probe=' + probeSet.length + ' resume=' + isResume);
+    ' probe=' + probeSet.length + ' sort=' + cfg.sort);
   const probeResults = await probeLinkLatencies(probeSet);
   appLog('LINKS', 'pick probe done ms=' + (Date.now() - pickStartedAt));
   if (!sheetLayer.isConnected) return;
@@ -5217,15 +5156,11 @@ async function pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, o
         }
         const d = bufferCost(a) - bufferCost(b);
         if (Math.abs(d) > 150) return d;
-        if (b.score !== a.score) return b.score - a.score;
-        return (b.e.stream.url === lastUrl) - (a.e.stream.url === lastUrl);
+        return b.score - a.score;
       });
   } else {
-    // Probe unavailable/all failed: last link first (it played
-    // before), else best quality/Hindi/size score.
-    ordered = lastCandidate
-      ? [lastCandidate, ...byScore.filter((c) => c !== lastCandidate)]
-      : byScore;
+    // Probe unavailable/all failed: follow Smart Streams order directly.
+    ordered = byScore;
   }
 
   // Player source list follows the same order, so a dead
