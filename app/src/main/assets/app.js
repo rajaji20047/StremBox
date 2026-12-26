@@ -2959,7 +2959,7 @@ async function loadHomeCatalogsInner(force, gen) {
         if (pfPaused()) { pfResumeSoon(); return; }
         const m = detailQueue.shift();
         detailRunning++;
-        Cs3.loadDetail(m).catch(() => null)
+        Cs3.loadDetail(m, false, null, { prefetch: true }).catch(() => null)
           .then(() => { detailRunning--; pumpDetail(); });
       }
     };

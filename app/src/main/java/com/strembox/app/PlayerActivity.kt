@@ -172,6 +172,7 @@ class PlayerActivity : AppCompatActivity() {
     // resume on gain, unlike a user pause.
     @Volatile private var focusPaused = false
     @Volatile private var lastPosAdvanceAtMs = 0L
+    @Volatile private var lastPosAdvancePosMs = -1L
     @Volatile private var watchdogGen = -1
     private var failedEpisodeIdx = -1
     // sendState source lookup cache: parsing sourcesJson on
@@ -1108,6 +1109,7 @@ class PlayerActivity : AppCompatActivity() {
         playbackStopped = false
         playbackStartedAtMs = System.currentTimeMillis()
         lastPosAdvanceAtMs = playbackStartedAtMs
+        lastPosAdvancePosMs = -1L
         plog(
             "start gen=$gen sameLive=$sameLive " +
                 "seekMs=$safeSeek paused=$userPaused source=${PlayerLogs.safeUrl(streamUrl)}",
@@ -1973,7 +1975,10 @@ class PlayerActivity : AppCompatActivity() {
                         }, delayMs)
                         return
                     }
-                    if (newPosMs > lastPositionMs + 250L) {
+                    if (lastPosAdvancePosMs < 0L ||
+                        kotlin.math.abs(newPosMs - lastPosAdvancePosMs) >= 500L
+                    ) {
+                        lastPosAdvancePosMs = newPosMs
                         lastPosAdvanceAtMs = System.currentTimeMillis()
                     }
                     lastPositionMs = newPosMs
@@ -2027,12 +2032,13 @@ class PlayerActivity : AppCompatActivity() {
         }
 
         override fun eventProperty(property: String, value: String) {
+            if (destroyed || !mpvActive || mpvActiveGen != playbackGeneration) return
             if (property == "video-codec" || property == "audio-codec" || property == "hwdec-current") {
                 PlayerLogs.log("MPV", "$property=$value")
             }
             if (property == "hwdec-current") {
                 mpvHwdecCurrent = value
-                handler.post { sendState() }
+                handler.post { if (!destroyed) sendState() }
             }
         }
     }
@@ -3672,6 +3678,8 @@ class PlayerActivity : AppCompatActivity() {
                 plog("user seek targetMs=$targetMs inBuffer=$inBuffer")
                 lastUserSeekAtMs = System.currentTimeMillis()
                 lastUserSeekTargetMs = targetMs
+                lastPosAdvanceAtMs = lastUserSeekAtMs
+                lastPosAdvancePosMs = targetMs
                 if (!inBuffer) captureFreezeNow()
                 isBuffering = !userPaused && !inBuffer
                 evalJs("UI.buffering(${isBuffering})")

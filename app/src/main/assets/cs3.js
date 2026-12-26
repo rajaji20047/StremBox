@@ -22,6 +22,17 @@ const Cs3 = (() => {
   const detailCache = new Map();
   let detailCacheGen = 0;
   const detailLoadGen = new Map();
+  const prefetchSkip = new Map();
+  const PREFETCH_SKIP_MS = 10 * 60 * 1000;
+  function markPrefetchSkip(k) {
+    if (!k) return;
+    if (!prefetchSkip.has(k)) {
+      while (prefetchSkip.size >= 100) {
+        prefetchSkip.delete(prefetchSkip.keys().next().value);
+      }
+    }
+    prefetchSkip.set(k, Date.now());
+  }
   // Detail cache survives restart (KING 2026-12-23 CS3 details
   // slow): reopening a title paints episodes/description from
   // disk at once, fresh plugin load refreshes behind. Without
@@ -1154,6 +1165,12 @@ const Cs3 = (() => {
     if (opts.cacheOnly && cachedDetail) {
       return Promise.resolve(cachedDetail);
     }
+    if (opts.prefetch && !force) {
+      const skippedAt = prefetchSkip.get(cacheKey);
+      if (skippedAt && Date.now() - skippedAt < PREFETCH_SKIP_MS) {
+        return Promise.resolve(cachedDetail || null);
+      }
+    }
     // Fresh cached detail returns at once only with a logo:
     // logo-less cache goes through stale-while-revalidate so
     // the title logo keeps fetching until it lands (KING
@@ -1165,7 +1182,7 @@ const Cs3 = (() => {
     const startLoad = () => {
       const gen = (detailLoadGen.get(cacheKey) || 0) + 1;
       detailLoadGen.set(cacheKey, gen);
-      return loadDetailOnce(item, cacheKey, gen);
+      return loadDetailOnce(item, cacheKey, gen, !!opts.prefetch);
     };
     if (!force && cachedDetail) {
       // Stale-while-revalidate: paint now, refresh behind; the
@@ -1211,7 +1228,7 @@ const Cs3 = (() => {
     detailInflight.set(cacheKey, p);
     return p;
   }
-  async function loadDetailOnce(item, cacheKey, loadGen = 0) {
+  async function loadDetailOnce(item, cacheKey, loadGen = 0, isPrefetch = false) {
     const cacheGenAtStart = detailCacheGen;
     // Exact plugin + provider gate: falling back to the active
     // plugin fetched another provider's detail under this name,
@@ -1261,15 +1278,24 @@ const Cs3 = (() => {
       ? Stremio.fetchMeta(addons, item.type, ttInUrl, item.name, matchOpts)
       : Stremio.fetchMeta(addons, item.type, item.id, item.name, matchOpts))
       .catch(() => null);
-    const r = await call({ op: 'load', id: p.id, name: p.name, provider: item.cs3Provider, url: item.cs3Url });
+    const r = await call(
+      { op: 'load', id: p.id, name: p.name, provider: item.cs3Provider, url: item.cs3Url, ...(isPrefetch ? { prefetch: true } : {}) },
+      isPrefetch ? 10000 : 120000,
+    );
     detailRef = r;
     r.metaReady = metaReady;
-    if (!r.ok) throw new Error(r.error || 'Load failed');
+    if (!r.ok) {
+      if (isPrefetch) markPrefetchSkip(cacheKey);
+      throw new Error(r.error || 'Load failed');
+    }
     r.plugin = p;
     r.provider = item.cs3Provider;
     r.recommendations = cleanItems(r.recommendations)
       .filter((m) => providerOn(p, m.cs3Provider));
     r.episodes = (r.episodes || []).filter((e) => e && e.data);
+    if (isPrefetch && (item.type === 'series' || r.type === 'series') && !r.episodes.length) {
+      markPrefetchSkip(cacheKey);
+    }
     // Duplicate S/E rows (anime dub/sub): details picked the
     // first, player switch maps kept the last, so the same
     // episode fetched links from different data. First wins

@@ -21,10 +21,16 @@ object CommonActivity {
     }
 
     fun showToast(message: String) {
+        showToast(message, Toast.LENGTH_SHORT)
+    }
+
+    fun showToast(message: String?, duration: Int?) {
+        val text = message?.takeIf { it.isNotBlank() } ?: return
         val currentContext = activity ?: CloudStreamApp.context ?: return
+        val toastDuration = if (duration == Toast.LENGTH_LONG) Toast.LENGTH_LONG else Toast.LENGTH_SHORT
         Handler(Looper.getMainLooper()).post {
             runCatching {
-                Toast.makeText(currentContext, message, Toast.LENGTH_SHORT).show()
+                Toast.makeText(currentContext, text, toastDuration).show()
             }
         }
     }

@@ -764,8 +764,11 @@ object Cs3Host {
     private fun load(ctx: Context, req: JSONObject): JSONObject {
         val startedAt = System.currentTimeMillis()
         val api = api(ctx, req)
+        val isPrefetch = req.optBoolean("prefetch", false)
+        val baseTimeout = (api.loadTimeoutMs ?: 60000L).coerceIn(10000L, 110000L)
+        val loadTimeout = if (isPrefetch) minOf(baseTimeout, 8000L) else baseTimeout
         val resp: LoadResponse = runBlocking {
-            withTimeout((api.loadTimeoutMs ?: 60000L).coerceIn(10000L, 110000L)) { api.load(req.getString("url")) }
+            withTimeout(loadTimeout) { api.load(req.getString("url")) }
         }
             ?: error("Nothing found")
         val out = JSONObject()
