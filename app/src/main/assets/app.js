@@ -1078,6 +1078,7 @@ function renderDock() {
   if (dock) dock.dataset.tab = tab;
   const items = [
     { id: 'home', label: 'Home', ico: 'home' },
+    { id: 'hot', label: 'New & Hot', ico: 'hot' },
     { id: 'search', label: 'Search', ico: 'search' },
     { id: 'mine', label: 'My List', ico: 'list' },
     { id: 'settings', label: 'Settings', ico: 'settings' },
@@ -3417,6 +3418,93 @@ async function runSearch(query) {
     dedupeSearchItems(found).length + ' ms=' +
     (Date.now() - searchStartedAt));
   paint();
+}
+
+// ---------------------------------------------------------------------------
+// New & Hot Feed (TMDB upcoming / trending, Cinemeta fallback)
+// ---------------------------------------------------------------------------
+let nhMode = 'coming';
+let nhGen = 0;
+function formatNhDate(dateStr, idx, isRank) {
+  if (isRank) {
+    return `<span class="nhMonth">TOP</span><span class="nhDay">${String(idx + 1).padStart(2, '0')}</span>`;
+  }
+  if (!dateStr || !/^\d{4}-\d{2}-\d{2}/.test(dateStr)) {
+    return `<span class="nhMonth">NEW</span><span class="nhDay">${String(idx + 1).padStart(2, '0')}</span>`;
+  }
+  const months = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
+  const m = Number(dateStr.slice(5, 7)) - 1;
+  const d = dateStr.slice(8, 10);
+  return `<span class="nhMonth">${months[m] || 'NEW'}</span><span class="nhDay">${html(d)}</span>`;
+}
+async function renderNewAndHot() {
+  clearInterval(heroTimer);
+  const gen = ++nhGen;
+  const modeNow = nhMode;
+  const reRender = $('#main .view')?.dataset.view === 'hot';
+  $('#main').innerHTML = `<div class="view scroll${reRender ? ' noEnter' : ''}" data-view="hot">
+    <header class="bar"><h1 class="flex">New &amp; Hot</h1>${tool('search', 'tab', 'Search', 'search')}</header>
+    <div class="nhPills">
+      <button type="button" class="nhPill${modeNow === 'coming' ? ' on' : ''}" data-do="nhMode" data-key="coming">Coming Soon</button>
+      <button type="button" class="nhPill${modeNow === 'watching' ? ' on' : ''}" data-do="nhMode" data-key="watching">Everyone&#39;s Watching</button>
+    </div>
+    <div class="nhFeed" id="nhFeed">
+      <div class="streamLoading">${spin}<small>Loading ${modeNow === 'watching' ? 'trending' : 'upcoming'} titles…</small></div>
+    </div>
+    <div style="height:calc(var(--dock) + 28px)"></div>
+  </div>`;
+  let items = [];
+  try {
+    items = await Stremio.tmdbNewAndHot(modeNow);
+  } catch (_) {}
+  if (!items.length) {
+    const cin = S.addons.find((a) => a.id === 'com.linvo.cinemeta') || Stremio.DEFAULT_CINEMETA;
+    const catId = modeNow === 'watching' ? 'top' : 'year';
+    const [mv, tv] = await Promise.allSettled([
+      Stremio.fetchCatalog(cin, 'movie', catId, null, true),
+      Stremio.fetchCatalog(cin, 'series', catId, null, true),
+    ]);
+    items = [
+      ...(mv.status === 'fulfilled' ? mv.value.slice(0, 12) : []),
+      ...(tv.status === 'fulfilled' ? tv.value.slice(0, 12) : []),
+    ];
+  }
+  if (gen !== nhGen || tab !== 'hot') return;
+  const feed = $('#nhFeed');
+  if (!feed) return;
+  if (!items.length) {
+    feed.innerHTML = `<p style="color:var(--dim);text-align:center;padding:48px 16px;">Could not load New &amp; Hot right now.</p>`;
+    return;
+  }
+  feed.innerHTML = items.map((m, idx) => {
+    rememberItem(m);
+    const k = itemKey(m);
+    const saved = isSaved(k);
+    const imgSrc = m.background || m.poster || '';
+    const genres = Array.isArray(m.genres) && m.genres.length
+      ? m.genres.slice(0, 3).map((g) => html(g)).join('<span class="nhDot">•</span>')
+      : (m.type === 'series' ? 'Series' : 'Movie') + (m.releaseInfo ? `<span class="nhDot">•</span>${html(m.releaseInfo)}` : '');
+    return `<article class="nhRow">
+      <div class="nhDate">${formatNhDate(m.releaseDate, idx, modeNow === 'watching')}</div>
+      <div class="nhBody">
+        <button type="button" class="nhThumb" data-do="detail" data-key="${html(k)}" aria-label="${html(m.name)}">
+          ${imgSrc ? `<img src="${html(imgSrc)}" alt="${html(m.name)}" loading="lazy" decoding="async" data-img-kind="bg">` : ''}
+          <span class="nhThumbShade"></span>
+          ${m.imdbRating ? `<span class="nhBadge">&#9733; ${html(m.imdbRating)}</span>` : ''}
+          <span class="nhThumbTitle">${html(m.name)}</span>
+        </button>
+        <div class="nhHeadRow">
+          <div class="nhTitle">${html(m.name)}</div>
+          <div class="nhActs">
+            <button type="button" class="nhActBtn${saved ? ' on' : ''}" data-do="toggleSave" data-key="${html(k)}">${icon(saved ? 'tick' : 'plus', 20)}<span>My List</span></button>
+            <button type="button" class="nhActBtn" data-do="detail" data-key="${html(k)}">${icon('info', 20)}<span>Info</span></button>
+          </div>
+        </div>
+        ${m.description ? `<p class="nhDesc">${html(m.description)}</p>` : ''}
+        <div class="nhGenres">${genres}</div>
+      </div>
+    </article>`;
+  }).join('');
 }
 
 // ---------------------------------------------------------------------------
@@ -5854,8 +5942,15 @@ document.addEventListener('click', async (e) => {
       tab = k;
       renderDock();
       if (tab === 'home') renderHomeShell(false);
+      else if (tab === 'hot') renderNewAndHot();
       else if (tab === 'search') renderSearch();
       else if (tab === 'mine') renderLibrary();
+      break;
+    case 'nhMode':
+      if (nhMode !== k) {
+        nhMode = k === 'watching' ? 'watching' : 'coming';
+        renderNewAndHot();
+      }
       break;
     case 'mode':
       mode = (mode === k || !k) ? '' : k;

@@ -2015,6 +2015,77 @@ const Stremio = (() => {
     return badges;
   }
 
+  const TMDB_GENRES = {
+    28: 'Action', 12: 'Adventure', 16: 'Animation', 35: 'Comedy', 80: 'Crime',
+    99: 'Documentary', 18: 'Drama', 10751: 'Family', 14: 'Fantasy', 36: 'History',
+    27: 'Horror', 10402: 'Music', 9648: 'Mystery', 10749: 'Romance', 878: 'Sci-Fi',
+    53: 'Thriller', 10752: 'War', 37: 'Western', 10759: 'Action & Adventure',
+    10762: 'Kids', 10764: 'Reality', 10765: 'Sci-Fi & Fantasy', 10768: 'War & Politics',
+  };
+  const nhCache = new Map();
+  async function tmdbNewAndHot(kind = 'coming') {
+    const ck = kind === 'watching' ? 'watching' : 'coming';
+    const hit = nhCache.get(ck);
+    if (hit && Date.now() - hit.at < 30 * 60 * 1000) return hit.items;
+    const mapItem = (r, forcedType = '') => {
+      if (!r || !r.id) return null;
+      const type = forcedType || (r.media_type === 'tv' || (!r.media_type && r.first_air_date) ? 'series' : 'movie');
+      const title = r.title || r.name || '';
+      if (!title || (!r.backdrop_path && !r.poster_path)) return null;
+      const rel = r.release_date || r.first_air_date || '';
+      const genres = (Array.isArray(r.genre_ids) ? r.genre_ids : [])
+        .map((id) => TMDB_GENRES[id]).filter(Boolean).slice(0, 3);
+      return {
+        id: `tmdb:${r.id}`,
+        type,
+        name: title,
+        description: r.overview || '',
+        poster: r.poster_path ? `https://image.tmdb.org/t/p/w500${r.poster_path}` : '',
+        background: r.backdrop_path ? `https://image.tmdb.org/t/p/w780${r.backdrop_path}` : '',
+        releaseInfo: rel ? rel.slice(0, 4) : '',
+        releaseDate: rel,
+        imdbRating: r.vote_average ? Number(r.vote_average).toFixed(1) : '',
+        genres,
+        _pop: Number(r.popularity) || 0,
+      };
+    };
+    let items = [];
+    if (ck === 'watching') {
+      const d = await tmdbFetch('/trending/all/day');
+      items = (Array.isArray(d?.results) ? d.results : [])
+        .filter((x) => x && (x.media_type === 'movie' || x.media_type === 'tv'))
+        .map((x) => mapItem(x))
+        .filter(Boolean)
+        .sort((a, b) => b._pop - a._pop)
+        .slice(0, 24);
+    } else {
+      const [mv, tv] = await Promise.all([
+        tmdbFetch('/movie/upcoming?region=IN'),
+        tmdbFetch('/tv/on_the_air'),
+      ]);
+      const seen = new Set();
+      const raw = [
+        ...(Array.isArray(mv?.results) ? mv.results.map((x) => mapItem(x, 'movie')) : []),
+        ...(Array.isArray(tv?.results) ? tv.results.map((x) => mapItem(x, 'series')) : []),
+      ].filter(Boolean);
+      const today = new Date().toISOString().slice(0, 10);
+      items = raw.filter((x) => {
+        const k = `${x.type}:${x.id}`;
+        if (seen.has(k)) return false;
+        seen.add(k);
+        return true;
+      }).sort((a, b) => {
+        const aFut = a.releaseDate >= today ? 0 : 1;
+        const bFut = b.releaseDate >= today ? 0 : 1;
+        if (aFut !== bFut) return aFut - bFut;
+        if (aFut === 0) return a.releaseDate.localeCompare(b.releaseDate);
+        return b.releaseDate.localeCompare(a.releaseDate);
+      }).slice(0, 24);
+    }
+    if (items.length) nhCache.set(ck, { at: Date.now(), items });
+    return items;
+  }
+
   function clearCaches(clearSavedMeta) {
     metaCacheGen++;
     // Explicit Clear Cache also drops the persistent meta
@@ -2070,5 +2141,6 @@ const Stremio = (() => {
     trimMemory: clearCaches,
     tmdbTest,
     tmdbMeta,
+    tmdbNewAndHot,
   };
 })();

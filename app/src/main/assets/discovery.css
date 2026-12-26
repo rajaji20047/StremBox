@@ -1470,3 +1470,165 @@ img.swapLogo, .dtTitle.swapTitle {
 .bar.home .homeCs3Search.open #homeCs3SearchClear {
   animation: fade 200ms ease-out backwards;
 }
+
+/* New & Hot feed (Netflix-style date gutter + 16:9 card) */
+.nhPills {
+  display: flex;
+  gap: 8px;
+  padding: 6px 14px 12px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.nhPills::-webkit-scrollbar { display: none; }
+.nhPill {
+  flex: none;
+  padding: 8px 16px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 700;
+  color: rgba(255,255,255,.82);
+  background: transparent;
+  border: 1px solid rgba(255,255,255,.22);
+  transition: background-color 180ms ease, color 180ms ease, transform 150ms var(--ease-out);
+}
+.nhPill.on {
+  background: #fff;
+  color: #000;
+  border-color: #fff;
+}
+.nhPill:active { transform: scale(0.95); }
+.nhFeed {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  padding: 4px 14px 12px;
+}
+.nhRow {
+  display: grid;
+  grid-template-columns: 44px 1fr;
+  gap: 10px;
+  align-items: start;
+}
+.nhDate {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  padding-top: 2px;
+  line-height: 1.05;
+}
+.nhMonth {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: rgba(255,255,255,.60);
+}
+.nhDay {
+  font-size: 24px;
+  font-weight: 800;
+  color: #fff;
+  margin-top: 2px;
+}
+.nhBody { min-width: 0; }
+.nhThumb {
+  position: relative;
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: 12px;
+  overflow: hidden;
+  background: #141418;
+  border: 1px solid rgba(255,255,255,.10);
+  text-align: left;
+  transition: transform 180ms var(--ease-out);
+}
+.nhThumb:active { transform: scale(0.985); }
+.nhThumb img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.nhThumbShade {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(180deg, transparent 42%, rgba(0,0,0,.78) 100%);
+}
+.nhBadge {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  padding: 3px 7px;
+  border-radius: 6px;
+  background: rgba(0,0,0,.62);
+  color: #ffd659;
+  font-size: 11px;
+  font-weight: 700;
+}
+.nhThumbTitle {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 10px;
+  color: #fff;
+  font-size: 16px;
+  font-weight: 800;
+  line-height: 1.2;
+  text-shadow: 0 2px 8px rgba(0,0,0,.75);
+}
+.nhHeadRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 10px;
+}
+.nhTitle {
+  font-size: 16px;
+  font-weight: 800;
+  color: #fff;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.nhActs {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex: none;
+}
+.nhActBtn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  color: rgba(255,255,255,.86);
+  font-size: 10px;
+  font-weight: 600;
+  background: transparent;
+  padding: 2px;
+  transition: transform 150ms var(--ease-out), color 180ms ease;
+}
+.nhActBtn.on { color: #fff; }
+.nhActBtn:active { transform: scale(0.9); }
+.nhDesc {
+  margin: 7px 0 0;
+  font-size: 13px;
+  line-height: 1.42;
+  color: rgba(255,255,255,.68);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.nhGenres {
+  margin-top: 7px;
+  font-size: 12px;
+  font-weight: 600;
+  color: rgba(255,255,255,.88);
+}
+.nhDot {
+  margin: 0 6px;
+  color: rgba(255,255,255,.42);
+}
