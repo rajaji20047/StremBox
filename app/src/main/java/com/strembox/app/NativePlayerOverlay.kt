@@ -568,8 +568,8 @@ class NativePlayerOverlay(
         }
         addView(unlockPill, LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-            Gravity.TOP or Gravity.CENTER_HORIZONTAL,
-        ).apply { topMargin = dp(22) })
+            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+        ).apply { bottomMargin = dp(26) })
 
         val bTriple = buildSideMeter(PlayerIcon.SUN)
         brightMeter = bTriple.first
@@ -724,7 +724,9 @@ class NativePlayerOverlay(
             toastPill.layoutParams = it
         }
         (unlockPill.layoutParams as? LayoutParams)?.let {
-            it.topMargin = dp(20) + insetT
+            it.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            it.topMargin = 0
+            it.bottomMargin = dp(26) + insetB
             unlockPill.layoutParams = it
         }
         (gesturePill.layoutParams as? LayoutParams)?.let {
