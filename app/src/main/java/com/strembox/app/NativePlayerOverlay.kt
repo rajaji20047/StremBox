@@ -142,6 +142,7 @@ class NativePlayerOverlay(
     // Root UI layers
     private val touchLayer: View
     private val loadingLayer: FrameLayout
+    private val loadingInner: LinearLayout
     private val loadingLogoView: ImageView
     private val loadingTitleView: TextView
     private val controlsLayer: FrameLayout
@@ -238,7 +239,7 @@ class NativePlayerOverlay(
             visibility = View.VISIBLE
             isClickable = false
         }
-        val loadingInner = LinearLayout(context).apply {
+        loadingInner = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             setPadding(dp(24), dp(16), dp(24), dp(16))
@@ -262,9 +263,7 @@ class NativePlayerOverlay(
         ))
         loadingLayer.addView(loadingInner, LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER,
-        ).apply {
-            bottomMargin = dp(56)
-        })
+        ))
         addView(loadingLayer, fullParams())
 
         // 2. Main controls group
@@ -656,6 +655,7 @@ class NativePlayerOverlay(
         installGestures()
         syncActionVisibility()
         syncPlayIcon()
+        syncCenterAndLoading()
         scheduleAutoHide()
     }
 
@@ -757,6 +757,7 @@ class NativePlayerOverlay(
         syncFormatLabel()
         syncActionVisibility()
         syncSkipPill()
+        syncCenterAndLoading()
         if (screenLocked) setLocked(true)
         if (panelOpen && activePane.isNotBlank()) openPanel(activePane, prevPane)
     }
@@ -792,11 +793,7 @@ class NativePlayerOverlay(
             subDelaySec = tm.optDouble("value", subDelaySec)
         }
 
-        if (hasStarted && loadingLayer.visibility == View.VISIBLE) {
-            stopLogoPulse()
-            loadingLayer.visibility = View.GONE
-        }
-        bufferSpinner.visibility = if (isWaiting && !inPip) View.VISIBLE else View.GONE
+        syncCenterAndLoading()
         syncPlayIcon()
         updateMuteIcon()
         syncDecoderLabel()
@@ -822,11 +819,21 @@ class NativePlayerOverlay(
     fun setBuffering(buffering: Boolean) {
         if (released) return
         isWaiting = buffering
-        bufferSpinner.visibility = if (buffering && !inPip) View.VISIBLE else View.GONE
-        if (buffering && !hasStarted && !inPip) {
+        syncCenterAndLoading()
+    }
+
+    private fun syncCenterAndLoading() {
+        val showStartLogo = !hasStarted && !inPip
+        val showSpinner = hasStarted && isWaiting && !inPip
+        if (showStartLogo) {
             loadingLayer.visibility = View.VISIBLE
             startLogoPulse()
+        } else {
+            stopLogoPulse()
+            loadingLayer.visibility = View.GONE
         }
+        bufferSpinner.visibility = if (showSpinner) View.VISIBLE else View.GONE
+        centerRow.visibility = if (showStartLogo || showSpinner) View.GONE else View.VISIBLE
     }
 
     fun showReload() {
@@ -873,7 +880,7 @@ class NativePlayerOverlay(
             mainHandler.removeCallbacks(autoHideRun)
             if (panelOpen) closePanel()
         } else {
-            bufferSpinner.visibility = if (isWaiting) View.VISIBLE else View.GONE
+            syncCenterAndLoading()
             scheduleAutoHide()
         }
     }
@@ -2035,7 +2042,7 @@ class NativePlayerOverlay(
 
     private fun startLogoPulse() {
         if (logoPulseAnim?.isRunning == true || hasStarted) return
-        logoPulseAnim = ObjectAnimator.ofFloat(loadingLogoView, View.ALPHA, 1f, 0.55f).apply {
+        logoPulseAnim = ObjectAnimator.ofFloat(loadingInner, View.ALPHA, 1f, 0.45f).apply {
             duration = 900L
             repeatMode = ObjectAnimator.REVERSE
             repeatCount = ObjectAnimator.INFINITE
@@ -2046,7 +2053,7 @@ class NativePlayerOverlay(
     private fun stopLogoPulse() {
         logoPulseAnim?.cancel()
         logoPulseAnim = null
-        loadingLogoView.alpha = 1f
+        loadingInner.alpha = 1f
     }
 
     private fun fadeIn(v: View, durMs: Long = 150L) {
