@@ -161,9 +161,20 @@ class MainActivity : AppCompatActivity() {
                 )
                 val last = exits.firstOrNull()
                 if (last != null) {
+                    // Diagnostic only (KING 2026-12-27):
+                    // timestamp/importance/pss/rss say when
+                    // the process died and whether the
+                    // system still counted it foreground
+                    // (100) / foreground-service (125) or
+                    // had demoted it to cached (400) --
+                    // evidence for the kill, no behaviour
+                    // change.
                     val msg = "last exit reason=${last.reason} " +
                         "status=${last.status} " +
-                        "desc=${last.description ?: "-"} process=${last.processName}"
+                        "desc=${last.description ?: "-"} process=${last.processName} " +
+                        "exitTs=${last.timestamp} " +
+                        "importance=${last.importance} " +
+                        "pssKb=${last.pss} rssKb=${last.rss}"
                     if (last.processName.endsWith(":player")) {
                         PlayerLogs.log("APP", msg)
                     } else {

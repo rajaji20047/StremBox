@@ -947,7 +947,11 @@ class PlayerActivity : AppCompatActivity() {
                     .build()
                 audioFocusRequest = req
             }
-            am.requestAudioFocus(req)
+            // Diagnostic only (KING 2026-12-27): log the
+            // request result (1=granted, 0=failed,
+            // 2=delayed); it was never checked before.
+            val result = am.requestAudioFocus(req)
+            PlayerLogs.log("APP", "audio focus result=$result")
         } catch (_: Throwable) {}
     }
 

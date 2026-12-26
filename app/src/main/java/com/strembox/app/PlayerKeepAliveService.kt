@@ -5,11 +5,13 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.app.usage.UsageStatsManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -45,6 +47,7 @@ class PlayerKeepAliveService : Service() {
             // failure logged, so an oom_kill at PSS 141MB
             // could not tell whether the FGS ever ran.
             PlayerLogs.log("APP", "fgs started type=$fgsType")
+            logDiagnosticState()
         } catch (t: Throwable) {
             PlayerLogs.log("APP", "fgs start failed: ${t.javaClass.simpleName}: ${t.message}")
             stopSelf()
@@ -68,6 +71,42 @@ class PlayerKeepAliveService : Service() {
     private fun stopForegroundSafe() {
         try {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        } catch (_: Throwable) {
+        }
+    }
+
+    // Diagnostic only (KING 2026-12-27): standby bucket,
+    // battery-optimization exemption and the playback
+    // channel's actual (possibly user-lowered) importance
+    // at playback start -- evidence for the kill, no
+    // behaviour change. -1/null means unavailable.
+    private fun logDiagnosticState() {
+        try {
+            val standby = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                (getSystemService(Context.USAGE_STATS_SERVICE)
+                    as? UsageStatsManager)?.appStandbyBucket
+            } else {
+                null
+            }
+            val batteryExempt = try {
+                (getSystemService(Context.POWER_SERVICE) as? PowerManager)
+                    ?.isIgnoringBatteryOptimizations(packageName)
+            } catch (_: Throwable) {
+                null
+            }
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE)
+                as? NotificationManager
+            val channelImportance = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                nm?.getNotificationChannel(CHANNEL_ID)?.importance
+            } else {
+                null
+            }
+            PlayerLogs.log(
+                "APP",
+                "diag standbyBucket=$standby batteryExempt=$batteryExempt " +
+                    "channelImportance=$channelImportance " +
+                    "notifEnabled=${nm?.areNotificationsEnabled()}",
+            )
         } catch (_: Throwable) {
         }
     }
