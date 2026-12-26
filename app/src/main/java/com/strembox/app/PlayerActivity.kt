@@ -2180,7 +2180,7 @@ class PlayerActivity : AppCompatActivity() {
                                 m.setPropertyString("demuxer-lavf-probesize", "1048576")
                                 m.setPropertyString("demuxer-lavf-analyzeduration", "1.5")
                             } else {
-                                m.setPropertyString("demuxer-lavf-probesize", "0")
+                                m.setPropertyString("demuxer-lavf-probesize", "5000000")
                                 m.setPropertyString("demuxer-lavf-analyzeduration", "0")
                             }
                             m.setPropertyString("hwdec", PlayerPrefs.hwdecValue(this))
