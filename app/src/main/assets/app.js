@@ -3015,7 +3015,8 @@ async function loadHomeCatalogsInner(force, gen) {
     };
     const pumpDetail = () => {
       while (detailRunning < 2 && detailQueue.length) {
-        if (gen !== homeLoadGen) { detailQueue.length = 0; return; }
+        if (gen !== homeLoadGen || playerOpen) { detailQueue.length = 0; return; }
+        if (tab !== 'home') { detailQueue.length = 0; return; }
         if (pfPaused()) { pfResumeSoon(); return; }
         const m = detailQueue.shift();
         detailRunning++;
@@ -5018,7 +5019,8 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
     // Loading ends only here, when every addon and CS3 fetch
     // has actually finished (KING 2026-12-23).
     appLog('LINKS', 'stream picker done count=' + streamChoices.length +
-      ' failed=' + errors.length + ' ms=' + (Date.now() - loadStartedAt));
+      ' failed=' + errors.length + ' aborted=' + ctrl.signal.aborted +
+      ' ms=' + (Date.now() - loadStartedAt));
     if (activeStreamAbort === ctrl) {
       activeStreamAbort = null;
       paintSheet();
@@ -5232,6 +5234,7 @@ function buildSeriesLaunchPayload(entry) {
 function decoderSubText() {
   let mode = '';
   try { mode = native?.getDecoderMode?.() || ''; } catch (_) {}
+  if (mode === 'hwplus') return 'Decoder · HW+ (Zero-Copy)';
   if (mode === 'hw') return 'Decoder · HW';
   if (mode === 'sw') return 'Decoder · SW';
   if (mode === 'auto') return 'Decoder · Auto';

@@ -2314,6 +2314,7 @@
           decBtn.hidden = false;
           const actual = state.decoderMode || 'HW';
           const decLabel = state.decoderPick === 'sw' ? 'SW'
+            : state.decoderPick === 'hwplus' ? 'HW+'
             : state.decoderPick === 'hw' ? actual
             : 'Auto · ' + actual;
           if (decBtn.textContent !== decLabel) decBtn.textContent = decLabel;
@@ -2438,6 +2439,7 @@
           const pick = state.decoderPick || 'auto';
           row('Auto — based on source', pick==='auto', ()=>{state.decoderPick='auto';send('decoder',0);syncActions();});
           row('HW — hardware', pick==='hw', ()=>{state.decoderPick='hw';send('decoder',1);syncActions();});
+          row('HW+ — zero-copy (4K)', pick==='hwplus', ()=>{state.decoderPick='hwplus';send('decoder',3);syncActions();});
           row('SW — software', pick==='sw', ()=>{state.decoderPick='sw';send('decoder',2);syncActions();});
         }
         else if(id==='speed')speedRail();

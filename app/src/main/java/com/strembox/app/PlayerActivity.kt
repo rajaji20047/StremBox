@@ -255,9 +255,10 @@ class PlayerActivity : AppCompatActivity() {
         Thread(runnable, "StremBoxProgressSave").apply { isDaemon = true }
     }
     @Volatile private var mpv: MPVLib? = null
-    // Use lighter vo=gpu (OpenGL ES) instead of libplacebo vo=gpu-next
-    // to shrink GPU/FBO/DMA-BUF baseline memory during playback.
-    private val mpvVo = "gpu"
+    // HW+ uses zero-copy vo=mediacodec_embed; Auto/HW/SW use vo=gpu
+    // (OpenGL ES) for full zoom/aspect/subtitle compatibility.
+    @Volatile private var mpvVo = "gpu"
+    @Volatile private var capped4kGen = -1
     @Volatile private var mpvActive = false
     @Volatile private var mpvActiveGen = -1
     @Volatile private var mpvSurfaceReady = false
@@ -1590,8 +1591,17 @@ class PlayerActivity : AppCompatActivity() {
         // dirs let mpv keep its shader cache across starts.
         m.setOptionString("config-dir", filesDir.path)
         m.setOptionString("cache-dir", cacheDir.path)
+        mpvVo = PlayerPrefs.voValue(this)
         val voRc = m.setOptionString("vo", mpvVo)
-        if (voRc != 0) plog("vo=$mpvVo rejected rc=$voRc")
+        if (voRc != 0) {
+            plog("vo=$mpvVo rejected rc=$voRc")
+            if (mpvVo != "gpu") {
+                mpvVo = "gpu"
+                m.setOptionString("vo", "gpu")
+                m.setOptionString("hwdec", "mediacodec-copy")
+                plog("vo fallback to gpu + mediacodec-copy")
+            }
+        }
         m.setOptionString("profile", "fast")
         // Explicit cheap scalers + no peak/tone passes:
         // gfx is the biggest pool at every kill (88MB
@@ -1991,7 +2001,25 @@ class PlayerActivity : AppCompatActivity() {
             }
             when (property) {
                 "dwidth" -> mpvDisplayW = value.toInt()
-                "dheight" -> mpvDisplayH = value.toInt()
+                "dheight" -> {
+                    mpvDisplayH = value.toInt()
+                    // 4K on mediacodec-copy holds ~4x larger RAM frame copies;
+                    // tighten demuxer and decoded-frame queues immediately.
+                    if (mpvDisplayH >= 1440 && mpvHwdecCurrent == "mediacodec-copy" &&
+                        mpvVo == "gpu" && capped4kGen != playbackGeneration
+                    ) {
+                        capped4kGen = playbackGeneration
+                        plog("4k copy-mode tight cap h=$mpvDisplayH")
+                        mpvExec { m ->
+                            try {
+                                m.setPropertyString("demuxer-max-bytes", "4MiB")
+                                m.setPropertyString("demuxer-max-back-bytes", "512KiB")
+                                m.setPropertyString("vd-queue-max-samples", "1")
+                                m.setPropertyString("vd-queue-max-bytes", "4MiB")
+                            } catch (_: Throwable) {}
+                        }
+                    }
+                }
                 "video-params/rotate" -> mpvVideoRotation = value.toInt()
                 else -> return
             }
@@ -2141,12 +2169,14 @@ class PlayerActivity : AppCompatActivity() {
                         }
                     }
                 } else if (value.startsWith("mediacodec") && mpvActive) {
+                    val is4kCopy = mpvDisplayH >= 1440 && value == "mediacodec-copy" && mpvVo == "gpu"
+                    if (is4kCopy) capped4kGen = playbackGeneration
                     mpvExec { m ->
                         try {
-                            m.setPropertyString("demuxer-max-bytes", "8MiB")
-                            m.setPropertyString("demuxer-max-back-bytes", "1MiB")
-                            m.setPropertyString("vd-queue-max-samples", "4")
-                            m.setPropertyString("vd-queue-max-bytes", "8MiB")
+                            m.setPropertyString("demuxer-max-bytes", if (is4kCopy) "4MiB" else "8MiB")
+                            m.setPropertyString("demuxer-max-back-bytes", if (is4kCopy) "512KiB" else "1MiB")
+                            m.setPropertyString("vd-queue-max-samples", if (is4kCopy) "1" else "4")
+                            m.setPropertyString("vd-queue-max-bytes", if (is4kCopy) "4MiB" else "8MiB")
                         } catch (_: Throwable) {}
                     }
                 }
@@ -3974,16 +4004,32 @@ class PlayerActivity : AppCompatActivity() {
             }
 
             "decoder" -> {
+                val prevVo = mpvVo
                 val mode = when (value.roundToInt()) {
                     1 -> PlayerPrefs.DECODER_HW
                     2 -> PlayerPrefs.DECODER_SW
+                    3 -> PlayerPrefs.DECODER_HW_PLUS
                     else -> PlayerPrefs.DECODER_AUTO
                 }
                 PlayerPrefs.setDecoderMode(this, mode)
-                plog("user decoder pick=$mode hwdec=${PlayerPrefs.hwdecValue(this)}")
-                // Live apply: mpv reinitializes the decoder;
-                // the manual pick also sticks on later sources/episodes.
-                if (mpvActive) mpvExec { it.setPropertyString("hwdec", PlayerPrefs.hwdecValue(this)) }
+                val nextVo = PlayerPrefs.voValue(this)
+                val nextHwdec = PlayerPrefs.hwdecValue(this)
+                mpvVo = nextVo
+                plog("user decoder pick=$mode vo=$nextVo hwdec=$nextHwdec")
+                if (mpvActive) {
+                    if (nextVo != prevVo) {
+                        // Switching between vo=gpu and vo=mediacodec_embed needs
+                        // a clean VO + decoder reload at the same position.
+                        val pos = captureCurrentPosition()
+                        mpvExec { m ->
+                            runCatching { m.setPropertyString("vo", nextVo) }
+                            runCatching { m.setPropertyString("hwdec", nextHwdec) }
+                        }
+                        startPlayback(pos)
+                    } else {
+                        mpvExec { it.setPropertyString("hwdec", nextHwdec) }
+                    }
+                }
                 sendState()
             }
 

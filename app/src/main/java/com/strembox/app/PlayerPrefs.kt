@@ -30,25 +30,33 @@ object PlayerPrefs {
 
     const val DECODER_AUTO = "auto"
     const val DECODER_HW = "hw"
+    const val DECODER_HW_PLUS = "hwplus"
     const val DECODER_SW = "sw"
 
-    // KING 2026-12-23: decoder switch Auto / HW / SW.
+    // KING 2026-12-23: decoder switch Auto / HW / HW+ / SW.
     // Auto (default): selects automatically based on the source.
-    // Manual HW/SW pick sticks. Migration from the old Settings
+    // HW+: zero-copy mediacodec_embed for lower 4K RAM usage.
+    // Manual pick sticks. Migration from the old Settings
     // HW switch value: off becomes SW, on becomes Auto.
     fun getDecoderMode(ctx: Context): String {
         val prefs = prefs(ctx, PREFS_NAME)
         val mode = prefs.getString(KEY_DECODER_MODE, null)
-        if (mode == DECODER_AUTO || mode == DECODER_HW || mode == DECODER_SW) return mode
+        if (mode == DECODER_AUTO || mode == DECODER_HW || mode == DECODER_HW_PLUS || mode == DECODER_SW) {
+            return mode
+        }
         return if (prefs.getBoolean(KEY_HW_DECODE_MPV, true)) DECODER_AUTO else DECODER_SW
     }
 
     fun setDecoderMode(ctx: Context, mode: String) {
-        val m = if (mode == DECODER_HW || mode == DECODER_SW) mode else DECODER_AUTO
+        val m = if (mode == DECODER_HW || mode == DECODER_HW_PLUS || mode == DECODER_SW) {
+            mode
+        } else {
+            DECODER_AUTO
+        }
         prefs(ctx, PREFS_NAME)
             .edit()
             .putString(KEY_DECODER_MODE, m)
-            // Settings HW switch sync: off for SW, on for Auto/HW.
+            // Settings HW switch sync: off for SW, on for Auto/HW/HW+.
             .putBoolean(KEY_HW_DECODE_MPV, m != DECODER_SW)
             .commit()
     }
@@ -60,15 +68,19 @@ object PlayerPrefs {
     }
 
     // mpv hwdec value for the picked mode.
-    // On vo=gpu/gpu-next, zero-copy "mediacodec" always fails with
-    // "Both surface and native_window are NULL" before falling back
-    // to mediacodec-copy; picking mediacodec-copy directly avoids
-    // that wasted codec init/teardown while still falling back to SW
-    // automatically if a codec is unsupported.
+    // HW+ uses vo=mediacodec_embed with true zero-copy "mediacodec"
+    // to cut 4K frame-copy RAM overhead; Auto/HW stay on vo=gpu with
+    // "mediacodec-copy" for full zoom/aspect/subtitle compatibility.
     fun hwdecValue(ctx: Context): String = when (getDecoderMode(ctx)) {
+        DECODER_HW_PLUS -> "mediacodec"
         DECODER_HW -> "mediacodec-copy"
         DECODER_SW -> "no"
         else -> "mediacodec-copy"
+    }
+
+    fun voValue(ctx: Context): String = when (getDecoderMode(ctx)) {
+        DECODER_HW_PLUS -> "mediacodec_embed"
+        else -> "gpu"
     }
 
     private const val KEY_LAST_VOLUME = "lastVolumePct"
