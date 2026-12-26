@@ -177,6 +177,7 @@ object PlayerPrefs {
         url: String = "",
         label: String = "",
         updateLastLink: Boolean = true,
+        allowNearZeroReset: Boolean = false,
     ) {
         if (key.isBlank()) return
         if (updateLastLink && url.isNotBlank()) saveLastLink(ctx, key, url, label)
@@ -188,16 +189,24 @@ object PlayerPrefs {
             } catch (_: Throwable) {
                 JSONObject()
             }
-            if (durationMs > 0L) {
-                val pct = (positionMs.toDouble() / durationMs.toDouble()).coerceIn(0.0, 1.0)
-                if (pct >= 0.96) {
+            val prevSec = existing.optDouble("t", 0.0)
+            val prevDurSec = existing.optDouble("d", 0.0)
+            val effectiveDurMs = if (durationMs > 0L) durationMs else (prevDurSec * 1000.0).toLong()
+            if (effectiveDurMs > 0L) {
+                val pct = (positionMs.toDouble() / effectiveDurMs.toDouble()).coerceIn(0.0, 1.0)
+                if (effectiveDurMs > 60_000L && pct >= 0.96) {
                     prefs.edit().remove(key).commit()
                     return
                 }
-                existing
-                    .put("t", positionMs / 1000.0)
-                    .put("d", durationMs / 1000.0)
-                    .put("p", pct)
+                if (positionMs >= 3000L || allowNearZeroReset || prevSec < 3.0) {
+                    existing
+                        .put("t", positionMs / 1000.0)
+                        .put("d", effectiveDurMs / 1000.0)
+                        .put("p", pct)
+                }
+            } else if (positionMs >= 3000L || allowNearZeroReset) {
+                // Save seek position even before duration is reported (loading/switch/reconnect).
+                existing.put("t", positionMs / 1000.0)
             }
             existing
                 .put("title", title.ifBlank { existing.optString("title", "") })
@@ -207,6 +216,16 @@ object PlayerPrefs {
                 .put("started", true)
                 .put("at", System.currentTimeMillis())
             prefs.edit().putString(key, existing.toString()).commit()
+        }
+    }
+
+    fun hasProgress(ctx: Context, key: String): Boolean {
+        if (key.isBlank()) return false
+        val raw = prefs(ctx, PROGRESS_NAME).getString(key, null) ?: return false
+        return try {
+            JSONObject(raw).has("t")
+        } catch (_: Throwable) {
+            false
         }
     }
 

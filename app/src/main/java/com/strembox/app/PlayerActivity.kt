@@ -390,12 +390,13 @@ class PlayerActivity : AppCompatActivity() {
             return
         }
 
-        // Resume point travels with the launch intent as well as
-        // prefs, so a prefs read race can never start from 0.
-        pendingResumeMs = max(
-            intent.getLongExtra(EXTRA_RESUME_MS, 0L),
-            PlayerPrefs.getPositionMs(this, streamKey),
-        )
+        // Prefer PlayerPrefs whenever an entry exists so a backward seek
+        // is never jumped forward by a stale intent EXTRA_RESUME_MS.
+        pendingResumeMs = if (PlayerPrefs.hasProgress(this, streamKey)) {
+            PlayerPrefs.getPositionMs(this, streamKey)
+        } else {
+            intent.getLongExtra(EXTRA_RESUME_MS, 0L)
+        }
         PlayerLogs.log(
             "APP",
             "session start title=\"${streamTitle.take(80)}\" source=${PlayerLogs.safeUrl(streamUrl)} " +
@@ -1901,7 +1902,10 @@ class PlayerActivity : AppCompatActivity() {
                 lastKnownVideoRatio =
                     mpvDisplayW.toFloat() / mpvDisplayH.toFloat()
             }
-            handler.post { applyFreezeAspect() }
+            handler.post {
+                applyFreezeAspect()
+                applyZoom()
+            }
         }
 
         override fun eventProperty(property: String, value: Double) {
@@ -2005,7 +2009,12 @@ class PlayerActivity : AppCompatActivity() {
                     isBuffering = value
                     handler.post {
                         if (!destroyed && mpvActiveGen == playbackGeneration) {
-                            if (value) captureFreezeNow()
+                            if (value) {
+                                captureFreezeNow()
+                                if (hasReportedStart && lastPositionMs >= 3000L) {
+                                    saveCurrentProgress(capture = false, async = true, updateLastLink = false)
+                                }
+                            }
                             overlayBuffering(value && !userPaused)
                             syncFreezeFrame()
                         }
@@ -2421,45 +2430,67 @@ class PlayerActivity : AppCompatActivity() {
     private fun applyMpvAspect() {
         if (!mpvActive) return
         val mode = formatMode % 5
+        val viewScaled = mpvVo == "mediacodec_embed"
         mpvExec { m ->
-            when (mode) {
-                0 -> {
-                    m.setPropertyString("video-aspect-override", "no")
-                    m.setPropertyDouble("panscan", 0.0)
-                    m.setPropertyString("keepaspect", "yes")
-                }
-                1 -> {
-                    m.setPropertyString("video-aspect-override", "no")
-                    m.setPropertyDouble("panscan", 1.0)
-                    m.setPropertyString("keepaspect", "yes")
-                }
-                2 -> {
-                    m.setPropertyString("video-aspect-override", "no")
-                    m.setPropertyDouble("panscan", 0.0)
-                    m.setPropertyString("keepaspect", "no")
-                }
-                3 -> {
-                    m.setPropertyString("video-aspect-override", "16:9")
-                    m.setPropertyDouble("panscan", 0.0)
-                    m.setPropertyString("keepaspect", "yes")
-                }
-                4 -> {
-                    m.setPropertyString("video-aspect-override", "4:3")
-                    m.setPropertyDouble("panscan", 0.0)
-                    m.setPropertyString("keepaspect", "yes")
+            if (viewScaled) {
+                // Keep mediacodec_embed at clean baseline fit; View transform handles all modes at 0 extra RAM.
+                m.setPropertyString("video-aspect-override", "no")
+                m.setPropertyDouble("panscan", 0.0)
+                m.setPropertyString("keepaspect", "yes")
+            } else {
+                when (mode) {
+                    0 -> {
+                        m.setPropertyString("video-aspect-override", "no")
+                        m.setPropertyDouble("panscan", 0.0)
+                        m.setPropertyString("keepaspect", "yes")
+                    }
+                    1 -> {
+                        m.setPropertyString("video-aspect-override", "no")
+                        m.setPropertyDouble("panscan", 1.0)
+                        m.setPropertyString("keepaspect", "yes")
+                    }
+                    2 -> {
+                        m.setPropertyString("video-aspect-override", "no")
+                        m.setPropertyDouble("panscan", 0.0)
+                        m.setPropertyString("keepaspect", "no")
+                    }
+                    3 -> {
+                        m.setPropertyString("video-aspect-override", "16:9")
+                        m.setPropertyDouble("panscan", 0.0)
+                        m.setPropertyString("keepaspect", "yes")
+                    }
+                    4 -> {
+                        m.setPropertyString("video-aspect-override", "4:3")
+                        m.setPropertyDouble("panscan", 0.0)
+                        m.setPropertyString("keepaspect", "yes")
+                    }
                 }
             }
         }
+        handler.post { applyZoom() }
     }
 
     // Zoom scales the video container AND the freeze/poster
     // frame above it: scaling only the container left the
     // freeze frame unzoomed, so pinch during loading/pause
     // looked dead and then jumped when the frame faded.
-    // Pan is a fraction of the view size, clamped so the
-    // cropped edges are reachable but never past them.
+    // On HW+ (mediacodec_embed), aspect modes (Fill/Stretch/16:9/4:3)
+    // are also applied via View scaleX/scaleY at zero extra GPU RAM.
     private fun applyZoom() {
         if (!::videoContainer.isInitialized) return
+        if (isInPictureInPictureMode) {
+            videoContainer.scaleX = 1f
+            videoContainer.scaleY = 1f
+            videoContainer.translationX = 0f
+            videoContainer.translationY = 0f
+            if (::freezeView.isInitialized) {
+                freezeView.scaleX = 1f
+                freezeView.scaleY = 1f
+                freezeView.translationX = 0f
+                freezeView.translationY = 0f
+            }
+            return
+        }
         val z = zoomScale.coerceIn(1f, 3f)
         zoomScale = z
         if (z <= 1.001f) {
@@ -2469,16 +2500,48 @@ class PlayerActivity : AppCompatActivity() {
         val maxFrac = (z - 1f) / 2f
         panXFrac = panXFrac.coerceIn(-maxFrac, maxFrac)
         panYFrac = panYFrac.coerceIn(-maxFrac, maxFrac)
-        val views = if (::freezeView.isInitialized) {
-            listOf(videoContainer, freezeView)
-        } else {
-            listOf(videoContainer)
+
+        var ax = 1f
+        var ay = 1f
+        if (mpvVo == "mediacodec_embed") {
+            val cw = videoContainer.width.takeIf { it > 0 } ?: root.width
+            val ch = videoContainer.height.takeIf { it > 0 } ?: root.height
+            val rawW = if (mpvVideoRotation % 180 != 0) mpvDisplayH else mpvDisplayW
+            val rawH = if (mpvVideoRotation % 180 != 0) mpvDisplayW else mpvDisplayH
+            val videoAR = if (rawW > 0 && rawH > 0) rawW.toFloat() / rawH.toFloat() else lastKnownVideoRatio
+            if (cw > 0 && ch > 0 && videoAR > 0f) {
+                val screenAR = cw.toFloat() / ch.toFloat()
+                when (formatMode % 5) {
+                    1 -> { // Fill (uniform cover)
+                        val cover = if (videoAR >= screenAR) videoAR / screenAR else screenAR / videoAR
+                        ax = cover
+                        ay = cover
+                    }
+                    2 -> { // Stretch
+                        if (videoAR >= screenAR) ay = videoAR / screenAR
+                        else ax = screenAR / videoAR
+                    }
+                    3, 4 -> { // 16:9 or 4:3
+                        val targetAR = if (formatMode % 5 == 3) 16f / 9f else 4f / 3f
+                        val fitW = if (videoAR >= screenAR) 1f else videoAR / screenAR
+                        val fitH = if (videoAR >= screenAR) screenAR / videoAR else 1f
+                        val tgtW = if (targetAR >= screenAR) 1f else targetAR / screenAR
+                        val tgtH = if (targetAR >= screenAR) screenAR / targetAR else 1f
+                        ax = (tgtW / fitW).coerceIn(0.25f, 4f)
+                        ay = (tgtH / fitH).coerceIn(0.25f, 4f)
+                    }
+                }
+            }
         }
-        for (view in views) {
-            view.scaleX = z
-            view.scaleY = z
-            view.translationX = panXFrac * view.width
-            view.translationY = panYFrac * view.height
+        videoContainer.scaleX = ax * z
+        videoContainer.scaleY = ay * z
+        videoContainer.translationX = panXFrac * videoContainer.width
+        videoContainer.translationY = panYFrac * videoContainer.height
+        if (::freezeView.isInitialized) {
+            freezeView.scaleX = z
+            freezeView.scaleY = z
+            freezeView.translationX = panXFrac * freezeView.width
+            freezeView.translationY = panYFrac * freezeView.height
         }
     }
 
@@ -2942,7 +3005,7 @@ class PlayerActivity : AppCompatActivity() {
                         }
                     }
                     if (hasReportedStart && !userPaused && lastPositionMs > 3000L &&
-                        now - lastProgressSaveAtMs >= 10_000L
+                        now - lastProgressSaveAtMs >= 3_000L
                     ) {
                         lastProgressSaveAtMs = now
                         saveCurrentProgress(capture = true, async = true, updateLastLink = false)
@@ -3269,6 +3332,7 @@ class PlayerActivity : AppCompatActivity() {
         capture: Boolean = true,
         async: Boolean = false,
         updateLastLink: Boolean = true,
+        allowNearZeroReset: Boolean = false,
     ) {
         if (capture) captureCurrentPosition()
         val key = streamKey
@@ -3278,12 +3342,11 @@ class PlayerActivity : AppCompatActivity() {
         val poster = streamPoster
         val url = streamUrl
         val label = activeSourceLabel()
-        val started = hasReportedStart
         val appCtx = applicationContext
         val write = Runnable {
-            // Never overwrite a real saved resume position with 0s if user exited while still loading.
+            // Never overwrite a real saved resume position with <3s unless explicitly requested.
             val existingMs = PlayerPrefs.getPositionMs(appCtx, key)
-            if (!started && posMs < 3000L && existingMs >= 3000L) {
+            if (!allowNearZeroReset && posMs < 3000L && existingMs >= 3000L) {
                 return@Runnable
             }
             PlayerPrefs.saveProgress(
@@ -3296,6 +3359,7 @@ class PlayerActivity : AppCompatActivity() {
                 url,
                 label,
                 updateLastLink,
+                allowNearZeroReset,
             )
         }
         if (async) {
@@ -3352,8 +3416,10 @@ class PlayerActivity : AppCompatActivity() {
         // PiP window shows only the video; never the freeze frame.
         if (isInPictureInPictureMode) {
             hideFreezeFrame()
+            applyZoom()
         } else {
             syncFreezeFrame()
+            applyZoom()
             if (overlayReady) sendState()
         }
     }
@@ -3749,11 +3815,14 @@ class PlayerActivity : AppCompatActivity() {
                 }
                 if (isBuffering) showFreezeFrame() else hideFreezeFrame()
                 lastPositionMs = targetMs
-                // Remember the seek target at once: the 5s ticker
-                // save meant an auto-close right after a seek
-                // reopened at the pre-seek position.
-                if (hasReportedStart && targetMs > 3000L) {
-                    saveCurrentProgress(capture = false)
+                // Remember the seek target at once (even before first frame or on backward seeks).
+                if (targetMs >= 3000L || hasReportedStart) {
+                    saveCurrentProgress(
+                        capture = false,
+                        async = false,
+                        updateLastLink = false,
+                        allowNearZeroReset = hasReportedStart && targetMs < 3000L,
+                    )
                 }
                 sendState()
             }
@@ -3893,6 +3962,7 @@ class PlayerActivity : AppCompatActivity() {
                         // Switching between vo=gpu and vo=mediacodec_embed needs
                         // a clean VO + decoder reload at the same position.
                         val pos = captureCurrentPosition()
+                        saveCurrentProgress(capture = false)
                         mpvExec { m ->
                             runCatching { m.setPropertyString("vo", nextVo) }
                             runCatching { m.setPropertyString("hwdec", nextHwdec) }
