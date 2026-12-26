@@ -117,13 +117,40 @@ const Stremio = (() => {
     if (!u) return '';
     if (/^stremio:\/\//i.test(u)) u = 'https://' + u.slice(10);
     if (!/^https?:\/\//i.test(u)) u = 'https://' + u;
-    u = u.replace(/[#?].*$/, '').replace(/\/+$/, '');
-    if (!u.endsWith('/manifest.json')) u += '/manifest.json';
-    return u;
+    u = u.replace(/#.*$/, '');
+    const qIdx = u.indexOf('?');
+    const query = qIdx >= 0 ? u.slice(qIdx) : '';
+    let pathPart = (qIdx >= 0 ? u.slice(0, qIdx) : u).replace(/\/+$/, '');
+    if (!pathPart.endsWith('/manifest.json')) pathPart += '/manifest.json';
+    return pathPart + query;
   }
 
   function addonBaseUrl(manifestUrl) {
-    return String(manifestUrl || '').replace(/\/manifest\.json$/i, '').replace(/\/+$/, '');
+    return String(manifestUrl || '').replace(/[#?].*$/, '').replace(/\/manifest\.json$/i, '').replace(/\/+$/, '');
+  }
+
+  function addonQuery(addon) {
+    const u = String(addon?.url || '');
+    const qIdx = u.indexOf('?');
+    return qIdx >= 0 ? u.slice(qIdx).replace(/#.*$/, '') : '';
+  }
+
+  function buildAddonUrl(addon, path) {
+    const base = addonBaseUrl(addon?.baseUrl || addon?.url);
+    const p = String(path || '').startsWith('/') ? String(path) : '/' + String(path || '');
+    return `${base}${p}${addonQuery(addon)}`;
+  }
+
+  function resolveAddonAssetUrl(raw, baseUrl) {
+    const u = String(raw || '').trim();
+    if (!u) return '';
+    if (/^https?:\/\//i.test(u)) return u;
+    if (u.startsWith('//')) return 'https:' + u;
+    try {
+      return new URL(u, String(baseUrl || '').replace(/\/+$/, '') + '/').href;
+    } catch (_) {
+      return u;
+    }
   }
 
   function resourceNames(addon) {
@@ -282,8 +309,9 @@ const Stremio = (() => {
     const first = fetchJson(manifestUrl, 15000, { deadlineAt, dedupe: false });
     const hedged = new Promise((resolve, reject) => {
       let settled = false;
-      const win = (v) => { if (!settled) { settled = true; resolve(v); } };
-      const lose = (e) => { if (!settled) { settled = true; reject(e); } };
+      let hedgeTimer = 0;
+      const win = (v) => { if (!settled) { settled = true; clearTimeout(hedgeTimer); resolve(v); } };
+      const lose = (e) => { if (!settled) { settled = true; clearTimeout(hedgeTimer); reject(e); } };
       first.then(win, (e) => {
         // Fast definitive failure: no point waiting for the
         // hedge timer, surface it now.
@@ -291,7 +319,7 @@ const Stremio = (() => {
         else second.then(win, lose);
       });
       const second = new Promise((res2, rej2) => {
-        setTimeout(() => {
+        hedgeTimer = setTimeout(() => {
           if (settled) { rej2(new Error('superseded')); return; }
           fetchJson(manifestUrl, Math.max(1, deadlineAt - Date.now()),
             { deadlineAt, dedupe: false }).then(res2, rej2);
@@ -317,6 +345,7 @@ const Stremio = (() => {
       resources: Array.isArray(m.resources) ? m.resources : [],
       types: Array.isArray(m.types) ? m.types : [],
       idPrefixes: Array.isArray(m.idPrefixes) ? m.idPrefixes : null,
+      configurationRequired: !!m.behaviorHints?.configurationRequired,
       // If one manifest repeats a catalog (type + id), keep
       // only the first, so no duplicate row forms.
       catalogs: (() => {
@@ -370,7 +399,7 @@ const Stremio = (() => {
       }
     }
     const suffix = parts.length ? '/' + parts.join('&') : '';
-    return `${addon.baseUrl}/catalog/${encodeURIComponent(type)}/${encodeURIComponent(catalogId)}${suffix}.json`;
+    return buildAddonUrl(addon, `/catalog/${encodeURIComponent(type)}/${encodeURIComponent(catalogId)}${suffix}.json`);
   }
 
   async function fetchCatalog(addon, type, catalogId, extraObj = null, useCache = true) {
@@ -396,7 +425,15 @@ const Stremio = (() => {
     // Each title (type + id) once per row; if the addon
     // sends duplicates keep the first, order stays as-is.
     const seenMeta = new Set();
-    const metas = (Array.isArray(data?.metas) ? data.metas : []).filter((m) => {
+    const metas = (Array.isArray(data?.metas) ? data.metas : []).map((m) => {
+      if (!m) return null;
+      const poster = resolveAddonAssetUrl(m.poster, addon.baseUrl);
+      const background = resolveAddonAssetUrl(m.background, addon.baseUrl);
+      const logo = resolveAddonAssetUrl(m.logo, addon.baseUrl);
+      return (poster !== (m.poster || '') || background !== (m.background || '') || logo !== (m.logo || ''))
+        ? { ...m, poster, background, logo }
+        : m;
+    }).filter((m) => {
       if (!m || !m.id || !m.name) return false;
       // Dead title: no poster/background fetched = not shown
       // in the row (KING 2026-12-22).
@@ -1152,28 +1189,36 @@ const Stremio = (() => {
     if (hit && (!hit.expiresAt || Date.now() < hit.expiresAt)) return hit.poster;
     if (customPosterInflight.has(ck)) return customPosterInflight.get(ck);
     const task = (async () => {
-      const attempts = [];
+      const slots = [];
       for (const cid of ids) {
         for (const addon of customMetaAddons(addons, type, cid)) {
-          attempts.push((async () => {
+          slots.push((async () => {
             const urls = [...new Set([
-              `${addon.baseUrl}/meta/${encodeURIComponent(type)}/${cid}.json`,
-              `${addon.baseUrl}/meta/${encodeURIComponent(type)}/${encodeURIComponent(cid)}.json`,
+              buildAddonUrl(addon, `/meta/${encodeURIComponent(type)}/${cid}.json`),
+              buildAddonUrl(addon, `/meta/${encodeURIComponent(type)}/${encodeURIComponent(cid)}.json`),
             ])];
             for (const u of urls) {
               try {
                 const data = await fetchJson(u, 6000);
-                const poster = data?.meta?.poster;
-                if (typeof poster === 'string' && /^https?:\/\//i.test(poster)) return poster;
+                const poster = resolveAddonAssetUrl(data?.meta?.poster, addon.baseUrl);
+                if (poster && /^https?:\/\//i.test(poster)) return poster;
               } catch (_) {}
             }
-            throw new Error('no custom poster');
+            return '';
           })());
         }
       }
-      if (!attempts.length) return '';
+      if (!slots.length) return '';
+      // Wait for all custom meta attempts so addon list order
+      // is respected instead of letting the fastest plain poster win.
+      const results = await Promise.allSettled(slots);
       let poster = '';
-      try { poster = await Promise.any(attempts); } catch (_) { poster = ''; }
+      for (const res of results) {
+        if (res.status === 'fulfilled' && res.value) {
+          poster = res.value;
+          break;
+        }
+      }
       cacheSet(customPosterCache, ck, {
         at: Date.now(),
         poster,
@@ -1387,12 +1432,14 @@ const Stremio = (() => {
       // Strict (CS3 id): addon meta won't exist for this id,
       // so no pointless wait.
       if (opts.strict) return null;
-      const eligible = addons.filter((a) => addonSupports(a, 'meta', type, id));
+      // Skip Cinemeta here: imdbFetch() already queries v3-cinemeta in parallel.
+      const eligible = addons.filter((a) => isCustomMetaAddon(a) && addonSupports(a, 'meta', type, id));
+      if (!eligible.length) return null;
       const attempts = eligible.map(async (addon) => {
-        const urls = [
-          `${addon.baseUrl}/meta/${encodeURIComponent(type)}/${id}.json`,
-          `${addon.baseUrl}/meta/${encodeURIComponent(type)}/${encodeURIComponent(id)}.json`,
-        ];
+        const urls = [...new Set([
+          buildAddonUrl(addon, `/meta/${encodeURIComponent(type)}/${id}.json`),
+          buildAddonUrl(addon, `/meta/${encodeURIComponent(type)}/${encodeURIComponent(id)}.json`),
+        ])];
         for (const u of urls) {
           try {
             const data = await fetchJson(u, 8000);
@@ -1637,23 +1684,119 @@ const Stremio = (() => {
   }
 
   function buildStreamUrlCandidates(addon, type, stremioId, fallbackImdbId) {
-    const base = addonBaseUrl(addon.baseUrl || addon.url);
     const ids = buildStreamIdCandidates(type, stremioId, fallbackImdbId);
     const urls = [];
     // Literal ids first (primary, then IMDb fallback), encoded
     // spellings after: a slow empty primary must not burn the
     // deadline before the fallback id is ever queried.
-    for (const sid of ids) urls.push(`${base}/stream/${type}/${sid}.json`);
+    for (const sid of ids) urls.push(buildAddonUrl(addon, `/stream/${type}/${sid}.json`));
     for (const sid of ids) {
       if (sid.includes(':')) {
-        urls.push(`${base}/stream/${type}/${encodeURIComponent(sid)}.json`);
+        urls.push(buildAddonUrl(addon, `/stream/${type}/${encodeURIComponent(sid)}.json`));
       }
     }
     return [...new Set(urls)];
   }
 
+  function hasSubtitleAddon(addons) {
+    return (addons || []).some((a) => a && a.enabled !== false &&
+      (Array.isArray(a.resources)
+        ? a.resources.some((r) => r === 'subtitles' || (r && r.name === 'subtitles'))
+        : false));
+  }
+
+  async function fetchSubtitlesFromAddons(addons, type, idOrIds) {
+    if (!hasSubtitleAddon(addons)) return [];
+    const ids = [...new Set((Array.isArray(idOrIds) ? idOrIds : [idOrIds])
+      .map((x) => String(x || '').trim()).filter(Boolean))];
+    if (!ids.length) return [];
+    const attempts = [];
+    for (const addon of (addons || [])) {
+      if (!addon || addon.enabled === false) continue;
+      for (const sid of ids) {
+        if (!addonSupports(addon, 'subtitles', type, sid)) continue;
+        attempts.push((async () => {
+          const urls = [...new Set([
+            buildAddonUrl(addon, `/subtitles/${encodeURIComponent(type)}/${sid}.json`),
+            buildAddonUrl(addon, `/subtitles/${encodeURIComponent(type)}/${encodeURIComponent(sid)}.json`),
+          ])];
+          for (const u of urls) {
+            try {
+              const data = await fetchJson(u, 6000, { retries: 0 });
+              if (Array.isArray(data?.subtitles) && data.subtitles.length) {
+                return data.subtitles
+                  .map((x) => ({
+                    lang: String(x?.lang || x?.name || addon.name || 'Subtitle'),
+                    url: resolveAddonAssetUrl(x?.url, addon.baseUrl),
+                  }))
+                  .filter((x) => x.url && /^https?:\/\//i.test(x.url));
+              }
+            } catch (_) {}
+          }
+          return [];
+        })());
+      }
+    }
+    if (!attempts.length) return [];
+    const settled = await Promise.allSettled(attempts);
+    const out = [];
+    const seen = new Set();
+    for (const res of settled) {
+      if (res.status !== 'fulfilled') continue;
+      for (const sub of res.value) {
+        if (seen.has(sub.url)) continue;
+        seen.add(sub.url);
+        out.push(sub);
+        if (out.length >= 20) return out;
+      }
+    }
+    return out;
+  }
+
   const streamInflight = new Map();
   const streamFetchGen = new Map();
+  function attachStreamSignal(entry, signal) {
+    if (!signal) {
+      entry.refs++;
+      return entry.promise;
+    }
+    if (signal.aborted) {
+      if (entry.refs === 0) {
+        entry.ctrl.abort();
+        if (streamInflight.get(entry.key) === entry) streamInflight.delete(entry.key);
+      }
+      return Promise.reject(new DOMException('Aborted', 'AbortError'));
+    }
+    entry.refs++;
+    return new Promise((resolve, reject) => {
+      let done = false;
+      const onAbort = () => {
+        if (done) return;
+        done = true;
+        entry.refs--;
+        if (entry.refs <= 0) {
+          entry.ctrl.abort();
+          if (streamInflight.get(entry.key) === entry) streamInflight.delete(entry.key);
+        }
+        reject(new DOMException('Aborted', 'AbortError'));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      entry.promise.then(
+        (v) => {
+          if (done) return;
+          done = true;
+          signal.removeEventListener('abort', onAbort);
+          resolve(v);
+        },
+        (e) => {
+          if (done) return;
+          done = true;
+          signal.removeEventListener('abort', onAbort);
+          reject(e);
+        },
+      );
+    });
+  }
   async function fetchStreamsFromAddon(addon, type, stremioId, opts = {}) {
     const streamsStartedAt = Date.now();
     const force = !!opts.force;
@@ -1676,16 +1819,10 @@ const Stremio = (() => {
           return { addonName: addon.name, streams: [], cached: true };
         }
       }
-      // Picker + auto-play / double tap share one fetch; one
-      // caller aborting does not kill the shared request.
+      // Picker + auto-play / double tap share one fetch; underlying
+      // HTTP calls only abort when ALL callers abort.
       if (streamInflight.has(cacheKey)) {
-        const shared = streamInflight.get(cacheKey);
-        if (!signal) return shared;
-        return Promise.race([shared, new Promise((_, rej) => {
-          if (signal.aborted) rej(new DOMException('Aborted', 'AbortError'));
-          else signal.addEventListener('abort', () =>
-            rej(new DOMException('Aborted', 'AbortError')), { once: true });
-        })]);
+        return attachStreamSignal(streamInflight.get(cacheKey), signal);
       }
     }
     const gen = (streamFetchGen.get(cacheKey) || 0) + 1;
@@ -1702,6 +1839,7 @@ const Stremio = (() => {
       cacheSet(streamCache, cacheKey,
         { at: Date.now(), streams, error }, 60);
     };
+    const ctrl = new AbortController();
     const task = (async () => {
       // Poori links, fetching beech me band nahi (KING
       // 2026-12-24): the old fetch stopped at the first id
@@ -1716,23 +1854,24 @@ const Stremio = (() => {
       // transient failure is never negative-cached.
       const DEADLINE_MS = 60000;
       const startedAt = Date.now();
-      const base = addonBaseUrl(addon.baseUrl || addon.url);
       const ids = buildStreamIdCandidates(type, stremioId, fallbackImdb);
       let lastErr = null;
       let anySuccess = false;
       const fetchSpelling = async (url) => {
         for (let attempt = 0; attempt < 2; attempt++) {
+          if (ctrl.signal.aborted) return null;
           const remaining = DEADLINE_MS - (Date.now() - startedAt);
           if (remaining < 1500) break;
           try {
             // dedupe off: a refresh must not join the old
             // in-flight fetch and inherit its burned budget.
             const data = await fetchJson(url, Math.min(30000, remaining),
-              { retries: 0, deadlineAt: startedAt + DEADLINE_MS, dedupe: false });
+              { retries: 0, deadlineAt: startedAt + DEADLINE_MS, dedupe: false, signal: ctrl.signal });
             anySuccess = true;
             const rawList = Array.isArray(data?.streams) ? data.streams : [];
             return rawList.map(sanitizeStream).filter(Boolean);
           } catch (e) {
+            if (ctrl.signal.aborted) return null;
             const status = Number(e?.status) || 0;
             const transient = e?.name === 'AbortError' || status === 408 ||
               status === 429 || status >= 500 ||
@@ -1747,12 +1886,13 @@ const Stremio = (() => {
         return null;
       };
       const fetchId = async (sid) => {
-        const spellings = [`${base}/stream/${type}/${sid}.json`];
+        const spellings = [buildAddonUrl(addon, `/stream/${type}/${sid}.json`)];
         if (sid.includes(':')) {
-          spellings.push(`${base}/stream/${type}/${encodeURIComponent(sid)}.json`);
+          spellings.push(buildAddonUrl(addon, `/stream/${type}/${encodeURIComponent(sid)}.json`));
         }
         let best = null;
         for (const url of spellings) {
+          if (ctrl.signal.aborted) break;
           const clean = await fetchSpelling(url);
           if (!clean) continue;
           if (clean.some((s) => s.url || s.infoHash || s.ytId)) return clean;
@@ -1763,6 +1903,7 @@ const Stremio = (() => {
         return best || [];
       };
       const lists = await Promise.all(ids.map(fetchId));
+      if (ctrl.signal.aborted) throw new DOMException('Aborted', 'AbortError');
       const merged = [];
       const seen = new Set();
       for (const list of lists) {
@@ -1803,16 +1944,12 @@ const Stremio = (() => {
       }
       throw err;
     })();
-    streamInflight.set(cacheKey, task);
+    const entry = { key: cacheKey, promise: task, ctrl, refs: 0 };
+    streamInflight.set(cacheKey, entry);
     task.finally(() => {
-      if (streamInflight.get(cacheKey) === task) streamInflight.delete(cacheKey);
+      if (streamInflight.get(cacheKey) === entry) streamInflight.delete(cacheKey);
     }).catch(() => {});
-    if (!signal) return task;
-    return Promise.race([task, new Promise((_, rej) => {
-      if (signal.aborted) rej(new DOMException('Aborted', 'AbortError'));
-      else signal.addEventListener('abort', () =>
-        rej(new DOMException('Aborted', 'AbortError')), { once: true });
-    })]);
+    return attachStreamSignal(entry, signal);
   }
 
   function buildMagnet(s, dn) {
@@ -1923,6 +2060,8 @@ const Stremio = (() => {
     flushMetaCache,
     yearHint,
     fetchStreamsFromAddon,
+    hasSubtitleAddon,
+    fetchSubtitlesFromAddons,
     buildMagnet,
     streamFormatBadges,
     clearCaches,

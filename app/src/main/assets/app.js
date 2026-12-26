@@ -4615,10 +4615,32 @@ async function pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, o
     ...tail.filter((e) => !isCamStream(e.stream)),
     ...tail.filter((e) => isCamStream(e.stream)),
   ]);
+  const addonSubsP = Stremio.hasSubtitleAddon(S.addons)
+    ? Stremio.fetchSubtitlesFromAddons(
+        S.addons.filter((a) => a.enabled !== false),
+        mediaType,
+        [stremioId, imdbId].filter(Boolean),
+      ).catch(() => [])
+    : Promise.resolve([]);
   await Promise.race([
     metaPromise,
     new Promise((r) => setTimeout(r, 800)),
   ]);
+  const addonSubs = await Promise.race([
+    addonSubsP,
+    new Promise((r) => setTimeout(() => r([]), 1200)),
+  ]);
+  if (addonSubs.length && streamChoices.length) {
+    const first = streamChoices[0];
+    if (first?.stream) {
+      const existing = Array.isArray(first.stream.subtitles) ? first.stream.subtitles : [];
+      const seenSub = new Set(existing.map((x) => x?.url).filter(Boolean));
+      first.stream.subtitles = [
+        ...existing,
+        ...addonSubs.filter((x) => x?.url && !seenSub.has(x.url)),
+      ].slice(0, 20);
+    }
+  }
   launchStream(0);
 }
 
@@ -5633,18 +5655,24 @@ function openAddonsPage() {
         // entries clear along too, place stays the same.
         S.addons = S.addons.filter((a, i) => i === existing || !sameAddon(a, addon));
         S.addons[existing] = addon;
-        notify('Updated ' + addon.name);
+        notify(addon.configurationRequired
+          ? 'Updated ' + addon.name + ' (needs setup in browser)'
+          : 'Updated ' + addon.name);
         appLog('ADDON', 'updated ' + addon.name);
       } else {
         S.addons.push(addon);
-        notify('Added ' + addon.name);
+        notify(addon.configurationRequired
+          ? 'Added ' + addon.name + ' (needs setup in browser)'
+          : 'Added ' + addon.name);
         appLog('ADDON', 'added ' + addon.name);
       }
       save();
       Stremio.clearCaches();
       customPosterTried.clear();
       inp.value = '';
-      msg.textContent = 'Installed: ' + addon.name;
+      msg.textContent = addon.configurationRequired
+        ? 'Installed: ' + addon.name + ' — this addon requires configuration before it returns items.'
+        : 'Installed: ' + addon.name;
       renderAddonsList(layer);
       loadHomeCatalogs(true);
     } catch (e) {
