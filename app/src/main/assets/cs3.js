@@ -2074,10 +2074,14 @@ const Cs3 = (() => {
     return out;
   }
 
+  function cancelPrefetch() {
+    try { native?.cs3Call?.('pf-cancel-' + (++seq), JSON.stringify({ op: 'cancelPrefetch' })); } catch (_) {}
+  }
+
   return {
     call, state, installed, allInstalled, activePlugin, addRepo, refreshRepos, removeRepo, pluginRepos, canonicalRepoUrl, dedupeRepos, dedupePlugins,
     installPlugin, removePlugin, homeRows, homeRowPage, searchAll, searchActive,
-    loadDetail, flushDetailCache, linkEntries, mergedEntries, crossEntries, getCrossLaunch, toItem, cleanItems, clearCaches, trimMemory, providersOf, providersFresh, warmSwitch, cachedHomeRows, providerEnabled, activeProvider, normName, normId, dedupeProviders, providerOn,
+    loadDetail, flushDetailCache, linkEntries, mergedEntries, crossEntries, getCrossLaunch, toItem, cleanItems, clearCaches, trimMemory, cancelPrefetch, providersOf, providersFresh, warmSwitch, cachedHomeRows, providerEnabled, activeProvider, normName, normId, dedupeProviders, providerOn,
   };
 })();
 

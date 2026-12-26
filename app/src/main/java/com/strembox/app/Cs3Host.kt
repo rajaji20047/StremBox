@@ -88,6 +88,8 @@ object Cs3Host {
     private val linkScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private class ActiveLink(val job: Job, val done: CompletableDeferred<Unit>)
     private val activeLinkJobs = ConcurrentHashMap<String, ActiveLink>()
+    private val prefetchGen = java.util.concurrent.atomic.AtomicInteger(0)
+    private val activePrefetchJobs = ConcurrentHashMap.newKeySet<ActiveLink>()
     private val loaded = linkedMapOf<String, Loaded>()
     private val loadLocks = ConcurrentHashMap<String, Any>()
     private var hostReady = false
@@ -120,8 +122,23 @@ object Cs3Host {
     // sockets/threads/pages in the home process while the
     // vendor killer counted the app. Episode-switch fetches
     // run in the player process on its own client, untouched.
+    fun cancelPrefetch(): Int {
+        prefetchGen.incrementAndGet()
+        val list = activePrefetchJobs.toList()
+        activePrefetchJobs.clear()
+        list.forEach {
+            it.done.complete(Unit)
+            runCatching { it.job.cancel() }
+        }
+        if (list.isNotEmpty()) {
+            AppLogs.log("CS3", "prefetch cancelled count=" + list.size)
+        }
+        return list.size
+    }
+
     fun cancelNetwork() {
         AppLogs.log("CS3", "network cancel (player open)")
+        cancelPrefetch()
         val jobs = activeLinkJobs.values.toList()
         activeLinkJobs.clear()
         jobs.forEach {
@@ -233,7 +250,13 @@ object Cs3Host {
             reply(requestId, JSONObject().put("ok", true).put("cancelled", cancelled).toString())
             return
         }
+        if (op == "cancelPrefetch") {
+            val count = cancelPrefetch()
+            reply(requestId, JSONObject().put("ok", true).put("cancelled", count).toString())
+            return
+        }
         val isPrefetch = op == "load" && req.optBoolean("prefetch", false)
+        val pfGen = if (isPrefetch) prefetchGen.get() else 0
         val pool = when {
             op == "mainPage" || op == "providers" -> catalogIo
             isPrefetch -> prefetchIo
@@ -246,6 +269,10 @@ object Cs3Host {
         // dropped and the catalog lost despite succeeding.
         val enqueuedAt = System.currentTimeMillis()
         pool.execute {
+            if (isPrefetch && pfGen != prefetchGen.get()) {
+                reply(requestId, JSONObject().put("ok", false).put("error", "cancelled").toString())
+                return@execute
+            }
             val startedAt = System.currentTimeMillis()
             val queueMs = startedAt - enqueuedAt
             val who = listOf(req.optString("name"), req.optString("provider"))
@@ -808,10 +835,44 @@ object Cs3Host {
         val isPrefetch = req.optBoolean("prefetch", false)
         val baseTimeout = (api.loadTimeoutMs ?: 60000L).coerceIn(10000L, 110000L)
         val loadTimeout = if (isPrefetch) minOf(baseTimeout, 8000L) else baseTimeout
-        val resp: LoadResponse = runBlocking {
-            withTimeout(loadTimeout) { api.load(req.getString("url")) }
+        val resp: LoadResponse = if (isPrefetch) {
+            val resultRef = java.util.concurrent.atomic.AtomicReference<Result<LoadResponse>?>(null)
+            val done = CompletableDeferred<Unit>()
+            val job = linkScope.launch {
+                val res = try {
+                    Result.success(
+                        withTimeout(loadTimeout) { api.load(req.getString("url")) }
+                            ?: error("Nothing found"),
+                    )
+                } catch (e: CancellationException) {
+                    Result.failure(e)
+                } catch (t: Throwable) {
+                    Result.failure(t)
+                }
+                resultRef.set(res)
+                done.complete(Unit)
+            }
+            val entry = ActiveLink(job, done)
+            activePrefetchJobs.add(entry)
+            try {
+                runBlocking {
+                    withTimeoutOrNull(loadTimeout + 500L) { done.await() }
+                }
+                val r = resultRef.get()
+                if (r == null) {
+                    job.cancel()
+                    error("cancelled")
+                }
+                r.getOrThrow()
+            } finally {
+                activePrefetchJobs.remove(entry)
+            }
+        } else {
+            runBlocking {
+                withTimeout(loadTimeout) { api.load(req.getString("url")) }
+            }
+                ?: error("Nothing found")
         }
-            ?: error("Nothing found")
         val out = JSONObject()
             .put("ok", true)
             .put("name", resp.name)

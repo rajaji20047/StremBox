@@ -4673,6 +4673,7 @@ function patchStreamList(container, visible, lastUrlVal, filterChanged) {
 // playable exists, LAST badge, badges, external button.
 async function openEntriesPicker(displayTitle, playKey, fetchEntries) {
   appLog('LINKS', 'picker open "' + String(displayTitle).slice(0, 60) + '"');
+  Cs3?.cancelPrefetch?.();
   closeStreamSheets();
   const lastUrl = getLastLink(playKey)?.url || '';
   let activeFilter = '';
@@ -5294,6 +5295,7 @@ async function playTitleAction(key, manual) {
 }
 
 async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imdbId, force = false) {
+  Cs3?.cancelPrefetch?.();
   closeStreamSheets();
   const eligible = streamAddons(mediaType, stremioId, imdbId);
   appLog('LINKS', 'stream picker open ' + mediaType + ' "' +
@@ -6494,6 +6496,7 @@ document.addEventListener('click', async (e) => {
   switch (act) {
     case 'tab':
       appLog('APP', 'tab ' + k);
+      if (k !== 'home') Cs3?.cancelPrefetch?.();
       collapseHomeCs3Search();
       if (k === 'settings') {
         openSettings();
