@@ -108,6 +108,28 @@ class MainActivity : AppCompatActivity() {
     private var resumed = false
     private var homeRendererDead = false
     private var playerLaunching = false
+    // Player-only playback (KING 2026-12-26): while the
+    // player is up, only the :player process stays alive;
+    // this main process exits itself once the player
+    // covers it, so the vendor killer counts the player
+    // alone instead of player + home + plugins. The
+    // activity record stays in the task, so back/EOF
+    // recreates MainActivity exactly like a vendor kill
+    // of the main process already did, and the return
+    // details snapshot (native, synchronous) reopens the
+    // same details page. Armed in onPause when the
+    // player launches, fired from onStop after a short
+    // delay so the transition finishes and WebView
+    // storage commits land; cancelled if home resumes
+    // first (player failed / instant back).
+    private var mainExitForPlayback = false
+    private val mainExitHandler =
+        android.os.Handler(android.os.Looper.getMainLooper())
+    private val mainExitRunnable = Runnable {
+        if (resumed || isFinishing) return@Runnable
+        AppLogs.log("APP", "main process exit for playback (player only)")
+        android.os.Process.killProcess(android.os.Process.myPid())
+    }
     // Predictive-back progress coalescing: only the latest
     // value is kept, flushed once per frame.
     private var backProgressValue = 0f
@@ -508,6 +530,10 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         resumed = true
+        // Home is visible again: the player-only exit must
+        // not fire on a later unrelated stop.
+        mainExitForPlayback = false
+        mainExitHandler.removeCallbacks(mainExitRunnable)
         notifPromptInFlight = false
         AppLogs.log("APP", "resume homeRendererDead=" + homeRendererDead)
         if (homeRendererDead) {
@@ -604,6 +630,10 @@ class MainActivity : AppCompatActivity() {
                 // failing mid-playback). Cancel them; the
                 // deferred catalog load runs on return.
                 Cs3Host.cancelNetwork()
+                // Player-only playback: arm the main-process
+                // exit; onStop fires it once the player
+                // fully covers home.
+                mainExitForPlayback = true
             } else if (!notifPromptInFlight) {
                 // Keep WebView attached during onPause so translucent
                 // permission popups and dialogs appear directly over the
@@ -616,6 +646,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onStop() {
+        if (mainExitForPlayback && !resumed) {
+            // Player covers home and its saved state is
+            // stored: exit this process shortly so only
+            // the player stays alive through playback.
+            // The delay lets the window transition finish
+            // and pending WebView storage commits land;
+            // the return details snapshot is already safe
+            // in native prefs (synchronous commit).
+            AppLogs.log("APP", "main process exit scheduled (player only)")
+            mainExitHandler.removeCallbacks(mainExitRunnable)
+            mainExitHandler.postDelayed(mainExitRunnable, 3000L)
+        }
         if (::webView.isInitialized && !homeRendererDead &&
             !playerLaunching && !isChangingConfigurations
         ) {
@@ -1191,6 +1233,36 @@ class MainActivity : AppCompatActivity() {
         fun getCs3State(): String =
             getSharedPreferences("cs3_state", MODE_PRIVATE)
                 .getString("state", "") ?: ""
+
+        // Return-to-details snapshot (KING 2026-12-26):
+        // the main process exits during playback now, and
+        // WebView localStorage commits are async, so the
+        // detail key + item + last episode/season the
+        // return page needs are stored natively with a
+        // synchronous commit before the player launches.
+        // Boot consumes it once and reopens the same
+        // details page; the localStorage flag stays as
+        // the fallback it already was.
+        @JavascriptInterface
+        fun setReturnDetail(json: String): Boolean =
+            getSharedPreferences("return_state", MODE_PRIVATE).edit()
+                .putString("detail_snapshot", json).commit()
+
+        @JavascriptInterface
+        fun consumeReturnDetail(): String {
+            val prefs = getSharedPreferences("return_state", MODE_PRIVATE)
+            val raw = prefs.getString("detail_snapshot", "") ?: ""
+            if (raw.isNotEmpty()) {
+                prefs.edit().remove("detail_snapshot").commit()
+            }
+            return raw
+        }
+
+        @JavascriptInterface
+        fun clearReturnDetail() {
+            getSharedPreferences("return_state", MODE_PRIVATE).edit()
+                .remove("detail_snapshot").commit()
+        }
 
         @JavascriptInterface
         fun cs3Call(requestId: String, json: String) {

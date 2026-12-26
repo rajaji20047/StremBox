@@ -5686,6 +5686,23 @@ function launchStream(idx) {
     try {
       if (baseKey && isDirect) localStorage.setItem('strembox_return_detail', baseKey);
     } catch (_) {}
+    // Player-only playback (KING 2026-12-26): the main
+    // process exits while the player is up, and
+    // localStorage commits are async, so the return
+    // details state also goes to native prefs with a
+    // synchronous commit. Boot restores it and reopens
+    // the same details page, last episode/season
+    // included -- the details page itself is unchanged.
+    try {
+      if (baseKey && isDirect && native?.setReturnDetail) {
+        native.setReturnDetail(JSON.stringify({
+          key: baseKey,
+          item: S.metaMap?.[baseKey] || item || null,
+          lastEpisode: S.lastEpisode?.[baseKey] || null,
+          lastSeason: S.lastSeason?.[baseKey] ?? null,
+        }));
+      }
+    } catch (_) {}
     // Land the debounced detail/meta cache writes now:
     // the home WebView is destroyed during playback, and
     // a pending timer would lose the cache the return
@@ -6886,6 +6903,7 @@ window.onAppResume = () => {
   // underneath, so the boot return-to-details flag must
   // not fire on a later cold start.
   try { localStorage.removeItem('strembox_return_detail'); } catch (_) {}
+  try { native?.clearReturnDetail?.(); } catch (_) {}
   // Play-loading layer kept up for the player transition;
   // if this page survived playback, it must not linger.
   $$('.layer.playLoading').forEach((el) => el.remove());
@@ -6977,6 +6995,34 @@ let returnKeyBoot = '';
 try {
   returnKeyBoot = localStorage.getItem('strembox_return_detail') || '';
   if (returnKeyBoot) localStorage.removeItem('strembox_return_detail');
+} catch (_) {}
+// Native return snapshot (player-only playback): the
+// synchronous copy wins over the async localStorage
+// flag, and its item/last-episode state is restored
+// before the details page opens, so return lands on
+// the same details page as before the main process
+// exited for playback.
+try {
+  const rawSnap = native?.consumeReturnDetail?.();
+  if (rawSnap) {
+    const snap = JSON.parse(rawSnap);
+    if (snap && snap.key) {
+      returnKeyBoot = snap.key;
+      if (snap.item && snap.item.id) {
+        if (!S.metaMap || typeof S.metaMap !== 'object') S.metaMap = {};
+        S.metaMap[snap.key] = { ...(S.metaMap[snap.key] || {}), ...snap.item };
+      }
+      if (snap.lastEpisode) {
+        if (!S.lastEpisode || typeof S.lastEpisode !== 'object') S.lastEpisode = {};
+        S.lastEpisode[snap.key] = snap.lastEpisode;
+      }
+      if (snap.lastSeason !== null && snap.lastSeason !== undefined) {
+        if (!S.lastSeason || typeof S.lastSeason !== 'object') S.lastSeason = {};
+        S.lastSeason[snap.key] = snap.lastSeason;
+      }
+      save();
+    }
+  }
 } catch (_) {}
 if (returnKeyBoot) {
   // Open details first so the return settle plays immediately

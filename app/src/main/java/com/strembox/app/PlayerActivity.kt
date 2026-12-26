@@ -223,9 +223,18 @@ class PlayerActivity : AppCompatActivity() {
     private var lastTickSendAtMs = 0L
     private var lastMemLogAtMs = 0L
     private var lastMemShedAtMs = 0L
+    // Seek-fail recovery guard: armed by a user seek and by
+    // every loadfile start seek (resume/source/episode
+    // switch), because a resume range request can fail the
+    // same way a user seek can (KING log 2026-12-26 resume
+    // HTTP 429 jumped position to end, no recovery ran).
     @Volatile private var lastUserSeekAtMs = 0L
     @Volatile private var lastUserSeekTargetMs = -1L
     @Volatile private var seekRecoveryForSeekAtMs = 0L
+    // Consecutive recovery reloads for one seek chain; the
+    // reload re-arms the guard, so this cap is what stops a
+    // permanently rate-limited host looping reloads forever.
+    @Volatile private var seekRecoveryStreak = 0
     @Volatile private var mpvLastHttpErrorAtMs = 0L
     @Volatile private var mpvLastHttpErrorCode = 0
     // Far-seek coalesce + 429 streak (KING log 2026-12-26):
@@ -950,7 +959,7 @@ class PlayerActivity : AppCompatActivity() {
         audioFocusRequest = null
     }
 
-    private fun startPlayback(seekToMs: Long) {
+    private fun startPlayback(seekToMs: Long, seekRecoveryReload: Boolean = false) {
         if (destroyed) return
         // A coalesced far seek must not land on the new
         // source after a switch/reconnect.
@@ -1020,7 +1029,7 @@ class PlayerActivity : AppCompatActivity() {
                             playbackStartedAtMs = System.currentTimeMillis()
                             lastPosAdvanceAtMs = playbackStartedAtMs
                             plog("torrent proxy ready gen=$gen")
-                            startMpv(safeSeek, gen)
+                            startMpv(safeSeek, gen, seekRecoveryReload)
                             sendState()
                         }
                     },
@@ -1083,7 +1092,7 @@ class PlayerActivity : AppCompatActivity() {
         )
         overlayBuffering(!userPaused)
         showFreezeFrame()
-        startMpv(safeSeek, gen)
+        startMpv(safeSeek, gen, seekRecoveryReload)
         sendState()
     }
 
@@ -1942,17 +1951,32 @@ class PlayerActivity : AppCompatActivity() {
                     // to duration with no END_FILE, so no recovery
                     // ran and progress would save as finished.
                     // Reload the same source at the seek target
-                    // once for that seek instead of accepting end.
+                    // instead of accepting end (bounded by the
+                    // recovery streak cap below).
                     val nowMs = System.currentTimeMillis()
-                    if (lastDurationMs > 60_000L &&
+                    val seekEndJump = lastDurationMs > 60_000L &&
                         newPosMs >= lastDurationMs - 2_000L &&
                         lastUserSeekTargetMs in 0 until lastDurationMs - 30_000L &&
                         nowMs - lastUserSeekAtMs in 0..15_000L &&
-                        mpvLastHttpErrorAtMs >= lastUserSeekAtMs &&
-                        seekRecoveryForSeekAtMs != lastUserSeekAtMs
-                    ) {
-                        seekRecoveryForSeekAtMs = lastUserSeekAtMs
+                        mpvLastHttpErrorAtMs >= lastUserSeekAtMs
+                    if (seekEndJump) {
+                        // Never accept the end position from a
+                        // failed seek, not even repeat events
+                        // while the recovery reload is pending:
+                        // progress must save the seek target,
+                        // never finished.
                         val targetMs = lastUserSeekTargetMs
+                        lastPositionMs = targetMs
+                        if (seekRecoveryForSeekAtMs == lastUserSeekAtMs) return
+                        seekRecoveryForSeekAtMs = lastUserSeekAtMs
+                        if (seekRecoveryStreak >= 3) {
+                            plog(
+                                "seek failed HTTP $mpvLastHttpErrorCode again, " +
+                                    "recovery cap reached; keeping targetMs=$targetMs",
+                            )
+                            return
+                        }
+                        seekRecoveryStreak++
                         val gen = playbackGeneration
                         // 429 backoff grows per consecutive
                         // rate-limited seek (3s/6s/12s cap) so
@@ -1973,7 +1997,6 @@ class PlayerActivity : AppCompatActivity() {
                             "seek failed HTTP $mpvLastHttpErrorCode, " +
                                 "position jumped to end; reload at targetMs=$targetMs delayMs=$delayMs",
                         )
-                        lastPositionMs = targetMs
                         handler.postDelayed({
                             if (!destroyed && gen == playbackGeneration &&
                                 seekRecoveryForSeekAtMs == lastUserSeekAtMs
@@ -1982,7 +2005,7 @@ class PlayerActivity : AppCompatActivity() {
                                 overlayBuffering(!userPaused)
                                 showFreezeFrame()
                                 overlayToast("Seek failed — reconnecting…")
-                                startPlayback(targetMs)
+                                startPlayback(targetMs, seekRecoveryReload = true)
                             }
                         }, delayMs)
                         return
@@ -1994,6 +2017,14 @@ class PlayerActivity : AppCompatActivity() {
                         lastPosAdvanceAtMs = System.currentTimeMillis()
                     }
                     lastPositionMs = newPosMs
+                    // Playback moved well past the recovered
+                    // target: the seek chain is healthy again.
+                    if (seekRecoveryStreak > 0 &&
+                        lastUserSeekTargetMs >= 0L &&
+                        newPosMs > lastUserSeekTargetMs + 30_000L
+                    ) {
+                        seekRecoveryStreak = 0
+                    }
                     if (mpvRetryCount > 0 && mpvRetryAtPosMs >= 0L &&
                         lastPositionMs > mpvRetryAtPosMs + 30_000L
                     ) {
@@ -2215,7 +2246,16 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
-    private fun startMpv(seekToMs: Long, gen: Int) {
+    private fun startMpv(seekToMs: Long, gen: Int, seekRecoveryReload: Boolean = false) {
+        // Arm the seek-fail recovery guard for the loadfile
+        // start seek (resume, source/episode switch,
+        // reconnect): its range request can fail with HTTP
+        // 429 and jump position to end exactly like a user
+        // seek. A recovery reload keeps the streak so the
+        // cap bounds the chain; any fresh load resets it.
+        if (!seekRecoveryReload) seekRecoveryStreak = 0
+        lastUserSeekAtMs = System.currentTimeMillis()
+        lastUserSeekTargetMs = if (seekToMs > 2_000L) seekToMs else -1L
         mpvSurface.visibility = View.VISIBLE
         mpvFileLoaded = false
         mpvStartFileSeen = false
@@ -3815,6 +3855,7 @@ class PlayerActivity : AppCompatActivity() {
                 val inBuffer = mpvFileLoaded && targetMs <= mpvCacheTimeMs &&
                     targetMs >= lastPositionMs - 32_000L
                 plog("user seek targetMs=$targetMs inBuffer=$inBuffer")
+                seekRecoveryStreak = 0
                 lastUserSeekAtMs = System.currentTimeMillis()
                 lastUserSeekTargetMs = targetMs
                 lastPosAdvanceAtMs = lastUserSeekAtMs
