@@ -32,6 +32,8 @@ import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.view.animation.AccelerateInterpolator
+import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
@@ -184,6 +186,7 @@ class NativePlayerOverlay(
     // Modal picker sheet
     private val modalScrim: FrameLayout
     private val modalCard: LinearLayout
+    private val modalHeader: LinearLayout
     private val modalBackBtn: ImageView
     private val modalTitleView: TextView
     private val modalCloseBtn: ImageView
@@ -441,7 +444,13 @@ class NativePlayerOverlay(
         }
         speedBtn = makeActionChip("1×", PlayerIcon.SPEED) { openPanel("speed") }
         episodesBtn = makeActionChip("Episodes", PlayerIcon.EPISODES) { openPanel("episodes") }
-        formatBtn = makeActionChip("Original", PlayerIcon.FORMAT) { openPanel("format") }
+        formatBtn = makeActionChip("Original", PlayerIcon.FORMAT) {
+            val nextFmt = (formatMode + 1) % formatNames.size
+            formatMode = nextFmt
+            syncFormatLabel()
+            onCommand("format", nextFmt.toDouble())
+            showToast(formatNames[nextFmt], 1100L)
+        }
         qualityBtn = makeActionChip("Auto", PlayerIcon.QUALITY) { openPanel("resolution") }
         sourcesBtn = makeActionChip("Sources", PlayerIcon.SOURCES) { openPanel("sources") }
         audioBtn = makeActionChip("Audio", PlayerIcon.AUDIO) { openPanel("audio") }
@@ -475,7 +484,7 @@ class NativePlayerOverlay(
         // 3. Persistent indicators (visible independently of controlsLayer)
         bufferSpinner = ProgressBar(context).apply {
             isIndeterminate = true
-            indeterminateTintList = ColorStateList.valueOf(Color.parseColor("#E50914"))
+            indeterminateTintList = ColorStateList.valueOf(Color.parseColor("#FA152B"))
             visibility = View.GONE
         }
         addView(bufferSpinner, LayoutParams(dp(42), dp(42), Gravity.CENTER))
@@ -579,22 +588,24 @@ class NativePlayerOverlay(
             marginEnd = dp(24)
         })
 
-        // 4. Reusable modal picker sheet
+        // 4. Right-side drawer panel (matches original player.html look)
         modalScrim = FrameLayout(context).apply {
-            setBackgroundColor(Color.parseColor("#88000000"))
+            setBackgroundColor(Color.parseColor("#73000000"))
             visibility = View.GONE
+            alpha = 0f
             isClickable = true
             setOnClickListener { closePanel() }
         }
         modalCard = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            background = pillBg(Color.parseColor("#F0141419"), Color.parseColor("#2AFFFFFF"), 18f)
+            background = sidePanelBg(Color.parseColor("#C2181818"), Color.parseColor("#1FFFFFFF"), 18f)
             isClickable = true
         }
-        val modalHeader = LinearLayout(context).apply {
+        modalHeader = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(10), dp(10), dp(10))
+            minimumHeight = dp(52)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
         }
         modalBackBtn = makeIconBtn(PlayerIcon.BACK, 19, 34) {
             val target = prevPane
@@ -617,7 +628,7 @@ class NativePlayerOverlay(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
         ))
         modalCard.addView(View(context).apply {
-            setBackgroundColor(Color.parseColor("#18FFFFFF"))
+            setBackgroundColor(Color.parseColor("#1FFFFFFF"))
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)))
         modalScroll = ScrollView(context).apply {
             isVerticalScrollBarEnabled = false
@@ -625,7 +636,7 @@ class NativePlayerOverlay(
         }
         modalBody = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(10), dp(12), dp(14))
+            setPadding(dp(14), dp(12), dp(14), dp(16))
         }
         modalScroll.addView(modalBody, LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -633,9 +644,8 @@ class NativePlayerOverlay(
         modalCard.addView(modalScroll, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f,
         ))
-        val cardW = min(dp(440), (resources.displayMetrics.widthPixels * 0.88f).toInt())
-        val cardH = min(dp(380), (resources.displayMetrics.heightPixels * 0.84f).toInt())
-        modalScrim.addView(modalCard, LayoutParams(cardW, cardH, Gravity.CENTER))
+        val cardW = min(dp(420), (resources.displayMetrics.widthPixels * 0.50f).toInt()).coerceAtLeast(dp(260))
+        modalScrim.addView(modalCard, LayoutParams(cardW, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.END))
         addView(modalScrim, fullParams())
 
         // Window inset padding for cutouts / nav bar
@@ -662,11 +672,10 @@ class NativePlayerOverlay(
 
     private fun resizeModalCard() {
         val w = if (width > 0) width else resources.displayMetrics.widthPixels
-        val h = if (height > 0) height else resources.displayMetrics.heightPixels
         val lp = modalCard.layoutParams as? LayoutParams ?: return
-        val wide = activePane == "episodes" || activePane == "sources"
-        lp.width = min(if (wide) dp(560) else dp(410), (w * 0.88f).toInt() - insetL - insetR).coerceAtLeast(dp(260))
-        lp.height = min(if (wide) dp(420) else dp(360), (h * 0.86f).toInt() - insetT - insetB).coerceAtLeast(dp(200))
+        lp.width = min(dp(420), (w * 0.50f).toInt() + insetR).coerceIn(dp(240), (w * 0.85f).toInt())
+        lp.height = ViewGroup.LayoutParams.MATCH_PARENT
+        lp.gravity = Gravity.END
         modalCard.layoutParams = lp
     }
 
@@ -711,6 +720,9 @@ class NativePlayerOverlay(
             it.topMargin = dp(64) + insetT
             gesturePill.layoutParams = it
         }
+        modalHeader.setPadding(dp(14), dp(10) + insetT, dp(14) + insetR, dp(10))
+        modalBody.setPadding(dp(14), dp(12), dp(14) + insetR, dp(16) + insetB)
+        resizeModalCard()
     }
 
     // -----------------------------------------------------------------------
@@ -1269,7 +1281,21 @@ class NativePlayerOverlay(
             "seasons" -> renderSeasonsPanel()
         }
         modalScroll.scrollTo(0, 0)
-        fadeIn(modalScrim, 140L)
+        val wasOpen = modalScrim.visibility == View.VISIBLE && modalScrim.alpha > 0.05f
+        modalScrim.animate().cancel()
+        modalCard.animate().cancel()
+        if (!wasOpen) {
+            val slideW = (modalCard.layoutParams?.width?.takeIf { it > 0 } ?: dp(360)).toFloat()
+            modalScrim.alpha = 0f
+            modalScrim.visibility = View.VISIBLE
+            modalCard.translationX = slideW
+            modalScrim.animate().alpha(1f).setDuration(180L).setListener(null).start()
+            modalCard.animate().translationX(0f).setDuration(220L)
+                .setInterpolator(DecelerateInterpolator()).setListener(null).start()
+        } else {
+            modalScrim.alpha = 1f
+            modalCard.translationX = 0f
+        }
     }
 
     private fun closePanel() {
@@ -1278,7 +1304,21 @@ class NativePlayerOverlay(
         prevPane = ""
         delayValueView = null
         onCommand("menu", 0.0)
-        fadeOut(modalScrim, 140L)
+        if (modalScrim.visibility == View.VISIBLE) {
+            val slideW = (modalCard.width.takeIf { it > 0 }
+                ?: modalCard.layoutParams?.width?.takeIf { it > 0 } ?: dp(360)).toFloat()
+            modalScrim.animate().cancel()
+            modalCard.animate().cancel()
+            modalCard.animate().translationX(slideW).setDuration(180L)
+                .setInterpolator(AccelerateInterpolator()).setListener(null).start()
+            modalScrim.animate().alpha(0f).setDuration(180L)
+                .setListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) {
+                        modalScrim.visibility = View.GONE
+                        modalCard.translationX = 0f
+                    }
+                }).start()
+        }
         scheduleAutoHide()
     }
 
@@ -1368,9 +1408,9 @@ class NativePlayerOverlay(
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(12), dp(10), dp(12), dp(10))
                 background = pillBg(
-                    if (active) Color.parseColor("#33E50914") else Color.parseColor("#12FFFFFF"),
-                    if (active) Color.parseColor("#99E50914") else Color.parseColor("#1EFFFFFF"),
-                    12f,
+                    if (active) Color.parseColor("#29FA152B") else Color.parseColor("#12FFFFFF"),
+                    if (active) Color.parseColor("#9EFA152B") else Color.parseColor("#1FFFFFFF"),
+                    14f,
                 )
                 setOnClickListener {
                     if (i != sourceIndex) {
@@ -1417,7 +1457,7 @@ class NativePlayerOverlay(
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
                     typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
                     setPadding(dp(6), dp(2), dp(6), dp(2))
-                    background = pillBg(Color.parseColor("#E50914"), Color.TRANSPARENT, 999f)
+                    background = pillBg(Color.parseColor("#FA152B"), Color.TRANSPARENT, 999f)
                 }, LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                 ).apply { marginStart = dp(6) })
@@ -1508,9 +1548,9 @@ class NativePlayerOverlay(
                 gravity = Gravity.CENTER
                 setPadding(dp(8), dp(9), dp(8), dp(9))
                 background = pillBg(
-                    if (delta == 0.0) Color.parseColor("#33E50914") else Color.parseColor("#18FFFFFF"),
-                    if (delta == 0.0) Color.parseColor("#88E50914") else Color.parseColor("#24FFFFFF"),
-                    10f,
+                    if (delta == 0.0) Color.parseColor("#24FFFFFF") else Color.parseColor("#12FFFFFF"),
+                    if (delta == 0.0) Color.parseColor("#40FFFFFF") else Color.parseColor("#1FFFFFFF"),
+                    12f,
                 )
                 setOnClickListener {
                     val next = if (delta == 0.0) 0.0 else (subDelaySec + delta).coerceIn(timingMin, timingMax)
@@ -1611,8 +1651,8 @@ class NativePlayerOverlay(
                         for ((pred, v) in chipGroups) {
                             val active = pred()
                             v.background = pillBg(
-                                if (active) Color.parseColor("#E50914") else Color.parseColor("#18FFFFFF"),
-                                if (active) Color.TRANSPARENT else Color.parseColor("#24FFFFFF"),
+                                if (active) Color.parseColor("#24FFFFFF") else Color.parseColor("#12FFFFFF"),
+                                if (active) Color.parseColor("#40FFFFFF") else Color.parseColor("#1FFFFFFF"),
                                 999f,
                             )
                         }
@@ -1643,8 +1683,8 @@ class NativePlayerOverlay(
         for ((pred, v) in chipGroups) {
             val active = pred()
             v.background = pillBg(
-                if (active) Color.parseColor("#E50914") else Color.parseColor("#18FFFFFF"),
-                if (active) Color.TRANSPARENT else Color.parseColor("#24FFFFFF"),
+                if (active) Color.parseColor("#24FFFFFF") else Color.parseColor("#12FFFFFF"),
+                if (active) Color.parseColor("#40FFFFFF") else Color.parseColor("#1FFFFFFF"),
                 999f,
             )
         }
@@ -1720,9 +1760,9 @@ class NativePlayerOverlay(
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(8), dp(8), dp(10), dp(8))
                 background = pillBg(
-                    if (isNow) Color.parseColor("#30E50914") else Color.parseColor("#12FFFFFF"),
-                    if (isNow) Color.parseColor("#88E50914") else Color.parseColor("#1DFFFFFF"),
-                    12f,
+                    if (isNow) Color.parseColor("#29FA152B") else Color.parseColor("#12FFFFFF"),
+                    if (isNow) Color.parseColor("#9EFA152B") else Color.parseColor("#1FFFFFFF"),
+                    14f,
                 )
                 setOnClickListener {
                     closePanel()
@@ -1742,7 +1782,7 @@ class NativePlayerOverlay(
             thumbWrap.addView(img, fullParams())
             if (pct > 0.5) {
                 val track = FrameLayout(context).apply { setBackgroundColor(Color.parseColor("#66000000")) }
-                val fill = View(context).apply { setBackgroundColor(Color.parseColor("#E50914")) }
+                val fill = View(context).apply { setBackgroundColor(Color.parseColor("#FA152B")) }
                 val wPx = (dp(96) * pct / 100.0).roundToInt().coerceAtLeast(dp(2))
                 track.addView(fill, LayoutParams(wPx, ViewGroup.LayoutParams.MATCH_PARENT))
                 thumbWrap.addView(track, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3), Gravity.BOTTOM))
@@ -1792,60 +1832,62 @@ class NativePlayerOverlay(
         val row = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(11), dp(12), dp(11))
+            minimumHeight = dp(48)
+            setPadding(dp(14), dp(13), dp(14), dp(13))
             background = pillBg(
-                if (selected) Color.parseColor("#30E50914") else Color.TRANSPARENT,
-                if (selected) Color.parseColor("#66E50914") else Color.TRANSPARENT,
-                10f,
+                if (selected) Color.parseColor("#24FFFFFF") else Color.parseColor("#12FFFFFF"),
+                if (selected) Color.parseColor("#40FFFFFF") else Color.parseColor("#1FFFFFFF"),
+                14f,
             )
             setOnClickListener { onClick() }
         }
         row.addView(TextView(context).apply {
             text = label
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             typeface = Typeface.create(Typeface.DEFAULT, if (selected) Typeface.BOLD else Typeface.NORMAL)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         if (selected) {
             row.addView(ImageView(context).apply {
-                setImageDrawable(PlayerIconDrawable(PlayerIcon.CHECK, Color.parseColor("#FF4D57"), dp(18)))
+                setImageDrawable(PlayerIconDrawable(PlayerIcon.CHECK, Color.WHITE, dp(18)))
             }, LinearLayout.LayoutParams(dp(18), dp(18)))
         }
         modalBody.addView(row, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { bottomMargin = dp(3) })
+        ).apply { bottomMargin = dp(8) })
     }
 
     private fun addNavRow(label: String, valueText: String, onClick: () -> Unit) {
         val row = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(11), dp(10), dp(11))
-            background = pillBg(Color.parseColor("#10FFFFFF"), Color.TRANSPARENT, 10f)
+            minimumHeight = dp(48)
+            setPadding(dp(14), dp(13), dp(12), dp(13))
+            background = pillBg(Color.parseColor("#12FFFFFF"), Color.parseColor("#1FFFFFFF"), 14f)
             setOnClickListener { onClick() }
         }
         row.addView(TextView(context).apply {
             text = label
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         if (valueText.isNotBlank()) {
             row.addView(TextView(context).apply {
                 text = valueText
-                setTextColor(Color.parseColor("#A8A8B2"))
+                setTextColor(Color.parseColor("#B8B8C0"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                 setPadding(0, 0, dp(6), 0)
             })
         }
         row.addView(ImageView(context).apply {
-            setImageDrawable(PlayerIconDrawable(PlayerIcon.CHEVRON_RIGHT, Color.parseColor("#A8A8B2"), dp(16)))
+            setImageDrawable(PlayerIconDrawable(PlayerIcon.CHEVRON_RIGHT, Color.parseColor("#B8B8C0"), dp(16)))
         }, LinearLayout.LayoutParams(dp(16), dp(16)))
         modalBody.addView(row, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { bottomMargin = dp(5) })
+        ).apply { bottomMargin = dp(8) })
     }
 
     // -----------------------------------------------------------------------
@@ -2112,16 +2154,26 @@ class NativePlayerOverlay(
         }
     }
 
+    private fun sidePanelBg(fill: Int, stroke: Int, radiusDp: Float): GradientDrawable {
+        val r = dpF(radiusDp)
+        return GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadii = floatArrayOf(r, r, 0f, 0f, 0f, 0f, r, r)
+            setColor(fill)
+            if (stroke != Color.TRANSPARENT) setStroke(dp(1), stroke)
+        }
+    }
+
     private fun buildSeekDrawable(): Drawable {
         val bg = GradientDrawable().apply {
             cornerRadius = dpF(2f)
-            setColor(Color.parseColor("#4DFFFFFF"))
+            setColor(Color.parseColor("#57FFFFFF"))
             setSize(0, dp(4))
         }
         val prog = ClipDrawable(
             GradientDrawable().apply {
                 cornerRadius = dpF(2f)
-                setColor(Color.parseColor("#E50914"))
+                setColor(Color.parseColor("#FA152B"))
                 setSize(0, dp(4))
             },
             Gravity.START,
