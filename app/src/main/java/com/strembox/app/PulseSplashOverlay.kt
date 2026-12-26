@@ -1,11 +1,5 @@
 package com.strembox.app
 
-import android.animation.Animator
-import android.animation.AnimatorListenerAdapter
-import android.animation.AnimatorSet
-import android.animation.Keyframe
-import android.animation.ObjectAnimator
-import android.animation.PropertyValuesHolder
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -34,14 +28,12 @@ import android.widget.LinearLayout
 import android.widget.TextView
 
 /**
- * Optimized hardware-accelerated native Pulse splash (no shine).
- * - Renders immediately inside MainActivity.onCreate() before WebView boots.
- * - Starts animation timing on the first real Choreographer frame after layout
- *   so WebView creation never eats or drops the opening frames.
- * - Scales RingView down from full 265dp size for razor-sharp edges at 120Hz.
- * - Uses small per-child hardware layers (never a full-screen offscreen layer)
- *   and caches Figtree Typeface instances across launches.
- * - Releases decoded logo bitmap cleanly on exit.
+ * Native Pulse splash driven strictly by RenderThread ViewPropertyAnimator.
+ * - Starts on an opaque #000000 bgView with logo visible on frame 0 (no flash).
+ * - Avoids full-screen offscreen alpha layers and per-child hardware FBO churn
+ *   so cold-start WebView GPU spin-up never stalls or blurs the intro/exit.
+ * - Animates each element directly on RenderNodes with zero ObjectAnimator/Keyframe
+ *   main-thread evaluation during WebView boot.
  */
 class PulseSplashOverlay(
     context: Context,
@@ -49,8 +41,10 @@ class PulseSplashOverlay(
 ) : FrameLayout(context) {
 
     private val handler = Handler(Looper.getMainLooper())
+    private val bgView: View
     private val exitContainer: FrameLayout
     private val glowView: GlowView
+    private val ringHolder: FrameLayout
     private val ringView: RingView
     private val iconView: ImageView
     private val wordView: TextView
@@ -63,21 +57,31 @@ class PulseSplashOverlay(
     private var ready = false
     private var exiting = false
     private var canceled = false
-    private var introSet: AnimatorSet? = null
     private var firstFrameCallback: Choreographer.FrameCallback? = null
 
-    private val minHoldMs = 880L
+    private val minHoldMs = 920L
     private val safetyCapMs = 2400L
 
     private val dismissCheck = Runnable { maybeExit(false) }
     private val safetyDismiss = Runnable { maybeExit(true) }
 
     init {
-        setBackgroundColor(Color.parseColor("#000000"))
+        background = null
         isClickable = true
         isFocusable = false
         clipChildren = false
         clipToPadding = false
+
+        bgView = View(context).apply {
+            setBackgroundColor(Color.parseColor("#000000"))
+        }
+        addView(
+            bgView,
+            LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
 
         val d = resources.displayMetrics.density
         fun dp(v: Float): Int = (v * d + 0.5f).toInt()
@@ -94,28 +98,37 @@ class PulseSplashOverlay(
             ),
         )
 
-        // Centered radial crimson glow; scaled from 0.40 -> 1.18.
+        // Centered radial crimson glow; scaled directly via RenderNode.
         glowView = GlowView(context).apply {
             alpha = 0f
             scaleX = 0.40f
             scaleY = 0.40f
-            setLayerType(View.LAYER_TYPE_HARDWARE, null)
         }
         exitContainer.addView(
             glowView,
             LayoutParams(dp(280f), dp(280f), Gravity.CENTER),
         )
 
-        // Full 265dp ring scaled DOWN (0.24 -> 1.0) so stroke stays razor-sharp
-        // instead of stretching blurry as it expands.
-        ringView = RingView(context, d * 2.2f).apply {
-            alpha = 0f
+        // Separate holder drives the single unbroken scale curve while ringView
+        // handles alpha flash -> fade independently without any speed kink.
+        ringHolder = FrameLayout(context).apply {
+            clipChildren = false
+            clipToPadding = false
             scaleX = 0.24f
             scaleY = 0.24f
-            setLayerType(View.LAYER_TYPE_HARDWARE, null)
         }
-        exitContainer.addView(
+        ringView = RingView(context, d * 2.2f).apply {
+            alpha = 0f
+        }
+        ringHolder.addView(
             ringView,
+            LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        exitContainer.addView(
+            ringHolder,
             LayoutParams(dp(265f), dp(265f), Gravity.CENTER),
         )
 
@@ -134,7 +147,6 @@ class PulseSplashOverlay(
             alpha = 1f
             scaleX = 0.88f
             scaleY = 0.88f
-            setLayerType(View.LAYER_TYPE_HARDWARE, null)
         }
         exitContainer.addView(
             iconView,
@@ -169,7 +181,6 @@ class PulseSplashOverlay(
             translationY = dp(9f).toFloat()
             scaleX = 0.96f
             scaleY = 0.96f
-            setLayerType(View.LAYER_TYPE_HARDWARE, null)
         }
 
         subView = TextView(context).apply {
@@ -184,7 +195,6 @@ class PulseSplashOverlay(
             translationY = dp(6f).toFloat()
             scaleX = 0.94f
             scaleY = 0.94f
-            setLayerType(View.LAYER_TYPE_HARDWARE, null)
         }
 
         val textStack = LinearLayout(context).apply {
@@ -222,8 +232,6 @@ class PulseSplashOverlay(
         if (started || canceled) return
         started = true
         handler.postDelayed(safetyDismiss, safetyCapMs)
-        // Wait for layout + one Choreographer frame so WebView creation on
-        // the main thread never steals or drops the opening frames.
         postOnAnimation {
             if (canceled || exiting) return@postOnAnimation
             val cb = Choreographer.FrameCallback {
@@ -259,17 +267,24 @@ class PulseSplashOverlay(
         firstFrameCallback = null
         handler.removeCallbacks(dismissCheck)
         handler.removeCallbacks(safetyDismiss)
-        introSet?.cancel()
-        introSet = null
-        animate().cancel()
-        exitContainer.animate().cancel()
-        releaseLayers()
+        cancelAnimators()
     }
 
     override fun onDetachedFromWindow() {
         cancel()
         releaseOwnedBitmap()
         super.onDetachedFromWindow()
+    }
+
+    private fun cancelAnimators() {
+        bgView.animate().cancel()
+        exitContainer.animate().cancel()
+        glowView.animate().cancel()
+        ringHolder.animate().cancel()
+        ringView.animate().cancel()
+        iconView.animate().cancel()
+        wordView.animate().cancel()
+        subView.animate().cancel()
     }
 
     private fun playIntro() {
@@ -280,100 +295,90 @@ class PulseSplashOverlay(
         val smoothEase = PathInterpolator(0.16f, 1f, 0.3f, 1f)
         val softExitEase = PathInterpolator(0.22f, 1f, 0.36f, 1f)
 
-        val glowAlpha = ObjectAnimator.ofPropertyValuesHolder(
-            glowView,
-            PropertyValuesHolder.ofKeyframe(
-                View.ALPHA,
-                Keyframe.ofFloat(0f, 0f),
-                Keyframe.ofFloat(0.36f, 0.92f),
-                Keyframe.ofFloat(1f, 0.42f),
-            ),
-        ).apply {
-            duration = 1040L
-            interpolator = softExitEase
-        }
-        val glowScale = ObjectAnimator.ofPropertyValuesHolder(
-            glowView,
-            PropertyValuesHolder.ofFloat(View.SCALE_X, 0.40f, 1.05f, 1.18f),
-            PropertyValuesHolder.ofFloat(View.SCALE_Y, 0.40f, 1.05f, 1.18f),
-        ).apply {
-            duration = 1040L
-            interpolator = softExitEase
-        }
+        // Glow rise -> gentle settle on RenderThread.
+        glowView.animate()
+            .alpha(0.92f)
+            .scaleX(1.05f)
+            .scaleY(1.05f)
+            .setDuration(380L)
+            .setInterpolator(softExitEase)
+            .withEndAction {
+                if (!canceled && !exiting) {
+                    glowView.animate()
+                        .alpha(0.42f)
+                        .scaleX(1.18f)
+                        .scaleY(1.18f)
+                        .setDuration(640L)
+                        .setInterpolator(softExitEase)
+                        .start()
+                }
+            }
+            .start()
 
-        val ringAlpha = ObjectAnimator.ofPropertyValuesHolder(
-            ringView,
-            PropertyValuesHolder.ofKeyframe(
-                View.ALPHA,
-                Keyframe.ofFloat(0f, 0f),
-                Keyframe.ofFloat(0.12f, 0.82f),
-                Keyframe.ofFloat(1f, 0f),
-            ),
-        ).apply {
-            startDelay = 70L
-            duration = 780L
-            interpolator = softExitEase
-        }
-        val ringScale = ObjectAnimator.ofPropertyValuesHolder(
-            ringView,
-            PropertyValuesHolder.ofFloat(View.SCALE_X, 0.24f, 1.0f),
-            PropertyValuesHolder.ofFloat(View.SCALE_Y, 0.24f, 1.0f),
-        ).apply {
-            startDelay = 70L
-            duration = 780L
-            interpolator = softExitEase
-        }
+        // Continuous ring expand (no midpoint kink) + independent alpha flash/fade.
+        ringHolder.animate()
+            .scaleX(1.0f)
+            .scaleY(1.0f)
+            .setStartDelay(70L)
+            .setDuration(780L)
+            .setInterpolator(softExitEase)
+            .start()
 
-        val iconScale = ObjectAnimator.ofPropertyValuesHolder(
-            iconView,
-            PropertyValuesHolder.ofKeyframe(
-                View.SCALE_X,
-                Keyframe.ofFloat(0f, 0.88f),
-                Keyframe.ofFloat(0.58f, 1.055f),
-                Keyframe.ofFloat(1f, 1f),
-            ),
-            PropertyValuesHolder.ofKeyframe(
-                View.SCALE_Y,
-                Keyframe.ofFloat(0f, 0.88f),
-                Keyframe.ofFloat(0.58f, 1.055f),
-                Keyframe.ofFloat(1f, 1f),
-            ),
-        ).apply {
-            duration = 560L
-            interpolator = smoothEase
-        }
+        ringView.animate()
+            .alpha(0.84f)
+            .setStartDelay(70L)
+            .setDuration(95L)
+            .withEndAction {
+                if (!canceled && !exiting) {
+                    ringView.animate()
+                        .alpha(0f)
+                        .setStartDelay(0L)
+                        .setDuration(685L)
+                        .setInterpolator(softExitEase)
+                        .start()
+                }
+            }
+            .start()
 
-        val wordAnim = ObjectAnimator.ofPropertyValuesHolder(
-            wordView,
-            PropertyValuesHolder.ofFloat(View.ALPHA, 0f, 1f),
-            PropertyValuesHolder.ofFloat(View.TRANSLATION_Y, wordView.translationY, 0f),
-            PropertyValuesHolder.ofFloat(View.SCALE_X, 0.96f, 1f),
-            PropertyValuesHolder.ofFloat(View.SCALE_Y, 0.96f, 1f),
-        ).apply {
-            startDelay = 160L
-            duration = 460L
-            interpolator = smoothEase
-        }
+        // Icon pulse pop -> settle (alpha stays 1f throughout).
+        iconView.animate()
+            .scaleX(1.055f)
+            .scaleY(1.055f)
+            .setDuration(320L)
+            .setInterpolator(smoothEase)
+            .withEndAction {
+                if (!canceled && !exiting) {
+                    iconView.animate()
+                        .scaleX(1f)
+                        .scaleY(1f)
+                        .setDuration(240L)
+                        .setInterpolator(softExitEase)
+                        .start()
+                }
+            }
+            .start()
 
-        val subAnim = ObjectAnimator.ofPropertyValuesHolder(
-            subView,
-            PropertyValuesHolder.ofFloat(View.ALPHA, 0f, 1f),
-            PropertyValuesHolder.ofFloat(View.TRANSLATION_Y, subView.translationY, 0f),
-            PropertyValuesHolder.ofFloat(View.SCALE_X, 0.94f, 1f),
-            PropertyValuesHolder.ofFloat(View.SCALE_Y, 0.94f, 1f),
-        ).apply {
-            startDelay = 270L
-            duration = 420L
-            interpolator = smoothEase
-        }
+        // Wordmark & subtitle staggered rise.
+        wordView.animate()
+            .alpha(1f)
+            .translationY(0f)
+            .scaleX(1f)
+            .scaleY(1f)
+            .setStartDelay(150L)
+            .setDuration(460L)
+            .setInterpolator(smoothEase)
+            .start()
 
-        introSet = AnimatorSet().apply {
-            playTogether(glowAlpha, glowScale, ringAlpha, ringScale, iconScale, wordAnim, subAnim)
-            start()
-        }
+        subView.animate()
+            .alpha(1f)
+            .translationY(0f)
+            .scaleX(1f)
+            .scaleY(1f)
+            .setStartDelay(260L)
+            .setDuration(420L)
+            .setInterpolator(smoothEase)
+            .start()
 
-        // If JS already reported ready while WebView booted, schedule exit
-        // from this real first animated frame instead of dropping the intro.
         if (ready) {
             handler.removeCallbacks(dismissCheck)
             handler.postDelayed(dismissCheck, minHoldMs)
@@ -389,23 +394,35 @@ class PulseSplashOverlay(
         handler.removeCallbacks(safetyDismiss)
 
         val exitEase = PathInterpolator(0.22f, 1f, 0.36f, 1f)
+
+        // Cancel pending intro chains so nothing fights the exit fade.
+        glowView.animate().cancel()
+        ringHolder.animate().cancel()
+        ringView.animate().cancel()
+        iconView.animate().cancel()
+        wordView.animate().cancel()
+        subView.animate().cancel()
+
+        // Zero full-screen offscreen FBOs: scale exitContainer without alpha,
+        // and fade each leaf view + solid bgView rect directly on RenderThread.
         exitContainer.animate()
-            .scaleX(1.09f)
-            .scaleY(1.09f)
-            .alpha(0f)
-            .setDuration(320L)
+            .scaleX(1.07f)
+            .scaleY(1.07f)
+            .setDuration(280L)
             .setInterpolator(exitEase)
             .start()
 
-        animate()
+        glowView.animate().alpha(0f).setStartDelay(0L).setDuration(220L).setInterpolator(exitEase).start()
+        ringView.animate().alpha(0f).setStartDelay(0L).setDuration(180L).setInterpolator(exitEase).start()
+        iconView.animate().alpha(0f).setStartDelay(0L).setDuration(220L).setInterpolator(exitEase).start()
+        wordView.animate().alpha(0f).setStartDelay(0L).setDuration(200L).setInterpolator(exitEase).start()
+        subView.animate().alpha(0f).setStartDelay(0L).setDuration(180L).setInterpolator(exitEase).start()
+
+        bgView.animate()
             .alpha(0f)
-            .setDuration(360L)
+            .setDuration(300L)
             .setInterpolator(exitEase)
-            .setListener(object : AnimatorListenerAdapter() {
-                override fun onAnimationEnd(animation: Animator) {
-                    removeAndFinish()
-                }
-            })
+            .withEndAction { removeAndFinish() }
             .start()
     }
 
@@ -416,20 +433,10 @@ class PulseSplashOverlay(
         firstFrameCallback = null
         handler.removeCallbacks(dismissCheck)
         handler.removeCallbacks(safetyDismiss)
-        introSet?.cancel()
-        introSet = null
-        releaseLayers()
+        cancelAnimators()
         (parent as? ViewGroup)?.removeView(this)
         releaseOwnedBitmap()
         onFinished?.invoke()
-    }
-
-    private fun releaseLayers() {
-        glowView.setLayerType(View.LAYER_TYPE_NONE, null)
-        ringView.setLayerType(View.LAYER_TYPE_NONE, null)
-        iconView.setLayerType(View.LAYER_TYPE_NONE, null)
-        wordView.setLayerType(View.LAYER_TYPE_NONE, null)
-        subView.setLayerType(View.LAYER_TYPE_NONE, null)
     }
 
     private fun releaseOwnedBitmap() {

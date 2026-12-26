@@ -212,23 +212,37 @@ class MainActivity : AppCompatActivity() {
         ) {
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 41)
         }
-        try {
-            val req = androidx.work.PeriodicWorkRequestBuilder<ReleaseWorker>(
-                12, java.util.concurrent.TimeUnit.HOURS,
-            ).setConstraints(
-                androidx.work.Constraints.Builder()
-                    .setRequiredNetworkType(androidx.work.NetworkType.CONNECTED)
-                    .setRequiresBatteryNotLow(true)
-                    .build(),
-            ).build()
-            androidx.work.WorkManager.getInstance(this).enqueueUniquePeriodicWork(
-                "strembox-releases",
-                androidx.work.ExistingPeriodicWorkPolicy.UPDATE,
-                req,
-            )
-        } catch (_: Throwable) {}
-        webView.loadUrl("file:///android_asset/index.html" +
-            if (killRestart) "#kill" else "")
+        // Defer WorkManager scheduling off the cold-start splash window so
+        // its SQLite/IPC setup never steals opening animation frames.
+        root.postDelayed({
+            if (isFinishing || isDestroyed) return@postDelayed
+            try {
+                val req = androidx.work.PeriodicWorkRequestBuilder<ReleaseWorker>(
+                    12, java.util.concurrent.TimeUnit.HOURS,
+                ).setConstraints(
+                    androidx.work.Constraints.Builder()
+                        .setRequiredNetworkType(androidx.work.NetworkType.CONNECTED)
+                        .setRequiresBatteryNotLow(true)
+                        .build(),
+                ).build()
+                androidx.work.WorkManager.getInstance(applicationContext).enqueueUniquePeriodicWork(
+                    "strembox-releases",
+                    androidx.work.ExistingPeriodicWorkPolicy.UPDATE,
+                    req,
+                )
+            } catch (_: Throwable) {}
+        }, 2500L)
+        if (killRestart) {
+            webView.loadUrl("file:///android_asset/index.html#kill")
+        } else {
+            // Let the splash draw its opening pulse frames before WebView
+            // starts heavy HTML/CSS/JS parsing and blur shader compilation.
+            root.postDelayed({
+                if (!isFinishing && !isDestroyed && !homeRendererDead) {
+                    webView.loadUrl("file:///android_asset/index.html")
+                }
+            }, 140L)
+        }
 
         // Predictive back, second attempt (KING 2026-12-24),
         // optimized for this app on his phone: progress is
