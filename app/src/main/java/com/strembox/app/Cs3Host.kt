@@ -31,6 +31,11 @@ import com.lagradost.cloudstream3.plugins.PluginManager
 import com.lagradost.cloudstream3.utils.extractorApis
 import dalvik.system.DexClassLoader
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -80,7 +85,9 @@ object Cs3Host {
             priority = Thread.NORM_PRIORITY - 1
         }
     }
-    private val activeLinkJobs = ConcurrentHashMap<String, kotlinx.coroutines.Job>()
+    private val linkScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private class ActiveLink(val job: Job, val done: CompletableDeferred<Unit>)
+    private val activeLinkJobs = ConcurrentHashMap<String, ActiveLink>()
     private val loaded = linkedMapOf<String, Loaded>()
     private val loadLocks = ConcurrentHashMap<String, Any>()
     private var hostReady = false
@@ -117,7 +124,10 @@ object Cs3Host {
         AppLogs.log("CS3", "network cancel (player open)")
         val jobs = activeLinkJobs.values.toList()
         activeLinkJobs.clear()
-        jobs.forEach { runCatching { it.cancel() } }
+        jobs.forEach {
+            it.done.complete(Unit)
+            runCatching { it.job.cancel() }
+        }
         runCatching { app.baseClient.dispatcher.cancelAll() }
     }
 
@@ -215,7 +225,8 @@ object Cs3Host {
         if (op == "cancel") {
             val targetId = req.optString("targetId")
             val cancelled = targetId.isNotBlank() && activeLinkJobs.remove(targetId)?.let {
-                it.cancel()
+                it.done.complete(Unit)
+                it.job.cancel()
                 true
             } == true
             if (cancelled) AppLogs.log("CS3", "links cancelled id=$targetId")
@@ -884,93 +895,102 @@ object Cs3Host {
         val found = mutableListOf<JSONObject>()
         val subs = mutableListOf<JSONObject>()
         var partial = false
-        var loadError: String? = null
-        // Stream links live as each extractor returns them, and bound
-        // slow/hung extractors so already-found links are never trapped
-        // behind a 60s-90s dead wait.
-        runBlocking {
-            val deadlineMs = (api.loadLinksTimeoutMs ?: 30000L).coerceIn(15000L, 45000L)
-            val job = launch {
-                try {
-                    api.loadLinks(req.getString("data"), false,
-                        { sub ->
+        val loadErrorRef = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        // Stream links live as each extractor returns them, and run
+        // loadLinks on a detached IO scope so a blocking extractor call
+        // can never trap runBlocking past deadlineMs and trigger the 50s
+        // JS Timeout.
+        val deadlineMs = (api.loadLinksTimeoutMs ?: 30000L).coerceIn(15000L, 45000L)
+        val returned = java.util.concurrent.atomic.AtomicBoolean(false)
+        val done = CompletableDeferred<Unit>()
+        val job = linkScope.launch {
+            try {
+                api.loadLinks(req.getString("data"), false,
+                    { sub ->
+                        if (!returned.get()) {
                             synchronized(subs) {
                                 subs.add(JSONObject().put("lang", sub.lang).put("url", sub.url))
                             }
-                        },
-                        { link ->
-                            val u = link.url.trim()
-                            if (u.startsWith("http://") || u.startsWith("https://")) {
-                                var emitRow: JSONObject? = null
-                                synchronized(found) {
-                                    val newHeaders = JSONObject(
-                                        runCatching { link.getAllHeaders() }
-                                            .getOrDefault(link.headers ?: emptyMap())
-                                    )
-                                    val existingIdx = found.indexOfFirst {
-                                        it.optString("url") == u
-                                    }
-                                    val existingHeaders = if (existingIdx >= 0) {
-                                        found[existingIdx].optJSONObject("headers")?.length() ?: 0
-                                    } else {
-                                        -1
-                                    }
-                                    if (existingIdx < 0 || newHeaders.length() > existingHeaders) {
-                                        val row = JSONObject()
-                                            .put("name", link.name)
-                                            .put("source", link.source)
-                                            .put("url", u)
-                                            .put("quality", link.quality)
-                                            .put("referer", link.referer)
-                                            .put("type", when {
-                                                link.isM3u8 -> "m3u8"
-                                                link.isDash -> "dash"
-                                                else -> "video"
-                                            })
-                                            .put("headers", newHeaders)
-                                        if (existingIdx < 0) found.add(row)
-                                        else found[existingIdx] = row
-                                        emitRow = row
-                                    }
+                        }
+                    },
+                    { link ->
+                        if (!returned.get()) {
+                        val u = link.url.trim()
+                        if (u.startsWith("http://") || u.startsWith("https://")) {
+                            var emitRow: JSONObject? = null
+                            synchronized(found) {
+                                val newHeaders = JSONObject(
+                                    runCatching { link.getAllHeaders() }
+                                        .getOrDefault(link.headers ?: emptyMap())
+                                )
+                                val existingIdx = found.indexOfFirst {
+                                    it.optString("url") == u
                                 }
-                                if (emitRow != null && emit != null) {
-                                    runCatching {
-                                        emit(
-                                            JSONObject()
-                                                .put("ok", true)
-                                                .put("partial", true)
-                                                .put("links", JSONArray().put(emitRow)),
-                                        )
-                                    }
+                                val existingHeaders = if (existingIdx >= 0) {
+                                    found[existingIdx].optJSONObject("headers")?.length() ?: 0
+                                } else {
+                                    -1
+                                }
+                                if (existingIdx < 0 || newHeaders.length() > existingHeaders) {
+                                    val row = JSONObject()
+                                        .put("name", link.name)
+                                        .put("source", link.source)
+                                        .put("url", u)
+                                        .put("quality", link.quality)
+                                        .put("referer", link.referer)
+                                        .put("type", when {
+                                            link.isM3u8 -> "m3u8"
+                                            link.isDash -> "dash"
+                                            else -> "video"
+                                        })
+                                        .put("headers", newHeaders)
+                                    if (existingIdx < 0) found.add(row)
+                                    else found[existingIdx] = row
+                                    emitRow = row
                                 }
                             }
-                        })
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Throwable) {
-                    // Failure must not read as genuinely no links:
-                    // log it, and report error when nothing came.
-                    loadError = e.message ?: e.javaClass.simpleName
-                    AppLogs.log("CS3", "links " + api.name + " error " + loadError)
-                }
+                            if (emitRow != null && emit != null && !returned.get()) {
+                                runCatching {
+                                    emit(
+                                        JSONObject()
+                                            .put("ok", true)
+                                            .put("partial", true)
+                                            .put("links", JSONArray().put(emitRow)),
+                                    )
+                                }
+                            }
+                        }
+                        }
+                    })
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                // Failure must not read as genuinely no links:
+                // log it, and report error when nothing came.
+                val errMsg = e.message ?: e.javaClass.simpleName
+                loadErrorRef.set(errMsg)
+                AppLogs.log("CS3", "links " + api.name + " error " + errMsg)
             }
-            if (requestId.isNotBlank()) activeLinkJobs[requestId] = job
-            try {
-                val finished = withTimeoutOrNull(deadlineMs) {
-                    job.join()
+        }
+        job.invokeOnCompletion { done.complete(Unit) }
+        val activeEntry = ActiveLink(job, done)
+        if (requestId.isNotBlank()) activeLinkJobs[requestId] = activeEntry
+        try {
+            val finished = runBlocking {
+                withTimeoutOrNull(deadlineMs) {
+                    done.await()
                     true
                 } ?: false
-                if (!finished) {
-                    partial = true
-                    job.cancel()
-                    // Do not let an un-cancellable blocking call pin the io pool past deadline.
-                    withTimeoutOrNull(2000L) { job.join() }
-                } else if (job.isCancelled) {
-                    partial = true
-                }
-            } finally {
-                if (requestId.isNotBlank()) activeLinkJobs.remove(requestId, job)
             }
+            if (!finished || !job.isCompleted) {
+                partial = true
+                job.cancel()
+            } else if (job.isCancelled) {
+                partial = true
+            }
+        } finally {
+            returned.set(true)
+            if (requestId.isNotBlank()) activeLinkJobs.remove(requestId, activeEntry)
         }
         val arr = JSONArray()
         synchronized(found) { found.forEach { arr.put(it) } }
@@ -980,6 +1000,7 @@ object Cs3Host {
             if (partial) " partial" else "")
         val sarr = JSONArray()
         synchronized(subs) { subs.forEach { sarr.put(it) } }
+        val loadError = loadErrorRef.get()
         if (arr.length() == 0 && loadError != null) {
             return JSONObject().put("ok", false).put("error", loadError)
         }
