@@ -824,17 +824,16 @@ class NativePlayerOverlay(
     }
 
     private fun syncCenterAndLoading() {
-        val showStartLogo = !hasStarted && !inPip
-        val showSpinner = hasStarted && isWaiting && !inPip
-        if (showStartLogo) {
+        val showLoadingLogo = (!hasStarted || isWaiting) && !inPip
+        if (showLoadingLogo) {
             loadingLayer.visibility = View.VISIBLE
             startLogoPulse()
         } else {
             stopLogoPulse()
             loadingLayer.visibility = View.GONE
         }
-        bufferSpinner.visibility = if (showSpinner) View.VISIBLE else View.GONE
-        centerRow.visibility = if (showStartLogo || showSpinner) View.GONE else View.VISIBLE
+        bufferSpinner.visibility = View.GONE
+        centerRow.visibility = if (showLoadingLogo) View.GONE else View.VISIBLE
     }
 
     fun showReload() {
@@ -1944,7 +1943,7 @@ class NativePlayerOverlay(
                 loadingLogoView.setImageDrawable(null)
                 logoBitmap?.let { if (!it.isRecycled) it.recycle() }
                 logoBitmap = bmp
-                if (!hasStarted) {
+                if (!hasStarted || isWaiting) {
                     loadingLogoView.setImageBitmap(bmp)
                     loadingLogoView.visibility = View.VISIBLE
                     loadingTitleView.visibility = View.GONE
@@ -2056,7 +2055,7 @@ class NativePlayerOverlay(
     }
 
     private fun startLogoPulse() {
-        if (logoPulseAnim?.isRunning == true || hasStarted) return
+        if (logoPulseAnim?.isRunning == true) return
         logoPulseAnim = ObjectAnimator.ofFloat(loadingInner, View.ALPHA, 1f, 0.45f).apply {
             duration = 900L
             repeatMode = ObjectAnimator.REVERSE
