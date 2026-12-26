@@ -8,6 +8,7 @@ import org.libtorrent4j.SessionHandle
 import org.libtorrent4j.SessionManager
 import org.libtorrent4j.SessionParams
 import org.libtorrent4j.SettingsPack
+import org.libtorrent4j.Sha1Hash
 import org.libtorrent4j.TorrentFlags
 import org.libtorrent4j.TorrentHandle
 import org.libtorrent4j.TorrentInfo
@@ -26,21 +27,26 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantReadWriteLock
 import kotlin.math.max
 import kotlin.math.min
 
 /**
  * Self-contained built-in BitTorrent streaming engine (libtorrent4j + loopback HTTP Range proxy).
  *
- * Design goals:
- * - Lazy: zero threads, sockets, or memory allocated until a magnet: link is actually played.
- * - Isolated: lives entirely in this file; remove cleanly if P2P playback is not wanted.
- * - Clean disk: downloads into cacheDir/torrents/ and wipes all data on stop/destroy.
- * - Safe proxy: binds strictly to 127.0.0.1 ephemeral port with a random per-session path token.
+ * Safety invariants:
+ * - Never stores TorrentHandle returned from AlertListener (alert.handle() is a borrowed SWIG
+ *   pointer into libtorrent's recycled alert queue buffer, which caused SIGSEGV). Only infoHashHex
+ *   is stored; handles are looked up via owned sm.find(Sha1Hash.parseHex(hex)).
+ * - Copies TorrentInfo metadata into pure Kotlin primitives inside MetadataReceivedAlert so proxy
+ *   threads never dereference native TorrentInfo pointers.
+ * - Uses per-session ReentrantReadWriteLock; AlertListener uses tryLock() so teardown can never
+ *   deadlock alertsLoop while guaranteeing zero native calls race SessionManager.stop().
  */
 object TorrentEngine {
 
@@ -55,32 +61,52 @@ object TorrentEngine {
         "udp://open.demonii.com:1337/announce",
         "udp://explodie.org:6969/announce",
         "udp://exodus.desync.com:6969/announce",
+        "http://tracker.opentrackr.org:1337/announce",
+        "http://tracker.bt4g.com:2095/announce",
     )
 
-    private val sessionLock = Any()
+    private class SessionBox(
+        val gen: Int,
+        val sm: SessionManager,
+        val workDir: File,
+        val rwLock: ReentrantReadWriteLock = ReentrantReadWriteLock(),
+        val active: AtomicBoolean = AtomicBoolean(true),
+        @Volatile var listener: AlertListener? = null,
+        @Volatile var infoHashHex: String = "",
+        @Volatile var serverSocket: ServerSocket? = null,
+        @Volatile var proxyPool: ExecutorService? = null,
+        @Volatile var targetFile: File? = null,
+        @Volatile var fileIndex: Int = -1,
+        @Volatile var fileOffset: Long = 0L,
+        @Volatile var fileSize: Long = 0L,
+        @Volatile var pieceLength: Long = 0L,
+        @Volatile var numPieces: Int = 0,
+        @Volatile var firstPiece: Int = 0,
+        @Volatile var lastPiece: Int = 0,
+        @Volatile var lastPieceSize: Int = 0,
+    ) {
+        fun pieceSize(idx: Int): Long =
+            if (idx == numPieces - 1 && lastPieceSize > 0) lastPieceSize.toLong() else pieceLength
+
+        fun findHandleLocked(): TorrentHandle? {
+            val hex = infoHashHex
+            if (hex.isBlank()) return null
+            val h = runCatching { sm.find(Sha1Hash.parseHex(hex)) }.getOrNull() ?: return null
+            return if (runCatching { h.isValid }.getOrDefault(false)) h else null
+        }
+    }
+
+    private val lifecycleLock = Any()
     private val genCounter = AtomicInteger(0)
     private val lastStatusAtMs = AtomicLong(0L)
+    private val lastLogAtMs = AtomicLong(0L)
 
     @Volatile private var activeGen = 0
+    @Volatile private var activeBox: SessionBox? = null
     @Volatile private var activeMagnet = ""
     @Volatile private var activeHttpUrl = ""
-    @Volatile private var session: SessionManager? = null
-    @Volatile private var listener: AlertListener? = null
-    @Volatile private var handle: TorrentHandle? = null
-    @Volatile private var torrentInfo: TorrentInfo? = null
-    @Volatile private var saveDir: File? = null
-    @Volatile private var targetFile: File? = null
-    @Volatile private var fileIndex = -1
-    @Volatile private var fileOffset = 0L
-    @Volatile private var fileSize = 0L
-    @Volatile private var firstPiece = 0
-    @Volatile private var lastPiece = 0
-    @Volatile private var pieceLength = 0L
-    @Volatile private var serverSocket: ServerSocket? = null
-    @Volatile private var proxyToken = ""
-    private var proxyPool: java.util.concurrent.ExecutorService? = null
-
     private val proxyReady = AtomicBoolean(false)
+
     private val cleanupExec = Executors.newSingleThreadExecutor { r ->
         Thread(r, "torrent-cleanup").apply { isDaemon = true }
     }
@@ -93,9 +119,6 @@ object TorrentEngine {
     fun activeProxyUrlFor(magnet: String): String? =
         if (activeMagnet == magnet && activeHttpUrl.isNotBlank() && proxyReady.get()) activeHttpUrl else null
 
-    /**
-     * Start streaming a magnet URI. All callbacks run on background threads; caller posts to UI.
-     */
     fun start(
         ctx: Context,
         rawMagnet: String,
@@ -111,16 +134,24 @@ object TorrentEngine {
 
         Thread({
             try {
-                // Tear down any previous session and stale cache first.
-                stopLocked(appCtx, onlyIfGen = -1, deleteRoot = true)
+                // Stop any previous session completely before starting a new one.
+                stopCurrent(appCtx, onlyIfGen = -1, deleteRoot = true)
                 if (gen != activeGen) return@Thread
 
                 val root = torrentsRoot(appCtx).apply { mkdirs() }
                 val workDir = File(root, "s$gen").apply { mkdirs() }
-                saveDir = workDir
-                activeMagnet = rawMagnet
-                proxyReady.set(false)
+                val sm = SessionManager()
+                val box = SessionBox(gen = gen, sm = sm, workDir = workDir)
+
+                synchronized(lifecycleLock) {
+                    if (gen != activeGen) return@Thread
+                    activeBox = box
+                    activeMagnet = rawMagnet
+                    activeHttpUrl = ""
+                    proxyReady.set(false)
+                }
                 lastStatusAtMs.set(0L)
+                lastLogAtMs.set(0L)
 
                 onStatus("Starting P2P engine…")
 
@@ -134,10 +165,10 @@ object TorrentEngine {
                     alertQueueSize(500)
                 }
                 val params = SessionParams(settings).apply {
-                    // POSIX disk I/O keeps RSS low and ensures pieces are immediately readable.
+                    // POSIX disk I/O avoids mmap/FUSE crashes and keeps pieces readable right away.
                     setPosixDiskIO()
                 }
-                val sm = SessionManager()
+
                 val readyFired = AtomicBoolean(false)
                 val failed = AtomicBoolean(false)
                 val al = object : AlertListener {
@@ -148,90 +179,135 @@ object TorrentEngine {
                     )
 
                     override fun alert(alert: Alert<*>) {
-                        if (gen != activeGen) return
-                        when (alert) {
-                            is AddTorrentAlert -> {
-                                val err = alert.error()
-                                if (err.isError) {
-                                    if (failed.compareAndSet(false, true)) {
-                                        PlayerLogs.log("TORRENT", "add error: ${err.message}")
-                                        onError("Torrent error: ${err.message}")
+                        if (gen != activeGen || !box.active.get()) return
+                        // Non-blocking tryLock so alertsLoop can never deadlock SessionManager.stop().
+                        if (!box.rwLock.readLock().tryLock()) return
+                        try {
+                            if (gen != activeGen || !box.active.get()) return
+                            when (alert) {
+                                is AddTorrentAlert -> {
+                                    val err = alert.error()
+                                    if (err.isError) {
+                                        if (failed.compareAndSet(false, true)) {
+                                            PlayerLogs.log("TORRENT", "add error: ${err.message}")
+                                            onError("Torrent error: ${err.message}")
+                                        }
+                                        return
                                     }
-                                    return
+                                    val hex = runCatching { alert.handle().infoHash().toHex() }.getOrNull().orEmpty()
+                                    if (hex.isNotBlank()) box.infoHashHex = hex
+                                    PlayerLogs.log("TORRENT", "magnet added hash=${hex.take(8)}, waiting metadata")
                                 }
-                                handle = alert.handle()
-                                PlayerLogs.log("TORRENT", "magnet added, waiting metadata")
-                            }
-                            is MetadataReceivedAlert -> {
-                                if (!readyFired.compareAndSet(false, true)) return
-                                val h = alert.handle()
-                                handle = h
-                                try {
-                                    val info = h.torrentFile() ?: error("Empty torrent metadata")
-                                    val localUrl = setupFileAndProxy(gen, h, info, workDir, requestedIdx)
-                                    activeHttpUrl = localUrl
-                                    proxyReady.set(true)
-                                    PlayerLogs.log(
-                                        "TORRENT",
-                                        "ready fileIdx=$fileIndex sizeMb=${fileSize / (1024 * 1024)} " +
-                                            "pieces=${lastPiece - firstPiece + 1}",
-                                    )
-                                    onReady(localUrl)
-                                } catch (t: Throwable) {
-                                    failed.set(true)
-                                    PlayerLogs.log("TORRENT", "metadata setup fail: ${t.message}")
-                                    onError(t.message ?: "Torrent metadata failed")
+                                is MetadataReceivedAlert -> {
+                                    if (!readyFired.compareAndSet(false, true)) return
+                                    val hex = runCatching { alert.handle().infoHash().toHex() }.getOrNull().orEmpty()
+                                    if (hex.isNotBlank()) box.infoHashHex = hex
+                                    val ownedHandle = box.findHandleLocked()
+                                        ?: error("Torrent handle unavailable")
+                                    try {
+                                        val info = ownedHandle.torrentFile()
+                                            ?: error("Empty torrent metadata")
+                                        val localUrl = setupFileAndProxy(box, ownedHandle, info, requestedIdx)
+                                        if (gen != activeGen || !box.active.get()) return
+                                        activeHttpUrl = localUrl
+                                        proxyReady.set(true)
+                                        PlayerLogs.log(
+                                            "TORRENT",
+                                            "ready fileIdx=${box.fileIndex} sizeMb=${box.fileSize / (1024 * 1024)} " +
+                                                "pieces=${box.lastPiece - box.firstPiece + 1}",
+                                        )
+                                        onReady(localUrl)
+                                    } catch (t: Throwable) {
+                                        failed.set(true)
+                                        PlayerLogs.log("TORRENT", "metadata setup fail: ${t.message}")
+                                        onError(t.message ?: "Torrent metadata failed")
+                                    }
+                                }
+                                is TorrentErrorAlert -> {
+                                    PlayerLogs.log("TORRENT", "error: ${alert.error().message}")
                                 }
                             }
-                            is TorrentErrorAlert -> {
-                                PlayerLogs.log("TORRENT", "error: ${alert.error().message}")
-                            }
+                        } catch (t: Throwable) {
+                            PlayerLogs.log("TORRENT", "alert err: ${t.javaClass.simpleName}: ${t.message}")
+                        } finally {
+                            box.rwLock.readLock().unlock()
                         }
                     }
                 }
 
-                synchronized(sessionLock) {
-                    if (gen != activeGen) return@Thread
-                    session = sm
-                    listener = al
+                box.rwLock.writeLock().lock()
+                try {
+                    if (gen != activeGen || !box.active.get()) return@Thread
+                    box.listener = al
                     sm.addListener(al)
                     sm.start(params)
                     sm.download(magnet, workDir, TorrentFlags.SEQUENTIAL_DOWNLOAD)
+                } finally {
+                    box.rwLock.writeLock().unlock()
                 }
 
-                // Poll status and enforce a 75s metadata deadline.
+                // Poll status safely using owned handle lookup under readLock.
                 val metaStart = System.currentTimeMillis()
-                while (gen == activeGen && !failed.get()) {
-                    val h = handle
-                    val st = runCatching { h?.status() }.getOrNull()
-                    if (st != null) {
-                        val now = System.currentTimeMillis()
-                        if (now - lastStatusAtMs.get() >= 1500L) {
-                            lastStatusAtMs.set(now)
-                            val rateKb = st.downloadPayloadRate() / 1024
-                            val speed = if (rateKb >= 1024) {
-                                String.format(Locale.US, "%.1f MB/s", rateKb / 1024.0)
-                            } else {
-                                "$rateKb KB/s"
+                while (gen == activeGen && box.active.get() && !failed.get()) {
+                    var peers = 0
+                    var seeds = 0
+                    var rateKb = 0
+                    var dhtNodes = 0L
+                    var stateName = ""
+                    var gotStatus = false
+
+                    if (box.rwLock.readLock().tryLock()) {
+                        try {
+                            if (gen == activeGen && box.active.get()) {
+                                dhtNodes = runCatching { sm.dhtNodes() }.getOrDefault(0L)
+                                val st = box.findHandleLocked()?.let { h ->
+                                    runCatching { h.status() }.getOrNull()
+                                }
+                                if (st != null) {
+                                    peers = st.numPeers()
+                                    seeds = st.numSeeds()
+                                    rateKb = st.downloadPayloadRate() / 1024
+                                    stateName = st.state()?.name.orEmpty()
+                                    gotStatus = true
+                                }
                             }
-                            val msg = if (!readyFired.get()) {
-                                "Fetching metadata · ${st.numPeers()} peers"
-                            } else {
-                                "P2P · $speed · ${st.numPeers()} peers (${st.numSeeds()} seeds)"
-                            }
-                            onStatus(msg)
+                        } finally {
+                            box.rwLock.readLock().unlock()
                         }
                     }
-                    if (!readyFired.get() && System.currentTimeMillis() - metaStart > 75_000L) {
+
+                    val now = System.currentTimeMillis()
+                    if (gotStatus && now - lastStatusAtMs.get() >= 1500L) {
+                        lastStatusAtMs.set(now)
+                        val speed = if (rateKb >= 1024) {
+                            String.format(Locale.US, "%.1f MB/s", rateKb / 1024.0)
+                        } else {
+                            "$rateKb KB/s"
+                        }
+                        val msg = if (!readyFired.get()) {
+                            "Fetching metadata · $peers peers · DHT $dhtNodes"
+                        } else {
+                            "P2P · $speed · $peers peers ($seeds seeds)"
+                        }
+                        onStatus(msg)
+                    }
+                    if (!readyFired.get() && now - lastLogAtMs.get() >= 5000L) {
+                        lastLogAtMs.set(now)
+                        PlayerLogs.log(
+                            "TORRENT",
+                            "waiting meta peers=$peers seeds=$seeds dht=$dhtNodes state=$stateName",
+                        )
+                    }
+                    if (!readyFired.get() && now - metaStart > 75_000L) {
                         if (failed.compareAndSet(false, true)) {
-                            PlayerLogs.log("TORRENT", "metadata timeout after 75s")
+                            PlayerLogs.log("TORRENT", "metadata timeout peers=$peers dht=$dhtNodes")
                             onError("Torrent metadata timed out — try another source")
                         }
                         break
                     }
                     Thread.sleep(500L)
                 }
-            } catch (t: InterruptedException) {
+            } catch (_: InterruptedException) {
                 // Stopped normally.
             } catch (t: Throwable) {
                 if (gen == activeGen) {
@@ -245,11 +321,11 @@ object TorrentEngine {
         }
     }
 
+    /** Caller holds box.rwLock.readLock(). */
     private fun setupFileAndProxy(
-        gen: Int,
+        box: SessionBox,
         h: TorrentHandle,
         info: TorrentInfo,
-        workDir: File,
         requestedIdx: Int?,
     ): String {
         val fs = info.files()
@@ -258,8 +334,8 @@ object TorrentEngine {
 
         val picked = pickVideoFileIndex(info, requestedIdx)
         val rawPath = fs.filePath(picked)
-        val resolved = File(workDir, rawPath)
-        val rootCanon = workDir.canonicalPath
+        val resolved = File(box.workDir, rawPath)
+        val rootCanon = box.workDir.canonicalPath
         val fileCanon = resolved.canonicalPath
         require(fileCanon == rootCanon || fileCanon.startsWith(rootCanon + File.separator)) {
             "Invalid file path in torrent"
@@ -269,19 +345,23 @@ object TorrentEngine {
         require(size > 0L) { "Selected torrent file is empty" }
         val offset = fs.fileOffset(picked)
         val pLen = info.pieceLength().toLong()
-        require(pLen > 0L) { "Invalid piece length" }
+        val nPieces = info.numPieces()
+        require(pLen > 0L && nPieces > 0) { "Invalid piece metadata" }
 
         val fPiece = (offset / pLen).toInt()
         val lPiece = ((offset + size - 1L) / pLen).toInt()
+        val tailPieceSize = info.pieceSize(nPieces - 1)
 
-        torrentInfo = info
-        fileIndex = picked
-        targetFile = resolved
-        fileOffset = offset
-        fileSize = size
-        pieceLength = pLen
-        firstPiece = fPiece
-        lastPiece = lPiece
+        // Store pure Kotlin primitives only (never keep TorrentInfo native pointer across threads).
+        box.fileIndex = picked
+        box.targetFile = resolved
+        box.fileOffset = offset
+        box.fileSize = size
+        box.pieceLength = pLen
+        box.numPieces = nPieces
+        box.firstPiece = fPiece
+        box.lastPiece = lPiece
+        box.lastPieceSize = tailPieceSize
 
         // Download only the selected video file.
         val prios = Array(count) { i -> if (i == picked) Priority.DEFAULT else Priority.IGNORE }
@@ -310,33 +390,31 @@ object TorrentEngine {
         val pool = Executors.newFixedThreadPool(6) { r ->
             Thread(r, "torrent-http").apply { isDaemon = true }
         }
-        proxyToken = token
-        serverSocket = ss
-        proxyPool = pool
+        box.serverSocket = ss
+        box.proxyPool = pool
 
-        val acceptThread = Thread({
-            while (gen == activeGen && !ss.isClosed) {
+        Thread({
+            while (box.gen == activeGen && box.active.get() && !ss.isClosed) {
                 val client = try {
                     ss.accept()
                 } catch (_: Throwable) {
                     break
                 }
                 try {
-                    pool.execute { handleHttpClient(gen, client, token, ext) }
+                    pool.execute { handleHttpClient(box, client, token, ext) }
                 } catch (_: Throwable) {
                     runCatching { client.close() }
                 }
             }
-        }, "torrent-accept-$gen").apply {
+        }, "torrent-accept-${box.gen}").apply {
             isDaemon = true
             start()
         }
-        acceptThread.priority = Thread.NORM_PRIORITY
 
         return "http://127.0.0.1:${ss.localPort}/t/$token/video.$ext"
     }
 
-    private fun handleHttpClient(gen: Int, socket: Socket, expectedToken: String, ext: String) {
+    private fun handleHttpClient(box: SessionBox, socket: Socket, expectedToken: String, ext: String) {
         socket.use { s ->
             try {
                 s.soTimeout = 15_000
@@ -348,7 +426,9 @@ object TorrentEngine {
                 val path = parts[1].substringBefore('?')
                 if (method != "GET" && method != "HEAD") return
                 if (!path.startsWith("/t/$expectedToken/")) {
-                    s.getOutputStream().write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                    s.getOutputStream().write(
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(),
+                    )
                     return
                 }
 
@@ -361,7 +441,7 @@ object TorrentEngine {
                     }
                 }
 
-                val total = fileSize
+                val total = box.fileSize
                 if (total <= 0L) return
 
                 var start = 0L
@@ -408,20 +488,25 @@ object TorrentEngine {
                 out.flush()
                 if (method == "HEAD") return
 
-                streamRange(gen, s, out, start, len)
+                streamRange(box, s, out, start, len)
             } catch (_: Throwable) {
                 // Client disconnected during seek/close.
             }
         }
     }
 
-    private fun streamRange(gen: Int, socket: Socket, out: BufferedOutputStream, startPos: Long, totalBytes: Long) {
-        val info = torrentInfo ?: return
-        val h = handle ?: return
-        val file = targetFile ?: return
-        val pLen = pieceLength
-        val fOff = fileOffset
-        val lPiece = lastPiece
+    private fun streamRange(
+        box: SessionBox,
+        socket: Socket,
+        out: BufferedOutputStream,
+        startPos: Long,
+        totalBytes: Long,
+    ) {
+        val file = box.targetFile ?: return
+        val pLen = box.pieceLength
+        val fOff = box.fileOffset
+        val totalSize = box.fileSize
+        val lPiece = box.lastPiece
 
         var pos = startPos
         var remaining = totalBytes
@@ -430,21 +515,21 @@ object TorrentEngine {
         var lastPrioPiece = -1
 
         try {
-            while (remaining > 0L && gen == activeGen && !socket.isClosed) {
+            while (remaining > 0L && box.gen == activeGen && box.active.get() && !socket.isClosed) {
                 val absPos = fOff + pos
                 val pIdx = (absPos / pLen).toInt()
                 if (pIdx != lastPrioPiece) {
-                    prioritizeWindow(h, pIdx, lPiece)
+                    prioritizeWindow(box, pIdx, lPiece)
                     lastPrioPiece = pIdx
                 }
 
-                if (!waitForPiece(gen, socket, h, file, pIdx)) break
+                if (!waitForPiece(box, socket, file, pIdx)) break
 
                 if (raf == null) {
                     raf = RandomAccessFile(file, "r")
                 }
                 val pieceStartAbs = pIdx.toLong() * pLen
-                val pieceEndAbs = min(pieceStartAbs + info.pieceSize(pIdx).toLong(), fOff + fileSize)
+                val pieceEndAbs = min(pieceStartAbs + box.pieceSize(pIdx), fOff + totalSize)
                 val leftInPiece = max(1L, pieceEndAbs - absPos)
                 val toRead = min(remaining, min(leftInPiece, buf.size.toLong())).toInt()
 
@@ -465,37 +550,53 @@ object TorrentEngine {
         }
     }
 
-    private fun prioritizeWindow(h: TorrentHandle, curPiece: Int, maxPiece: Int) {
-        val topEnd = min(curPiece + 3, maxPiece)
-        for (p in curPiece..topEnd) {
-            if (!runCatching { h.havePiece(p) }.getOrDefault(true)) {
-                runCatching {
-                    h.piecePriority(p, Priority.TOP_PRIORITY)
-                    h.setPieceDeadline(p, (p - curPiece) * 200)
+    private fun prioritizeWindow(box: SessionBox, curPiece: Int, maxPiece: Int) {
+        box.rwLock.readLock().lock()
+        try {
+            if (box.gen != activeGen || !box.active.get()) return
+            val h = box.findHandleLocked() ?: return
+            val topEnd = min(curPiece + 3, maxPiece)
+            for (p in curPiece..topEnd) {
+                if (!runCatching { h.havePiece(p) }.getOrDefault(true)) {
+                    runCatching {
+                        h.piecePriority(p, Priority.TOP_PRIORITY)
+                        h.setPieceDeadline(p, (p - curPiece) * 200)
+                    }
                 }
             }
-        }
-        val warmEnd = min(curPiece + 14, maxPiece)
-        for (p in (topEnd + 1)..warmEnd) {
-            if (!runCatching { h.havePiece(p) }.getOrDefault(true)) {
-                runCatching { h.piecePriority(p, Priority.SIX) }
+            val warmEnd = min(curPiece + 14, maxPiece)
+            for (p in (topEnd + 1)..warmEnd) {
+                if (!runCatching { h.havePiece(p) }.getOrDefault(true)) {
+                    runCatching { h.piecePriority(p, Priority.SIX) }
+                }
             }
+        } finally {
+            box.rwLock.readLock().unlock()
         }
     }
 
-    private fun waitForPiece(gen: Int, socket: Socket, h: TorrentHandle, file: File, pieceIdx: Int): Boolean {
+    private fun waitForPiece(box: SessionBox, socket: Socket, file: File, pieceIdx: Int): Boolean {
         var lastBump = 0L
-        while (gen == activeGen && !socket.isClosed) {
-            val hasPiece = runCatching { h.havePiece(pieceIdx) }.getOrDefault(false)
-            if (hasPiece && file.isFile) return true
+        while (box.gen == activeGen && box.active.get() && !socket.isClosed) {
+            var hasPiece = false
             val now = System.currentTimeMillis()
-            if (now - lastBump >= 2000L) {
-                lastBump = now
-                runCatching {
-                    h.piecePriority(pieceIdx, Priority.TOP_PRIORITY)
-                    h.setPieceDeadline(pieceIdx, 0)
+            val shouldBump = now - lastBump >= 2000L
+            box.rwLock.readLock().lock()
+            try {
+                if (box.gen != activeGen || !box.active.get()) return false
+                val h = box.findHandleLocked() ?: return false
+                hasPiece = runCatching { h.havePiece(pieceIdx) }.getOrDefault(false)
+                if (!hasPiece && shouldBump) {
+                    lastBump = now
+                    runCatching {
+                        h.piecePriority(pieceIdx, Priority.TOP_PRIORITY)
+                        h.setPieceDeadline(pieceIdx, 0)
+                    }
                 }
+            } finally {
+                box.rwLock.readLock().unlock()
             }
+            if (hasPiece && file.isFile) return true
             Thread.sleep(120L)
         }
         return false
@@ -505,8 +606,7 @@ object TorrentEngine {
         val fs = info.files()
         val count = fs.numFiles()
         if (requestedIdx != null && requestedIdx in 0 until count) {
-            val name = fs.fileName(requestedIdx).lowercase(Locale.ROOT)
-            val ext = name.substringAfterLast('.', "")
+            val ext = fs.fileName(requestedIdx).lowercase(Locale.ROOT).substringAfterLast('.', "")
             if (ext in VIDEO_EXTS && fs.fileSize(requestedIdx) > 1024L * 1024L) {
                 return requestedIdx
             }
@@ -572,44 +672,42 @@ object TorrentEngine {
         activeMagnet = ""
         activeHttpUrl = ""
         cleanupExec.execute {
-            stopLocked(appCtx, onlyIfGen = stopGen, deleteRoot = true)
+            stopCurrent(appCtx, onlyIfGen = stopGen, deleteRoot = true)
         }
     }
 
-    private fun stopLocked(ctx: Context, onlyIfGen: Int, deleteRoot: Boolean) {
-        synchronized(sessionLock) {
+    private fun stopCurrent(ctx: Context, onlyIfGen: Int, deleteRoot: Boolean) {
+        val box: SessionBox?
+        synchronized(lifecycleLock) {
             if (onlyIfGen > 0 && activeGen != onlyIfGen) return
+            box = activeBox
+            activeBox = null
             proxyReady.set(false)
             activeHttpUrl = ""
             activeMagnet = ""
+        }
+        if (box != null) {
+            box.active.set(false)
+            runCatching { box.serverSocket?.close() }
+            box.serverSocket = null
+            runCatching { box.proxyPool?.shutdownNow() }
+            box.proxyPool = null
 
-            runCatching { serverSocket?.close() }
-            serverSocket = null
-            runCatching { proxyPool?.shutdownNow() }
-            proxyPool = null
-
-            val sm = session
-            val al = listener
-            val h = handle
-            session = null
-            listener = null
-            handle = null
-            torrentInfo = null
-            targetFile = null
-            fileIndex = -1
-            fileSize = 0L
-
-            if (sm != null) {
-                if (al != null) runCatching { sm.removeListener(al) }
-                if (h != null && runCatching { h.isValid }.getOrDefault(false)) {
-                    runCatching { sm.remove(h, SessionHandle.DELETE_FILES) }
+            // Exclusive lock waits for any short readLock section to exit; AlertListener uses tryLock().
+            box.rwLock.writeLock().lock()
+            try {
+                box.listener?.let { runCatching { box.sm.removeListener(it) } }
+                box.listener = null
+                box.findHandleLocked()?.let { h ->
+                    runCatching { box.sm.remove(h, SessionHandle.DELETE_FILES) }
                 }
-                runCatching { sm.stop() }
+                runCatching { box.sm.stop() }
+            } finally {
+                box.rwLock.writeLock().unlock()
             }
-            if (deleteRoot) {
-                runCatching { torrentsRoot(ctx).deleteRecursively() }
-            }
-            saveDir = null
+        }
+        if (deleteRoot) {
+            runCatching { torrentsRoot(ctx).deleteRecursively() }
         }
     }
 }
