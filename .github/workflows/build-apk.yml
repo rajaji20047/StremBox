@@ -92,9 +92,9 @@ jobs:
             IS_PUBLIC=1
             PREV_TAG=$(git tag --list 'v*.0' --sort=-v:refname | grep -Fxv "$TAG" | head -n 1 || true)
             if [ -n "$PREV_TAG" ] && git merge-base --is-ancestor "$PREV_TAG" HEAD 2>/dev/null; then
-              CHANGES=$(git log "${PREV_TAG}..HEAD" --no-merges --pretty=format:"- %s")
+              CHANGES=$(git log "${PREV_TAG}..HEAD" --no-merges --pretty=format:"- %s" | grep -vE "^- Bump version to " || true)
             else
-              CHANGES=$(git log -n 20 --no-merges --pretty=format:"- %s")
+              CHANGES=$(git log -n 20 --no-merges --pretty=format:"- %s" | grep -vE "^- Bump version to " || true)
             fi
           else
             IS_PUBLIC=0
@@ -124,6 +124,10 @@ jobs:
             else
               gh release create "$TAG" dist/StremBox-arm64-v8a.apk dist/StremBox-armeabi-v7a.apk --title "StremBox ${VERSION}" --notes-file /tmp/notes.md --latest
             fi
+            # Delete all prereleases once a public .0 release is published.
+            for PRE in $(gh release list --limit 100 --json tagName,isPrerelease --jq ".[] | select(.isPrerelease == true and .tagName != \"${TAG}\") | .tagName"); do
+              gh release delete "$PRE" --yes --cleanup-tag || true
+            done
           else
             if gh release view "$TAG" > /dev/null 2>&1; then
               gh release upload "$TAG" dist/StremBox-arm64-v8a.apk dist/StremBox-armeabi-v7a.apk --clobber
@@ -132,8 +136,7 @@ jobs:
               gh release create "$TAG" dist/StremBox-arm64-v8a.apk dist/StremBox-armeabi-v7a.apk --title "StremBox ${VERSION}" --notes-file /tmp/notes.md --prerelease
             fi
           fi
-          # Old release posts stay. Finished runs are cleaned up
-          # after, so they never delay the download.
+          # Finished runs are cleaned up after, so they never delay the download.
           for RUN in $(gh run list --limit 100 --json databaseId,status --jq ".[] | select(.status == \"completed\" and .databaseId != ${GITHUB_RUN_ID}) | .databaseId"); do
             gh run delete "$RUN" || true
           done
