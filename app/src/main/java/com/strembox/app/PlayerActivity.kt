@@ -465,7 +465,7 @@ class PlayerActivity : AppCompatActivity() {
     // 10.4MB full-screen texture; rendering at a 1920
     // long edge (same aspect, SurfaceFlinger upscales)
     // cuts each buffer ~36% with no UI change -- the
-    // overlay WebView stays full resolution.
+    // native overlay stays full resolution.
     private fun renderSize(w: Int, h: Int): Pair<Int, Int> {
         if (w <= 0 || h <= 0) return w to h
         val scale = minOf(1f, 1920f / maxOf(w, h))

@@ -51,7 +51,7 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Pure native Android View player overlay replacing player.html WebView.
+ * Pure native Android View player overlay (zero WebView / Chromium).
  * Eliminates the hidden Chromium sandboxed_process and WebView engine memory
  * inside com.strembox.app:player while preserving full control/sheet parity.
  */
@@ -123,7 +123,7 @@ class NativePlayerOverlay(
     private var seekDragTargetSec = 0.0
     private var inPip = false
 
-    // Subtitle appearance draft (mirrors player.html presets)
+    // Subtitle appearance draft
     private var lookSize = 1.0
     private var lookColor = "#ffffff"
     private var lookOpacity = 1.0
