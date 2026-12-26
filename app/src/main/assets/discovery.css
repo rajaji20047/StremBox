@@ -527,12 +527,46 @@
    (KING 2026-12-22): no big empty gap. */
 .streamProgressRow {
   display: flex; align-items: center; gap: 8px;
-  height: 44px; margin-bottom: 4px;
+  height: 36px; margin: 2px 0 4px; flex: none;
   font-size: 12px; color: var(--dim);
+  transition: opacity 180ms ease;
 }
+.streamProgressRow[hidden] { display: none; }
 .streamProgressRow .spin {
-  width: 18px; height: 18px; margin: 0; flex: none;
+  width: 16px; height: 16px; margin: 0; flex: none;
   border-width: 2px;
+}
+.streamWarnBar { display: block; flex: none; margin: 0 0 6px; }
+.streamWarnBar[hidden] { display: none; }
+
+/* Smooth GPU shimmer placeholders inside link box while links load. */
+.streamSkelList {
+  display: flex; flex-direction: column; gap: 14px; padding: 8px 0 12px;
+}
+.streamSkelCard {
+  position: relative; overflow: hidden; height: 74px; border-radius: 12px;
+  background: rgba(255,255,255,.055);
+  border: 1px solid rgba(255,255,255,.07);
+}
+.streamSkelCard::after {
+  content: ""; position: absolute; inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(255,255,255,.075), transparent);
+  transform: translate3d(-100%, 0, 0);
+  animation: streamShimmer 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  will-change: transform;
+}
+.streamSkelCard:nth-child(2)::after { animation-delay: 140ms; }
+.streamSkelCard:nth-child(3)::after { animation-delay: 280ms; }
+@keyframes streamShimmer {
+  0% { transform: translate3d(-100%, 0, 0); }
+  100% { transform: translate3d(100%, 0, 0); }
+}
+@keyframes streamCardIn {
+  from { opacity: 0; transform: translate3d(0, 6px, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+.layer.veil.streamSheet .streamItem.isNew {
+  animation: streamCardIn 190ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .playLoading {

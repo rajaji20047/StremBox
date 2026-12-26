@@ -4201,6 +4201,56 @@ function makePlayLoading(displayTitle, playKey) {
   return sheetLayer;
 }
 
+function patchStreamList(container, visible, lastUrlVal, filterChanged) {
+  let listEl = $('.streamList', container);
+  if (!listEl || filterChanged) {
+    container.innerHTML = `<div class="streamList noEnter">${visible.map(({ e, i }) => renderStreamCardHtml(e, i, lastUrlVal)).join('')}</div>`;
+    listEl = $('.streamList', container);
+    if (listEl) {
+      $$(':scope > .streamItem', listEl).forEach((el, pos) => {
+        const { e, i } = visible[pos] || {};
+        if (e) el.dataset.skey = streamDedupKey(e.stream) || String(i);
+        el.classList.add('isNew');
+      });
+    }
+    return;
+  }
+  const existing = new Map();
+  $$(':scope > .streamItem', listEl).forEach((el) => {
+    const key = el.dataset.skey || '';
+    if (key) existing.set(key, el);
+  });
+  const nextNodes = [];
+  const seen = new Set();
+  for (const { e, i } of visible) {
+    const key = streamDedupKey(e.stream) || String(i);
+    seen.add(key);
+    let node = existing.get(key);
+    if (node) {
+      node.classList.remove('isNew');
+      const pickBtn = node.querySelector('[data-do="pickStream"]');
+      if (pickBtn) pickBtn.dataset.key = String(i);
+      const extBtn = node.querySelector('[data-do="extStream"]');
+      if (extBtn) extBtn.dataset.key = String(i);
+    } else {
+      const tmp = document.createElement('div');
+      tmp.innerHTML = renderStreamCardHtml(e, i, lastUrlVal);
+      node = tmp.firstElementChild;
+      if (node) {
+        node.dataset.skey = key;
+        node.classList.add('isNew');
+      }
+    }
+    if (node) nextNodes.push(node);
+  }
+  for (const [k, el] of existing) {
+    if (!seen.has(k)) el.remove();
+  }
+  nextNodes.forEach((node, pos) => {
+    if (listEl.children[pos] !== node) listEl.insertBefore(node, listEl.children[pos] || null);
+  });
+}
+
 // Link box (long press / manual): same rules as addon picker —
 // provider filter chips, refresh, WEB/PAGE only when nothing
 // playable exists, LAST badge, badges, external button.
@@ -4214,15 +4264,22 @@ async function openEntriesPicker(displayTitle, playKey, fetchEntries) {
     `<div class="streamAddonBar" id="streamAddonBar" role="group" aria-label="Filter by source" hidden>
       <button type="button" class="addonFilterChip on" data-addon-filter="">All</button>
     </div>
-    <div class="streamScroll" id="streamContent"><div class="streamLoading">${spin}<small>Fetching links…</small></div></div>`,
+    <div class="streamProgressRow" id="streamProgRow">${spin}<span id="streamProgText">Fetching links…</span></div>
+    <small class="streamWarn streamWarnBar" id="streamWarnBar" hidden></small>
+    <div class="streamScroll" id="streamContent"><div class="streamSkelList"><div class="streamSkelCard"></div><div class="streamSkelCard"></div><div class="streamSkelCard"></div></div></div>`,
     'streamSheet',
     `<button type="button" class="streamRefresh spinning" id="streamRefreshBtn" aria-label="Refresh links" title="Refresh links">${icon('refresh', 19)}</button>`,
   );
   const addonBar = $('#streamAddonBar', sheetLayer);
+  const progRow = $('#streamProgRow', sheetLayer);
+  const progText = $('#streamProgText', sheetLayer);
+  const warnBar = $('#streamWarnBar', sheetLayer);
   const content = $('#streamContent', sheetLayer);
+  const skelHtml = '<div class="streamSkelList"><div class="streamSkelCard"></div><div class="streamSkelCard"></div><div class="streamSkelCard"></div></div>';
   let loading = true;
   let errorMsg = '';
   let errors = [];
+  let prevFilter = '';
   const paint = () => {
     if (!sheetLayer.isConnected || !content) return;
     const refBtn = $('#streamRefreshBtn', sheetLayer);
@@ -4254,27 +4311,21 @@ async function openEntriesPicker(displayTitle, playKey, fetchEntries) {
     const visible = sortPickerEntries(activeFilter
       ? visibleAll.filter(({ e }) => entrySource(e).key === activeFilter)
       : visibleAll, lastUrl);
-    // Same progress/Failed lines as the Stremio picker: one
-    // link box behaviour whichever side the title came from.
-    const progressHtml = loading
-      ? `<div class="streamProgressRow">${spin}<span>Fetching links… ${visibleAll.length} found</span></div>`
-      : '';
-    const warnHtml = errors.length
-      ? `<small class="streamWarn">Failed: ${html(errors.join(' · '))}</small>`
-      : '';
-    // Progressive arrivals repaint only when the visible list
-    // actually changed; rows already shown never re-animate.
+    if (progRow) progRow.hidden = !loading;
+    if (progText && loading) progText.textContent = `Fetching links… ${visibleAll.length} found`;
+    if (warnBar) {
+      warnBar.hidden = !errors.length || !visible.length;
+      if (!warnBar.hidden) warnBar.textContent = `Failed: ${errors.join(' · ')}`;
+    }
+    const filterChanged = activeFilter !== prevFilter;
+    prevFilter = activeFilter;
     const sig = [loading ? 1 : 0, activeFilter, errorMsg,
       errors.join(','), visible.map(({ i }) => i).join(',')].join('|');
-    if (content.dataset.sig === sig) {
-      const prog = $('.streamProgressRow span:not(.spin)', content);
-      if (prog) prog.textContent = `Fetching links… ${visibleAll.length} found`;
-      return;
-    }
+    if (content.dataset.sig === sig) return;
     content.dataset.sig = sig;
     const keepScroll = content.scrollTop;
     if (loading && !visible.length) {
-      content.innerHTML = `${progressHtml}<div class="streamLoading">${spin}<small>Fetching links…</small></div>`;
+      if (!$('.streamSkelList', content)) content.innerHTML = skelHtml;
     } else if (!visible.length) {
       content.innerHTML = `<div class="addonEmpty"><p>No streams found${activeFilter ? ' for ' + html(activeFilter.replace(/^(cs3|addon):/, '')) : ''}.</p>
         ${errorMsg ? `<small class="streamErr">${html(errorMsg)}</small>` : '<small>Try another title or source.</small>'}
@@ -4283,7 +4334,7 @@ async function openEntriesPicker(displayTitle, playKey, fetchEntries) {
         ${btn('cs3Plugins', 'CS3 Plugins', 'CS3 Plugins', 'cta full')}</div></div>`;
       $('#streamRetryBtn', content)?.addEventListener('click', () => load(true));
     } else {
-      content.innerHTML = `${progressHtml}${warnHtml}<div class="streamList${content.dataset.painted ? ' noEnter' : ''}">${visible.map(({ e, i }) => renderStreamCardHtml(e, i, lastUrl)).join('')}</div>`;
+      patchStreamList(content, visible, lastUrl, filterChanged);
       content.dataset.painted = '1';
     }
     if (keepScroll > 0) content.scrollTop = keepScroll;
@@ -4823,13 +4874,20 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
     `<div class="streamAddonBar" id="streamAddonBar" role="group" aria-label="Filter by addon" hidden>
       <button type="button" class="addonFilterChip on" data-addon-filter="">All</button>
     </div>
-    <div class="streamScroll" id="streamContent"><div class="streamProgressRow">${spin}<span>Loaded 0/${eligible.length + (Cs3.installed().length ? 1 : 0)} sources…</span></div><div class="streamLoading">${spin}<small>Fetching links…</small></div></div>`,
+    <div class="streamProgressRow" id="streamProgRow">${spin}<span id="streamProgText">Loaded 0/${eligible.length + (Cs3.installed().length ? 1 : 0)} sources…</span></div>
+    <small class="streamWarn streamWarnBar" id="streamWarnBar" hidden></small>
+    <div class="streamScroll" id="streamContent"><div class="streamSkelList"><div class="streamSkelCard"></div><div class="streamSkelCard"></div><div class="streamSkelCard"></div></div></div>`,
     'streamSheet',
     // Refresh sits beside the title, before Close.
     `<button type="button" class="streamRefresh spinning" id="streamRefreshBtn" aria-label="Refresh links" title="Refresh links">${icon('refresh', 19)}</button>`,
   );
   const addonBar = $('#streamAddonBar', sheetLayer);
+  const progRow = $('#streamProgRow', sheetLayer);
+  const progText = $('#streamProgText', sheetLayer);
+  const warnBar = $('#streamWarnBar', sheetLayer);
   const content = $('#streamContent', sheetLayer);
+  const skelHtml = '<div class="streamSkelList"><div class="streamSkelCard"></div><div class="streamSkelCard"></div><div class="streamSkelCard"></div></div>';
+  let prevAddonFilter = '';
   // Refresh reloads links live inside this same box — it never closes/reopens.
   $('#streamRefreshBtn', sheetLayer).addEventListener('click', () => loadStreams(true));
 
@@ -4899,21 +4957,25 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
       ? visibleAll.filter(({ e }) => entrySource(e).key === activeAddonFilter)
       : visibleAll, lastUrl);
 
+    if (progRow) progRow.hidden = !stillLoading;
+    if (progText && stillLoading) progText.textContent = `Loaded ${doneCount}/${totalJobs} sources…`;
+    if (warnBar) {
+      warnBar.hidden = !errors.length || !visible.length;
+      if (!warnBar.hidden) warnBar.textContent = `Failed: ${errors.join(' · ')}`;
+    }
+    const filterChanged = activeAddonFilter !== prevAddonFilter;
+    prevAddonFilter = activeAddonFilter;
+
     // A source finishing only moves the progress counter; the
-    // list itself must not rebuild (row entrances replayed and
-    // posters of text blinked on every arrival).
+    // list itself updates incrementally with zero DOM reset flicker.
     const sig = [stillLoading ? 1 : 0, activeAddonFilter,
       errors.join(','), visible.map(({ i }) => i).join(',')].join('|');
-    if (content.dataset.sig === sig) {
-      const prog = $('.streamProgressRow span:not(.spin)', content);
-      if (prog) prog.textContent = `Loaded ${doneCount}/${totalJobs} sources…`;
-      return;
-    }
+    if (content.dataset.sig === sig) return;
     content.dataset.sig = sig;
     const keepScroll = content.scrollTop;
     if (!visible.length) {
       if (stillLoading) {
-        content.innerHTML = `${progressHtml}<div class="streamLoading">${spin}<small>Fetching links…</small></div>`;
+        if (!$('.streamSkelList', content)) content.innerHTML = skelHtml;
       } else {
         content.innerHTML = `<div class="addonEmpty">
           <p>No streams found${activeAddonFilter ? ' for ' + html(activeAddonFilter.replace(/^(cs3|addon):/, '')) : ''}.</p>
@@ -4926,7 +4988,7 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
         </div>`;
       }
     } else {
-      content.innerHTML = `${progressHtml}${warnHtml}<div class="streamList${content.dataset.painted ? ' noEnter' : ''}">${visible.map(({ e, i }) => renderStreamCardHtml(e, i, lastUrl)).join('')}</div>`;
+      patchStreamList(content, visible, lastUrl, filterChanged);
       content.dataset.painted = '1';
     }
 
