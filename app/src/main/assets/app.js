@@ -3003,7 +3003,8 @@ async function loadHomeCatalogsInner(force, gen) {
     // stole frames from scroll and poster decode. Pause new
     // starts (running ones finish), resume on close/stop.
     let pfResumeTimer = 0;
-    const pfPaused = () => !!document.querySelector('.layer.detail') ||
+    const pfPaused = () => tab !== 'home' ||
+      !!document.querySelector('.layer.detail, .layer.streamSheet, .layer.playLoading') ||
       performance.now() - homeLastScrollAt < 400;
     const pfResumeSoon = () => {
       if (pfResumeTimer) return;
@@ -4158,7 +4159,7 @@ function probeLinkLatencies(candidates) {
     const timer = setTimeout(() => {
       probeWaiters.delete(requestId);
       resolve(null);
-    }, 4500);
+    }, 2600);
     probeWaiters.set(requestId, (results) => {
       clearTimeout(timer);
       resolve(results);
@@ -4430,23 +4431,19 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   const totalJobs = eligible.length + (Cs3.installed().length ? 1 : 0);
   let cs3Done = !Cs3.installed().length;
   const cs3Job = Cs3.installed().length ? (async () => {
+    let sawPartial = false;
     const addCross = (list) => {
       if (ctrl.signal.aborted) return;
-      // No first-wins dedupe here: pickFastest dedupes with
-      // the headers copy winning.
       for (const e of list || []) {
         if (streamDedupKey(e.stream)) entries.push(e);
       }
     };
     try {
-      // CS3 links land per plugin match, in parallel with
-      // addons; neither side waits for the other
-      // (KING 2026-12-23).
       const cross = await Cs3.crossEntries({
         ...cs3CrossOpts(mediaType, stremioId, displayTitle, playKey, imdbId),
-        onPartial: addCross,
+        onPartial: (list) => { sawPartial = true; addCross(list); },
       });
-      addCross(cross);
+      if (!sawPartial) addCross(cross);
     } catch (_) {}
     cs3Done = true;
     done++;
@@ -4483,18 +4480,18 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
     if (isCamStream(st)) return false;
     return true;
   });
+  const hasMagnet = () => entries.some((e) => !!e.stream?.infoHash && !e.stream?.url);
   await Promise.race([
     allDone,
-    new Promise((r) => setTimeout(r, 25000)),
+    new Promise((r) => setTimeout(r, 20000)),
     (async () => {
       while (done < totalJobs && !ctrl.signal.aborted) {
         if (hasPickable()) {
           if (!firstPickableAt) firstPickableAt = Date.now();
-          // CS3 cross links (search+load+links) take longer than
-          // addons; picking at 3.5s cut them out of auto-play
-          // (details/hero/CW/episode). Wait for CS3, capped 12s.
-          if (cs3Done && Date.now() - firstPickableAt >= 5000) return;
-          if (Date.now() - startedAt >= 18000) return;
+          if (cs3Done && Date.now() - firstPickableAt >= 1800) return;
+          if (Date.now() - startedAt >= 8000) return;
+        } else if (hasMagnet() && Date.now() - startedAt >= 10000) {
+          return;
         }
         await new Promise((r) => setTimeout(r, 200));
       }
@@ -4590,18 +4587,15 @@ async function pickFastestAndLaunch(entries, sheetLayer, playKey, metaPromise, o
     return;
   }
 
-  // Probe the strongest 20 by quality/Hindi/size (last link
-  // always included); latency decides among them. Probing
-  // every link would hammer servers and burn mobile data.
+  // Probe the strongest 10 by quality/Hindi/size (last link
+  // always included); latency decides among them.
   const byScore = [...candidates].sort((a, b) => b.score - a.score);
-  // Diverse probe set: top score alone filled all 20 slots
-  // with 4K/Hindi and the fast small 720p never got probed.
   const probeSet = [];
-  const addProbe = (c) => { if (c && !probeSet.includes(c) && probeSet.length < 20) probeSet.push(c); };
-  byScore.slice(0, 14).forEach(addProbe);
+  const addProbe = (c) => { if (c && !probeSet.includes(c) && probeSet.length < 10) probeSet.push(c); };
+  byScore.slice(0, 6).forEach(addProbe);
   [...candidates].filter((c) => streamSizeBytes(c.e.stream) > 0)
     .sort((a, b) => streamSizeBytes(a.e.stream) - streamSizeBytes(b.e.stream))
-    .slice(0, 3).forEach(addProbe);
+    .slice(0, 2).forEach(addProbe);
   for (const q of ['720p', '1080p']) {
     addProbe(byScore.find((c) => new RegExp('\\b' + q + '\\b', 'i')
       .test([c.e.stream.name, c.e.stream.title].filter(Boolean).join(' '))));
@@ -6021,7 +6015,10 @@ document.addEventListener('click', async (e) => {
     case 'dnsSettings':
       openDnsPicker();
       break;
-    case 'clearCache':
+    case 'clearCache': {
+      const now = Date.now();
+      if (now - (window.__lastCacheClearAt || 0) < 1200) break;
+      window.__lastCacheClearAt = now;
       appLog('SETTINGS', 'clear cache tap');
       Stremio.clearCaches(true);
       Cs3.clearCaches();
@@ -6031,6 +6028,7 @@ document.addEventListener('click', async (e) => {
       // same forced path as the refresh button, no restart.
       loadHomeCatalogs(true);
       break;
+    }
     case 'aboutApp': {
       const sheetLayer = openSheet(
         'Check for updates',

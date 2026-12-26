@@ -71,6 +71,16 @@ object Cs3Host {
     private val catalogIo = Executors.newFixedThreadPool(2) { r ->
         Thread(r, "cs3-catalog").apply { isDaemon = true }
     }
+    // Background detail warming gets its own single low-priority
+    // thread so prefetch loads/timeouts never queue user taps,
+    // cross-searches, or link fetching behind them.
+    private val prefetchIo = Executors.newFixedThreadPool(1) { r ->
+        Thread(r, "cs3-prefetch").apply {
+            isDaemon = true
+            priority = Thread.NORM_PRIORITY - 1
+        }
+    }
+    private val activeLinkJobs = ConcurrentHashMap<String, kotlinx.coroutines.Job>()
     private val loaded = linkedMapOf<String, Loaded>()
     private val loadLocks = ConcurrentHashMap<String, Any>()
     private var hostReady = false
@@ -198,7 +208,23 @@ object Cs3Host {
     fun call(activity: Activity, requestId: String, json: String, reply: (String, String) -> Unit) {
         val req = runCatching { JSONObject(json) }.getOrElse { JSONObject() }
         val op = req.optString("op")
-        val pool = if (op == "mainPage" || op == "providers") catalogIo else io
+        // Cancel runs inline so it never queues behind the hung op it stops.
+        if (op == "cancel") {
+            val targetId = req.optString("targetId")
+            val cancelled = targetId.isNotBlank() && activeLinkJobs.remove(targetId)?.let {
+                it.cancel()
+                true
+            } == true
+            if (cancelled) AppLogs.log("CS3", "links cancelled id=$targetId")
+            reply(requestId, JSONObject().put("ok", true).put("cancelled", cancelled).toString())
+            return
+        }
+        val isPrefetch = op == "load" && req.optBoolean("prefetch", false)
+        val pool = when {
+            op == "mainPage" || op == "providers" -> catalogIo
+            isPrefetch -> prefetchIo
+            else -> io
+        }
         // The JS timeout starts when the call is made, not
         // when a thread picks it up: mainPage budgets from
         // enqueue so queue + plugin load cannot push the
@@ -221,7 +247,7 @@ object Cs3Host {
                 // each section as it lands on this same request
                 // id, marked partial; the return value is still
                 // the complete final reply.
-                handle(activity, req, enqueuedAt) { partial ->
+                handle(activity, req, requestId, enqueuedAt) { partial ->
                     reply(requestId, partial.toString())
                 }
             } catch (t: Throwable) {
@@ -250,6 +276,7 @@ object Cs3Host {
     private fun handle(
         activity: Activity,
         req: JSONObject,
+        requestId: String,
         enqueuedAt: Long,
         emit: (JSONObject) -> Unit,
     ): JSONObject {
@@ -262,7 +289,7 @@ object Cs3Host {
             "mainPage" -> mainPage(ctx, req, emit, enqueuedAt)
             "search" -> search(ctx, req)
             "load" -> load(ctx, req)
-            "links" -> links(ctx, req)
+            "links" -> links(ctx, req, requestId, emit)
             "settings" -> openSettings(activity, req)
             else -> JSONObject().put("ok", false).put("error", "unknown op")
         }
@@ -840,23 +867,26 @@ object Cs3Host {
         val req = JSONObject()
             .put("id", pluginId).put("name", pluginName)
             .put("provider", provider).put("data", data)
-        return links(ctx, req)
+        return links(ctx, req, "", null)
     }
 
-    private fun links(ctx: Context, req: JSONObject): JSONObject {
+    private fun links(
+        ctx: Context,
+        req: JSONObject,
+        requestId: String,
+        emit: ((JSONObject) -> Unit)?,
+    ): JSONObject {
         val startedAt = System.currentTimeMillis()
         val api = api(ctx, req)
         val found = mutableListOf<JSONObject>()
         val subs = mutableListOf<JSONObject>()
         var partial = false
         var loadError: String? = null
-        // Full fetch (KING 2026-12-23: links were incomplete
-        // and loading ended early): loadLinks runs to its own
-        // end; only the provider deadline cuts it, and links
-        // already found are kept even then.
+        // Stream links live as each extractor returns them, and bound
+        // slow/hung extractors so already-found links are never trapped
+        // behind a 60s-90s dead wait.
         runBlocking {
-            val deadlineMs = (api.loadLinksTimeoutMs ?: 60000L).coerceIn(20000L, 90000L)
-            val startedAt = System.currentTimeMillis()
+            val deadlineMs = (api.loadLinksTimeoutMs ?: 30000L).coerceIn(15000L, 45000L)
             val job = launch {
                 try {
                     api.loadLinks(req.getString("data"), false,
@@ -868,6 +898,7 @@ object Cs3Host {
                         { link ->
                             val u = link.url.trim()
                             if (u.startsWith("http://") || u.startsWith("https://")) {
+                                var emitRow: JSONObject? = null
                                 synchronized(found) {
                                     val newHeaders = JSONObject(
                                         runCatching { link.getAllHeaders() }
@@ -896,6 +927,17 @@ object Cs3Host {
                                             .put("headers", newHeaders)
                                         if (existingIdx < 0) found.add(row)
                                         else found[existingIdx] = row
+                                        emitRow = row
+                                    }
+                                }
+                                if (emitRow != null && emit != null) {
+                                    runCatching {
+                                        emit(
+                                            JSONObject()
+                                                .put("ok", true)
+                                                .put("partial", true)
+                                                .put("links", JSONArray().put(emitRow)),
+                                        )
                                     }
                                 }
                             }
@@ -909,15 +951,23 @@ object Cs3Host {
                     AppLogs.log("CS3", "links " + api.name + " error " + loadError)
                 }
             }
-            while (job.isActive) {
-                if (System.currentTimeMillis() - startedAt >= deadlineMs) {
+            if (requestId.isNotBlank()) activeLinkJobs[requestId] = job
+            try {
+                val finished = withTimeoutOrNull(deadlineMs) {
+                    job.join()
+                    true
+                } ?: false
+                if (!finished) {
                     partial = true
                     job.cancel()
-                    break
+                    // Do not let an un-cancellable blocking call pin the io pool past deadline.
+                    withTimeoutOrNull(2000L) { job.join() }
+                } else if (job.isCancelled) {
+                    partial = true
                 }
-                delay(250L)
+            } finally {
+                if (requestId.isNotBlank()) activeLinkJobs.remove(requestId, job)
             }
-            job.join()
         }
         val arr = JSONArray()
         synchronized(found) { found.forEach { arr.put(it) } }

@@ -745,8 +745,8 @@ class MainActivity : AppCompatActivity() {
         // stream itself was up. No cache: latency must be the
         // network, not a stored response.
         val client = DnsSettings.client(this).newBuilder()
-            .connectTimeout(3, TimeUnit.SECONDS)
-            .readTimeout(3, TimeUnit.SECONDS)
+            .connectTimeout(2, TimeUnit.SECONDS)
+            .readTimeout(2, TimeUnit.SECONDS)
             .followRedirects(false)
             .followSslRedirects(false)
             .cache(null)
@@ -889,7 +889,7 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
                     }
-                    latch.await(4, TimeUnit.SECONDS)
+                    latch.await(2200, TimeUnit.MILLISECONDS)
                     pool.shutdownNow()
                     for (slot in slots) {
                         if (slot != null) results.put(slot)

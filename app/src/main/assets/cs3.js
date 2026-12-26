@@ -117,7 +117,13 @@ const Cs3 = (() => {
     return new Promise((resolve) => {
       if (!native?.cs3Call) { resolve({ ok: false, error: 'CS3 not available' }); return; }
       const id = 'cs3' + (++seq);
-      const timer = setTimeout(() => { pending.delete(id); resolve({ ok: false, error: 'Timeout' }); }, timeoutMs);
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        if (req?.op === 'links') {
+          try { native.cs3Call('cancel-' + id, JSON.stringify({ op: 'cancel', targetId: id })); } catch (_) {}
+        }
+        resolve({ ok: false, error: 'Timeout' });
+      }, timeoutMs);
       pending.set(id, {
         onPartial,
         resolve: (v) => { clearTimeout(timer); resolve(v); },
@@ -1322,6 +1328,7 @@ const Cs3 = (() => {
     if (isPrefetch) prefetchPluginFails.delete(p.id);
     r.plugin = p;
     r.provider = item.cs3Provider;
+    if (!String(r.name || '').trim() && item?.name) r.name = item.name;
     r.recommendations = cleanItems(r.recommendations)
       .filter((m) => providerOn(p, m.cs3Provider));
     r.episodes = (r.episodes || []).filter((e) => e && e.data);
@@ -1517,61 +1524,17 @@ const Cs3 = (() => {
   // out, quality/size in the name so score/3GB/probe rules
   // apply exactly like addons. Order is not built here — auto
   // pick by probe, link box by arrival order (addon rule).
-  async function linkEntries(plugin, provider, data, title, playKey, force = false) {
-    if (!plugin) throw new Error('Plugin not installed');
-    if (!providerOn(plugin, provider)) return [];
-    // playKey in the key: episode filtering and entry stamps
-    // differ per episode, a shared cache served wrong ones.
-    const cacheKey = plugin.id + '|' + provider + '|' + data + '|' + (playKey || '');
-    if (!force && linksCache.has(cacheKey)) {
-      const hit = linksCache.get(cacheKey);
-      // Clone: cross-link code stamps title/playKey on entries,
-      // the cached copy must not carry another title's stamps.
-      if (Date.now() - hit.at < 90000) return hit.entries.map((e) => ({ ...e }));
-    }
-    // Double tap / picker+play share one native loadLinks.
-    if (!force && linksInflight.has(cacheKey)) return linksInflight.get(cacheKey);
-    const gen = (linksFetchGen.get(cacheKey) || 0) + 1;
-    linksFetchGen.set(cacheKey, gen);
-    const task = (async () => {
-      try {
-        return await linkEntriesOnce(plugin, provider, data, title, playKey, cacheKey, gen);
-      } catch (e) {
-        // One retry: a transient extractor/site failure used to
-        // read as genuinely no links until the next tap.
-        return linkEntriesOnce(plugin, provider, data, title, playKey, cacheKey, gen);
-      }
-    })();
-    linksInflight.set(cacheKey, task);
-    task.finally(() => {
-      if (linksInflight.get(cacheKey) === task) linksInflight.delete(cacheKey);
-    }).catch(() => {});
-    return task;
-  }
-  async function linkEntriesOnce(plugin, provider, data, title, playKey, cacheKey, gen) {
-    const startedAt = Date.now();
-    const r = await call({ op: 'links', id: plugin.id, name: plugin.name, provider, data }, 180000);
-    alog('LINKS', 'cs3 ' + plugin.name + '/' + provider + ' ok=' + !!r.ok +
-      ' count=' + (Array.isArray(r.links) ? r.links.length : 0) +
-      ' ms=' + (Date.now() - startedAt) +
-      (r.ok ? '' : ' ' + (r.error || '')));
-    if (!r.ok) throw new Error(r.error || 'No links');
+  function normalizeCs3Links(rawLinks, rawSubs, plugin, provider, title, playKey) {
     const epMatch = String(playKey || '').match(/\|s(\d+)e(\d+)$/i);
     const byUrl = new Map();
     const entries = [];
-    // CS3 subtitles from loadLinks: attach to every entry so
-    // they reach the player's subtitle panel.
-    const cs3Subs = (Array.isArray(r.subs) ? r.subs : [])
+    const cs3Subs = (Array.isArray(rawSubs) ? rawSubs : [])
       .filter((x) => x && /^https?:\/\//i.test(x.url || ''))
       .slice(0, 20)
       .map((x) => ({ lang: String(x.lang || 'Subtitle'), url: x.url }));
-    for (const l of r.links || []) {
-      // Same sanitize as addon streams (stremio.js): only a
-      // real media URL enters the one link system; a relative
-      // or non-http CS3 url used to show as DIRECT and then
-      // die as an external open.
-      l.url = String(l.url || '').trim();
-      if (!/^(https?|rtsp):\/\//i.test(l.url)) continue;
+    for (const l of rawLinks || []) {
+      const url = String(l?.url || '').trim();
+      if (!/^(https?|rtsp):\/\//i.test(url)) continue;
       const text = [l.name, l.source].filter(Boolean).join(' ');
       if (epMatch) {
         const wantS = Number(epMatch[1]); const wantE = Number(epMatch[2]);
@@ -1583,17 +1546,11 @@ const Cs3 = (() => {
             text.match(/\b(\d{1,2})x(\d{1,3})\b/) ||
             text.match(/season\s*(\d{1,2})[^0-9]{0,12}episode\s*(\d{1,3})/i);
           if (m && (Number(m[1]) !== wantS || Number(m[2]) !== wantE)) {
-            // Season-pack links carry the first episode's
-            // label; dropping them lost the pack whole. A
-            // pack-labelled same-season link stays, a plain
-            // wrong-episode link still goes.
             const pack = /\b(pack|complete|full\s*(season|series))\b/i.test(text);
             if (!(pack && Number(m[1]) === wantS)) continue;
           }
         }
       }
-      // No repeated name in the detail below (KING 2026-12-23):
-      // only the part not already in the name above.
       const linkName = l.name || l.source || provider;
       const nameLow = String(linkName).toLowerCase();
       const detail = [
@@ -1609,9 +1566,6 @@ const Cs3 = (() => {
       for (const [k, v] of Object.entries(l.headers || {})) {
         const key = String(k).trim();
         const low = key.toLowerCase();
-        // Hop-by-hop headers out, same as addon sanitize:
-        // a plugin Host/Range header breaks strict hosts and
-        // the player probe exactly like an addon's would.
         if (!key || seenH.has(low) || v == null || String(v).trim() === '') continue;
         if (['host', 'range', 'content-length', 'connection', 'transfer-encoding'].includes(low)) continue;
         seenH.add(low);
@@ -1623,7 +1577,7 @@ const Cs3 = (() => {
         ? Math.round(parseFloat(sizeM[1]) * (/g/i.test(sizeM[2]) ? 1073741824 : 1048576)) : 0;
       const entry = {
         stream: {
-          url: l.url,
+          url,
           name: linkName,
           title: detail,
           ...(cs3Subs.length ? { subtitles: cs3Subs } : {}),
@@ -1632,26 +1586,107 @@ const Cs3 = (() => {
             proxyHeaders: { request: reqHeaders },
           },
         },
-        // Chip name = plugin name, same as addon chips
-        // (KING 2026-12-23); provider stays in cs3.provider.
         addonName: plugin.name,
         displayTitle: title,
         playKey,
         imdbId: '',
         cs3: { pluginId: plugin.id, pluginName: plugin.name, provider },
       };
-      // Same URL twice: the copy with headers (then quality)
-      // wins, not whichever arrived first.
       const richness = Object.keys(reqHeaders).length * 2 + (Number(l.quality) || 0) / 10000;
-      const oldEntry = byUrl.get(l.url);
+      const oldEntry = byUrl.get(url);
       if (!oldEntry) {
-        byUrl.set(l.url, { entry, richness });
+        byUrl.set(url, { entry, richness });
         entries.push(entry);
       } else if (richness > oldEntry.richness) {
         entries[entries.indexOf(oldEntry.entry)] = entry;
-        byUrl.set(l.url, { entry, richness });
+        byUrl.set(url, { entry, richness });
       }
     }
+    return entries;
+  }
+
+  const linksPartialSubs = new Map();
+  const isFatalLinkError = (msg) => {
+    const s = String(msg || '');
+    return /Timeout|JSONObject|Empty details|Provider not found|Plugin not installed|Provider is off|NoSuchMethodError|ClassNotFoundException|Canceled/i.test(s);
+  };
+
+  async function linkEntries(plugin, provider, data, title, playKey, force = false, onPartial = null) {
+    if (!plugin) throw new Error('Plugin not installed');
+    if (!providerOn(plugin, provider)) return [];
+    // playKey in the key: episode filtering and entry stamps
+    // differ per episode, a shared cache served wrong ones.
+    const cacheKey = plugin.id + '|' + provider + '|' + data + '|' + (playKey || '');
+    if (!force && linksCache.has(cacheKey)) {
+      const hit = linksCache.get(cacheKey);
+      // Clone: cross-link code stamps title/playKey on entries,
+      // the cached copy must not carry another title's stamps.
+      if (Date.now() - hit.at < 90000) return hit.entries.map((e) => ({ ...e }));
+    }
+    if (onPartial) {
+      if (!linksPartialSubs.has(cacheKey)) linksPartialSubs.set(cacheKey, new Set());
+      linksPartialSubs.get(cacheKey).add(onPartial);
+    }
+    // Double tap / picker+play share one native loadLinks.
+    if (!force && linksInflight.has(cacheKey)) {
+      return linksInflight.get(cacheKey).finally(() => {
+        if (onPartial) linksPartialSubs.get(cacheKey)?.delete(onPartial);
+      });
+    }
+    const gen = (linksFetchGen.get(cacheKey) || 0) + 1;
+    linksFetchGen.set(cacheKey, gen);
+    const emit = (fresh) => {
+      if (!fresh?.length) return;
+      linksPartialSubs.get(cacheKey)?.forEach((fn) => {
+        try { fn(fresh.map((e) => ({ ...e }))); } catch (_) {}
+      });
+    };
+    const task = (async () => {
+      let emittedAny = false;
+      const emitTrack = (fresh) => {
+        if (fresh?.length) { emittedAny = true; emit(fresh); }
+      };
+      try {
+        return await linkEntriesOnce(plugin, provider, data, title, playKey, cacheKey, gen, emitTrack);
+      } catch (e) {
+        // Never blindly retry timeouts, deterministic parse errors, or calls
+        // that already streamed links.
+        if (emittedAny || isFatalLinkError(e?.message)) throw e;
+        return linkEntriesOnce(plugin, provider, data, title, playKey, cacheKey, gen, emitTrack);
+      }
+    })();
+    linksInflight.set(cacheKey, task);
+    task.finally(() => {
+      if (linksInflight.get(cacheKey) === task) linksInflight.delete(cacheKey);
+      if (onPartial) linksPartialSubs.get(cacheKey)?.delete(onPartial);
+      if (linksPartialSubs.get(cacheKey)?.size === 0) linksPartialSubs.delete(cacheKey);
+    }).catch(() => {});
+    return task;
+  }
+  async function linkEntriesOnce(plugin, provider, data, title, playKey, cacheKey, gen, onPartial) {
+    const startedAt = Date.now();
+    const partialEntries = [];
+    const r = await call(
+      { op: 'links', id: plugin.id, name: plugin.name, provider, data },
+      50000,
+      (chunk) => {
+        const fresh = normalizeCs3Links(chunk?.links, [], plugin, provider, title, playKey);
+        if (fresh.length) {
+          partialEntries.push(...fresh);
+          if (onPartial) onPartial(fresh);
+        }
+      },
+    );
+    alog('LINKS', 'cs3 ' + plugin.name + '/' + provider + ' ok=' + !!r.ok +
+      ' count=' + (Array.isArray(r.links) ? r.links.length : partialEntries.length) +
+      ' ms=' + (Date.now() - startedAt) +
+      (r.ok ? '' : ' ' + (r.error || '')));
+    if (!r.ok) {
+      // Keep any links that already arrived before a timeout.
+      if (partialEntries.length) return partialEntries;
+      throw new Error(r.error || 'No links');
+    }
+    const entries = normalizeCs3Links(r.links, r.subs, plugin, provider, title, playKey);
     // Empty results are not cached: the next attempt tries again,
     // dead/empty will not stay stuck for 90s.
     // Partial (early-return/timeout) results are not cached:
@@ -1802,15 +1837,28 @@ const Cs3 = (() => {
       try {
         const detail = await loadDetail(item, !!force);
         if (!titleFits(detail.name, detail.year) &&
-            !titleFits(item.name, item.year)) return;
+            !titleFits(item.name, item.year)) {
+          alog('LINKS', 'cs3 cross skip title ' + item.cs3Provider + ' "' + String(detail.name || item.name).slice(0, 40) + '" y=' + (detail.year || 0));
+          return;
+        }
         const dy = Number(detail.year) || 0;
         let data = detail.data;
-        if (type === 'movie' && (detail.episodes || []).length) return;
+        if (type === 'movie' && (detail.episodes || []).length) {
+          alog('LINKS', 'cs3 cross skip type ' + item.cs3Provider + ' eps=' + detail.episodes.length);
+          return;
+        }
         if (type === 'series') {
           const ep = (detail.episodes || []).find((e) =>
             (Number(e.season ?? 1)) === Number(season) && (e.episode || 0) === Number(episode));
-          if (!ep) return;
+          if (!ep) {
+            alog('LINKS', 'cs3 cross skip ep ' + item.cs3Provider + ' S' + season + 'E' + episode);
+            return;
+          }
           data = ep.data;
+        }
+        if (!data) {
+          alog('LINKS', 'cs3 cross skip nodata ' + item.cs3Provider);
+          return;
         }
         // Year gate after the episode check, same gate as
         // the search match. One allowance: the search year
@@ -1819,7 +1867,10 @@ const Cs3 = (() => {
         // a remake (a remake's search year would not fit).
         const iy = Number(item.year) || 0;
         if (year && dy && !yearGate(dy) &&
-            !(iy && yearGate(iy) && dy > Number(year))) return;
+            !(iy && yearGate(iy) && dy > Number(year))) {
+          alog('LINKS', 'cs3 cross skip year ' + item.cs3Provider + ' want=' + year + ' got=' + dy);
+          return;
+        }
         if (type === 'series') {
           const baseKey = String(playKey || '').split('|')[0];
           if (baseKey) crossLaunch.set(baseKey, {
@@ -1829,19 +1880,23 @@ const Cs3 = (() => {
               's' + (e.season ?? 1) + 'e' + (e.episode || 0), e.data])),
           });
         }
+        const stamp = (list) => {
+          const fresh = [];
+          for (const e of list || []) {
+            e.imdbId = imdbId || detail.imdbId || '';
+            e.displayTitle = displayTitle || title;
+            e.playKey = playKey;
+            fresh.push(e);
+          }
+          return fresh;
+        };
         const entries = await linkEntries(detail.plugin, detail.provider, data,
-          displayTitle || title, playKey, !!force);
-        const fresh = [];
-        for (const e of entries) {
-          e.imdbId = imdbId || detail.imdbId || '';
-          e.displayTitle = displayTitle || title;
-          e.playKey = playKey;
-          fresh.push(e);
-        }
+          displayTitle || title, playKey, !!force, (chunk) => {
+            if (onPartial) { try { onPartial(stamp(chunk)); } catch (_) {} }
+          });
+        const fresh = stamp(entries);
         if (fresh.length) {
           out.push(...fresh);
-          // This plugin's links are usable now; slower matches
-          // must not hold them back (KING 2026-12-23).
           if (onPartial) { try { onPartial(fresh); } catch (_) {} }
         }
       } catch (_) {}
@@ -1877,7 +1932,7 @@ const Cs3 = (() => {
     const fail = (msg) => {
       if (onError && msg) { try { onError(msg); } catch (_) {} }
     };
-    const cs3P = linkEntries(detail.plugin, detail.provider, data, title, playKey, force)
+    const cs3P = linkEntries(detail.plugin, detail.provider, data, title, playKey, force, emit)
       .then((entries) => { emit(entries); return entries; })
       .catch((e) => {
         fail(`${detail.plugin?.name || 'CloudStream'}: ${e?.message || 'No links'}`);
@@ -1897,18 +1952,13 @@ const Cs3 = (() => {
       exclude: { pluginId: detail.plugin?.id, provider: detail.provider },
     }).catch(() => []);
     // Addon fetch starts the moment the IMDb match lands,
-    // in parallel with CS3 — it used to start only after a
-    // serial 10s meta wait.
+    // in parallel with CS3 — capped at 12s so a slow meta
+    // lookup never spins the manual picker for a full minute.
     const addonP = (async () => {
       if (detail.metaPromise && !detail.imdbId) {
-        // Wait for the match to actually finish (KING
-        // 2026-12-23): the old 10s cap gave up on addon
-        // links while the IMDb match was still coming, so
-        // loading ended with links missing. 60s is only a
-        // hang guard; the match has its own timeouts.
         await Promise.race([
           detail.metaPromise.catch(() => null),
-          new Promise((res) => setTimeout(res, 60000)),
+          new Promise((res) => setTimeout(res, 12000)),
         ]);
       }
       return addonEntries(detail, title, playKey, force, emit, fail);
@@ -2317,15 +2367,13 @@ async function cs3Play(detail, data, title, playKey, manual, refreshDetail = nul
   });
   await Promise.race([
     merged,
-    // Same 25s ceiling as addon auto-play: a hung side must
-    // not hold the loading screen forever.
-    new Promise((r) => setTimeout(r, 25000)),
+    new Promise((r) => setTimeout(r, 20000)),
     (async () => {
       while (!fetchDone) {
         if (hasPickable()) {
           if (!firstPickableAt) firstPickableAt = Date.now();
-          if (Date.now() - firstPickableAt >= 5000) return;
-          if (Date.now() - startedAt >= 18000) return;
+          if (Date.now() - firstPickableAt >= 1800) return;
+          if (Date.now() - startedAt >= 8000) return;
         }
         await new Promise((r) => setTimeout(r, 200));
       }
