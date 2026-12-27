@@ -9,6 +9,8 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
 import android.view.Choreographer
 import android.view.View
 import android.view.ViewGroup
@@ -63,6 +65,7 @@ class MainActivity : AppCompatActivity() {
         if (Build.VERSION.SDK_INT < 33) {
             notifPrompted = true
             notifPending = false
+            scheduleBatteryExemptionPrompt(600L)
             return
         }
         if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
@@ -70,6 +73,7 @@ class MainActivity : AppCompatActivity() {
         ) {
             notifPrompted = true
             notifPending = false
+            scheduleBatteryExemptionPrompt(600L)
             return
         }
         notifPrompted = true
@@ -89,6 +93,53 @@ class MainActivity : AppCompatActivity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == 41) {
             notifPromptInFlight = false
+            scheduleBatteryExemptionPrompt(600L)
+        }
+    }
+
+    // No battery restrictions (KING 2026-12-27): the
+    // kill-session diag log showed batteryExempt=false
+    // while everything else was foreground/active, so
+    // ask for the exemption once per launch, after the
+    // notification prompt, home visible. State logged
+    // so the next diag line proves it took.
+    private var batteryPrompted = false
+
+    private fun batteryExempt(): Boolean = try {
+        (getSystemService(Context.POWER_SERVICE) as PowerManager)
+            .isIgnoringBatteryOptimizations(packageName)
+    } catch (_: Throwable) {
+        false
+    }
+
+    private fun scheduleBatteryExemptionPrompt(delayMs: Long) {
+        if (batteryPrompted || isFinishing || isDestroyed) return
+        val target = rootLayout
+            ?: if (::webView.isInitialized) webView else return
+        target.postDelayed({ maybeRequestBatteryExemption() }, delayMs)
+    }
+
+    private fun maybeRequestBatteryExemption() {
+        if (batteryPrompted || isFinishing || isDestroyed) return
+        if (!resumed || splashOverlay != null || playerLaunching) return
+        val exempt = batteryExempt()
+        AppLogs.log("APP", "batteryExempt=$exempt")
+        batteryPrompted = true
+        if (exempt) return
+        val ok = runCatching {
+            startActivity(
+                Intent(
+                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:$packageName"),
+                ),
+            )
+        }.isSuccess
+        if (!ok) {
+            runCatching {
+                startActivity(
+                    Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+                )
+            }
         }
     }
     // In-flight JS fetch calls (DNS bridge), by request id,
@@ -521,6 +572,9 @@ class MainActivity : AppCompatActivity() {
         resumed = true
         notifPromptInFlight = false
         AppLogs.log("APP", "resume homeRendererDead=" + homeRendererDead)
+        if (batteryPrompted) {
+            AppLogs.log("APP", "batteryExempt=" + batteryExempt())
+        }
         if (homeRendererDead) {
             homeRendererDead = false
             webView = createWebView()
