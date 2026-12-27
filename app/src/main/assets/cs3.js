@@ -1896,7 +1896,7 @@ const Cs3 = (() => {
   const cleanT = (x) => String(x || '').replace(/\s*·\s*S\d+\s*E\d+.*$/i, '').trim();
 
   // If an IMDb match is found on a CS3 detail, addon streams too.
-  async function addonEntries(detail, title, playKey, force = false, onPartial, onError) {
+  async function addonEntries(detail, title, playKey, force = false, onPartial, onError, signal = null, onProgress = null) {
     const imdb = detail?.imdbId || '';
     if (!/^tt\d+$/.test(imdb)) return [];
     const eps = detail.episodes || [];
@@ -1907,12 +1907,17 @@ const Cs3 = (() => {
     if (type === 'series' && !m) return [];
     const sid = type === 'series' ? `${imdb}:${m[1]}:${m[2]}` : imdb;
     const eligible = S.addons.filter((a) => Stremio.addonSupports(a, 'stream', type, sid));
+    // Source counting for the link box: every eligible addon
+    // joins the total, each landing moves the done count.
+    if (onProgress && eligible.length) {
+      try { onProgress({ totalDelta: eligible.length }); } catch (_) {}
+    }
     const out = [];
     // Each addon lands on its own: a slow addon never holds
     // back links that are already in (KING 2026-12-23).
     await Promise.all(eligible.map(async (addon) => {
       try {
-        const r = await Stremio.fetchStreamsFromAddon(addon, type, sid, { force, imdbId: imdb });
+        const r = await Stremio.fetchStreamsFromAddon(addon, type, sid, { force, imdbId: imdb, signal });
         const fresh = [];
         for (const st of r.streams || []) {
           fresh.push({ stream: st, addonName: r.addonName, playKey, displayTitle: title, imdbId: imdb });
@@ -1924,7 +1929,9 @@ const Cs3 = (() => {
       } catch (e) {
         // Same Failed line the Stremio picker shows: a dead
         // addon on a CS3 title used to vanish silently.
-        if (onError) { try { onError(e?.message || `${addon.name}: failed`); } catch (_) {} }
+        if (onError && !signal?.aborted) { try { onError(e?.message || `${addon.name}: failed`); } catch (_) {} }
+      } finally {
+        if (onProgress) { try { onProgress({ doneDelta: 1 }); } catch (_) {} }
       }
     }));
     return out;
@@ -2102,7 +2109,7 @@ const Cs3 = (() => {
   // title gets every addon + every CS3 plugin, so a CS3 title
   // gets its own plugin + every other CS3 plugin + every
   // addon. The shared picker/pick will dedupe.
-  async function mergedEntries(detail, data, title, playKey, force = false, onPartial, onError) {
+  async function mergedEntries(detail, data, title, playKey, force = false, onPartial, onError, signal = null, onProgress = null) {
     const mergedStartedAt = Date.now();
     // All sides start together and report as they land:
     // no fetch waits for another (KING 2026-12-23).
@@ -2120,12 +2127,20 @@ const Cs3 = (() => {
     const fail = (msg) => {
       if (onError && msg) { try { onError(msg); } catch (_) {} }
     };
+    // Source counting: own plugin is 1, cross side is every
+    // other installed plugin, addons report their own total.
+    const progress = (doneDelta) => {
+      if (onProgress && doneDelta > 0) {
+        try { onProgress({ doneDelta }); } catch (_) {}
+      }
+    };
     const cs3P = linkEntries(detail.plugin, detail.provider, data, title, playKey, force, emit)
       .then((entries) => { emit(entries); return entries; })
       .catch((e) => {
         fail(`${detail.plugin?.name || 'CloudStream'}: ${e?.message || 'No links'}`);
         throw e;
-      });
+      })
+      .finally(() => progress(1));
     const mEp = String(playKey || '').match(/\|s(\d+)e(\d+)$/i);
     const crossP = crossEntries({
       type: (detail.episodes?.length || detail.type === 'series') ? 'series' : 'movie',
@@ -2138,7 +2153,8 @@ const Cs3 = (() => {
       force: !!force,
       onPartial: emit,
       exclude: { pluginId: detail.plugin?.id, provider: detail.provider },
-    }).catch(() => []);
+    }).catch(() => [])
+      .finally(() => progress(Math.max(0, installed().length - 1)));
     // Addon fetch starts the moment the IMDb match lands,
     // in parallel with CS3 — capped at 12s so a slow meta
     // lookup never spins the manual picker for a full minute.
@@ -2149,7 +2165,7 @@ const Cs3 = (() => {
           new Promise((res) => setTimeout(res, 12000)),
         ]);
       }
-      return addonEntries(detail, title, playKey, force, emit, fail);
+      return addonEntries(detail, title, playKey, force, emit, fail, signal, onProgress);
     })();
     const [cs3, cross, addon] = await Promise.allSettled([cs3P, crossP, addonP]);
     const out = [
@@ -2525,7 +2541,7 @@ async function openCs3Switch() {
 async function cs3Play(detail, data, title, playKey, manual, refreshDetail = null) {
   let curDetail = detail;
   let curData = data;
-  const fetchEntries = async (force, onPartial, onError) => {
+  const fetchEntries = async (force, onPartial, onError, signal, onProgress) => {
     // Refresh must reload the detail too: links fetched from
     // a stale detail's episode data stay stale however often
     // the link box refreshes.
@@ -2533,10 +2549,13 @@ async function cs3Play(detail, data, title, playKey, manual, refreshDetail = nul
       const fresh = await refreshDetail().catch(() => null);
       if (fresh && fresh.detail) { curDetail = fresh.detail; curData = fresh.data; }
     }
-    return Cs3.mergedEntries(curDetail, curData, title, playKey, force, onPartial, onError);
+    return Cs3.mergedEntries(curDetail, curData, title, playKey, force, onPartial, onError, signal, onProgress);
   };
   if (manual) {
-    await openEntriesPicker(title, playKey, fetchEntries);
+    // Source total starts with every installed CS3 plugin;
+    // eligible addons join the total when the IMDb match
+    // lands (addonEntries reports them).
+    await openEntriesPicker(title, playKey, fetchEntries, Cs3.installed().length);
     return;
   }
   if (streamSheetOpen() || $('.layer.playLoading')) return;
@@ -2595,7 +2614,7 @@ async function cs3Play(detail, data, title, playKey, manual, refreshDetail = nul
     return;
   }
   await pickFastestAndLaunch(entries, sheetLayer, playKey, Promise.resolve(), () =>
-    openEntriesPicker(title, playKey, fetchEntries));
+    openEntriesPicker(title, playKey, fetchEntries, Cs3.installed().length));
 }
 
 function cs3EpisodeId(e) { return 's' + (e.season ?? 1) + 'e' + (e.episode || 0); }

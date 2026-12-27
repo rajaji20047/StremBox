@@ -383,20 +383,80 @@ object Cs3Host {
         }
     }
 
-    private fun install(ctx: Context, req: JSONObject): JSONObject {
-        val installStartedAt = System.currentTimeMillis()
-        val id = req.getString("id")
-        val url = req.getString("url")
-        require(url.startsWith("http://") || url.startsWith("https://")) { "Invalid plugin URL" }
-        val dest = fileFor(ctx, id)
-        val tmp = File(dest.parentFile, dest.name + ".tmp")
-        val bak = File(dest.parentFile, dest.name + ".bak")
-        tmp.delete()
+    // One plugin download attempt with phase timing: DNS /
+    // connect / TLS / response / body logged separately, so
+    // a slow install says which phase stalled instead of one
+    // lumped download ms (KING log 2026-12-27: 99 KB in 28s,
+    // 60s no-data timeout, phase unknown).
+    private fun downloadPlugin(
+        ctx: Context,
+        name: String,
+        url: String,
+        tmp: File,
+        attempt: Int,
+    ) {
+        var dnsMs = 0L
+        var connectMs = 0L
+        var tlsMs = 0L
+        var responseMs = 0L
+        var dnsAt = 0L
+        var connectAt = 0L
+        var tlsAt = 0L
+        var responseAt = 0L
+        val listener = object : okhttp3.EventListener() {
+            override fun dnsStart(call: okhttp3.Call, domainName: String) {
+                dnsAt = System.currentTimeMillis()
+            }
+            override fun dnsEnd(
+                call: okhttp3.Call,
+                domainName: String,
+                inetAddressList: List<java.net.InetAddress>,
+            ) {
+                if (dnsAt > 0) dnsMs += System.currentTimeMillis() - dnsAt
+            }
+            override fun connectStart(
+                call: okhttp3.Call,
+                inetSocketAddress: java.net.InetSocketAddress,
+                proxy: java.net.Proxy,
+            ) {
+                connectAt = System.currentTimeMillis()
+            }
+            override fun connectEnd(
+                call: okhttp3.Call,
+                inetSocketAddress: java.net.InetSocketAddress,
+                proxy: java.net.Proxy,
+                protocol: okhttp3.Protocol?,
+            ) {
+                if (connectAt > 0) connectMs += System.currentTimeMillis() - connectAt
+            }
+            override fun secureConnectStart(call: okhttp3.Call) {
+                tlsAt = System.currentTimeMillis()
+            }
+            override fun secureConnectEnd(
+                call: okhttp3.Call,
+                handshake: okhttp3.Handshake?,
+            ) {
+                if (tlsAt > 0) tlsMs += System.currentTimeMillis() - tlsAt
+            }
+            override fun responseHeadersStart(call: okhttp3.Call) {
+                responseAt = System.currentTimeMillis()
+            }
+            override fun responseHeadersEnd(
+                call: okhttp3.Call,
+                response: okhttp3.Response,
+            ) {
+                if (responseAt > 0) responseMs += System.currentTimeMillis() - responseAt
+            }
+        }
         // Plugin download through the app DNS system too: a
         // blocked repo host must resolve like catalogs do.
+        // Read timeout 20s of no data (was 60s): a ~100 KB
+        // plugin with 20s of silence is a dead connection,
+        // fail and let the retry run instead of hanging.
         val client = DnsSettings.client(ctx).newBuilder()
-            .connectTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
-            .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
+            .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+            .eventListener(listener)
             .build()
         val request = okhttp3.Request.Builder()
             .url(url)
@@ -405,26 +465,98 @@ object Cs3Host {
                 "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36",
             )
             .header("Accept", "*/*")
+            // Retry must not serve a stale cached copy.
+            .apply { if (attempt > 1) header("Cache-Control", "no-cache") }
             .build()
-        val downloadStartedAt = System.currentTimeMillis()
+        val startedAt = System.currentTimeMillis()
+        var bodyMs = 0L
+        var expected = -1L
+        tmp.delete()
         client.newCall(request).execute().use { response ->
-            require(response.isSuccessful) { "Download failed HTTP ${response.code}" }
+            if (!response.isSuccessful) {
+                val retryable = response.code == 408 || response.code == 429 ||
+                    response.code in 500..504
+                throw PluginDownloadException(
+                    "Download failed HTTP ${response.code}", retryable,
+                )
+            }
             val body = response.body ?: error("Download failed: empty body")
-            body.byteStream().use { input -> tmp.outputStream().use { input.copyTo(it) } }
+            expected = body.contentLength()
+            val bodyAt = System.currentTimeMillis()
+            body.byteStream().use { input ->
+                tmp.outputStream().use { input.copyTo(it) }
+            }
+            bodyMs = System.currentTimeMillis() - bodyAt
         }
-        AppLogs.log("CS3", "install " + req.optString("name", id) +
-            " download bytes=" + tmp.length() + " ms=" +
-            (System.currentTimeMillis() - downloadStartedAt))
-        // .cs3 = zip: manifest.json + classes.dex are both required,
-        // and pluginClassName must not be empty. A bad file must not kill
-        // the running plugin, so check before swapping.
-        ZipFile(tmp).use { zip ->
-            val manifestEntry = zip.getEntry("manifest.json")
-                ?: error("Invalid plugin file: no manifest.json")
-            require(zip.getEntry("classes.dex") != null) { "Invalid plugin file: no classes.dex" }
-            val manifest = JSONObject(zip.getInputStream(manifestEntry).bufferedReader().readText())
-            require(manifest.optString("pluginClassName").isNotBlank()) {
-                "Invalid plugin file: no pluginClassName"
+        AppLogs.log("CS3", "install " + name +
+            " download attempt=" + attempt +
+            " bytes=" + tmp.length() + " expected=" + expected +
+            " dnsMs=" + dnsMs + " connectMs=" + connectMs +
+            " tlsMs=" + tlsMs + " responseMs=" + responseMs +
+            " bodyMs=" + bodyMs +
+            " ms=" + (System.currentTimeMillis() - startedAt))
+        // Adhoori file zip-validate par jaakar fail hoti thi;
+        // length pehle check ho to retry turant trigger hota hai.
+        if (expected > 0 && tmp.length() != expected) {
+            throw PluginDownloadException(
+                "Download incomplete " + tmp.length() + "/" + expected, true,
+            )
+        }
+        if (tmp.length() == 0L) {
+            throw PluginDownloadException("Download failed: empty file", true)
+        }
+    }
+
+    private class PluginDownloadException(
+        message: String,
+        val retryable: Boolean,
+    ) : Exception(message)
+
+    private fun install(ctx: Context, req: JSONObject): JSONObject {
+        val installStartedAt = System.currentTimeMillis()
+        val id = req.getString("id")
+        val url = req.getString("url")
+        require(url.startsWith("http://") || url.startsWith("https://")) { "Invalid plugin URL" }
+        val dest = fileFor(ctx, id)
+        val tmp = File(dest.parentFile, dest.name + ".tmp")
+        val bak = File(dest.parentFile, dest.name + ".bak")
+        // Auto-retry once (KING log 2026-12-27): download
+        // abort / adhoori file par install seedha fail ho
+        // jata tha aur manual retry par ho jata tha. Ab wahi
+        // retry khud chalta hai; genuine invalid plugin
+        // (manifest/dex/class missing) retry nahi hota.
+        var attempt = 0
+        while (true) {
+            attempt++
+            try {
+                downloadPlugin(ctx, req.optString("name", id), url, tmp, attempt)
+                // .cs3 = zip: manifest.json + classes.dex are both required,
+                // and pluginClassName must not be empty. A bad file must not kill
+                // the running plugin, so check before swapping.
+                ZipFile(tmp).use { zip ->
+                    val manifestEntry = zip.getEntry("manifest.json")
+                        ?: error("Invalid plugin file: no manifest.json")
+                    require(zip.getEntry("classes.dex") != null) { "Invalid plugin file: no classes.dex" }
+                    val manifest = JSONObject(zip.getInputStream(manifestEntry).bufferedReader().readText())
+                    require(manifest.optString("pluginClassName").isNotBlank()) {
+                        "Invalid plugin file: no pluginClassName"
+                    }
+                }
+                break
+            } catch (t: Throwable) {
+                val retryable = when (t) {
+                    is PluginDownloadException -> t.retryable
+                    // Truncated download: zip cannot even open.
+                    is java.util.zip.ZipException -> true
+                    is java.io.IOException -> true
+                    else -> false
+                }
+                if (!retryable || attempt >= 2) throw t
+                AppLogs.log("CS3", "install " + req.optString("name", id) +
+                    " retry attempt=" + (attempt + 1) +
+                    " after " + (t.message ?: t.javaClass.simpleName))
+                tmp.delete()
+                Thread.sleep(1000)
             }
         }
         AppLogs.log("CS3", "install " + req.optString("name", id) +

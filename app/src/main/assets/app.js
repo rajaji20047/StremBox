@@ -638,15 +638,31 @@ function openPage(title, bodyHtml, cls = '') {
 }
 
 function openSheet(title, bodyHtml, cls = '', headAction = '') {
+  // Every box works like the movie link box (KING
+  // 2026-12-27): one box of a kind at a time. A second open
+  // of the same box replaces the old one instead of
+  // stacking under it, so closing one never leaves another
+  // behind. A different box (Smart Streams over the link
+  // box) still opens on top as before.
+  const sheetKey = cls.includes('streamSheet') ? 'streamSheet'
+    : (cls || title);
+  $$('.layer.veil').forEach((el) => {
+    if (el.dataset.sheetKey === sheetKey) el.remove();
+  });
   const layer = document.createElement('div');
   layer.className = 'layer veil ' + cls;
+  layer.dataset.sheetKey = sheetKey;
   layer.innerHTML = `<div class="sheet" role="dialog" aria-label="${html(title)}">
     <div class="handle"></div>
     <div class="sheetHead"><h2 class="flex">${html(title)}</h2>${headAction}${tool('close', 'closeLayer', 'Close', '', 'round', 20)}</div>
     <div class="sheetBody">${bodyHtml}</div>
   </div>`;
   layer.addEventListener('click', (e) => {
-    if (e.target === layer) pop();
+    if (e.target !== layer) return;
+    // Shade tap closes this box only: pop() removes the top
+    // layer, which is a different box when one sits above.
+    if (topLayer() === layer) pop();
+    else layer.remove();
   });
   $('#layers').appendChild(layer);
   return layer;
@@ -4681,18 +4697,24 @@ function patchStreamList(container, visible, lastUrlVal, filterChanged) {
 // Link box (long press / manual): same rules as addon picker —
 // provider filter chips, refresh, WEB/PAGE only when nothing
 // playable exists, LAST badge, badges, external button.
-async function openEntriesPicker(displayTitle, playKey, fetchEntries) {
+async function openEntriesPicker(displayTitle, playKey, fetchEntries, sourceTotal = 0) {
   appLog('LINKS', 'picker open "' + String(displayTitle).slice(0, 60) + '"');
   Cs3?.cancelPrefetch?.();
   closeStreamSheets();
   const lastUrl = getLastLink(playKey)?.url || '';
   let activeFilter = '';
+  // Source counting like the movie link box: Loaded X/Y
+  // sources, Y = every CS3 plugin + every eligible addon,
+  // X lands per source (addon side reports its total when
+  // the IMDb match lands, so Y can grow once).
+  let doneSources = 0;
+  let totalSources = Math.max(0, Number(sourceTotal) || 0);
   const sheetLayer = openSheet(
     displayTitle,
     `<div class="streamAddonBar" id="streamAddonBar" role="group" aria-label="Filter by source" hidden>
       <button type="button" class="addonFilterChip on" data-addon-filter="">All</button>
     </div>
-    <div class="streamProgressRow" id="streamProgRow">${spin}<span id="streamProgText">Fetching links…</span></div>
+    <div class="streamProgressRow" id="streamProgRow">${spin}<span id="streamProgText">Loaded 0/${totalSources} sources…</span></div>
     <small class="streamWarn streamWarnBar" id="streamWarnBar" hidden></small>
     <div class="streamScroll" id="streamContent"><div class="streamSkelList"><div class="streamSkelCard"></div><div class="streamSkelCard"></div><div class="streamSkelCard"></div></div></div>`,
     'streamSheet',
@@ -4747,7 +4769,7 @@ async function openEntriesPicker(displayTitle, playKey, fetchEntries) {
       ? visibleAll.filter(({ e }) => entrySource(e).key === activeFilter)
       : visibleAll, lastUrl, cfg);
     if (progRow) progRow.hidden = !loading;
-    if (progText && loading) progText.textContent = `Fetching links… ${visibleAll.length} found${hiddenBySmart ? ` (${hiddenBySmart} hidden)` : ''}`;
+    if (progText && loading) progText.textContent = `Loaded ${Math.min(doneSources, totalSources)}/${totalSources} sources… ${visibleAll.length} found${hiddenBySmart ? ` (${hiddenBySmart} hidden)` : ''}`;
     if (warnBar) {
       warnBar.hidden = !errors.length || !visible.length;
       if (!warnBar.hidden) warnBar.textContent = `Failed: ${errors.join(' · ')}`;
@@ -4789,10 +4811,15 @@ async function openEntriesPicker(displayTitle, playKey, fetchEntries) {
   };
   const paintSoon = rafCoalesce(paint);
   window.__repaintStreamSheet = paint;
+  // Abort on close/refresh like the movie link box: the
+  // addon side stops at once instead of fetching behind a
+  // closed box (CS3 native work is generation-guarded).
+  let loadCtrl = null;
   const obsClean = new MutationObserver(() => {
     if (!sheetLayer.isConnected) {
       obsClean.disconnect();
       if (window.__repaintStreamSheet === paint) window.__repaintStreamSheet = null;
+      try { loadCtrl?.abort(); } catch (_) {}
     }
   });
   obsClean.observe($('#layers'), { childList: true });
@@ -4800,10 +4827,15 @@ async function openEntriesPicker(displayTitle, playKey, fetchEntries) {
   let loadGen = 0;
   const load = async (force) => {
     const gen = ++loadGen;
+    try { loadCtrl?.abort(); } catch (_) {}
+    const ctrl = new AbortController();
+    loadCtrl = ctrl;
     loading = true;
     errorMsg = '';
     errors = [];
     streamChoices = [];
+    doneSources = 0;
+    totalSources = Math.max(0, Number(sourceTotal) || 0);
     paint();
     try {
       // Progressive: whichever side (addon/CS3) lands first
@@ -4816,6 +4848,11 @@ async function openEntriesPicker(displayTitle, playKey, fetchEntries) {
       }, (msg) => {
         if (gen !== loadGen || !sheetLayer.isConnected) return;
         if (msg && !errors.includes(msg)) { errors.push(msg); paintSoon(); }
+      }, ctrl.signal, (prog) => {
+        if (gen !== loadGen || !sheetLayer.isConnected) return;
+        if (prog?.totalDelta) totalSources += prog.totalDelta;
+        if (prog?.doneDelta) doneSources += prog.doneDelta;
+        paintSoon();
       });
       appLog('LINKS', 'picker done count=' +
         dedupeEntries(entries || []).length + ' force=' + !!force);
@@ -4945,9 +4982,13 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
   let done = 0;
   let firstPickableAt = 0;
   const startedAt = Date.now();
-  const totalJobs = eligible.length + (Cs3.installed().length ? 1 : 0);
-  let cs3Done = !Cs3.installed().length;
-  const cs3Job = Cs3.installed().length ? (async () => {
+  // Source counting: every eligible addon and every
+  // installed CS3 plugin is one source (CS3 used to count
+  // as 1 however many plugins were searched).
+  const cs3Count = Cs3.installed().length;
+  const totalJobs = eligible.length + cs3Count;
+  let cs3Done = !cs3Count;
+  const cs3Job = cs3Count ? (async () => {
     let sawPartial = false;
     const addCross = (list) => {
       if (ctrl.signal.aborted) return;
@@ -4963,7 +5004,7 @@ async function autoPlay(mediaType, stremioId, displayTitle, playKey, imdbId) {
       if (!sawPartial) addCross(cross);
     } catch (_) {}
     cs3Done = true;
-    done++;
+    done += cs3Count;
   })() : Promise.resolve();
   const allDone = Promise.all([cs3Job, ...eligible.map(async (addon) => {
     try {
@@ -5334,7 +5375,7 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
     `<div class="streamAddonBar" id="streamAddonBar" role="group" aria-label="Filter by addon" hidden>
       <button type="button" class="addonFilterChip on" data-addon-filter="">All</button>
     </div>
-    <div class="streamProgressRow" id="streamProgRow">${spin}<span id="streamProgText">Loaded 0/${eligible.length + (Cs3.installed().length ? 1 : 0)} sources…</span></div>
+    <div class="streamProgressRow" id="streamProgRow">${spin}<span id="streamProgText">Loaded 0/${eligible.length + Cs3.installed().length} sources…</span></div>
     <small class="streamWarn streamWarnBar" id="streamWarnBar" hidden></small>
     <div class="streamScroll" id="streamContent"><div class="streamSkelList"><div class="streamSkelCard"></div><div class="streamSkelCard"></div><div class="streamSkelCard"></div></div></div>`,
     'streamSheet',
@@ -5386,7 +5427,10 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
   // Captured at load start: recomputing installed() on every
   // paint could shrink the total mid-fetch and end loading
   // before fetching actually finished (KING 2026-12-23).
-  let totalJobs = eligible.length + (Cs3.installed().length ? 1 : 0);
+  // Every eligible addon and every installed CS3 plugin is
+  // one source (CS3 used to count as 1 in total).
+  let cs3Count = Cs3.installed().length;
+  let totalJobs = eligible.length + cs3Count;
 
   const paintSheet = () => {
     // After loading finishes activeStreamAbort is null; chip taps
@@ -5511,9 +5555,11 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
     seenKeys = new Set();
     errors = [];
     doneCount = 0;
-    totalJobs = eligible.length + (Cs3.installed().length ? 1 : 0);
+    cs3Count = Cs3.installed().length;
+    totalJobs = eligible.length + cs3Count;
+    const loadCs3Count = cs3Count;
     paintSheet();
-    const cs3Job = Cs3.installed().length ? (async () => {
+    const cs3Job = loadCs3Count ? (async () => {
       const addCross = (list) => {
         if (ctrl.signal.aborted || activeStreamAbort !== ctrl) return;
         const fresh = (list || []).filter((e) => streamDedupKey(e.stream));
@@ -5535,7 +5581,7 @@ async function openStreamPicker(mediaType, stremioId, displayTitle, playKey, imd
           errors.push(`CloudStream: ${e?.message || 'No links'}`);
         }
       }
-      if (activeStreamAbort === ctrl) { doneCount++; paintSheetSoon(); }
+      if (activeStreamAbort === ctrl) { doneCount += loadCs3Count; paintSheetSoon(); }
     })() : Promise.resolve();
     await Promise.all([cs3Job,
       ...eligible.map(async (addon) => {
@@ -5862,17 +5908,33 @@ function adultOn() {
   try { return !!native?.getAdultContent?.(); } catch (_) { return false; }
 }
 
+// Addon counting (KING 2026-12-27): the Settings sub-line
+// was computed once when Settings opened and never updated,
+// so add/remove/toggle in Manage left a stale count behind
+// (CS3/catalog counts already updated live). One helper,
+// called on every addon change.
+function addonSummaryText() {
+  const total = S.addons.length;
+  const enabled = S.addons.filter((a) => a.enabled !== false).length;
+  return `${enabled} enabled · ${total} total`;
+}
+function syncAddonSummary() {
+  const sub = $('#addonSummarySub');
+  if (sub) sub.textContent = addonSummaryText();
+  const head = $('#addonsInstalledHead');
+  if (head) head.textContent = `Installed addons (${S.addons.length})`;
+}
+
 function openSettings() {
   // If decoder pick changed in player, sync Settings switch.
   try {
     const mode = native?.getDecoderMode?.();
     if (mode) { S.hwDecodeMpv = mode !== 'sw'; save(); }
   } catch (_) {}
-  const addonSub = `${S.addons.filter((a) => a.enabled !== false).length} enabled · ${S.addons.length} total`;
   const body = `<div class="pad addonsPage">
     <h2 class="sub">Stremio Addons</h2>
     <div class="group">
-      ${btn('addons', 'Manage Stremio Addons', icon('link', 22) + `<span class="flex">Manage Stremio Addons<small>${addonSub}</small></span>` + icon('right', 16), 'setting')}
+      ${btn('addons', 'Manage Stremio Addons', icon('link', 22) + `<span class="flex">Manage Stremio Addons<small id="addonSummarySub">${html(addonSummaryText())}</small></span>` + icon('right', 16), 'setting')}
       ${btn('catalogManager', 'Catalog Manager', icon('rows', 22) + `<span class="flex">Catalog Manager<small id="catMgrSub">${html(catalogSummaryText())}</small></span>` + icon('right', 16), 'setting')}
     </div>
 
@@ -6117,6 +6179,7 @@ function openAppLogs() {
 }
 
 function renderAddonsList(root) {
+  syncAddonSummary();
   const box = $('#addonsList', root);
   if (!box) return;
   if (!S.addons.length) {
@@ -6310,7 +6373,7 @@ function openAddonsPage() {
         <button type="button" class="cta primary full addonSubmit" id="addonAddBtn">Add Addon</button>
         <small class="addonMsg" id="addonMsg"></small>
       </div>
-      <h2 class="sub">Installed addons</h2>
+      <h2 class="sub" id="addonsInstalledHead">Installed addons (${S.addons.length})</h2>
       <div id="addonsList"></div>
       <div class="addonNote"><small>Cinemeta provides official movie &amp; series catalogs by default. Add any Stremio streaming or extra catalog addon above — Home shelves update automatically.</small></div>
     </div>`,
@@ -6813,6 +6876,7 @@ document.addEventListener('click', async (e) => {
       customPosterTried.clear();
       // In place: list rebuild made the switch knob jump.
       $('.switch', b)?.classList.toggle('yes', a.enabled !== false);
+      syncAddonSummary();
       loadHomeCatalogs(true);
       break;
     }
