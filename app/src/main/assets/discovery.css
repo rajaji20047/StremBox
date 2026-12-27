@@ -1152,14 +1152,6 @@ body.reduce-motion .banner.heroActive .heroInfo .actions { animation: none !impo
 .dtActBtn { transition: transform 180ms var(--ease-out), color 200ms ease; }
 .dtActBtn:active { transform: scale(0.9); }
 
-/* Long episode lists scroll without rendering every row:
-   height is fixed by the 64px thumb + 22px padding + border,
-   so the reserved size matches and nothing jumps. */
-.epRow {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 87px;
-}
-
 /* Sheets: content rises in a short stagger behind the
    springing sheet; link rows and episodes do the same. */
 .sheetBody > *, .streamItem, .epRow {
