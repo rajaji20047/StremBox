@@ -293,8 +293,12 @@ class PlayerActivity : AppCompatActivity() {
     // call into it is serialized on this single-thread executor
     // so surface attach/detach, loadfile and property writes can
     // never race each other.
-    private val mpvExecutor = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "StremBoxLibmpv").apply { isDaemon = true }
+    // Lazy: an Exo session never touches this, so the
+    // libmpv executor/thread never even exists there.
+    private val mpvExecutor by lazy {
+        Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "StremBoxLibmpv").apply { isDaemon = true }
+        }
     }
     private val progressExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "StremBoxProgressSave").apply { isDaemon = true }
@@ -340,6 +344,12 @@ class PlayerActivity : AppCompatActivity() {
     @Volatile private var mpvSurroundBoost = false
 
     private fun mpvExec(block: (MPVLib) -> Unit) {
+        // Engine isolation (KING 2026-12-27): Exo selected
+        // means MPV totally sleeps -- no libmpv load, no
+        // MPV code, not even the executor thread. Every
+        // MPV call funnels through here or
+        // attachMpvSurfaceAndLoad, both guarded.
+        if (engineExo) return
         try {
             mpvExecutor.execute {
                 val m = mpv ?: return@execute
@@ -629,18 +639,23 @@ class PlayerActivity : AppCompatActivity() {
         )
         root.addView(freezeView)
         // Exo renders subtitles as cues (MPV draws its own
-        // into the video); same place in the stack either
-        // way, hidden unless the Exo engine is picked.
-        subtitleView = SubtitleView(this).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
-            )
-            visibility = if (engineExo) View.VISIBLE else View.GONE
-            setUserDefaultStyle()
-            setUserDefaultTextSize()
+        // into the video). Engine isolation (KING
+        // 2026-12-27): MPV selected means Exo totally
+        // sleeps, so the Media3 SubtitleView is not even
+        // created in an MPV session; every use is already
+        // ::subtitleView.isInitialized-guarded.
+        if (engineExo) {
+            subtitleView = SubtitleView(this).apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                )
+                visibility = View.VISIBLE
+                setUserDefaultStyle()
+                setUserDefaultTextSize()
+            }
+            root.addView(subtitleView)
         }
-        root.addView(subtitleView)
         root.addView(
             overlay,
             FrameLayout.LayoutParams(
@@ -1815,7 +1830,9 @@ class PlayerActivity : AppCompatActivity() {
         return m
     }
 
-    private val mpvLogObserver = object : MPVLib.LogObserver {
+    // Lazy: an Exo session must not instantiate any MPV
+    // observer (MPV totally sleeps, KING 2026-12-27).
+    private val mpvLogObserver by lazy { object : MPVLib.LogObserver {
         override fun logMessage(prefix: String, level: Int, text: String) {
             if (level > MPVLib.MpvLogLevel.MPV_LOG_LEVEL_WARN) return
             val body = text.replace(Regex("https?://\\S+"), "").trim().take(200)
@@ -1828,9 +1845,9 @@ class PlayerActivity : AppCompatActivity() {
             PlayerLogs.log("MPV", "libmpv warn [${prefix.trim()}] $body")
             android.util.Log.w("StremBoxMPV", "mpv_log level=$level prefix=$prefix $body")
         }
-    }
+    } }
 
-    private val mpvObserver = object : MPVLib.EventObserver {
+    private val mpvObserver by lazy { object : MPVLib.EventObserver {
         override fun event(eventId: Int) {
             val gen = mpvActiveGen
             if (destroyed || !mpvActive || gen != playbackGeneration) return
@@ -2311,7 +2328,7 @@ class PlayerActivity : AppCompatActivity() {
                 handler.post { if (!destroyed) sendState() }
             }
         }
-    }
+    } }
 
     // Runs inside mpvExecutor only. Header rule: User-Agent and
     // Referer split to their native mpv properties (so curl and
@@ -2349,6 +2366,8 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun attachMpvSurfaceAndLoad(surface: Surface, w: Int, h: Int) {
+        // Exo selected: MPV sleeps, libmpv never loads.
+        if (engineExo) return
         val gen = playbackGeneration
         try {
             mpvExecutor.execute {
@@ -2524,7 +2543,9 @@ class PlayerActivity : AppCompatActivity() {
         return out
     }
 
-    private val exoListener = object : ExoEngine.Listener {
+    // Lazy: an MPV session must not instantiate any Exo
+    // listener (Exo totally sleeps, KING 2026-12-27).
+    private val exoListener by lazy { object : ExoEngine.Listener {
         override fun onExoState(state: Int) {
             if (destroyed || !engineExo) return
             val gen = mpvActiveGen
@@ -2598,7 +2619,7 @@ class PlayerActivity : AppCompatActivity() {
             exoPoll()
             sendState()
         }
-    }
+    } }
 
     // Exo position into the one shared seek state. A stale
     // pre-seek reading must not revert a seek another path
@@ -4216,8 +4237,10 @@ class PlayerActivity : AppCompatActivity() {
         TorrentEngine.stopAsync(applicationContext)
         PlayerKeepAliveService.stop(this)
         // Destroy libmpv on its own thread after the
-        // stop/detach queued above.
-        try {
+        // stop/detach queued above. Exo session: MPV slept
+        // the whole session, so do not touch its executor
+        // or observers here either.
+        if (!engineExo) try {
             mpvExecutor.execute {
                 try {
                     mpv?.removeObserver(mpvObserver)
