@@ -5864,11 +5864,35 @@ function openDnsPicker() {
   const rows = data.providers.map((x) => `
       <button type="button" class="setting" data-dns-pick="${html(x.id)}" role="radio" aria-checked="${x.id === data.current}">
         <span class="flex">${html(x.name)}<small>${html(x.sub)}</small></span>
+        <span data-dns-ping="${html(x.id)}" style="color:var(--dim);font-size:13px;font-variant-numeric:tabular-nums;margin-right:8px;">…</span>
         ${x.id === data.current ? icon('tick', 20) : ''}
       </button>`).join('');
   const layer = openSheet('DNS', `
     <p style="color:var(--dim);margin:0 0 12px;font-size:13px;line-height:1.5;">Unfiltered DNS over HTTPS for the whole app — CS3 plugins, Stremio addons and metadata. Use it when catalogs or links do not load on your network.</p>
     <div class="group">${rows}</div>`);
+  // Live ping per provider (KING 2026-12-27): native
+  // times one DoH lookup per provider in parallel; poll
+  // the results and re-kick a round every 3s while the
+  // sheet is in the DOM, stop when it leaves.
+  const paintPings = () => {
+    let pings = {};
+    try { pings = JSON.parse(native?.getDnsPings?.() || '{}'); } catch (_) {}
+    $$('[data-dns-ping]', layer).forEach((el) => {
+      const ms = pings[el.dataset.dnsPing];
+      if (ms == null) return;
+      el.textContent = ms < 0 ? 'fail' : `${ms} ms`;
+      el.style.color = ms < 0 ? '#ff6b6b' : ms < 150 ? '#4ade80' : ms < 400 ? '#facc15' : '#ff6b6b';
+    });
+  };
+  try { native?.startDnsPing?.(); } catch (_) {}
+  const pingPoll = setInterval(paintPings, 500);
+  const pingKick = setInterval(() => {
+    if (!document.body.contains(layer)) {
+      clearInterval(pingPoll); clearInterval(pingKick); return;
+    }
+    try { native?.startDnsPing?.(); } catch (_) {}
+  }, 3000);
+  paintPings();
   $$('[data-dns-pick]', layer).forEach((el) => {
     el.addEventListener('click', () => {
       const id = el.dataset.dnsPick;

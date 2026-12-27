@@ -1333,6 +1333,14 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun getDnsOptions(): String = DnsSettings.optionsJson(this@MainActivity)
 
+        // Live ping in the DNS picker: JS kicks a round,
+        // polls the results, re-kicks while sheet is open.
+        @JavascriptInterface
+        fun startDnsPing() = DnsSettings.startPing()
+
+        @JavascriptInterface
+        fun getDnsPings(): String = DnsSettings.pingsJson()
+
         // Adult content toggle (KING 2026-12-25): drives
         // the CS3 plugin NSFW gate, default off.
         @JavascriptInterface

@@ -174,16 +174,26 @@ object DnsSettings {
             }
             val doh = buildDoh(provider)
             // Hedge resolver (KING log 2026-12-27: dns slow
-            // 0.8-3s lines on repo/plugin hosts): the picked
-            // provider stays primary, but a lookup still
-            // running after 700ms races the next unfiltered
-            // provider from the same list and the first
-            // answer wins. One throttled DoH endpoint no
-            // longer stalls every new hostname behind its
-            // full 3s timeout.
+            // 0.9-1.4s on every host even in 2.4.25): the
+            // picked provider stays primary, but a lookup
+            // still running after 200ms races the next
+            // unfiltered provider and the first answer
+            // wins. The old 700ms delay meant a slow
+            // primary cost 700ms + the hedge's own round
+            // trip, so nothing ever landed under ~900ms.
+            // 200ms keeps fast primaries single-query and
+            // caps a slow one near the faster endpoint.
             val hedge = buildDoh(
                 providers.first { it.id != provider.id && it.dohUrl != null },
             )
+            // Prewarm both endpoints off-thread: the first
+            // real lookup otherwise pays cold TCP+TLS to
+            // the DoH host on top of the query itself.
+            for (warm in listOf(doh, hedge)) {
+                Thread {
+                    runCatching { warm.lookup("example.com") }
+                }.apply { isDaemon = true; name = "dns-warm"; start() }
+            }
             // In-memory answer cache (KING 2026-12-27: net
             // theek, CS3 loading/install slow). OkHttp's
             // DnsOverHttps POSTs every lookup and caches
@@ -233,7 +243,7 @@ object DnsSettings {
                         }
                     }
                     spawn(doh) { startHedge() }
-                    if (!latch.await(700, TimeUnit.MILLISECONDS)) {
+                    if (!latch.await(200, TimeUnit.MILLISECONDS)) {
                         startHedge()
                         latch.await(2800, TimeUnit.MILLISECONDS)
                     }
@@ -260,7 +270,7 @@ object DnsSettings {
                         }
                         if (dohResult != null) {
                             cache[hostname] = DnsCacheEntry(
-                                System.currentTimeMillis(), 300_000L, dohResult,
+                                System.currentTimeMillis(), 600_000L, dohResult,
                             )
                             return dohResult
                         }
@@ -339,6 +349,63 @@ object DnsSettings {
             sharedClientId = id
         }
         return built
+    }
+
+    // Live ping for the Settings picker (KING 2026-12-27:
+    // "hr dns pr live ping show honi chahiye"): one timed
+    // DoH lookup per provider, all in parallel, repeat
+    // while the sheet is open. Per-provider DoH clients
+    // are kept so repeat pings measure the warm round
+    // trip the app actually pays, not a fresh TLS
+    // handshake every time. System DNS pings through the
+    // platform resolver. Results land in pingResults;
+    // JS polls pingsJson() and re-kicks startPing().
+    private val pingClients =
+        java.util.concurrent.ConcurrentHashMap<String, Dns>()
+    private val pingResults =
+        java.util.concurrent.ConcurrentHashMap<String, Long>()
+    @Volatile private var pingRunning = false
+
+    fun startPing() {
+        if (pingRunning) return
+        pingRunning = true
+        val pending = java.util.concurrent.atomic.AtomicInteger(providers.size)
+        for (p in providers) {
+            Thread {
+                val dns = pingClients.computeIfAbsent(p.id) {
+                    if (p.dohUrl == null) Dns.SYSTEM else DnsOverHttps.Builder()
+                        .client(
+                            OkHttpClient.Builder()
+                                .connectTimeout(3, TimeUnit.SECONDS)
+                                .readTimeout(3, TimeUnit.SECONDS)
+                                .connectionPool(
+                                    okhttp3.ConnectionPool(2, 5, TimeUnit.MINUTES),
+                                )
+                                .build(),
+                        )
+                        .url(p.dohUrl.toHttpUrl())
+                        .bootstrapDnsHosts(
+                            p.bootstrap.map { InetAddress.getByName(it) },
+                        )
+                        .includeIPv6(false)
+                        .build()
+                }
+                val t0 = System.nanoTime()
+                val ok = runCatching { dns.lookup("example.com") }
+                    .getOrNull()?.isNotEmpty() == true
+                pingResults[p.id] =
+                    if (ok) (System.nanoTime() - t0) / 1_000_000 else -1L
+                if (pending.decrementAndGet() == 0) pingRunning = false
+            }.apply { isDaemon = true; name = "dns-ping"; start() }
+        }
+    }
+
+    fun pingsJson(): String {
+        val obj = JSONObject()
+        for (p in providers) {
+            pingResults[p.id]?.let { obj.put(p.id, it) }
+        }
+        return obj.toString()
     }
 
     fun evictIdleConnections() {
