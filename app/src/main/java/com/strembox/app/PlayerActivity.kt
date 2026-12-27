@@ -734,8 +734,11 @@ class PlayerActivity : AppCompatActivity() {
     // so a failure is evidence, not a guess. URLs go through
     // PlayerLogs.safeUrl; headers/tokens are never logged.
     private fun plog(message: String) {
+        // Separate player identity (KING 2026-12-27): Exo
+        // session lines are [EXO], MPV session lines [MPV] --
+        // the tag follows the running engine, never hardcoded.
         PlayerLogs.log(
-            "MPV",
+            if (engineExo) "EXO" else "MPV",
             "$message posMs=$lastPositionMs durMs=$lastDurationMs",
         )
     }

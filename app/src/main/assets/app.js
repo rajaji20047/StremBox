@@ -5982,7 +5982,7 @@ function openSettings() {
       <img id="aboutLogo" src="logo.webp" alt="StremBox" draggable="false" aria-expanded="false" style="width:72px;height:72px;object-fit:contain;display:block;margin:0 auto;">
       <div style="font-size:21px;font-weight:850;letter-spacing:.02em;margin-top:8px;">STREM<span style="color:#e50914;">BOX</span></div>
       <div style="font-size:10px;font-weight:600;letter-spacing:.42em;color:var(--dim);margin-top:3px;padding-left:.42em;">STREAMING HUB</div>
-      <div style="font-size:12px;color:var(--dim);margin-top:14px;">MPV Enhanced Player</div>
+      <div id="aboutPlayerName" style="font-size:12px;color:var(--dim);margin-top:14px;">${S.playerEngineExo ? 'Exo Enhanced Player' : 'MPV Enhanced Player'}</div>
       </div>
       <div id="aboutLogsPanel" hidden style="position:absolute;left:16px;right:16px;bottom:calc(100% + 10px);z-index:90;max-width:420px;margin:0 auto;padding:0 16px;background:#16161a;border:1px solid #2a2a30;border-radius:14px;overflow:hidden;text-align:left;box-shadow:0 18px 50px rgba(0,0,0,.55);">
         ${btn('appLogs', 'App Logs', icon('rows', 22) + '<span class="flex">App Logs</span>' + icon('right', 16), 'setting')}
@@ -6077,6 +6077,8 @@ function openSettings() {
     try { native?.setPlayerEngine?.(on ? 'exo' : 'mpv'); } catch (_) {}
     const sub = $('#playerEngineSub', layer);
     if (sub) sub.textContent = on ? 'Player · Exo' : 'Player · MPV (default)';
+    const aboutName = $('#aboutPlayerName', layer);
+    if (aboutName) aboutName.textContent = on ? 'Exo Enhanced Player' : 'MPV Enhanced Player';
     notify(on ? 'Player · Exo' : 'Player · MPV');
   });
   wireSwitch('#tgMotion', 'reduceMotion', (on) => notify(on ? 'Reduced motion enabled' : 'Animations enabled'));
