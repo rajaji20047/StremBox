@@ -344,7 +344,7 @@ const Cs3 = (() => {
   }
 
   // Repo URL canonicalizer moved above normalizeState().
-  async function fetchRepoJson(url) {
+  async function fetchRepoJson(url, force = false) {
     // One 15s deadline for both attempts: without a timeout a
     // dead repo host held the native fetch for its full 60s,
     // then the retry held it another 60s -- adding a repo
@@ -358,7 +358,14 @@ const Cs3 = (() => {
       const ac = new AbortController();
       const timer = setTimeout(() => ac.abort(), Math.max(1, remaining));
       try {
-        const res = await fetch(url, { cache: 'no-store', signal: ac.signal });
+        // Repo JSON rides the HTTP cache (raw hosts send
+        // max-age=300): re-adding / re-opening a repo is
+        // instant instead of a fresh DNS+TLS+download every
+        // time (KING 2026-12-27 repo load slow). Explicit
+        // Check updates forces no-store for fresh versions.
+        const res = await fetch(url, {
+          cache: force ? 'no-store' : 'default', signal: ac.signal,
+        });
         if (!res.ok) {
           const err = new Error('HTTP ' + res.status);
           err.status = res.status;
@@ -375,10 +382,10 @@ const Cs3 = (() => {
     }
     throw lastErr || new Error('Fetch failed');
   }
-  async function fetchRepo(rawUrl) {
+  async function fetchRepo(rawUrl, force = false) {
     const url = canonicalRepoUrl(rawUrl);
     if (!url) throw new Error('Empty URL');
-    const data = await fetchRepoJson(url);
+    const data = await fetchRepoJson(url, force);
     if (Array.isArray(data)) return { name: url, plugins: data };
     if (Array.isArray(data.plugins)) return { name: data.name || url, plugins: data.plugins };
     if (Array.isArray(data.pluginLists)) {
@@ -386,7 +393,7 @@ const Cs3 = (() => {
       // with several plugin lists paid every list's latency
       // in sequence before the add finished.
       const settled = await Promise.allSettled(data.pluginLists.map(
-        (listUrl) => fetchRepoJson(new URL(listUrl, url).href)));
+        (listUrl) => fetchRepoJson(new URL(listUrl, url).href, force)));
       const all = [];
       let lastErr = null;
       for (const s of settled) {
@@ -422,12 +429,12 @@ const Cs3 = (() => {
     };
   }
 
-  async function addRepo(rawUrl) {
+  async function addRepo(rawUrl, force = false) {
     const startedAt = Date.now();
     const url = canonicalRepoUrl(rawUrl);
     let repo;
     try {
-      repo = await fetchRepo(url);
+      repo = await fetchRepo(url, force);
     } catch (e) {
       alog('CS3', 'repo fetch fail ' + url + ' ms=' +
         (Date.now() - startedAt) + ' ' + ((e && e.message) || e));
@@ -471,10 +478,32 @@ const Cs3 = (() => {
     const repos = [...state().repos];
     // All repos at once: checking updates used to pay every
     // repo's fetch latency in sequence.
-    const settled = await Promise.allSettled(repos.map((repo) => addRepo(repo.url)));
-    alog('CS3', 'repos refresh done ok=' +
-      settled.filter((x) => x.status === 'fulfilled').length + '/' +
+    const settled = await Promise.allSettled(
+      repos.map((repo) => addRepo(repo.url, true)));
+    const ok = settled.filter((x) => x.status === 'fulfilled').length;
+    alog('CS3', 'repos refresh done ok=' + ok + '/' +
       repos.length + ' ms=' + (Date.now() - startedAt));
+    lastRepoRefreshAt = Date.now();
+    return ok;
+  }
+
+  // Background repo refresh (KING 2026-12-27): opening
+  // the CS3 page revalidates repos behind the already
+  // painted saved list, at most every 5 minutes, so
+  // versions/counts are fresh without the user waiting
+  // on a fetch or tapping Check updates first.
+  let lastRepoRefreshAt = 0;
+  let repoRefreshInflight = null;
+  async function refreshReposIfStale() {
+    if (!state().repos.length) return false;
+    if (Date.now() - lastRepoRefreshAt < 300000) return false;
+    if (!repoRefreshInflight) {
+      repoRefreshInflight = refreshRepos()
+        .then((ok) => ok > 0)
+        .catch(() => false)
+        .finally(() => { repoRefreshInflight = null; });
+    }
+    return repoRefreshInflight;
   }
 
   const pluginRepos = (p) => [...new Set(
@@ -522,7 +551,7 @@ const Cs3 = (() => {
     const startedAt = Date.now();
     const wasInstalled = !!p.installed;
     alog('CS3', 'install start ' + p.name + ' update=' + wasInstalled);
-    const r = await call({ op: 'install', id: p.id, name: p.name, url: p.url });
+    const r = await call({ op: 'install', id: p.id, name: p.name, url: p.url }, 150000);
     if (!r.ok) {
       alog('CS3', 'install fail ' + p.name + ' ms=' +
         (Date.now() - startedAt) + ' ' + (r.error || 'Install failed'));
@@ -2185,7 +2214,7 @@ const Cs3 = (() => {
   }
 
   return {
-    call, state, installed, allInstalled, activePlugin, addRepo, refreshRepos, removeRepo, pluginRepos, canonicalRepoUrl, dedupeRepos, dedupePlugins,
+    call, state, installed, allInstalled, activePlugin, addRepo, refreshRepos, refreshReposIfStale, removeRepo, pluginRepos, canonicalRepoUrl, dedupeRepos, dedupePlugins,
     installPlugin, removePlugin, homeRows, homeRowPage, searchAll, searchActive,
     loadDetail, flushDetailCache, linkEntries, mergedEntries, crossEntries, getCrossLaunch, toItem, cleanItems, clearCaches, clearProviderCaches, trimMemory, cancelPrefetch, providersOf, providersFresh, warmSwitch, cachedHomeRows, providerEnabled, activeProvider, normName, normId, dedupeProviders, providerOn,
   };
@@ -2347,6 +2376,9 @@ function openCs3Page() {
   };
   renderRepos();
   renderList();
+  Cs3.refreshReposIfStale().then((changed) => {
+    if (changed) { renderRepos(); renderList(); }
+  }).catch(() => {});
   $('#cs3AddRepo', layer)?.addEventListener('click', async (e) => {
     // Capture before await: e.currentTarget is null once the
     // handler yields (app log 2026-12-25 09:21:03 unhandled

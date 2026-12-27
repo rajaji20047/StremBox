@@ -155,18 +155,35 @@ object DnsSettings {
             if (cachedDnsId == provider.id) return cachedDns
         }
         val built = runCatching {
-            val bootstrap = OkHttpClient.Builder()
-                .connectTimeout(3, TimeUnit.SECONDS)
-                .readTimeout(3, TimeUnit.SECONDS)
-                .build()
-            val doh = DnsOverHttps.Builder()
-                .client(bootstrap)
-                .url(url.toHttpUrl())
-                .bootstrapDnsHosts(
-                    provider.bootstrap.map { InetAddress.getByName(it) },
-                )
-                .includeIPv6(false)
-                .build()
+            fun buildDoh(p: Provider): DnsOverHttps {
+                val bootstrap = OkHttpClient.Builder()
+                    .connectTimeout(3, TimeUnit.SECONDS)
+                    .readTimeout(3, TimeUnit.SECONDS)
+                    .connectionPool(
+                        okhttp3.ConnectionPool(8, 5, TimeUnit.MINUTES),
+                    )
+                    .build()
+                return DnsOverHttps.Builder()
+                    .client(bootstrap)
+                    .url(p.dohUrl!!.toHttpUrl())
+                    .bootstrapDnsHosts(
+                        p.bootstrap.map { InetAddress.getByName(it) },
+                    )
+                    .includeIPv6(false)
+                    .build()
+            }
+            val doh = buildDoh(provider)
+            // Hedge resolver (KING log 2026-12-27: dns slow
+            // 0.8-3s lines on repo/plugin hosts): the picked
+            // provider stays primary, but a lookup still
+            // running after 700ms races the next unfiltered
+            // provider from the same list and the first
+            // answer wins. One throttled DoH endpoint no
+            // longer stalls every new hostname behind its
+            // full 3s timeout.
+            val hedge = buildDoh(
+                providers.first { it.id != provider.id && it.dohUrl != null },
+            )
             // In-memory answer cache (KING 2026-12-27: net
             // theek, CS3 loading/install slow). OkHttp's
             // DnsOverHttps POSTs every lookup and caches
@@ -187,6 +204,42 @@ object DnsSettings {
                 private val locks =
                     java.util.concurrent.ConcurrentHashMap<String, Any>()
 
+                private fun raceLookup(hostname: String): List<InetAddress>? {
+                    val result =
+                        java.util.concurrent.atomic.AtomicReference<List<InetAddress>?>(null)
+                    val latch = java.util.concurrent.CountDownLatch(1)
+                    val hedgeStarted =
+                        java.util.concurrent.atomic.AtomicBoolean(false)
+                    fun spawn(dns: Dns, onFail: () -> Unit = {}) {
+                        Thread {
+                            val r = runCatching { dns.lookup(hostname) }
+                                .getOrNull()?.takeIf { it.isNotEmpty() }
+                            if (r != null) {
+                                if (result.compareAndSet(null, r)) {
+                                    latch.countDown()
+                                }
+                            } else {
+                                onFail()
+                            }
+                        }.apply {
+                            isDaemon = true
+                            name = "dns-hedge"
+                            start()
+                        }
+                    }
+                    fun startHedge() {
+                        if (hedgeStarted.compareAndSet(false, true)) {
+                            spawn(hedge)
+                        }
+                    }
+                    spawn(doh) { startHedge() }
+                    if (!latch.await(700, TimeUnit.MILLISECONDS)) {
+                        startHedge()
+                        latch.await(2800, TimeUnit.MILLISECONDS)
+                    }
+                    return result.get()
+                }
+
                 override fun lookup(hostname: String): List<InetAddress> {
                     val now = System.currentTimeMillis()
                     cache[hostname]?.let {
@@ -199,8 +252,7 @@ object DnsSettings {
                             if (again - it.atMs < it.ttlMs) return it.addrs
                         }
                         val startedAt = System.currentTimeMillis()
-                        val dohResult = runCatching { doh.lookup(hostname) }
-                            .getOrNull()?.takeIf { it.isNotEmpty() }
+                        val dohResult = raceLookup(hostname)
                         val ms = System.currentTimeMillis() - startedAt
                         if (ms >= 800) {
                             AppLogs.log("NET", "dns slow " + hostname +

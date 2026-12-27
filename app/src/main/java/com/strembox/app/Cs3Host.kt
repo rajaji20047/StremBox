@@ -94,6 +94,24 @@ object Cs3Host {
     private val priorityIo = Executors.newFixedThreadPool(4) { r ->
         Thread(r, "cs3-priority").apply { isDaemon = true }
     }
+    // Installs get their own pool (KING 2026-12-27): they
+    // queued on the shared io pool behind detail loads
+    // whose threads wait out a 15s load budget, so tapping
+    // Install could sit idle before the download even
+    // started. Two threads: parallel update installs still
+    // run together, a third queues briefly.
+    private val installIo = Executors.newFixedThreadPool(2) { r ->
+        Thread(r, "cs3-install").apply { isDaemon = true }
+    }
+    // In-flight plugin download calls, tracked so player
+    // open cancels them like every other CS3 network call
+    // (KING log 2026-12-27: an install download ran 125s
+    // straight through playback; cancelNetwork only
+    // cancelled the NiceHttp client, and the download
+    // rides the app client on an untracked pool thread).
+    private val activeInstallCalls =
+        ConcurrentHashMap.newKeySet<okhttp3.Call>()
+    private val installGen = java.util.concurrent.atomic.AtomicInteger(0)
     private val linkScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private class ActiveLink(val job: Job, val done: CompletableDeferred<Unit>)
     private val activeLinkJobs = ConcurrentHashMap<String, ActiveLink>()
@@ -106,6 +124,7 @@ object Cs3Host {
     private val loaded = linkedMapOf<String, Loaded>()
     private val loadLocks = ConcurrentHashMap<String, Any>()
     @Volatile private var hostReady = false
+    @Volatile private var extractorInitDone = false
     private val prepareLock = Any()
     private var activityRef: WeakReference<Activity>? = null
     // Strong reference to the identity context is essential:
@@ -175,6 +194,15 @@ object Cs3Host {
             runCatching { it.job.cancel() }
         }
         runCatching { app.baseClient.dispatcher.cancelAll() }
+        // Plugin installs too: bump the generation so a
+        // queued install never starts and a running one's
+        // retry loop stops, then cancel its download calls.
+        installGen.incrementAndGet()
+        val installCalls = activeInstallCalls.toList()
+        installCalls.forEach { runCatching { it.cancel() } }
+        if (installCalls.isNotEmpty()) {
+            AppLogs.log("CS3", "install cancelled count=" + installCalls.size)
+        }
         // Unload loaded plugins for playback (KING log
         // 2026-12-26): they stayed resident through
         // playback while the vendor cap counts the whole
@@ -307,8 +335,13 @@ object Cs3Host {
             op == "mainPage" || op == "providers" -> catalogIo
             isPrefetch -> prefetchIo
             op == "links" || op == "search" -> priorityIo
+            op == "install" -> installIo
             else -> io
         }
+        // Install generation at enqueue: if the player opens
+        // while this install sits in the queue, the bumped
+        // generation stops it starting during playback.
+        val genAtEnqueue = installGen.get()
         // The JS timeout starts when the call is made, not
         // when a thread picks it up: mainPage budgets from
         // enqueue so queue + plugin load cannot push the
@@ -335,7 +368,7 @@ object Cs3Host {
                 // each section as it lands on this same request
                 // id, marked partial; the return value is still
                 // the complete final reply.
-                handle(activity, req, requestId, enqueuedAt) { partial ->
+                handle(activity, req, requestId, enqueuedAt, genAtEnqueue) { partial ->
                     reply(requestId, partial.toString())
                 }
             } catch (t: Throwable) {
@@ -366,12 +399,13 @@ object Cs3Host {
         req: JSONObject,
         requestId: String,
         enqueuedAt: Long,
+        genAtEnqueue: Int,
         emit: (JSONObject) -> Unit,
     ): JSONObject {
         val ctx = activity.applicationContext
         prepare(ctx)
         return when (req.optString("op")) {
-            "install" -> install(ctx, req)
+            "install" -> install(ctx, req, genAtEnqueue)
             "remove" -> remove(ctx, req)
             "providers" -> providers(ctx, req)
             "mainPage" -> mainPage(ctx, req, emit, enqueuedAt)
@@ -383,96 +417,106 @@ object Cs3Host {
         }
     }
 
-    // One plugin download attempt with phase timing: DNS /
-    // connect / TLS / response / body logged separately, so
-    // a slow install says which phase stalled instead of one
-    // lumped download ms (KING log 2026-12-27: 99 KB in 28s,
-    // 60s no-data timeout, phase unknown).
+    // Plugin download (KING log 2026-12-27): 289 KB took
+    // 125s of body time on one connection (~2.3 KB/s
+    // trickle; the 20s read timeout never fired because
+    // bytes kept arriving). Repo hosts throttle per
+    // connection, so a range-capable server gets parallel
+    // segment downloads, and every stream carries a
+    // throughput watchdog: a connection crawling under the
+    // floor after 6s is aborted and retried fresh instead
+    // of trickling for minutes.
+    private fun <T> trackedInstallCall(
+        client: okhttp3.OkHttpClient,
+        request: okhttp3.Request,
+        block: (okhttp3.Response) -> T,
+    ): T {
+        val call = client.newCall(request)
+        activeInstallCalls.add(call)
+        try {
+            return call.execute().use(block)
+        } finally {
+            activeInstallCalls.remove(call)
+        }
+    }
+
+    private fun copyWithWatchdog(
+        input: java.io.InputStream,
+        outFile: File,
+        expectedBytes: Long,
+        gen: Int,
+        minBytesPerSec: Long,
+    ): Long {
+        var total = 0L
+        val startedAt = System.currentTimeMillis()
+        val buf = ByteArray(32768)
+        input.use { ins ->
+            outFile.outputStream().use { outs ->
+                while (true) {
+                    if (gen != installGen.get()) {
+                        throw PluginDownloadException("cancelled", false)
+                    }
+                    val n = ins.read(buf)
+                    if (n < 0) break
+                    if (n == 0) continue
+                    outs.write(buf, 0, n)
+                    total += n
+                    val elapsed = System.currentTimeMillis() - startedAt
+                    if (elapsed > 6000 &&
+                        total * 1000 / elapsed < minBytesPerSec &&
+                        (expectedBytes < 0 || expectedBytes - total > 16384)
+                    ) {
+                        throw PluginDownloadException(
+                            "Download slow " + (total * 1000 / elapsed) + " B/s",
+                            true,
+                        )
+                    }
+                }
+            }
+        }
+        return total
+    }
+
     private fun downloadPlugin(
         ctx: Context,
         name: String,
         url: String,
         tmp: File,
         attempt: Int,
+        gen: Int,
     ) {
-        var dnsMs = 0L
-        var connectMs = 0L
-        var tlsMs = 0L
-        var responseMs = 0L
-        var dnsAt = 0L
-        var connectAt = 0L
-        var tlsAt = 0L
-        var responseAt = 0L
-        val listener = object : okhttp3.EventListener() {
-            override fun dnsStart(call: okhttp3.Call, domainName: String) {
-                dnsAt = System.currentTimeMillis()
-            }
-            override fun dnsEnd(
-                call: okhttp3.Call,
-                domainName: String,
-                inetAddressList: List<java.net.InetAddress>,
-            ) {
-                if (dnsAt > 0) dnsMs += System.currentTimeMillis() - dnsAt
-            }
-            override fun connectStart(
-                call: okhttp3.Call,
-                inetSocketAddress: java.net.InetSocketAddress,
-                proxy: java.net.Proxy,
-            ) {
-                connectAt = System.currentTimeMillis()
-            }
-            override fun connectEnd(
-                call: okhttp3.Call,
-                inetSocketAddress: java.net.InetSocketAddress,
-                proxy: java.net.Proxy,
-                protocol: okhttp3.Protocol?,
-            ) {
-                if (connectAt > 0) connectMs += System.currentTimeMillis() - connectAt
-            }
-            override fun secureConnectStart(call: okhttp3.Call) {
-                tlsAt = System.currentTimeMillis()
-            }
-            override fun secureConnectEnd(
-                call: okhttp3.Call,
-                handshake: okhttp3.Handshake?,
-            ) {
-                if (tlsAt > 0) tlsMs += System.currentTimeMillis() - tlsAt
-            }
-            override fun responseHeadersStart(call: okhttp3.Call) {
-                responseAt = System.currentTimeMillis()
-            }
-            override fun responseHeadersEnd(
-                call: okhttp3.Call,
-                response: okhttp3.Response,
-            ) {
-                if (responseAt > 0) responseMs += System.currentTimeMillis() - responseAt
-            }
+        if (gen != installGen.get()) {
+            throw PluginDownloadException("cancelled", false)
         }
         // Plugin download through the app DNS system too: a
         // blocked repo host must resolve like catalogs do.
-        // Read timeout 20s of no data (was 60s): a ~100 KB
-        // plugin with 20s of silence is a dead connection,
-        // fail and let the retry run instead of hanging.
         val client = DnsSettings.client(ctx).newBuilder()
             .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
-            .readTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
-            .eventListener(listener)
+            .readTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+            .callTimeout(75, java.util.concurrent.TimeUnit.SECONDS)
             .build()
-        val request = okhttp3.Request.Builder()
-            .url(url)
-            .header(
-                "User-Agent",
-                "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36",
-            )
-            .header("Accept", "*/*")
-            // Retry must not serve a stale cached copy.
-            .apply { if (attempt > 1) header("Cache-Control", "no-cache") }
-            .build()
+        fun makeRequest(range: String?): okhttp3.Request {
+            val builder = okhttp3.Request.Builder()
+                .url(url)
+                .header(
+                    "User-Agent",
+                    "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36",
+                )
+                .header("Accept", "*/*")
+                // Retry must not serve a stale cached copy.
+                .apply { if (attempt > 1) header("Cache-Control", "no-cache") }
+            if (range != null) builder.header("Range", range)
+            return builder.build()
+        }
         val startedAt = System.currentTimeMillis()
-        var bodyMs = 0L
         var expected = -1L
+        var segments = 1
+        var done = false
         tmp.delete()
-        client.newCall(request).execute().use { response ->
+        // Probe range support with one byte: a 206 reply
+        // carries the total size for segmenting; a 200
+        // reply is the whole file and streams as-is.
+        trackedInstallCall(client, makeRequest("bytes=0-0")) { response ->
             if (!response.isSuccessful) {
                 val retryable = response.code == 408 || response.code == 429 ||
                     response.code in 500..504
@@ -480,20 +524,106 @@ object Cs3Host {
                     "Download failed HTTP ${response.code}", retryable,
                 )
             }
-            val body = response.body ?: error("Download failed: empty body")
-            expected = body.contentLength()
-            val bodyAt = System.currentTimeMillis()
-            body.byteStream().use { input ->
-                tmp.outputStream().use { input.copyTo(it) }
+            if (response.code == 206) {
+                expected = response.header("Content-Range")
+                    ?.substringAfter('/')?.toLongOrNull() ?: -1L
+            } else {
+                val body = response.body
+                    ?: error("Download failed: empty body")
+                expected = body.contentLength()
+                copyWithWatchdog(body.byteStream(), tmp, expected, gen, 4096)
+                done = true
             }
-            bodyMs = System.currentTimeMillis() - bodyAt
+        }
+        if (!done && expected >= 131072) {
+            segments = if (expected >= 262144) 8 else 4
+            val partSize = (expected + segments - 1) / segments
+            val pool = Executors.newFixedThreadPool(segments) { r ->
+                Thread(r, "cs3-dl").apply { isDaemon = true }
+            }
+            try {
+                val futures = (0 until segments).map { i ->
+                    pool.submit(java.util.concurrent.Callable<Long> {
+                        val start = i * partSize
+                        val end = minOf(expected - 1, start + partSize - 1)
+                        val part = File(tmp.parentFile, tmp.name + ".part" + i)
+                        var lastErr: Throwable? = null
+                        for (segAttempt in 1..2) {
+                            try {
+                                trackedInstallCall(
+                                    client,
+                                    makeRequest("bytes=$start-$end"),
+                                ) { resp ->
+                                    if (resp.code != 206) {
+                                        throw PluginDownloadException(
+                                            "Range not honoured HTTP " + resp.code,
+                                            true,
+                                        )
+                                    }
+                                    val body = resp.body
+                                        ?: error("Download failed: empty body")
+                                    val got = copyWithWatchdog(
+                                        body.byteStream(), part,
+                                        end - start + 1, gen, 1024,
+                                    )
+                                    if (got != end - start + 1) {
+                                        throw PluginDownloadException(
+                                            "Segment incomplete " + got +
+                                                "/" + (end - start + 1),
+                                            true,
+                                        )
+                                    }
+                                }
+                                lastErr = null
+                                break
+                            } catch (t: Throwable) {
+                                lastErr = t
+                                if (gen != installGen.get()) throw t
+                                if (segAttempt < 2) Thread.sleep(500)
+                            }
+                        }
+                        lastErr?.let { throw it }
+                        end - start + 1
+                    })
+                }
+                futures.forEach { it.get() }
+                tmp.outputStream().use { outs ->
+                    for (i in 0 until segments) {
+                        val part = File(tmp.parentFile, tmp.name + ".part" + i)
+                        part.inputStream().use { it.copyTo(outs) }
+                    }
+                }
+                done = true
+            } catch (e: java.util.concurrent.ExecutionException) {
+                throw e.cause ?: e
+            } finally {
+                pool.shutdownNow()
+                for (i in 0 until segments) {
+                    File(tmp.parentFile, tmp.name + ".part" + i).delete()
+                }
+            }
+        }
+        if (!done) {
+            // Small file or unknown total: one plain stream.
+            trackedInstallCall(client, makeRequest(null)) { response ->
+                if (!response.isSuccessful) {
+                    val retryable = response.code == 408 ||
+                        response.code == 429 || response.code in 500..504
+                    throw PluginDownloadException(
+                        "Download failed HTTP ${response.code}", retryable,
+                    )
+                }
+                val body = response.body
+                    ?: error("Download failed: empty body")
+                if (expected < 0) expected = body.contentLength()
+                copyWithWatchdog(body.byteStream(), tmp, expected, gen, 4096)
+            }
         }
         AppLogs.log("CS3", "install " + name +
             " download attempt=" + attempt +
             " bytes=" + tmp.length() + " expected=" + expected +
-            " dnsMs=" + dnsMs + " connectMs=" + connectMs +
-            " tlsMs=" + tlsMs + " responseMs=" + responseMs +
-            " bodyMs=" + bodyMs +
+            " segments=" + segments +
+            " bodyMs=" + (System.currentTimeMillis() - startedAt) +
             " ms=" + (System.currentTimeMillis() - startedAt))
         // Adhoori file zip-validate par jaakar fail hoti thi;
         // length pehle check ho to retry turant trigger hota hai.
@@ -512,7 +642,12 @@ object Cs3Host {
         val retryable: Boolean,
     ) : Exception(message)
 
-    private fun install(ctx: Context, req: JSONObject): JSONObject {
+    private fun install(ctx: Context, req: JSONObject, gen: Int): JSONObject {
+        // Player opened while this install queued: never
+        // start a download during playback.
+        if (gen != installGen.get()) {
+            throw PluginDownloadException("cancelled", false)
+        }
         val installStartedAt = System.currentTimeMillis()
         val id = req.getString("id")
         val url = req.getString("url")
@@ -520,7 +655,7 @@ object Cs3Host {
         val dest = fileFor(ctx, id)
         val tmp = File(dest.parentFile, dest.name + ".tmp")
         val bak = File(dest.parentFile, dest.name + ".bak")
-        // Auto-retry once (KING log 2026-12-27): download
+        // Auto-retry (KING log 2026-12-27): download
         // abort / adhoori file par install seedha fail ho
         // jata tha aur manual retry par ho jata tha. Ab wahi
         // retry khud chalta hai; genuine invalid plugin
@@ -529,7 +664,7 @@ object Cs3Host {
         while (true) {
             attempt++
             try {
-                downloadPlugin(ctx, req.optString("name", id), url, tmp, attempt)
+                downloadPlugin(ctx, req.optString("name", id), url, tmp, attempt, gen)
                 // .cs3 = zip: manifest.json + classes.dex are both required,
                 // and pluginClassName must not be empty. A bad file must not kill
                 // the running plugin, so check before swapping.
@@ -551,12 +686,12 @@ object Cs3Host {
                     is java.io.IOException -> true
                     else -> false
                 }
-                if (!retryable || attempt >= 2) throw t
+                if (!retryable || attempt >= 3 || gen != installGen.get()) throw t
                 AppLogs.log("CS3", "install " + req.optString("name", id) +
                     " retry attempt=" + (attempt + 1) +
                     " after " + (t.message ?: t.javaClass.simpleName))
                 tmp.delete()
-                Thread.sleep(1000)
+                Thread.sleep(500)
             }
         }
         AppLogs.log("CS3", "install " + req.optString("name", id) +
@@ -709,8 +844,16 @@ object Cs3Host {
         providers.forEach { runCatching { it.init() } }
         // Keep the host extractor/provider map ready too, otherwise
         // some plugins' loadExtractor calls return empty.
-        runCatching { extractorApis.size }
-        runCatching { APIHolder.initAll() }
+        // Once only: initAll re-inits every provider on
+        // every plugin load, so each later install paid
+        // for all the plugins before it (KING log
+        // 2026-12-27: plugin load() 2032ms). This plugin's
+        // own providers are init-ed just above.
+        if (!extractorInitDone) {
+            runCatching { extractorApis.size }
+            runCatching { APIHolder.initAll() }
+            extractorInitDone = true
+        }
         val lp = Loaded(file, instance, providers)
         synchronized(loaded) { loaded[id] = lp }
         AppLogs.log("CS3", "plugin load " + name + " done providers=" +
