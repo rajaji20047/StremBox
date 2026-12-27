@@ -1577,6 +1577,11 @@ class PlayerActivity : AppCompatActivity() {
         }
 
 
+    // Disk stream-cache dir (MPV cache-on-disk). Deleted
+    // on player exit and cleared stale on MPV start.
+    private fun mpvStreamCacheDir(): java.io.File =
+        java.io.File(cacheDir, "mpv-stream-cache")
+
     private fun ensureMpvLocked(): MPVLib {
         mpv?.let { return it }
         // MPV, ported like the official one: Stremio's
@@ -1607,10 +1612,25 @@ class PlayerActivity : AppCompatActivity() {
         if (apiRc != 0) plog("gpu-api=opengl rejected rc=$apiRc")
         // Use vo=gpu (GLES) + profile=fast + bilinear scalers
         // instead of libplacebo vo=gpu-next to reduce GPU/FBO
-        // memory while keeping frame pacing smooth. Config/cache
-        // dirs let mpv keep its shader cache across starts.
+        // memory while keeping frame pacing smooth.
+        // Disk stream cache (KING 2026-12-27): the demuxer
+        // bank lives on disk, not RAM, so playback can bank
+        // 2-3 minutes ahead for smooth playback without the
+        // RAM growth that fed the oom_kills. Dedicated dir
+        // so player exit deletes exactly this cache (and a
+        // kill-leftover is cleared here on the next start);
+        // the shader cache in the same dir rebuilds cheaply
+        // under the fast/bilinear profile.
+        val streamCacheDir = mpvStreamCacheDir()
+        try {
+            streamCacheDir.deleteRecursively()
+            streamCacheDir.mkdirs()
+        } catch (_: Throwable) {
+        }
         m.setOptionString("config-dir", filesDir.path)
-        m.setOptionString("cache-dir", cacheDir.path)
+        m.setOptionString("cache-dir", streamCacheDir.path)
+        val diskRc = m.setOptionString("cache-on-disk", "yes")
+        if (diskRc != 0) plog("cache-on-disk rejected rc=$diskRc")
         mpvVo = PlayerPrefs.voValue(this)
         val voRc = m.setOptionString("vo", mpvVo)
         if (voRc != 0) {
@@ -1737,6 +1757,9 @@ class PlayerActivity : AppCompatActivity() {
         // ~1080p bitrate; a manual quality pick loads that
         // variant playlist directly and is not capped.
         m.setOptionString("hls-bitrate", "10000000")
+        // RAM-era history below, superseded 2026-12-27 by
+        // the disk bank (cache-on-disk): those caps bounded
+        // RAM when the payload lived in RAM.
         // KING 2026-12-21: MPV keeps 30s ahead cache.
         // cache-secs stays the 30s target; the byte caps are
         // the memory ceiling. 192+32MiB was OOM-killed, then
@@ -1763,16 +1786,22 @@ class PlayerActivity : AppCompatActivity() {
         // 12+2MiB and the frame queue to 8MiB. Banked
         // seconds shrink on fat streams -- re-buffer beats
         // process death.
+        // Disk bank (KING 2026-12-27): cache-on-disk above
+        // puts the payload on disk, so the old RAM-era caps
+        // (18s / 8+1MiB, shrunk kill after kill) no longer
+        // bound RAM -- they only starved the buffer ahead.
+        // 180s readahead target, 256MiB forward disk ceiling
+        // (~3-4 min of a typical 1080p stream; fatter
+        // streams bank fewer seconds), 16MiB back bank for
+        // small backward seeks. Packet metadata stays in
+        // RAM but is a small fraction of the payload. The
+        // shed paths below still shrink these ceilings
+        // under PSS pressure so the bank drains gradually.
         m.setOptionString("cache", "yes")
-        m.setOptionString("cache-secs", "18")
-        m.setOptionString("demuxer-readahead-secs", "18")
-        // Seventh/eighth kills (19:31/19:37 log): HEVC
-        // 1920x960 jumped PSS 244->306MB in 3s and died
-        // at 315MB despite the shed; a second kill landed
-        // at a 252MB sample during seek bursts. Ceiling
-        // starts lower so the start/seek peak is smaller.
-        m.setOptionString("demuxer-max-bytes", "8MiB")
-        m.setOptionString("demuxer-max-back-bytes", "1MiB")
+        m.setOptionString("cache-secs", "180")
+        m.setOptionString("demuxer-readahead-secs", "180")
+        m.setOptionString("demuxer-max-bytes", "256MiB")
+        m.setOptionString("demuxer-max-back-bytes", "16MiB")
         m.setOptionString("user-agent", DEFAULT_UA)
         // Avoid upscaling bitmap subs (PGS/VobSub) to full 4K/1080p textures.
         m.setOptionString("image-subs-video-resolution", "no")
@@ -2064,8 +2093,8 @@ class PlayerActivity : AppCompatActivity() {
                         plog("4k copy-mode tight cap h=$mpvDisplayH")
                         mpvExec { m ->
                             try {
-                                m.setPropertyString("demuxer-max-bytes", "4MiB")
-                                m.setPropertyString("demuxer-max-back-bytes", "512KiB")
+                                m.setPropertyString("demuxer-max-bytes", "128MiB")
+                                m.setPropertyString("demuxer-max-back-bytes", "8MiB")
                                 m.setPropertyString("vd-queue-max-samples", "1")
                                 m.setPropertyString("vd-queue-max-bytes", "4MiB")
                             } catch (_: Throwable) {}
@@ -2301,8 +2330,8 @@ class PlayerActivity : AppCompatActivity() {
                     // decoder RAM; tighten demuxer and decoded-frame queues now.
                     mpvExec { m ->
                         try {
-                            m.setPropertyString("demuxer-max-bytes", "4MiB")
-                            m.setPropertyString("demuxer-max-back-bytes", "512KiB")
+                            m.setPropertyString("demuxer-max-bytes", "128MiB")
+                            m.setPropertyString("demuxer-max-back-bytes", "8MiB")
                             m.setPropertyString("vd-queue-max-samples", "2")
                             m.setPropertyString("vd-queue-max-bytes", "4MiB")
                         } catch (_: Throwable) {}
@@ -2318,8 +2347,8 @@ class PlayerActivity : AppCompatActivity() {
                     if (is4kCopy) capped4kGen = playbackGeneration
                     mpvExec { m ->
                         try {
-                            m.setPropertyString("demuxer-max-bytes", if (is4kCopy) "4MiB" else "8MiB")
-                            m.setPropertyString("demuxer-max-back-bytes", if (is4kCopy) "512KiB" else "1MiB")
+                            m.setPropertyString("demuxer-max-bytes", if (is4kCopy) "128MiB" else "256MiB")
+                            m.setPropertyString("demuxer-max-back-bytes", if (is4kCopy) "8MiB" else "16MiB")
                             m.setPropertyString("vd-queue-max-samples", if (is4kCopy) "1" else "4")
                             m.setPropertyString("vd-queue-max-bytes", if (is4kCopy) "4MiB" else "8MiB")
                         } catch (_: Throwable) {}
@@ -2422,8 +2451,8 @@ class PlayerActivity : AppCompatActivity() {
                             // Shed may have shrunk the ceilings on
                             // the previous title; a fresh load
                             // starts from the normal bank again.
-                            m.setPropertyString("demuxer-max-bytes", "8MiB")
-                            m.setPropertyString("demuxer-max-back-bytes", "1MiB")
+                            m.setPropertyString("demuxer-max-bytes", "256MiB")
+                            m.setPropertyString("demuxer-max-back-bytes", "16MiB")
                             plog("loadfile source=${PlayerLogs.safeUrl(u)} startSec=$startSec subs=off")
                             mpvStartTimeApplied = startSec > 0.0
                             if (startSec > 0.0) {
@@ -3642,8 +3671,8 @@ class PlayerActivity : AppCompatActivity() {
                             // and saved a stale resume. Shrinking
                             // the ceilings lets the bank drain as
                             // playback consumes it, no seek.
-                            val ceil = if (pssMb >= 285) "4MiB" else "6MiB"
-                            val back = if (pssMb >= 285) "512KiB" else "1MiB"
+                            val ceil = if (pssMb >= 285) "64MiB" else "128MiB"
+                            val back = if (pssMb >= 285) "8MiB" else "16MiB"
                             val qSamples = if (pssMb >= 285) "2" else "4"
                             val qBytes = if (pssMb >= 285) "4MiB" else "8MiB"
                             mpvExec { m ->
@@ -4145,8 +4174,8 @@ class PlayerActivity : AppCompatActivity() {
             // position/desynced audio, KING log 2026-12-23).
             mpvExec { m ->
                 try {
-                    m.setPropertyString("demuxer-max-bytes", "6MiB")
-                    m.setPropertyString("demuxer-max-back-bytes", "1MiB")
+                    m.setPropertyString("demuxer-max-bytes", "128MiB")
+                    m.setPropertyString("demuxer-max-back-bytes", "16MiB")
                 } catch (_: Throwable) {}
             }
         }
@@ -4256,6 +4285,14 @@ class PlayerActivity : AppCompatActivity() {
                 } catch (_: Throwable) {
                 }
                 mpv = null
+                // Player exit: disk stream cache auto-delete
+                // (KING 2026-12-27), after libmpv is gone so
+                // no cache file is still open.
+                try {
+                    mpvStreamCacheDir().deleteRecursively()
+                    plog("mpv disk cache deleted")
+                } catch (_: Throwable) {
+                }
             }
             mpvExecutor.shutdown()
         } catch (_: Throwable) {

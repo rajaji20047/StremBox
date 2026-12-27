@@ -12,8 +12,17 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.text.CueGroup
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.database.StandaloneDatabaseProvider
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.HttpDataSource
+import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.CacheWriter
+import androidx.media3.datasource.cache.ContentMetadata
+import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
+import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -38,6 +47,7 @@ import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.DecoderManager
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.DecoderMode
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory
+import java.io.File
 
 // Second player engine (KING 2026-12-27): ExoPlayer
 // (Media3) + NextLib FFmpeg decoders, next to MPV which
@@ -52,6 +62,7 @@ import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory
 // This class only drives ExoPlayer; PlayerActivity keeps
 // the one seek/position state, overlay UI, progress,
 // MediaSession and reconnect policy for both engines.
+@OptIn(UnstableApi::class)
 class ExoEngine(
     private val ctx: Context,
     private val surfaceView: SurfaceView,
@@ -67,7 +78,7 @@ class ExoEngine(
         fun onExoSeekProcessed()
     }
 
-    private var player: ExoPlayer? = null
+    @Volatile private var player: ExoPlayer? = null
     private var pendingSeekMs = -1L
     private var prepared = false
 
@@ -77,6 +88,37 @@ class ExoEngine(
     // system a session used.
     var estimateSeekActive = false
         private set
+
+    // Disk buffer ahead (KING 2026-12-27): Exo's
+    // LoadControl bank is RAM samples, so raising it to
+    // 2-3 minutes would feed the oom_kill. Instead the
+    // RAM bank stays as-is and a prefetcher downloads the
+    // next ~180s of a progressive source into a disk
+    // SimpleCache; the player reads through CacheDataSource
+    // and hits disk instead of the network when it gets
+    // there (and on seeks into the banked window). The
+    // cache dir is deleted on release (player exit) and
+    // cleared stale on first use after a kill.
+    // HLS/DASH loads keep the plain factory: caching a
+    // playlist through CacheDataSource can serve a stale
+    // segment list, so adaptive sources keep the RAM bank
+    // only (MPV's disk cache covers adaptive there).
+    private var diskCache: SimpleCache? = null
+    private var diskCacheDir: File? = null
+    @Volatile private var prefetchGen = 0
+    @Volatile private var prefetchWriter: CacheWriter? = null
+    private var prefetchThread: Thread? = null
+    @Volatile private var prefetchEndByte = 0L
+
+    // Playback snapshot for the prefetch thread:
+    // ExoPlayer may only be touched on its application
+    // thread, so the getters below (called from
+    // PlayerActivity's ticker on the main thread) refresh
+    // these and the prefetch loop reads only volatiles.
+    @Volatile private var snapPosMs = 0L
+    @Volatile private var snapBufferedMs = 0L
+    @Volatile private var snapDurationMs = -1L
+    @Volatile private var snapPlayWhenReady = false
 
     // Seek-stable extractors (KING 2026-12-27, MPV seek
     // benchmark): MPV/FFmpeg seeks almost anything because
@@ -453,7 +495,21 @@ class ExoEngine(
         val httpFactory = OkHttpDataSource.Factory(httpClient)
             .setUserAgent(userAgent)
             .setDefaultRequestProperties(headers)
-        val dataSourceFactory = DefaultDataSource.Factory(ctx, httpFactory)
+        val upstreamFactory = DefaultDataSource.Factory(ctx, httpFactory)
+        // Disk cache for progressive sources only (see the
+        // diskCache field note); adaptive keeps plain.
+        cancelPrefetch()
+        val lowerUrl = url.lowercase()
+        val adaptive = ".m3u8" in lowerUrl || ".mpd" in lowerUrl
+        val cache = if (adaptive) null else ensureDiskCache()
+        val dataSourceFactory: DataSource.Factory = if (cache != null) {
+            CacheDataSource.Factory()
+                .setCache(cache)
+                .setUpstreamDataSourceFactory(upstreamFactory)
+                .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+        } else {
+            upstreamFactory
+        }
         val item = MediaItem.Builder()
             .setUri(Uri.parse(url))
             .setSubtitleConfigurations(
@@ -484,6 +540,157 @@ class ExoEngine(
         prepared = true
         exo.playWhenReady = playWhenReady
         exo.prepare()
+        if (cache != null) startPrefetch(url, upstreamFactory)
+    }
+
+    private fun ensureDiskCache(): SimpleCache? {
+        diskCache?.let { return it }
+        return try {
+            val dir = File(ctx.cacheDir, "exo-stream-cache")
+            // Stale bank from a killed session goes first.
+            dir.deleteRecursively()
+            dir.mkdirs()
+            val cache = SimpleCache(
+                dir,
+                LeastRecentlyUsedCacheEvictor(512L * 1024L * 1024L),
+                StandaloneDatabaseProvider(ctx),
+            )
+            diskCacheDir = dir
+            diskCache = cache
+            PlayerLogs.log("EXO", "disk cache ready")
+            cache
+        } catch (t: Throwable) {
+            PlayerLogs.log(
+                "EXO",
+                "disk cache unavailable: ${t.javaClass.simpleName}",
+            )
+            null
+        }
+    }
+
+    // Prefetch the next ~180s into the disk cache. Byte
+    // window is estimated from content length / duration
+    // (VBR landing is approximate, same as estimate seek;
+    // the loop tops the window up as position advances).
+    // Downloads in 16MiB slices and only while the RAM
+    // bank is healthy (>10s ahead), so the prefetcher
+    // never starves the playing stream on a throttled
+    // host. CacheWriter skips already-cached spans.
+    private fun startPrefetch(url: String, upstreamFactory: DataSource.Factory) {
+        val uri = Uri.parse(url)
+        val scheme = uri.scheme?.lowercase()
+        if (scheme != "http" && scheme != "https") return
+        val host = uri.host?.lowercase()
+        if (host == "127.0.0.1" || host == "localhost") return
+        val cache = diskCache ?: return
+        val gen = ++prefetchGen
+        prefetchEndByte = 0L
+        val thread = Thread {
+            var loggedNoLength = false
+            while (gen == prefetchGen && player != null) {
+                try {
+                    Thread.sleep(3_000L)
+                } catch (_: InterruptedException) {
+                    break
+                }
+                if (gen != prefetchGen) break
+                if (player == null) break
+                val durationMs = snapDurationMs
+                if (durationMs <= 0L) continue
+                val contentLength = ContentMetadata.getContentLength(
+                    cache.getContentMetadata(uri.toString()),
+                )
+                if (contentLength <= 0L) {
+                    if (!loggedNoLength) {
+                        loggedNoLength = true
+                        PlayerLogs.log(
+                            "EXO",
+                            "disk prefetch skipped: no content length",
+                        )
+                    }
+                    continue
+                }
+                val posMs = snapPosMs.coerceAtLeast(0L)
+                val bufferedAheadMs = snapBufferedMs - posMs
+                if (bufferedAheadMs < 10_000L && snapPlayWhenReady) continue
+                val windowEndMs = minOf(durationMs, posMs + 180_000L)
+                if (windowEndMs - posMs < 30_000L) continue
+                val byteStart = contentLength * posMs / durationMs
+                val byteEnd = minOf(
+                    contentLength,
+                    contentLength * windowEndMs / durationMs,
+                )
+                if (byteEnd <= prefetchEndByte + 4L * 1024L * 1024L) continue
+                var cursor = maxOf(byteStart, prefetchEndByte)
+                // A far seek moved the window: prefetchEndByte
+                // was reset by seekTo, so cursor starts at the
+                // new position instead of the old bank tail.
+                if (cursor < byteStart) cursor = byteStart
+                while (cursor < byteEnd && gen == prefetchGen) {
+                    if (player == null) break
+                    if (snapBufferedMs - snapPosMs < 10_000L &&
+                        snapPlayWhenReady
+                    ) {
+                        break
+                    }
+                    val slice = minOf(16L * 1024L * 1024L, byteEnd - cursor)
+                    val writer = CacheWriter(
+                        cache,
+                        DataSpec.Builder()
+                            .setUri(uri)
+                            .setPosition(cursor)
+                            .setLength(slice)
+                            .build(),
+                        upstreamFactory.createDataSource(),
+                        null,
+                    )
+                    prefetchWriter = writer
+                    try {
+                        writer.cache()
+                    } catch (t: Throwable) {
+                        if (gen == prefetchGen) {
+                            PlayerLogs.log(
+                                "EXO",
+                                "disk prefetch failed: " +
+                                    t.javaClass.simpleName,
+                            )
+                        }
+                        break
+                    } finally {
+                        if (prefetchWriter === writer) prefetchWriter = null
+                    }
+                    cursor += slice
+                    prefetchEndByte = cursor
+                }
+                if (cursor >= byteEnd) {
+                    PlayerLogs.log(
+                        "EXO",
+                        "disk prefetch banked aheadSec=" +
+                            ((windowEndMs - posMs) / 1000L),
+                    )
+                }
+            }
+        }
+        thread.isDaemon = true
+        thread.name = "exo-disk-prefetch"
+        thread.setUncaughtExceptionHandler { _, t ->
+            PlayerLogs.log(
+                "EXO",
+                "disk prefetch stopped: ${t.javaClass.simpleName}",
+            )
+        }
+        prefetchThread = thread
+        thread.start()
+    }
+
+    private fun cancelPrefetch() {
+        prefetchGen++
+        try {
+            prefetchWriter?.cancel()
+        } catch (_: Throwable) {
+        }
+        prefetchWriter = null
+        prefetchEndByte = 0L
     }
 
     // Every seek situation, one place:
@@ -521,6 +728,16 @@ class ExoEngine(
                 SeekParameters.EXACT
             },
         )
+        // Far seek: the disk bank window moves with the
+        // target; cancel the in-flight slice and let the
+        // prefetch loop re-window from the new position.
+        if (farSeek && !inBuffer) {
+            try {
+                prefetchWriter?.cancel()
+            } catch (_: Throwable) {
+            }
+            prefetchEndByte = 0L
+        }
         val wasEnded = exo.playbackState == Player.STATE_ENDED
         exo.seekTo(clamped)
         if (wasEnded && clamped < duration) {
@@ -538,14 +755,24 @@ class ExoEngine(
         exo.volume = if (muted) 0f else 1f
     }
 
-    fun positionMs(): Long = player?.currentPosition?.coerceAtLeast(0L) ?: -1L
+    fun positionMs(): Long {
+        val exo = player ?: return -1L
+        snapPosMs = exo.currentPosition.coerceAtLeast(0L)
+        snapPlayWhenReady = exo.playWhenReady
+        return snapPosMs
+    }
 
     fun durationMs(): Long {
         val d = player?.duration ?: return -1L
-        return if (d == C.TIME_UNSET) -1L else d
+        snapDurationMs = if (d == C.TIME_UNSET) -1L else d
+        return snapDurationMs
     }
 
-    fun bufferedMs(): Long = player?.bufferedPosition?.coerceAtLeast(0L) ?: -1L
+    fun bufferedMs(): Long {
+        val exo = player ?: return -1L
+        snapBufferedMs = exo.bufferedPosition.coerceAtLeast(0L)
+        return snapBufferedMs
+    }
 
     fun playbackState(): Int = player?.playbackState ?: Player.STATE_IDLE
 
@@ -596,6 +823,7 @@ class ExoEngine(
     }
 
     fun stop() {
+        cancelPrefetch()
         val exo = player ?: return
         exo.stop()
         exo.clearMediaItems()
@@ -604,11 +832,34 @@ class ExoEngine(
     }
 
     fun release() {
+        // Player exit: stop prefetch, release the player,
+        // then delete the disk stream cache (KING
+        // 2026-12-27). Brief join so the writer is not
+        // mid-write while its files are deleted; a stuck
+        // read still times out on its own and its errors
+        // are caught in the prefetch loop.
+        cancelPrefetch()
+        try {
+            prefetchThread?.join(1_000L)
+        } catch (_: Throwable) {
+        }
+        prefetchThread = null
         player?.let { exo ->
             exo.clearVideoSurfaceView(surfaceView)
             exo.release()
         }
         player = null
         prepared = false
+        try {
+            diskCache?.release()
+        } catch (_: Throwable) {
+        }
+        diskCache = null
+        try {
+            diskCacheDir?.deleteRecursively()
+            PlayerLogs.log("EXO", "disk cache deleted")
+        } catch (_: Throwable) {
+        }
+        diskCacheDir = null
     }
 }
