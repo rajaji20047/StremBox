@@ -720,6 +720,7 @@ class PlayerActivity : AppCompatActivity() {
     // had nowhere to land and the player never reacted.
     // Audio focus alone does not receive media buttons.
     private var mediaSession: MediaSession? = null
+    private var lastNotifKey = ""
     private var noisyReceiver: BroadcastReceiver? = null
     @Volatile private var activityPaused = false
     private var sessionMetaKey = ""
@@ -784,6 +785,23 @@ class PlayerActivity : AppCompatActivity() {
             }, handler)
             session.isActive = true
             mediaSession = session
+            // Hand the token + transport actions to the
+            // playback notification (KING 2026-12-27):
+            // MediaStyle tied to this session is the
+            // normal-player signal the generic FGS
+            // notification never gave the system.
+            PlayerKeepAliveService.sessionToken = session.sessionToken
+            PlayerKeepAliveService.actionHandler = { action ->
+                handler.post {
+                    plog("notification $action")
+                    when (action) {
+                        "play" -> handleCommand("play", 0.0)
+                        "pause" -> handleCommand("pause", 0.0)
+                        "next" -> skipEpisodeBy(1)
+                        "previous" -> skipEpisodeBy(-1)
+                    }
+                }
+            }
             updateMediaSessionState()
         } catch (_: Throwable) {
         }
@@ -900,6 +918,17 @@ class PlayerActivity : AppCompatActivity() {
                     )
                     .build(),
             )
+            // Keep the MediaStyle notification and the
+            // wake/Wi-Fi locks in step with the session
+            // state, only on an actual change (this runs
+            // on every ticker sendState).
+            val playing = state == PlaybackState.STATE_PLAYING ||
+                state == PlaybackState.STATE_BUFFERING
+            val notifKey = "$playing|$streamTitle"
+            if (notifKey != lastNotifKey) {
+                lastNotifKey = notifKey
+                PlayerKeepAliveService.update(this, streamTitle, playing)
+            }
         } catch (_: Throwable) {
         }
     }
@@ -910,6 +939,8 @@ class PlayerActivity : AppCompatActivity() {
         } catch (_: Throwable) {
         }
         noisyReceiver = null
+        PlayerKeepAliveService.sessionToken = null
+        PlayerKeepAliveService.actionHandler = null
         try {
             mediaSession?.isActive = false
             mediaSession?.release()
