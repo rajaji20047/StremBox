@@ -1628,7 +1628,16 @@ class PlayerActivity : AppCompatActivity() {
         } catch (_: Throwable) {
         }
         m.setOptionString("config-dir", filesDir.path)
-        m.setOptionString("cache-dir", streamCacheDir.path)
+        // Option name is demuxer-cache-dir: the old
+        // cache-dir alias was removed in mpv 0.39 and
+        // does not exist in the bundled 0.42 lib, so
+        // setting it was silently rejected and
+        // cache-on-disk fell back to a default dir that
+        // is not writable on Android -- "Failed to
+        // create file cache", bank stayed in RAM
+        // (KING log 2026-12-27).
+        val dirRc = m.setOptionString("demuxer-cache-dir", streamCacheDir.path)
+        if (dirRc != 0) plog("demuxer-cache-dir rejected rc=$dirRc")
         val diskRc = m.setOptionString("cache-on-disk", "yes")
         if (diskRc != 0) plog("cache-on-disk rejected rc=$diskRc")
         mpvVo = PlayerPrefs.voValue(this)
