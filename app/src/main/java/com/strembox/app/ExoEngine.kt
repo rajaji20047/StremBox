@@ -634,14 +634,24 @@ class ExoEngine(
                         break
                     }
                     val slice = minOf(16L * 1024L * 1024L, byteEnd - cursor)
+                    // CacheWriter takes a CacheDataSource that
+                    // writes to the cache, not the cache itself
+                    // (Media3 API); same factory shape as the
+                    // player's data source above.
                     val writer = CacheWriter(
-                        cache,
+                        CacheDataSource.Factory()
+                            .setCache(cache)
+                            .setUpstreamDataSourceFactory(upstreamFactory)
+                            .setFlags(
+                                CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR,
+                            )
+                            .createDataSource(),
                         DataSpec.Builder()
                             .setUri(uri)
                             .setPosition(cursor)
                             .setLength(slice)
                             .build(),
-                        upstreamFactory.createDataSource(),
+                        null,
                         null,
                     )
                     prefetchWriter = writer
