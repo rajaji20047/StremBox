@@ -43,6 +43,20 @@ fun buildDefaultClient(context: Context): OkHttpClient {
 
     return OkHttpClient.Builder()
         .apply { if (dns != null) dns(dns) }
+        // Same tuning the app client got 2026-12-24, which
+        // the CS3 client missed (KING 2026-12-27: net
+        // theek, CS3 loading/install slow): OkHttp's
+        // default 5-per-host queued parallel mainPage
+        // sections and plugin-internal requests to the
+        // same host behind each other, and the 5-idle pool
+        // dropped connections so repeat calls paid
+        // DNS+TCP+TLS again.
+        .dispatcher(okhttp3.Dispatcher().apply {
+            maxRequestsPerHost = 12
+        })
+        .connectionPool(
+            okhttp3.ConnectionPool(16, 5, TimeUnit.MINUTES),
+        )
         // Fail fast on dead/blocked hosts: default connect
         // waits held catalog sections for a full minute
         // (KING log 2026-12-23). Per-request plugin timeouts

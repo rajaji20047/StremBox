@@ -147,14 +147,8 @@ object DnsSettings {
         }
         val built = runCatching {
             val bootstrap = OkHttpClient.Builder()
-                .connectTimeout(5, TimeUnit.SECONDS)
-                .readTimeout(5, TimeUnit.SECONDS)
-                .cache(
-                    Cache(
-                        directory = File(ctx.cacheDir, "dns_bootstrap_cache"),
-                        maxSize = 5L * 1024L * 1024L,
-                    ),
-                )
+                .connectTimeout(3, TimeUnit.SECONDS)
+                .readTimeout(3, TimeUnit.SECONDS)
                 .build()
             val doh = DnsOverHttps.Builder()
                 .client(bootstrap)
@@ -164,10 +158,78 @@ object DnsSettings {
                 )
                 .includeIPv6(false)
                 .build()
+            // In-memory answer cache (KING 2026-12-27: net
+            // theek, CS3 loading/install slow). OkHttp's
+            // DnsOverHttps POSTs every lookup and caches
+            // nothing -- the bootstrap HTTP cache never
+            // stored those POSTs -- so every connection to a
+            // host outside the small idle pool paid a serial
+            // DoH round trip before connect even started,
+            // and a throttled DoH endpoint burned the full
+            // timeout per hostname before system fallback.
+            // Answers now live 5 minutes in memory, same-host
+            // lookups dedupe behind one lock, and a failed
+            // refresh serves the stale answer instead of
+            // dying. Provider change rebuilds this wrapper,
+            // so the cache never crosses providers.
             object : Dns {
-                override fun lookup(hostname: String): List<InetAddress> =
-                    runCatching { doh.lookup(hostname) }
-                        .getOrElse { Dns.SYSTEM.lookup(hostname) }
+                private class Entry(
+                    val atMs: Long,
+                    val ttlMs: Long,
+                    val addrs: List<InetAddress>,
+                )
+                private val cache =
+                    java.util.concurrent.ConcurrentHashMap<String, Entry>()
+                private val locks =
+                    java.util.concurrent.ConcurrentHashMap<String, Any>()
+
+                override fun lookup(hostname: String): List<InetAddress> {
+                    val now = System.currentTimeMillis()
+                    cache[hostname]?.let {
+                        if (now - it.atMs < it.ttlMs) return it.addrs
+                    }
+                    val lock = locks.computeIfAbsent(hostname) { Any() }
+                    synchronized(lock) {
+                        val again = System.currentTimeMillis()
+                        cache[hostname]?.let {
+                            if (again - it.atMs < it.ttlMs) return it.addrs
+                        }
+                        val startedAt = System.currentTimeMillis()
+                        val dohResult = runCatching { doh.lookup(hostname) }
+                            .getOrNull()?.takeIf { it.isNotEmpty() }
+                        val ms = System.currentTimeMillis() - startedAt
+                        if (ms >= 800) {
+                            AppLogs.log("NET", "dns slow " + hostname +
+                                " ms=" + ms + " ok=" + (dohResult != null))
+                        }
+                        if (dohResult != null) {
+                            cache[hostname] = Entry(
+                                System.currentTimeMillis(), 300_000L, dohResult,
+                            )
+                            return dohResult
+                        }
+                        // DoH failed: stale answer beats a dead
+                        // lookup; system DNS is the last resort
+                        // and is cached only briefly so a
+                        // recovered DoH endpoint takes over fast
+                        // (system may return the carrier
+                        // intercept address for blocked hosts).
+                        cache[hostname]?.let {
+                            // Re-stamp briefly so a down DoH
+                            // endpoint is retried at most every
+                            // 30s per host, not on every call.
+                            cache[hostname] = Entry(
+                                System.currentTimeMillis(), 30_000L, it.addrs,
+                            )
+                            return it.addrs
+                        }
+                        val system = Dns.SYSTEM.lookup(hostname)
+                        cache[hostname] = Entry(
+                            System.currentTimeMillis(), 30_000L, system,
+                        )
+                        return system
+                    }
+                }
             }
         }.getOrNull()
         synchronized(this) {
@@ -199,6 +261,11 @@ object DnsSettings {
             .dispatcher(okhttp3.Dispatcher().apply {
                 maxRequestsPerHost = 12
             })
+            // Default pool keeps only 5 idle connections;
+            // catalog/addon/plugin-download hosts churn past
+            // that, so repeat calls paid DNS+TCP+TLS again
+            // (KING 2026-12-27 CS3 slow on good net).
+            .connectionPool(okhttp3.ConnectionPool(16, 5, TimeUnit.MINUTES))
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)
