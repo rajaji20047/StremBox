@@ -4453,6 +4453,11 @@ function renderStreamCardHtml(e, i, lastUrl = '') {
   const isLast = !!(lastUrl && s.url && s.url === lastUrl);
   const lastBadge = isLast ? '<span class="streamKind last">LAST</span>' : '';
   const badges = Stremio.streamFormatBadges(s).map((b) => `<span class="streamKind ${b.cls}">${b.label}</span>`).join('');
+  // Size badge beside quality/addon name (KING 2026-12-27):
+  // videoSize hint first, else size text parsed from the
+  // stream name/title -- streamSizeBytes already does both.
+  const sizeLabel = formatStreamSize(streamSizeBytes(s));
+  const sizeBadge = sizeLabel ? `<span class="streamKind size">${sizeLabel}</span>` : '';
   // Label at top center of the chip: whose link (KING 2026-12-23).
   const origin = e.cs3 ? 'CloudStream' : 'Stremio';
   return `<div class="streamItem${isLast ? ' isLast' : ''}">
@@ -4460,7 +4465,7 @@ function renderStreamCardHtml(e, i, lastUrl = '') {
     <button type="button" class="streamPick" data-do="pickStream" data-key="${i}">
       <div class="streamHead">
         <span class="streamName">${html(title)}</span>
-        <span class="streamBadges">${lastBadge}${badges}<span class="streamKind ${kind.toLowerCase()}">${kind}</span></span>
+        <span class="streamBadges">${lastBadge}${sizeBadge}${badges}<span class="streamKind ${kind.toLowerCase()}">${kind}</span></span>
       </div>
       ${desc ? `<div class="streamDesc">${html(desc)}</div>` : ''}
     </button>
@@ -4483,6 +4488,15 @@ function streamSizeBytes(s) {
   if (!m) return 0;
   const n = parseFloat(m[1]);
   return /g/i.test(m[2]) ? n * 1024 * 1024 * 1024 : n * 1024 * 1024;
+}
+
+function formatStreamSize(bytes) {
+  const n = Number(bytes) || 0;
+  if (n <= 0) return '';
+  const gb = n / (1024 * 1024 * 1024);
+  if (gb >= 1) return (Math.round(gb * 100) / 100).toFixed(2).replace(/\.?0+$/, '') + ' GB';
+  const mb = n / (1024 * 1024);
+  return Math.max(1, Math.round(mb)) + ' MB';
 }
 
 function isSlowConnection() {

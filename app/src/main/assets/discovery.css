@@ -485,6 +485,7 @@
 .streamKind.web { background: #2b5fad; color: #fff; }
 .streamKind.magnet { background: #7b4c9e; color: #fff; }
 .streamKind.last { background: #b26a00; color: #fff; }
+.streamKind.size { background: #3a3a44; color: #fff; }
 .streamDesc {
   font-size: 12.5px; line-height: 1.38; color: rgba(255,255,255,.76);
   white-space: pre-line; word-break: break-word;
