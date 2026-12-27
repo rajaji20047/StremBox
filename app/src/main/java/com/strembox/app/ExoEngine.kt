@@ -20,6 +20,12 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
+import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.mp3.Mp3Extractor
+import androidx.media3.extractor.mp4.FragmentedMp4Extractor
+import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.DecoderManager
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.DecoderMode
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory
@@ -55,6 +61,78 @@ class ExoEngine(
     private var player: ExoPlayer? = null
     private var pendingSeekMs = -1L
     private var prepared = false
+
+    // Seek-stable extractors (KING 2026-12-27, MPV seek
+    // benchmark): MPV/FFmpeg seeks almost anything because
+    // it estimates byte offsets when an index is missing.
+    // Exo's defaults leave several formats unseekable, so
+    // turn on every index/estimate path Media3 offers:
+    // - constant-bitrate seeking always (MP3/ADTS/AMR/FLAC
+    //   approximate seek even when content length, hence
+    //   duration, is unknown; seek targets are clamped to
+    //   the known duration in PlayerActivity, and an
+    //   out-of-range read still surfaces as a load error
+    //   into the existing reconnect/source policy)
+    // - MP3 index seeking (Xing TOC = precise seek map)
+    // - fragmented MP4: merge every sidx + read mfra, so
+    //   the seek map covers the whole file, not just the
+    //   first fragment index
+    // - TS: non-IDR I-slices count as keyframes and access
+    //   units are detected from slice headers, so seek
+    //   landing works on TS captures without AUD/IDR marks
+    // Matroska needs no flag: seek-for-cues is on by
+    // default (only FLAG_DISABLE_SEEK_FOR_CUES turns it
+    // off), and MP4 edit lists stay honoured like MPV.
+    // A container with no index at all (e.g. MKV without
+    // cues) is still unseekable in Exo -- that is logged
+    // via isSeekable() instead of guessed around.
+    private val extractorsFactory = DefaultExtractorsFactory()
+        .setConstantBitrateSeekingAlwaysEnabled(true)
+        .setMp3ExtractorFlags(Mp3Extractor.FLAG_ENABLE_INDEX_SEEKING)
+        .setFragmentedMp4ExtractorFlags(
+            FragmentedMp4Extractor.FLAG_MERGE_FRAGMENTED_SIDX or
+                FragmentedMp4Extractor.FLAG_READ_MFRA_FOR_SEEK_MAP,
+        )
+        .setTsExtractorFlags(
+            DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
+                DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS,
+        )
+
+    // Load retry like MPV (reconnect=1,
+    // reconnect_streamed=1, reconnect_delay_max=5, plus
+    // KING's 429 seek backoff 3s/6s/12s): a seek/resume
+    // range request that hits 429/408/5xx or a dropped
+    // connection retries in place with backoff instead of
+    // failing the whole source at once. A definitive 4xx
+    // (400/401/403/404/410...) does not retry -- the
+    // source is dead, so PlayerActivity's next-source
+    // fallback runs immediately, same as MPV's definitive
+    // skip. Parser/out-of-range errors keep the default
+    // non-retriable behaviour.
+    private val loadErrorPolicy = object : DefaultLoadErrorHandlingPolicy() {
+        override fun getRetryDelayMsFor(
+            loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo,
+        ): Long {
+            var httpCode = 0
+            var cause: Throwable? = loadErrorInfo.exception
+            while (cause != null) {
+                if (cause is HttpDataSource.InvalidResponseCodeException) {
+                    httpCode = cause.responseCode
+                    break
+                }
+                cause = cause.cause
+            }
+            val attempt = (loadErrorInfo.errorCount - 1).coerceAtLeast(0)
+            return when {
+                httpCode == 429 ->
+                    minOf(12_000L, 3_000L shl attempt.coerceAtMost(2))
+                httpCode == 408 || httpCode >= 500 ->
+                    minOf(5_000L, 1_000L * (attempt + 1))
+                httpCode in 400..499 -> C.TIME_UNSET
+                else -> super.getRetryDelayMsFor(loadErrorInfo)
+            }
+        }
+    }
 
     val isAlive: Boolean get() = player != null
 
@@ -170,9 +248,18 @@ class ExoEngine(
         externalSubs: List<Triple<String, String, String>>,
     ) {
         val exo = ensurePlayer(swDecoder)
+        // MPV network-timeout=20 benchmark: a dead seek
+        // range request must fail into the retry policy in
+        // 20s of no data, not hang on the shared client's
+        // longer read timeout. Range requests themselves
+        // are Exo's own (seek load = Range header; a host
+        // answering 200 instead of 206 is skipped forward
+        // by the data source).
         val httpFactory = OkHttpDataSource.Factory(DnsSettings.client(ctx))
             .setUserAgent(userAgent)
             .setDefaultRequestProperties(headers)
+            .setConnectTimeoutMillis(15_000)
+            .setReadTimeoutMillis(20_000)
         val dataSourceFactory = DefaultDataSource.Factory(ctx, httpFactory)
         val item = MediaItem.Builder()
             .setUri(Uri.parse(url))
@@ -195,7 +282,9 @@ class ExoEngine(
             .clearOverridesOfType(C.TRACK_TYPE_TEXT)
             .build()
         exo.setMediaSource(
-            DefaultMediaSourceFactory(dataSourceFactory).createMediaSource(item),
+            DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
+                .setLoadErrorHandlingPolicy(loadErrorPolicy)
+                .createMediaSource(item),
             maxOf(0L, startMs),
         )
         pendingSeekMs = -1L
@@ -266,6 +355,12 @@ class ExoEngine(
     fun bufferedMs(): Long = player?.bufferedPosition?.coerceAtLeast(0L) ?: -1L
 
     fun playbackState(): Int = player?.playbackState ?: Player.STATE_IDLE
+
+    // Whether the extractor produced a seek map for this
+    // source. Logged on ready/seek so an unseekable
+    // container (no cues/index, host without range) is
+    // proven from Player Logs, not guessed.
+    fun isSeekable(): Boolean = player?.isCurrentWindowSeekable == true
 
     fun tracks(): Tracks? = player?.currentTracks
 

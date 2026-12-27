@@ -2562,6 +2562,12 @@ class PlayerActivity : AppCompatActivity() {
                     isBuffering = false
                     overlayBuffering(false)
                     exoPoll()
+                    if (!hasReportedStart) {
+                        plog(
+                            "exo ready seekable=${exo?.isSeekable()} " +
+                                "durMs=$lastDurationMs posMs=$lastPositionMs",
+                        )
+                    }
                     refreshExoTracks()
                     if (!hasReportedStart) onPlaybackReadyCommon(gen)
                     hideFreezeFrame()
@@ -4482,6 +4488,7 @@ class PlayerActivity : AppCompatActivity() {
                 isBuffering = !userPaused && !inBuffer
                 overlayBuffering(isBuffering)
                 if (engineExo && mpvActive) {
+                    plog("exo seek seekable=${exo?.isSeekable()}")
                     val farSeek = !inBuffer &&
                         kotlin.math.abs(targetMs - lastPositionMs) > 60_000L
                     val hadPendingFarSeek = pendingFarSeek != null
