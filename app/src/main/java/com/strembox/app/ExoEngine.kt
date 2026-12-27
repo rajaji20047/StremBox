@@ -8,7 +8,6 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
-import androidx.media3.common.SeekParameters
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
@@ -19,6 +18,7 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.DecoderManager
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.DecoderMode
@@ -229,11 +229,16 @@ class ExoEngine(
         } else {
             maxOf(0L, targetMs)
         }
-        exo.seekParameters = if (farSeek && !inBuffer) {
-            SeekParameters.CLOSEST_SYNC
-        } else {
-            SeekParameters.EXACT
-        }
+        // Explicit setter call: the Java getter is non-null
+        // and the setter nullable, so Kotlin exposes
+        // seekParameters as a read-only val.
+        exo.setSeekParameters(
+            if (farSeek && !inBuffer) {
+                SeekParameters.CLOSEST_SYNC
+            } else {
+                SeekParameters.EXACT
+            },
+        )
         val wasEnded = exo.playbackState == Player.STATE_ENDED
         exo.seekTo(clamped)
         if (wasEnded && clamped < duration) {

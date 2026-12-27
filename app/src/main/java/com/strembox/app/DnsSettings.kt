@@ -135,6 +135,15 @@ object DnsSettings {
     private var cachedDnsId: String? = null
     private var cachedDns: Dns? = null
 
+    // One cached DNS answer for the wrapper in dns().
+    // Nested here, not inside the object expression --
+    // Kotlin prohibits class declarations there.
+    private class DnsCacheEntry(
+        val atMs: Long,
+        val ttlMs: Long,
+        val addrs: List<InetAddress>,
+    )
+
     // The Dns for the current pick, or null for system DNS
     // (callers then leave OkHttp's default in place).
     // Cached per provider: rebuilding the DoH bootstrap
@@ -173,13 +182,8 @@ object DnsSettings {
             // dying. Provider change rebuilds this wrapper,
             // so the cache never crosses providers.
             object : Dns {
-                private class Entry(
-                    val atMs: Long,
-                    val ttlMs: Long,
-                    val addrs: List<InetAddress>,
-                )
                 private val cache =
-                    java.util.concurrent.ConcurrentHashMap<String, Entry>()
+                    java.util.concurrent.ConcurrentHashMap<String, DnsCacheEntry>()
                 private val locks =
                     java.util.concurrent.ConcurrentHashMap<String, Any>()
 
@@ -203,7 +207,7 @@ object DnsSettings {
                                 " ms=" + ms + " ok=" + (dohResult != null))
                         }
                         if (dohResult != null) {
-                            cache[hostname] = Entry(
+                            cache[hostname] = DnsCacheEntry(
                                 System.currentTimeMillis(), 300_000L, dohResult,
                             )
                             return dohResult
@@ -218,13 +222,13 @@ object DnsSettings {
                             // Re-stamp briefly so a down DoH
                             // endpoint is retried at most every
                             // 30s per host, not on every call.
-                            cache[hostname] = Entry(
+                            cache[hostname] = DnsCacheEntry(
                                 System.currentTimeMillis(), 30_000L, it.addrs,
                             )
                             return it.addrs
                         }
                         val system = Dns.SYSTEM.lookup(hostname)
-                        cache[hostname] = Entry(
+                        cache[hostname] = DnsCacheEntry(
                             System.currentTimeMillis(), 30_000L, system,
                         )
                         return system
