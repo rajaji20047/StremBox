@@ -90,6 +90,11 @@ class NativePlayerOverlay(
     // Live playback state
     private var posSec = 0.0
     private var durSec = 0.0
+    // When posSec was last synced from the activity. The
+    // ticker does not send state while controls are hidden,
+    // so seek math must extrapolate from this stamp instead
+    // of seeking from a frozen position.
+    private var posSyncedAtMs = 0L
     private var isPaused = false
     private var isWaiting = true
     private var hasStarted = false
@@ -337,8 +342,9 @@ class NativePlayerOverlay(
             gravity = Gravity.CENTER
         }
         rewindBtn = makeTransportBtn(PlayerIcon.REWIND, 26, 52, false) {
-            val target = max(0.0, posSec - 10.0)
+            val target = max(0.0, currentPosSec() - 10.0)
             posSec = target
+            posSyncedAtMs = android.os.SystemClock.elapsedRealtime()
             syncTimeAndSeek()
             showGestureToast("−10s", 650L)
             onCommand("seek", target)
@@ -358,8 +364,10 @@ class NativePlayerOverlay(
             }
         }
         forwardBtn = makeTransportBtn(PlayerIcon.FORWARD, 26, 52, false) {
-            val target = if (durSec > 0.0) min(durSec, posSec + 10.0) else posSec + 10.0
+            val cur = currentPosSec()
+            val target = if (durSec > 0.0) min(durSec, cur + 10.0) else cur + 10.0
             posSec = target
+            posSyncedAtMs = android.os.SystemClock.elapsedRealtime()
             syncTimeAndSeek()
             showGestureToast("+10s", 650L)
             onCommand("seek", target)
@@ -398,6 +406,7 @@ class NativePlayerOverlay(
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onStartTrackingTouch(sb: SeekBar?) {
                     draggingSeek = true
+                    seekDragTargetSec = currentPosSec()
                     mainHandler.removeCallbacks(autoHideRun)
                 }
 
@@ -414,6 +423,7 @@ class NativePlayerOverlay(
                     if (durSec > 0.0 && sb != null) {
                         val target = durSec * sb.progress / 10000.0
                         posSec = target
+                        posSyncedAtMs = android.os.SystemClock.elapsedRealtime()
                         onCommand("seek", target)
                     }
                     scheduleAutoHide()
@@ -504,6 +514,7 @@ class NativePlayerOverlay(
         skipPill = makePillBtn("Skip Intro") {
             if (skipTargetSec >= 0.0) {
                 posSec = skipTargetSec
+                posSyncedAtMs = android.os.SystemClock.elapsedRealtime()
                 onCommand("seek", skipTargetSec)
                 skipPill.visibility = View.GONE
             }
@@ -780,8 +791,13 @@ class NativePlayerOverlay(
         if (released) return
         if (!draggingSeek) {
             posSec = st.optDouble("t", posSec).coerceAtLeast(0.0)
+            posSyncedAtMs = android.os.SystemClock.elapsedRealtime()
+            // Duration freezes with position during a drag:
+            // the target shown and the target sent must be
+            // computed against the same duration.
+            durSec = st.optDouble("d", durSec).coerceAtLeast(0.0)
+            if (durSec > 0.0 && posSec > durSec) posSec = durSec
         }
-        durSec = st.optDouble("d", durSec).coerceAtLeast(0.0)
         isPaused = st.optBoolean("paused", isPaused)
         isWaiting = st.optBoolean("wait", isWaiting)
         hasStarted = st.optBoolean("started", hasStarted)
@@ -1035,6 +1051,23 @@ class NativePlayerOverlay(
         nextBtn.visibility = if (nextEpisodeIndex() >= 0) View.VISIBLE else View.GONE
     }
 
+    // The one overlay position every seek path reads:
+    // last synced position extrapolated by elapsed time
+    // while playing, clamped to the one duration. A seek
+    // made by any path (including earbuds, via state sync)
+    // is therefore remembered by all the others.
+    private fun currentPosSec(): Double {
+        var pos = posSec
+        if (!isPaused && hasStarted && !isWaiting && posSyncedAtMs > 0L) {
+            val elapsedSec =
+                (android.os.SystemClock.elapsedRealtime() - posSyncedAtMs) / 1000.0
+            if (elapsedSec > 0.0) pos += elapsedSec * playbackRate
+        }
+        pos = pos.coerceAtLeast(0.0)
+        if (durSec > 0.0) pos = min(pos, durSec)
+        return pos
+    }
+
     private fun syncTimeAndSeek() {
         if (draggingSeek) return
         curTimeView.text = formatTime(posSec)
@@ -1144,15 +1177,18 @@ class NativePlayerOverlay(
                 val x = e.x
                 when {
                     x < w * 0.38f -> {
-                        val target = max(0.0, posSec - 10.0)
+                        val target = max(0.0, currentPosSec() - 10.0)
                         posSec = target
+                        posSyncedAtMs = android.os.SystemClock.elapsedRealtime()
                         syncTimeAndSeek()
                         showGestureToast("−10s", 700L)
                         onCommand("seek", target)
                     }
                     x > w * 0.62f -> {
-                        val target = if (durSec > 0.0) min(durSec, posSec + 10.0) else posSec + 10.0
+                        val cur = currentPosSec()
+                        val target = if (durSec > 0.0) min(durSec, cur + 10.0) else cur + 10.0
                         posSec = target
+                        posSyncedAtMs = android.os.SystemClock.elapsedRealtime()
                         syncTimeAndSeek()
                         showGestureToast("+10s", 700L)
                         onCommand("seek", target)
@@ -1200,7 +1236,7 @@ class NativePlayerOverlay(
                     downX = ev.x
                     downY = ev.y
                     dragMode = 0
-                    startSeekSec = posSec
+                    startSeekSec = currentPosSec()
                     startBright = brightnessPct.toFloat()
                     startVol = volumePct.toFloat()
                 }
@@ -1260,8 +1296,16 @@ class NativePlayerOverlay(
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     if (dragMode == 1) {
                         draggingSeek = false
-                        posSec = seekDragTargetSec
-                        onCommand("seek", seekDragTargetSec)
+                        if (ev.actionMasked == MotionEvent.ACTION_UP) {
+                            posSec = seekDragTargetSec
+                            posSyncedAtMs = android.os.SystemClock.elapsedRealtime()
+                            onCommand("seek", seekDragTargetSec)
+                        } else {
+                            // Cancelled drag seeks nowhere;
+                            // display returns to the real
+                            // remembered position.
+                            syncTimeAndSeek()
+                        }
                         scheduleAutoHide()
                     }
                     dragMode = 0

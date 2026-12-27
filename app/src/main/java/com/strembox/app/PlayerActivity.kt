@@ -191,7 +191,21 @@ class PlayerActivity : AppCompatActivity() {
     private var currentSpeed = 1.0f
     @Volatile private var lastPositionMs = 0L
     @Volatile private var playbackStartedAtMs = 0L
-    private var lastDurationMs = 0L
+    @Volatile private var lastDurationMs = 0L
+    // One seek state for every seek path (seekbar, double
+    // tap, transport, horizontal drag, skip chapter,
+    // earbuds, resume, source/episode/quality/decoder
+    // switch, reconnect, recovery): lastPositionMs +
+    // lastDurationMs above are the only truth, and while a
+    // seek is pending its target is remembered here so a
+    // stale pre-seek time-pos event cannot revert the
+    // position another path just seeked to.
+    @Volatile private var seekPendingTargetMs = -1L
+    @Volatile private var seekPendingFromMs = 0L
+    @Volatile private var seekPendingAtMs = 0L
+    // Progress-save order: a queued async save from before
+    // a seek must never overwrite the seek's own save.
+    private val progressSaveSeq = java.util.concurrent.atomic.AtomicLong(0L)
     private var isBuffering = true
     private var hasReportedStart = false
     private var pendingResumeMs = 0L
@@ -279,7 +293,8 @@ class PlayerActivity : AppCompatActivity() {
     @Volatile private var mpvFileLoaded = false
     @Volatile private var mpvStartFileSeen = false
     @Volatile private var mpvFirstFrameRendered = false
-    @Volatile private var mpvPendingSeekMs = 0L
+    // -1 = none; 0 is a real seek-to-start target.
+    @Volatile private var mpvPendingSeekMs = -1L
     @Volatile private var mpvStartTimeApplied = false
     @Volatile private var mpvHwdecCurrent: String? = null
     @Volatile private var mpvDisplayW = 0
@@ -874,7 +889,15 @@ class PlayerActivity : AppCompatActivity() {
                             PlaybackState.ACTION_SKIP_TO_NEXT or
                             PlaybackState.ACTION_SKIP_TO_PREVIOUS,
                     )
-                    .setState(state, max(0L, lastPositionMs), currentSpeed)
+                    .setState(
+                        state,
+                        if (lastDurationMs > 0L) {
+                            max(0L, lastPositionMs).coerceAtMost(lastDurationMs)
+                        } else {
+                            max(0L, lastPositionMs)
+                        },
+                        currentSpeed,
+                    )
                     .build(),
             )
         } catch (_: Throwable) {
@@ -970,7 +993,14 @@ class PlayerActivity : AppCompatActivity() {
         pendingFarSeek?.let { handler.removeCallbacks(it) }
         pendingFarSeek = null
         requestAudioFocus()
-        val safeSeek = if (lastDurationMs > 0L && seekToMs > lastDurationMs - 2000L) 0L else max(0L, seekToMs)
+        // Clamp into the known duration, never restart at 0:
+        // a seek/resume near the end (or past a shorter
+        // cut's end) must keep its remembered position.
+        val safeSeek = if (lastDurationMs > 4_000L) {
+            max(0L, seekToMs).coerceAtMost(lastDurationMs - 2_000L)
+        } else {
+            max(0L, seekToMs)
+        }
         // Restart (source switch, reconnect, retry): keep the
         // live MPV instance and its surface and just load the
         // new stream, like normal players. Full teardown here
@@ -1033,7 +1063,10 @@ class PlayerActivity : AppCompatActivity() {
                             playbackStartedAtMs = System.currentTimeMillis()
                             lastPosAdvanceAtMs = playbackStartedAtMs
                             plog("torrent proxy ready gen=$gen")
-                            startMpv(safeSeek, gen, seekRecoveryReload)
+                            // A seek made while waiting for
+                            // metadata is the remembered
+                            // position, not the original one.
+                            startMpv(lastPositionMs, gen, seekRecoveryReload)
                             sendState()
                         }
                     },
@@ -1044,7 +1077,7 @@ class PlayerActivity : AppCompatActivity() {
                             activeTorrentHttpUrl = null
                             plog("torrent error gen=$gen: $err")
                             val safe = err.replace("'", "").take(64)
-                            if (!tryNextSource(safeSeek, gen)) {
+                            if (!tryNextSource(lastPositionMs, gen)) {
                                 overlayToast(safe)
                                 isBuffering = false
                                 playbackStopped = true
@@ -1118,7 +1151,8 @@ class PlayerActivity : AppCompatActivity() {
         mpvFileLoaded = false
         mpvStartFileSeen = false
         mpvPendingUrl = ""
-        mpvPendingSeekMs = 0L
+        mpvPendingSeekMs = -1L
+        seekPendingTargetMs = -1L
         mpvStartTimeApplied = false
         mpvHwdecCurrent = null
         if (hadMpv) {
@@ -1741,15 +1775,29 @@ class PlayerActivity : AppCompatActivity() {
                     hasReportedStart = true
                     mpvExec { m ->
                         if (destroyed || !mpvActive || gen != playbackGeneration) return@mpvExec
-                        if (mpvPendingSeekMs > 1000L) {
+                        val loadedDurSec = m.getPropertyDouble("duration") ?: 0.0
+                        if (loadedDurSec > 0.0) {
+                            lastDurationMs = (loadedDurSec * 1000.0).toLong()
+                        }
+                        if (mpvPendingSeekMs >= 0L) {
                             val target = mpvPendingSeekMs
-                            mpvPendingSeekMs = 0L
+                            mpvPendingSeekMs = -1L
                             val curMs = ((m.getPropertyDouble("time-pos") ?: 0.0) * 1000.0).toLong()
-                            val alreadyAtTarget = mpvStartTimeApplied &&
-                                curMs >= (target - 8000L).coerceAtLeast(1000L)
+                            // Already there only inside a
+                            // bounded window around the target:
+                            // a position far past it is a
+                            // different (stale) position, not
+                            // the remembered seek.
+                            val alreadyAtTarget = (mpvStartTimeApplied || target == 0L) &&
+                                curMs in (target - 8_000L).coerceAtLeast(0L)..(target + 8_000L)
                             if (alreadyAtTarget) {
-                                lastPositionMs = curMs.coerceAtLeast(target)
+                                seekPendingTargetMs = -1L
+                                lastPositionMs = curMs
                             } else {
+                                seekPendingFromMs = curMs
+                                seekPendingTargetMs = target
+                                seekPendingAtMs = System.currentTimeMillis()
+                                lastPositionMs = target
                                 m.command(arrayOf("seek", (target / 1000.0).toString(), "absolute"))
                             }
                         }
@@ -1800,15 +1848,25 @@ class PlayerActivity : AppCompatActivity() {
                 }
                 MPVLib.MpvEvent.MPV_EVENT_PLAYBACK_RESTART -> {
                     plog("PLAYBACK_RESTART (first frame / seek landed)")
+                    // Seek landed; a pending loadfile seek
+                    // below re-arms if it still must apply.
+                    seekPendingTargetMs = -1L
                     mpvExec { m ->
                         if (destroyed || !mpvActive || gen != playbackGeneration) return@mpvExec
-                        if (mpvPendingSeekMs > 1000L) {
+                        if (mpvPendingSeekMs >= 0L) {
                             val target = mpvPendingSeekMs
-                            mpvPendingSeekMs = 0L
+                            mpvPendingSeekMs = -1L
                             val curMs = ((m.getPropertyDouble("time-pos") ?: 0.0) * 1000.0).toLong()
-                            val alreadyAtTarget = mpvStartTimeApplied &&
-                                curMs >= (target - 8000L).coerceAtLeast(1000L)
-                            if (!alreadyAtTarget) {
+                            val alreadyAtTarget = (mpvStartTimeApplied || target == 0L) &&
+                                curMs in (target - 8_000L).coerceAtLeast(0L)..(target + 8_000L)
+                            if (alreadyAtTarget) {
+                                seekPendingTargetMs = -1L
+                                lastPositionMs = curMs
+                            } else {
+                                seekPendingFromMs = curMs
+                                seekPendingTargetMs = target
+                                seekPendingAtMs = System.currentTimeMillis()
+                                lastPositionMs = target
                                 m.command(arrayOf("seek", (target / 1000.0).toString(), "absolute"))
                                 handler.post {
                                     if (!destroyed && gen == playbackGeneration) {
@@ -1936,7 +1994,48 @@ class PlayerActivity : AppCompatActivity() {
             if (destroyed || !mpvActive || mpvActiveGen != playbackGeneration) return
             when (property) {
                 "time-pos" -> if (value >= 0.0 && mpvFileLoaded) {
-                    val newPosMs = (value * 1000.0).toLong()
+                    val rawPosMs = (value * 1000.0).toLong()
+                    // Position past the known duration by more
+                    // than EOF slack is a stale/mismatched
+                    // reading (old file, wrong cut): never let
+                    // it become the remembered position.
+                    if (lastDurationMs > 0L && rawPosMs > lastDurationMs + 5_000L) {
+                        return
+                    }
+                    val newPosMs = if (lastDurationMs > 0L) {
+                        rawPosMs.coerceAtMost(lastDurationMs)
+                    } else {
+                        rawPosMs
+                    }
+                    // Stale pre-seek event: while a seek is
+                    // pending, a time-pos still near where the
+                    // seek started (and far from its target)
+                    // must not revert the seek every other
+                    // path already remembers. Landing near or
+                    // crossing the target clears the pending
+                    // seek; seeking=false / PLAYBACK_RESTART
+                    // clear it too, and 20s is the hard cap so
+                    // a failed seek cannot freeze position.
+                    val pendingTarget = seekPendingTargetMs
+                    // A failed-seek end jump must reach the
+                    // recovery guard below, not be swallowed
+                    // here as a stale event.
+                    val endJumpSuspect = lastDurationMs > 60_000L &&
+                        newPosMs >= lastDurationMs - 2_000L &&
+                        lastUserSeekTargetMs in 0 until lastDurationMs - 30_000L &&
+                        mpvLastHttpErrorAtMs >= lastUserSeekAtMs
+                    if (pendingTarget >= 0L && !endJumpSuspect) {
+                        val landed = kotlin.math.abs(newPosMs - pendingTarget) <= 2_000L ||
+                            (pendingTarget > seekPendingFromMs && newPosMs > pendingTarget) ||
+                            (pendingTarget < seekPendingFromMs && newPosMs < pendingTarget)
+                        if (landed ||
+                            System.currentTimeMillis() - seekPendingAtMs > 20_000L
+                        ) {
+                            seekPendingTargetMs = -1L
+                        } else if (kotlin.math.abs(newPosMs - pendingTarget) > 2_000L) {
+                            return
+                        }
+                    }
                     // A big backward jump with no user seek is a
                     // stale artifact (shed seek in KING log
                     // 2026-12-23 17:20 reset pos to the loadfile
@@ -2036,7 +2135,16 @@ class PlayerActivity : AppCompatActivity() {
                         mpvRetryAtPosMs = -1L
                     }
                 }
-                "duration" -> if (value > 0.0) lastDurationMs = (value * 1000.0).toLong()
+                // Only the loaded file's duration counts; a
+                // late event from the previous source would
+                // mismatch every seekbar/seek computation.
+                // FILE_LOADED / PLAYBACK_RESTART read it too.
+                "duration" -> if (value > 0.0 && mpvFileLoaded) {
+                    lastDurationMs = (value * 1000.0).toLong()
+                    if (lastPositionMs > lastDurationMs) {
+                        lastPositionMs = lastDurationMs
+                    }
+                }
                 "demuxer-cache-time" -> if (value > 0.0) mpvCacheTimeMs = (value * 1000.0).toLong()
                 "container-fps" -> if (value in 10.0..120.0 &&
                     kotlin.math.abs(value - mpvVideoFps) > 0.5
@@ -2050,15 +2158,18 @@ class PlayerActivity : AppCompatActivity() {
         override fun eventProperty(property: String, value: Boolean) {
             if (destroyed || !mpvActive || mpvActiveGen != playbackGeneration) return
             when (property) {
-                "seeking" -> if (!value && mpvFileLoaded && !userPaused) {
-                    plog("seek landed")
-                    mpvExec { m ->
-                        if (m.getPropertyBoolean("paused-for-cache") != true) {
-                            handler.post {
-                                if (!destroyed && mpvActiveGen == playbackGeneration) {
-                                    isBuffering = false
-                                    overlayBuffering(false)
-                                    hideFreezeFrame()
+                "seeking" -> if (!value && mpvFileLoaded) {
+                    seekPendingTargetMs = -1L
+                    if (!userPaused) {
+                        plog("seek landed")
+                        mpvExec { m ->
+                            if (m.getPropertyBoolean("paused-for-cache") != true) {
+                                handler.post {
+                                    if (!destroyed && mpvActiveGen == playbackGeneration) {
+                                        isBuffering = false
+                                        overlayBuffering(false)
+                                        hideFreezeFrame()
+                                    }
                                 }
                             }
                         }
@@ -2203,7 +2314,10 @@ class PlayerActivity : AppCompatActivity() {
                             // Start every load with subtitles off;
                             // FILE_LOADED re-applies a panel pick.
                             m.setPropertyString("sid", "no")
-                            val startSec = if (mpvPendingSeekMs > 2000L) {
+                            // Any remembered position counts,
+                            // including 0-2s: the old >2s gate
+                            // silently dropped short resumes.
+                            val startSec = if (mpvPendingSeekMs > 0L) {
                                 mpvPendingSeekMs / 1000.0
                             } else {
                                 0.0
@@ -2260,11 +2374,16 @@ class PlayerActivity : AppCompatActivity() {
         if (!seekRecoveryReload) seekRecoveryStreak = 0
         lastUserSeekAtMs = System.currentTimeMillis()
         lastUserSeekTargetMs = if (seekToMs > 2_000L) seekToMs else -1L
+        // The loadfile start seek is a pending seek like
+        // any other: stale time-pos must not revert it.
+        seekPendingFromMs = 0L
+        seekPendingTargetMs = if (seekToMs > 0L) seekToMs else -1L
+        seekPendingAtMs = lastUserSeekAtMs
         mpvSurface.visibility = View.VISIBLE
         mpvFileLoaded = false
         mpvStartFileSeen = false
         mpvFirstFrameRendered = false
-        mpvPendingSeekMs = seekToMs
+        mpvPendingSeekMs = if (seekToMs > 0L) seekToMs else -1L
         mpvStartTimeApplied = false
         mpvHwdecCurrent = null
         mpvPendingUrl = activeTorrentHttpUrl ?: qualityLoadUrl ?: streamUrl
@@ -3249,11 +3368,15 @@ class PlayerActivity : AppCompatActivity() {
     private fun sendState() {
         updateMediaSessionState()
         if (!overlayReady) return
-        val posMs = max(0L, lastPositionMs)
         val durMs = max(0L, lastDurationMs)
+        // One clamped pair for overlay, seekbar, remaining
+        // time and episode progress: t never exceeds d.
+        val posMs = if (durMs > 0L) {
+            max(0L, lastPositionMs).coerceAtMost(durMs)
+        } else {
+            max(0L, lastPositionMs)
+        }
         val paused = userPaused || focusPaused
-        if (posMs > 0) lastPositionMs = posMs
-        if (durMs > 0) lastDurationMs = durMs
 
         val qualityJson = buildQualityJson()
         val obj = JSONObject()
@@ -3405,14 +3528,22 @@ class PlayerActivity : AppCompatActivity() {
     ) {
         if (capture) captureCurrentPosition()
         val key = streamKey
-        val posMs = lastPositionMs
         val durMs = lastDurationMs
+        val posMs = if (durMs > 0L) {
+            max(0L, lastPositionMs).coerceAtMost(durMs)
+        } else {
+            max(0L, lastPositionMs)
+        }
+        // Newest save wins: any queued async save captured
+        // before this one (e.g. pre-seek) is stale.
+        val saveSeq = progressSaveSeq.incrementAndGet()
         val title = streamTitle
         val poster = streamPoster
         val url = streamUrl
         val label = activeSourceLabel()
         val appCtx = applicationContext
         val write = Runnable {
+            if (saveSeq != progressSaveSeq.get()) return@Runnable
             // Never overwrite a real saved resume position with <3s unless explicitly requested.
             val existingMs = PlayerPrefs.getPositionMs(appCtx, key)
             if (!allowNearZeroReset && posMs < 3000L && existingMs >= 3000L) {
@@ -3853,7 +3984,17 @@ class PlayerActivity : AppCompatActivity() {
             }
 
             "seek" -> {
-                val targetMs = max(0L, (value * 1000.0).toLong())
+                // Every seek path lands here (seekbar, double
+                // tap, transport, drag, skip, earbuds): one
+                // clamp against the one duration, so no path
+                // can seek past the end or below zero while
+                // another remembers a different target.
+                val rawTargetMs = max(0L, (value * 1000.0).toLong())
+                val targetMs = if (lastDurationMs > 0L) {
+                    rawTargetMs.coerceAtMost(lastDurationMs)
+                } else {
+                    rawTargetMs
+                }
                 // Jump inside already-buffered media is instant in
                 // normal players: no ring, no freeze frame over it.
                 val inBuffer = mpvFileLoaded && targetMs <= mpvCacheTimeMs &&
@@ -3862,13 +4003,16 @@ class PlayerActivity : AppCompatActivity() {
                 seekRecoveryStreak = 0
                 lastUserSeekAtMs = System.currentTimeMillis()
                 lastUserSeekTargetMs = targetMs
+                seekPendingFromMs = lastPositionMs
+                seekPendingTargetMs = targetMs
+                seekPendingAtMs = lastUserSeekAtMs
                 lastPosAdvanceAtMs = lastUserSeekAtMs
                 lastPosAdvancePosMs = targetMs
                 if (!inBuffer) captureFreezeNow()
                 isBuffering = !userPaused && !inBuffer
                 overlayBuffering(isBuffering)
                 if (mpvActive && mpvFileLoaded) {
-                    val seekSec = value.toString()
+                    val seekSec = (targetMs / 1000.0).toString()
                     // Far out-of-buffer seek: land on the nearest
                     // keyframe instead of exact-frame decode from
                     // an earlier keyframe over HTTP (KING log
@@ -4130,6 +4274,10 @@ class PlayerActivity : AppCompatActivity() {
         }
 
         plog("episode switch S$nextSeason E$nextEp")
+        // A coalesced far seek for the old episode must not
+        // fire during the fetch and move its position.
+        pendingFarSeek?.let { handler.removeCallbacks(it) }
+        pendingFarSeek = null
         saveCurrentProgress()
         failedEpisodeIdx = -1
 
@@ -4494,7 +4642,6 @@ class PlayerActivity : AppCompatActivity() {
             val resume = captureCurrentPosition()
             plog("source switch label=${row.optString(0).take(60)} source=${PlayerLogs.safeUrl(nextUrl)} resumeMs=$resume")
             streamUrl = nextUrl
-            lastDurationMs = 0L
             streamHeadersJson = row.optJSONObject(4)?.toString().orEmpty()
             markActiveSourceInJson(nextUrl)
             // Last link is saved when the source actually
@@ -4508,7 +4655,10 @@ class PlayerActivity : AppCompatActivity() {
             // Manual source change = play (KING 2026-12-22):
             // the pause state belonged to the old source; the new link plays on its own.
             userPaused = false
-            startPlayback(if (lastDurationMs > 0L) min(resume, lastDurationMs) else resume)
+            // Duration still known here, so startPlayback
+            // clamps the remembered position into it before
+            // resetting duration for the new source.
+            startPlayback(resume)
             val switchGen = playbackGeneration
             // Guaranteed play: remove pause as soon as the new link loads
             // (KING 2026-12-22: play did not happen on manual change).
