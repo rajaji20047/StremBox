@@ -87,3 +87,8 @@
 -dontwarn org.conscrypt.**
 -dontwarn kotlinx.**
 -dontwarn androidx.**
+
+# NextLib (Exo FFmpeg decoders): JNI names look Java names
+# up verbatim, same as MPV above.
+-keep class io.github.anilbeesetti.** { *; }
+-dontwarn io.github.anilbeesetti.**

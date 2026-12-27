@@ -13,8 +13,8 @@ android {
         applicationId = "com.strembox.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 136
-        versionName = "2.4.18"
+        versionCode = 137
+        versionName = "2.4.19"
         // TMDB key from GitHub secret, XOR-obfuscated at build
         // time so it is not a plain string in the APK (KING
         // 2026-12-22); empty in local builds.
@@ -116,6 +116,23 @@ dependencies {
     // this project and AGP 8.13 compile against SDK 36.
     // Metadata patch must be redone if this AAR is updated.
     implementation(files("libs/libmpv.aar"))
+
+    // Second player (KING 2026-12-27): ExoPlayer (Media3
+    // 1.11.1) + NextLib FFmpeg decoders. MPV stays default;
+    // Exo is a Settings option. NextLib's FFmpeg libs share
+    // MPV's names (libavcodec.so etc.), so the vendored AAR
+    // is renamed same-length (libxvcodec.so, libxedia3ext.so)
+    // with ELF DT_NEEDED/SONAME and the loadLibrary constant
+    // patched -- no native-lib conflict with MPV. Upstream:
+    // io.github.anilbeesetti:nextlib-media3ext:1.11.1-0.19.0
+    // (arm64 + armeabi-v7a only, x86 dropped). Redo the
+    // rename patch if this AAR is updated.
+    implementation("androidx.media3:media3-exoplayer:1.11.1")
+    implementation("androidx.media3:media3-exoplayer-hls:1.11.1")
+    implementation("androidx.media3:media3-exoplayer-dash:1.11.1")
+    implementation("androidx.media3:media3-datasource-okhttp:1.11.1")
+    implementation("androidx.media3:media3-ui:1.11.1")
+    implementation(files("libs/nextlib-media3ext-x.aar"))
 
     // CS3 (CloudStream) runtime: users add repos/providers
     // themselves, nothing bundled (KING 2026-12-22).

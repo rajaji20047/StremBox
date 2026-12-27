@@ -26,6 +26,28 @@ object PlayerPrefs {
     private const val LAST_LINK_NAME = "strembox_last_link"
 
     private const val KEY_HW_DECODE_MPV = "hwDecodeMpv"
+    private const val KEY_PLAYER_ENGINE = "playerEngine"
+
+    const val ENGINE_MPV = "mpv"
+    const val ENGINE_EXO = "exo"
+
+    // Second player (KING 2026-12-27): MPV stays the
+    // default; Exo (Media3 + NextLib) is a Settings pick.
+    fun getPlayerEngine(ctx: Context): String =
+        if (prefs(ctx, PREFS_NAME).getString(KEY_PLAYER_ENGINE, ENGINE_MPV) == ENGINE_EXO) {
+            ENGINE_EXO
+        } else {
+            ENGINE_MPV
+        }
+
+    fun setPlayerEngine(ctx: Context, engine: String) {
+        prefs(ctx, PREFS_NAME).edit()
+            .putString(
+                KEY_PLAYER_ENGINE,
+                if (engine == ENGINE_EXO) ENGINE_EXO else ENGINE_MPV,
+            )
+            .commit()
+    }
     private const val KEY_DECODER_MODE = "decoderModeMpv"
 
     const val DECODER_AUTO = "auto"

@@ -191,6 +191,7 @@ function loadState() {
         if (!Array.isArray(s.history)) s.history = [];
         if (typeof s.reduceMotion !== 'boolean') s.reduceMotion = false;
         if (typeof s.hwDecodeMpv !== 'boolean') s.hwDecodeMpv = true;
+        if (typeof s.playerEngineExo !== 'boolean') s.playerEngineExo = false;
         if (typeof s.pauseHistory !== 'boolean') s.pauseHistory = false;
         if (!s.catalogPrefs || typeof s.catalogPrefs !== 'object') {
           s.catalogPrefs = defaultCatalogPrefs();
@@ -236,6 +237,7 @@ function loadState() {
     history: [],    // recent viewed/searched history
     reduceMotion: false,
     hwDecodeMpv: true,
+    playerEngineExo: false,
     pauseHistory: false,
     catalogPrefs: defaultCatalogPrefs(),
     metaMap: {},    // cached minimal item summaries by `${type}:${id}`
@@ -5920,6 +5922,8 @@ function openSettings() {
   try {
     const mode = native?.getDecoderMode?.();
     if (mode) { S.hwDecodeMpv = mode !== 'sw'; save(); }
+    const engine = native?.getPlayerEngine?.();
+    if (engine) { S.playerEngineExo = engine === 'exo'; save(); }
   } catch (_) {}
   const body = `<div class="pad addonsPage">
     <h2 class="sub">Stremio Addons</h2>
@@ -5940,6 +5944,11 @@ function openSettings() {
         ${icon('play', 22)}
         <span class="flex">MPV hardware decoding<small id="hwMpvSub">${decoderSubText()}</small></span>
         <i class="switch${S.hwDecodeMpv !== false ? ' yes' : ''}"></i>
+      </button>
+      <button type="button" class="setting" id="tgPlayerEngineExo" role="switch" aria-checked="${!!S.playerEngineExo}">
+        ${icon('play', 22)}
+        <span class="flex">Exo player (NextLib)<small id="playerEngineSub">${S.playerEngineExo ? 'Player · Exo' : 'Player · MPV (default)'}</small></span>
+        <i class="switch${S.playerEngineExo ? ' yes' : ''}"></i>
       </button>
     </div>
 
@@ -6063,6 +6072,12 @@ function openSettings() {
     const sub = $('#hwMpvSub', layer);
     if (sub) sub.textContent = decoderSubText();
     notify(on ? 'Decoder HW+ (Zero-Copy)' : 'Decoder SW');
+  });
+  wireSwitch('#tgPlayerEngineExo', 'playerEngineExo', (on) => {
+    try { native?.setPlayerEngine?.(on ? 'exo' : 'mpv'); } catch (_) {}
+    const sub = $('#playerEngineSub', layer);
+    if (sub) sub.textContent = on ? 'Player · Exo' : 'Player · MPV (default)';
+    notify(on ? 'Player · Exo' : 'Player · MPV');
   });
   wireSwitch('#tgMotion', 'reduceMotion', (on) => notify(on ? 'Reduced motion enabled' : 'Animations enabled'));
   wireSwitch('#tgHistory', 'pauseHistory', (on) => notify(on ? 'History paused' : 'History resumed'));

@@ -1619,6 +1619,15 @@ class MainActivity : AppCompatActivity() {
         fun getDecoderMode(): String = PlayerPrefs.getDecoderMode(this@MainActivity)
 
         @JavascriptInterface
+        fun getPlayerEngine(): String = PlayerPrefs.getPlayerEngine(this@MainActivity)
+
+        @JavascriptInterface
+        fun setPlayerEngine(engine: String) {
+            AppLogs.log("SETTINGS", "playerEngine=" + engine)
+            PlayerPrefs.setPlayerEngine(this@MainActivity, engine)
+        }
+
+        @JavascriptInterface
         fun getTmdbKey(): String = try {
             val obf = BuildConfig.TMDB_API_KEY_OBF
             if (obf.isEmpty()) "" else {

@@ -41,6 +41,12 @@ import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
 import dev.jdtech.mpv.MPVLib
+import androidx.media3.common.C
+import androidx.media3.common.Player as ExoPlayerState
+import androidx.media3.common.Tracks
+import androidx.media3.common.text.CueGroup
+import androidx.media3.ui.CaptionStyleCompat
+import androidx.media3.ui.SubtitleView
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -113,6 +119,18 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var videoContainer: FrameLayout
     private lateinit var mpvSurface: SurfaceView
     private lateinit var freezeView: ImageView
+    private lateinit var subtitleView: SubtitleView
+    // Second engine (KING 2026-12-27): Exo + NextLib.
+    // MPV stays the default; this is read once per session
+    // from the Settings pick. The mpv* state fields below
+    // (active/loaded/first-frame/cache/display) are the
+    // shared engine state both engines report into, so
+    // overlay, seek, progress and reconnect stay one path.
+    private var engineExo = false
+    private var exo: ExoEngine? = null
+    private var exoAudioRefs: List<Pair<Tracks.Group, Int>> = emptyList()
+    private var exoSubRefs: List<Pair<Tracks.Group, Int>> = emptyList()
+    private var exoVideoRefs: List<Pair<Tracks.Group, Int>> = emptyList()
     private lateinit var overlay: NativePlayerOverlay
 
     // Loading starting frame (KING 2026-12-23): blurred
@@ -404,6 +422,7 @@ class PlayerActivity : AppCompatActivity() {
         streamHeadersJson = intent.getStringExtra(EXTRA_HEADERS).orEmpty()
         parseEpisodesData(getLaunchEpisodes(this, intent.getStringExtra(EXTRA_EPISODES_TOKEN).orEmpty()))
 
+        engineExo = PlayerPrefs.getPlayerEngine(this) == PlayerPrefs.ENGINE_EXO
         PlayerLogs.init(this)
         // CS3 logs go to App Logs now (KING 2026-12-24:
         // Player Logs only player), including the episode-
@@ -431,7 +450,7 @@ class PlayerActivity : AppCompatActivity() {
         PlayerLogs.log(
             "APP",
             "session start title=\"${streamTitle.take(80)}\" source=${PlayerLogs.safeUrl(streamUrl)} " +
-                "resumeMs=$pendingResumeMs player=MPV " +
+                "resumeMs=$pendingResumeMs player=${if (engineExo) "EXO" else "MPV"} " +
                 "headers=${parseStreamHeaders(streamHeadersJson).size} episode=S$curSeason E$curEpisode",
         )
         buildViews()
@@ -538,19 +557,22 @@ class PlayerActivity : AppCompatActivity() {
                     override fun surfaceCreated(holder: SurfaceHolder) {
                         mpvSurfaceReady = true
                         applySurfaceFrameRate()
-                        if (mpvActive && holder.surface?.isValid == true) {
+                        if (!engineExo && mpvActive && holder.surface?.isValid == true) {
                             val (rw, rh) = renderSize(width, height)
                             attachMpvSurfaceAndLoad(holder.surface, rw, rh)
                         }
                     }
                     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                        if (mpvActive && mpvSurfaceAttached && width > 0 && height > 0) {
+                        if (engineExo) {
+                            applyExoSurfaceLayout()
+                        } else if (mpvActive && mpvSurfaceAttached && width > 0 && height > 0) {
                             val (rw, rh) = renderSize(width, height)
                             if (sendSurfaceSize(rw, rh)) applyMpvAspect()
                         }
                     }
                     override fun surfaceDestroyed(holder: SurfaceHolder) {
                         mpvSurfaceReady = false
+                        if (engineExo) return
                         // Detach resets the sent size: a recreated
                         // surface at the same size still needs
                         // android-surface-size resent.
@@ -606,6 +628,19 @@ class PlayerActivity : AppCompatActivity() {
             ),
         )
         root.addView(freezeView)
+        // Exo renders subtitles as cues (MPV draws its own
+        // into the video); same place in the stack either
+        // way, hidden unless the Exo engine is picked.
+        subtitleView = SubtitleView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            visibility = if (engineExo) View.VISIBLE else View.GONE
+            setUserDefaultStyle()
+            setUserDefaultTextSize()
+        }
+        root.addView(subtitleView)
         root.addView(
             overlay,
             FrameLayout.LayoutParams(
@@ -671,7 +706,8 @@ class PlayerActivity : AppCompatActivity() {
             )
         }
         root.post {
-            if (mpvActive && mpvSurface.width > 0 && mpvSurface.height > 0) {
+            if (engineExo) applyExoSurfaceLayout()
+            if (!engineExo && mpvActive && mpvSurface.width > 0 && mpvSurface.height > 0) {
                 val (w, h) = renderSize(mpvSurface.width, mpvSurface.height)
                 if (sendSurfaceSize(w, h)) applyMpvAspect()
             }
@@ -707,7 +743,8 @@ class PlayerActivity : AppCompatActivity() {
     private fun captureCurrentPosition(): Long {
         // Position/duration come from observed properties; no
         // synchronous mpv call here, so this cannot race the
-        // executor.
+        // executor. Exo polls on the main thread instead.
+        if (engineExo) exoPoll()
         return lastPositionMs
     }
 
@@ -974,7 +1011,7 @@ class PlayerActivity : AppCompatActivity() {
                                 AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
                                     if (!userPaused && mpvActive) {
                                         focusPaused = true
-                                        mpvExec { it.setPropertyBoolean("pause", true) }
+                                        engineSetPaused(true)
                                         overlayBuffering(false)
                                         sendState()
                                     }
@@ -983,7 +1020,7 @@ class PlayerActivity : AppCompatActivity() {
                                     if (!userPaused && mpvActive) {
                                         focusPaused = false
                                         userPaused = true
-                                        mpvExec { it.setPropertyBoolean("pause", true) }
+                                        engineSetPaused(true)
                                         overlayBuffering(false)
                                         sendState()
                                     }
@@ -991,7 +1028,7 @@ class PlayerActivity : AppCompatActivity() {
                                 AudioManager.AUDIOFOCUS_GAIN -> {
                                     if (focusPaused && !userPaused && mpvActive) {
                                         focusPaused = false
-                                        mpvExec { it.setPropertyBoolean("pause", false) }
+                                        engineSetPaused(false)
                                         sendState()
                                     }
                                 }
@@ -1037,7 +1074,7 @@ class PlayerActivity : AppCompatActivity() {
         // new stream, like normal players. Full teardown here
         // (surface detach + vo re-init) was the visible jerk
         // and the slow reconnect on every switch.
-        val sameLive = mpvActive && mpv != null
+        val sameLive = mpvActive && (mpv != null || exo?.isAlive == true)
         if (!sameLive) stopPlayback() else {
             playbackGeneration++
             captureFreezeNow()
@@ -1097,7 +1134,7 @@ class PlayerActivity : AppCompatActivity() {
                             // A seek made while waiting for
                             // metadata is the remembered
                             // position, not the original one.
-                            startMpv(lastPositionMs, gen, seekRecoveryReload)
+                            startEngine(lastPositionMs, gen, seekRecoveryReload)
                             sendState()
                         }
                     },
@@ -1130,7 +1167,7 @@ class PlayerActivity : AppCompatActivity() {
             hlsVariants = emptyList()
             hlsPickedHeight = 0
             qualityLoadUrl = null
-            if (!TorrentEngine.isMagnet(streamUrl)) {
+            if (!engineExo && !TorrentEngine.isMagnet(streamUrl)) {
                 discoverHlsVariants(streamUrl, streamHeadersJson)
             }
         }
@@ -1160,7 +1197,7 @@ class PlayerActivity : AppCompatActivity() {
         )
         overlayBuffering(!userPaused)
         showFreezeFrame()
-        startMpv(safeSeek, gen, seekRecoveryReload)
+        startEngine(safeSeek, gen, seekRecoveryReload)
         sendState()
     }
 
@@ -1176,7 +1213,8 @@ class PlayerActivity : AppCompatActivity() {
         // onDestroy (destroyed is already true there).
         showFreezeFrame()
 
-        val hadMpv = mpvActive
+        if (engineExo) exo?.stop()
+        val hadMpv = mpvActive && !engineExo
         mpvActive = false
         mpvActiveGen = -1
         mpvFileLoaded = false
@@ -1345,7 +1383,7 @@ class PlayerActivity : AppCompatActivity() {
             val why = mpvLastErrorLog?.replace("'", "")?.take(90)?.let { ": $it" } ?: ""
             overlayToast(
                 if (hasReportedStart) {
-                    "MPV stopped$why — try another Source"
+                    if (engineExo) "Exo stopped$why — try another Source" else "MPV stopped$why — try another Source"
                 } else {
                     "All sources failed — try another Source"
                 },
@@ -1441,6 +1479,12 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun applyLivePreferences() {
+        if (engineExo) {
+            exo?.applyPrefs(currentSpeed, muted)
+            applySubtitleStyle()
+            applyZoom()
+            return
+        }
         if (!mpvActive) return
         val speed = currentSpeed.toDouble()
         val isMuted = muted
@@ -2395,6 +2439,358 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
+    private fun startEngine(seekToMs: Long, gen: Int, seekRecoveryReload: Boolean = false) {
+        if (engineExo) startExo(seekToMs, gen) else startMpv(seekToMs, gen, seekRecoveryReload)
+    }
+
+    // Exo start: same remembered-position contract as
+    // startMpv -- resume/source/episode/reconnect all load
+    // at seekToMs, pause state preserved, subtitles OFF
+    // until a panel pick, Hindi auto-audio on tracks.
+    private fun startExo(seekToMs: Long, gen: Int) {
+        seekRecoveryStreak = 0
+        lastUserSeekAtMs = System.currentTimeMillis()
+        lastUserSeekTargetMs = if (seekToMs > 2_000L) seekToMs else -1L
+        seekPendingFromMs = 0L
+        seekPendingTargetMs = if (seekToMs > 0L) seekToMs else -1L
+        seekPendingAtMs = lastUserSeekAtMs
+        mpvSurface.visibility = View.VISIBLE
+        if (::subtitleView.isInitialized) subtitleView.visibility = View.VISIBLE
+        mpvFileLoaded = false
+        mpvStartFileSeen = true
+        mpvFirstFrameRendered = false
+        mpvPendingSeekMs = -1L
+        mpvHwdecCurrent = "exo"
+        mpvPendingUrl = activeTorrentHttpUrl ?: streamUrl
+        mpvQualityAuto = true
+        mpvActive = true
+        mpvActiveGen = gen
+        val engine = exo ?: ExoEngine(this, mpvSurface, exoListener).also { exo = it }
+        val headers = parseStreamHeaders(streamHeadersJson)
+            .filterKeys {
+                !it.equals("User-Agent", true) && !it.equals("Range", true) &&
+                    !it.equals("Host", true)
+            }
+        val ua = parseStreamHeaders(streamHeadersJson).entries
+            .firstOrNull { it.key.equals("User-Agent", true) }?.value ?: DEFAULT_UA
+        plog("exo load gen=$gen seekMs=$seekToMs")
+        engine.load(
+            url = mpvPendingUrl,
+            headers = headers,
+            userAgent = ua,
+            startMs = seekToMs,
+            playWhenReady = !userPaused && !focusPaused,
+            swDecoder = PlayerPrefs.getDecoderMode(this) == PlayerPrefs.DECODER_SW,
+            externalSubs = externalSubsForSource(),
+        )
+        engine.applyPrefs(currentSpeed, muted)
+        applySubtitleStyle()
+    }
+
+    private fun externalSubsForSource(): List<Triple<String, String, String>> {
+        val out = mutableListOf<Triple<String, String, String>>()
+        try {
+            val arr = JSONArray(sourcesJson)
+            var subs: JSONArray? = null
+            for (i in 0 until arr.length()) {
+                val r = arr.optJSONArray(i) ?: continue
+                if (r.optString(2) == streamUrl) {
+                    subs = r.optJSONArray(6)
+                    break
+                }
+            }
+            if (subs == null) return out
+            val seen = HashSet<String>()
+            for (i in 0 until subs.length()) {
+                if (out.size >= 20) break
+                val o = subs.optJSONObject(i) ?: continue
+                val url = o.optString("url").trim()
+                if (!(url.startsWith("http://") || url.startsWith("https://"))) continue
+                if (!seen.add(url)) continue
+                val lang = o.optString("lang").ifBlank { "Subtitle" }
+                val mime = when {
+                    url.contains(".vtt", true) -> "text/vtt"
+                    url.contains(".ass", true) || url.contains(".ssa", true) -> "text/x-ssa"
+                    url.contains(".ttml", true) -> "application/ttml+xml"
+                    else -> "application/x-subrip"
+                }
+                out.add(Triple(url, lang, mime))
+            }
+        } catch (_: Throwable) {
+        }
+        return out
+    }
+
+    private val exoListener = object : ExoEngine.Listener {
+        override fun onExoState(state: Int) {
+            if (destroyed || !engineExo) return
+            val gen = mpvActiveGen
+            when (state) {
+                ExoPlayerState.STATE_BUFFERING -> {
+                    if (!userPaused) {
+                        isBuffering = true
+                        overlayBuffering(true)
+                        showFreezeFrame()
+                    }
+                }
+                ExoPlayerState.STATE_READY -> {
+                    mpvFileLoaded = true
+                    isBuffering = false
+                    overlayBuffering(false)
+                    exoPoll()
+                    refreshExoTracks()
+                    if (!hasReportedStart) onPlaybackReadyCommon(gen)
+                    hideFreezeFrame()
+                    sendState()
+                }
+                ExoPlayerState.STATE_ENDED -> {
+                    exoPoll()
+                    handleStreamEnd(gen, eofReached = true)
+                }
+                ExoPlayerState.STATE_IDLE -> Unit
+            }
+        }
+
+        override fun onExoError(message: String, httpCode: Int) {
+            if (destroyed || !engineExo) return
+            plog("exo error http=$httpCode: $message")
+            mpvLastErrorLog = message
+            mpvLastHttpErrorCode = httpCode
+            mpvLastHttpErrorAtMs = System.currentTimeMillis()
+            // Definitive HTTP answer = dead source, skip the
+            // stale-signal hold; 408/429 are transient.
+            val definitive = httpCode in 400..499 && httpCode != 408 && httpCode != 429
+            handleStreamEnd(mpvActiveGen, failed = true, definitiveFail = definitive)
+        }
+
+        override fun onExoFirstFrame() {
+            if (destroyed || !engineExo) return
+            mpvFirstFrameRendered = true
+            onRealFrameShown()
+            sendState()
+        }
+
+        override fun onExoVideoSize(width: Int, height: Int, rotation: Int, fps: Double) {
+            if (width > 0 && height > 0) {
+                mpvDisplayW = width
+                mpvDisplayH = height
+                mpvVideoRotation = rotation
+                lastKnownVideoRatio = width.toFloat() / height.toFloat()
+                applyExoSurfaceLayout()
+                applyZoom()
+            }
+        }
+
+        override fun onExoTracks(tracks: Tracks) {
+            if (destroyed || !engineExo) return
+            refreshExoTracks()
+        }
+
+        override fun onExoCues(cues: CueGroup) {
+            if (::subtitleView.isInitialized) subtitleView.setCues(cues.cues)
+        }
+
+        override fun onExoSeekProcessed() {
+            seekPendingTargetMs = -1L
+            exoPoll()
+            sendState()
+        }
+    }
+
+    // Exo position into the one shared seek state. A stale
+    // pre-seek reading must not revert a seek another path
+    // just made -- same pending-target guard as MPV.
+    private fun exoPoll() {
+        val engine = exo ?: return
+        val dur = engine.durationMs()
+        if (dur > 0L) lastDurationMs = dur
+        mpvCacheTimeMs = engine.bufferedMs().coerceAtLeast(0L)
+        val pos = engine.positionMs()
+        if (pos < 0L) return
+        val pending = seekPendingTargetMs
+        if (pending >= 0L) {
+            val landed = kotlin.math.abs(pos - pending) <= 8_000L ||
+                (seekPendingFromMs < pending && pos >= pending) ||
+                (seekPendingFromMs > pending && pos <= pending)
+            val stale = System.currentTimeMillis() - seekPendingAtMs > 20_000L
+            if (!landed && !stale) return
+            if (landed || stale) seekPendingTargetMs = -1L
+        }
+        if (pos != lastPositionMs) {
+            lastPositionMs = pos
+            lastPosAdvanceAtMs = System.currentTimeMillis()
+            lastPosAdvancePosMs = pos
+        }
+    }
+
+    private fun refreshExoTracks() {
+        val tracks = exo?.tracks() ?: return
+        val audio = mutableListOf<MpvTrackChoice>()
+        val subs = mutableListOf<MpvTrackChoice>()
+        val video = mutableListOf<MpvTrackChoice>()
+        val audioRefs = mutableListOf<Pair<Tracks.Group, Int>>()
+        val subRefs = mutableListOf<Pair<Tracks.Group, Int>>()
+        val videoRefs = mutableListOf<Pair<Tracks.Group, Int>>()
+        for (group in tracks.groups) {
+            for (i in 0 until group.length) {
+                val format = group.getTrackFormat(i)
+                val selected = group.isTrackSelected(i)
+                val lang = format.language.orEmpty().uppercase()
+                val title = format.label.orEmpty()
+                val label = when {
+                    title.isNotBlank() && lang.isNotBlank() -> "$title ($lang)"
+                    title.isNotBlank() -> title
+                    lang.isNotBlank() -> lang
+                    group.type == C.TRACK_TYPE_AUDIO -> "Track ${audio.size + 1}"
+                    group.type == C.TRACK_TYPE_TEXT -> "Subtitle ${subs.size + 1}"
+                    else -> "${format.height}p"
+                }
+                when (group.type) {
+                    C.TRACK_TYPE_AUDIO -> {
+                        audio.add(
+                            MpvTrackChoice(
+                                audio.size, label, selected, 0, lang, title,
+                                format.channelCount.coerceAtLeast(0),
+                            ),
+                        )
+                        audioRefs.add(group to i)
+                    }
+                    C.TRACK_TYPE_TEXT -> {
+                        subs.add(MpvTrackChoice(subs.size, label, selected, 0, lang, title))
+                        subRefs.add(group to i)
+                    }
+                    C.TRACK_TYPE_VIDEO -> {
+                        if (format.height > 0) {
+                            video.add(
+                                MpvTrackChoice(
+                                    video.size, "${format.height}p", selected, format.height,
+                                ),
+                            )
+                            videoRefs.add(group to i)
+                        }
+                    }
+                }
+            }
+        }
+        mpvAudioTracks = audio
+        mpvSubTracks = subs
+        mpvVideoTracks = video
+        exoAudioRefs = audioRefs
+        exoSubRefs = subRefs
+        exoVideoRefs = videoRefs
+        mpvSurroundBoost = audio.any {
+            it.selected && isSurroundAudio("", it.channels)
+        }
+        applyExoTrackChoices()
+        sendState()
+    }
+
+    // Manual pick sticks; otherwise Hindi auto-selects;
+    // subtitles stay OFF with no pick. Same rules as MPV.
+    private fun applyExoTrackChoices() {
+        val engine = exo ?: return
+        val wantedAudio = audioChoiceLabel
+        val manualAudio = if (wantedAudio != null) {
+            mpvAudioTracks.filter { it.label == wantedAudio }.singleOrNull()
+        } else {
+            null
+        }
+        if (wantedAudio == null || manualAudio != null) {
+            fun hindiScore(t: MpvTrackChoice): Int = when {
+                t.lang.lowercase(Locale.ROOT) in setOf("hi", "hin", "hindi") -> 2
+                Regex("(?i)\\b(hindi|hin)\\b").containsMatchIn(t.title) -> 1
+                else -> 0
+            }
+            val pick = manualAudio ?: mpvAudioTracks.filter { hindiScore(it) > 0 }
+                .sortedWith(
+                    compareByDescending<MpvTrackChoice> { hindiScore(it) }
+                        .thenByDescending { it.channels },
+                )
+                .firstOrNull()
+            if (pick != null && !pick.selected) {
+                exoAudioRefs.getOrNull(pick.id)?.let { (group, idx) ->
+                    engine.selectTrack(C.TRACK_TYPE_AUDIO, group, idx)
+                    plog("exo audio auto-pick label=${pick.label} manual=${manualAudio != null}")
+                }
+            }
+        }
+        val wantedSub = subChoiceLabel
+        if (wantedSub == null) {
+            if (mpvSubTracks.any { it.selected }) {
+                engine.selectTrack(C.TRACK_TYPE_TEXT, null, 0)
+            }
+        } else if (mpvSubTracks.none { it.selected }) {
+            val matches = mpvSubTracks.filter { it.label == wantedSub }
+            if (matches.size == 1) {
+                exoSubRefs.getOrNull(matches[0].id)?.let { (group, idx) ->
+                    engine.selectTrack(C.TRACK_TYPE_TEXT, group, idx)
+                }
+            }
+        }
+        if (mpvQualityAuto) engine.setAutoQualityCap(autoHeightCap())
+    }
+
+    // Exo does not letterbox a raw SurfaceView, so the
+    // surface box itself is fit to the video aspect inside
+    // the container; format modes then scale the container
+    // in applyZoom, exactly like MPV HW+ view-scaling.
+    private fun applyExoSurfaceLayout() {
+        if (!engineExo || !::mpvSurface.isInitialized || !::videoContainer.isInitialized) return
+        val cw = videoContainer.width
+        val ch = videoContainer.height
+        if (cw <= 0 || ch <= 0) return
+        val rawW = if (mpvVideoRotation % 180 != 0) mpvDisplayH else mpvDisplayW
+        val rawH = if (mpvVideoRotation % 180 != 0) mpvDisplayW else mpvDisplayH
+        if (rawW <= 0 || rawH <= 0) return
+        val videoAR = rawW.toFloat() / rawH.toFloat()
+        val screenAR = cw.toFloat() / ch.toFloat()
+        val w: Int
+        val h: Int
+        if (videoAR >= screenAR) {
+            w = cw
+            h = (cw / videoAR).roundToInt().coerceAtLeast(2)
+        } else {
+            h = ch
+            w = (ch * videoAR).roundToInt().coerceAtLeast(2)
+        }
+        val lp = mpvSurface.layoutParams as? FrameLayout.LayoutParams ?: return
+        if (lp.width != w || lp.height != h) {
+            lp.width = w
+            lp.height = h
+            lp.gravity = Gravity.CENTER
+            mpvSurface.layoutParams = lp
+        }
+    }
+
+    private fun applySubtitleStyle() {
+        if (!::subtitleView.isInitialized) return
+        val fg = (subStyleOpacity * 255).toInt().coerceIn(0, 255) shl 24 or subStyleColor
+        val bg = (subStyleAlpha * 255).toInt().coerceIn(0, 255) shl 24 or subStyleBox
+        subtitleView.setStyle(
+            CaptionStyleCompat(
+                fg, bg, Color.TRANSPARENT,
+                when (subStyleEdge) {
+                    2 -> CaptionStyleCompat.EDGE_TYPE_OUTLINE
+                    1 -> CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW
+                    else -> CaptionStyleCompat.EDGE_TYPE_NONE
+                },
+                Color.BLACK, null,
+            ),
+        )
+        subtitleView.setFixedTextSize(
+            android.util.TypedValue.COMPLEX_UNIT_SP,
+            (20.0 * subStyleSize).toFloat(),
+        )
+    }
+
+    private fun engineSetPaused(paused: Boolean) {
+        if (engineExo) {
+            exo?.setPlayWhenReady(!paused)
+        } else if (mpvActive) {
+            mpvExec { it.setPropertyBoolean("pause", paused) }
+        }
+    }
+
     private fun startMpv(seekToMs: Long, gen: Int, seekRecoveryReload: Boolean = false) {
         // Arm the seek-fail recovery guard for the loadfile
         // start seek (resume, source/episode switch,
@@ -2647,6 +3043,11 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun applyMpvAspect() {
+        if (engineExo) {
+            applyExoSurfaceLayout()
+            handler.post { applyZoom() }
+            return
+        }
         if (!mpvActive) return
         val mode = formatMode % 5
         val viewScaled = mpvVo == "mediacodec_embed"
@@ -2722,7 +3123,7 @@ class PlayerActivity : AppCompatActivity() {
 
         var ax = 1f
         var ay = 1f
-        if (mpvVo == "mediacodec_embed") {
+        if (mpvVo == "mediacodec_embed" || engineExo) {
             val cw = videoContainer.width.takeIf { it > 0 } ?: root.width
             val ch = videoContainer.height.takeIf { it > 0 } ?: root.height
             val rawW = if (mpvVideoRotation % 180 != 0) mpvDisplayH else mpvDisplayW
@@ -3101,6 +3502,7 @@ class PlayerActivity : AppCompatActivity() {
                     maybeCaptureFreezeFrame()
                     syncFreezeFrame()
                 }
+                if (!destroyed && engineExo && mpvActive) exoPoll()
                 if (!destroyed && overlayReady && !(activityPaused && !isInPictureInPictureMode)) {
                     val nowMs = System.currentTimeMillis()
                     // Fast 500ms cadence only while UI/state is actively changing;
@@ -3419,14 +3821,15 @@ class PlayerActivity : AppCompatActivity() {
             .put("rate", currentSpeed.toDouble())
             .put("allowRate", true)
             .put("muted", muted)
-            .put("volumeGain", if (mpvSurroundBoost) "170%" else "130%")
+            .put("volumeGain", if (engineExo) "100%" else if (mpvSurroundBoost) "170%" else "130%")
             .put("formatMode", formatMode)
             .put(
                 "decoderMode",
-                when (mpvHwdecCurrent?.lowercase()) {
-                    "mediacodec" -> "HW+"
-                    "mediacodec-copy" -> "HW"
-                    "no" -> "SW"
+                when {
+                    engineExo -> "EXO"
+                    mpvHwdecCurrent?.lowercase() == "mediacodec" -> "HW+"
+                    mpvHwdecCurrent?.lowercase() == "mediacodec-copy" -> "HW"
+                    mpvHwdecCurrent?.lowercase() == "no" -> "SW"
                     // Not reported yet: label follows the
                     // decoder pick, never a guess.
                     else -> if (PlayerPrefs.getHwDecodeMpv(this)) "HW" else "SW"
@@ -3615,7 +4018,12 @@ class PlayerActivity : AppCompatActivity() {
             plog("save on close failed: ${t.message}")
         }
         // On close, sound stops too: pause+stop immediately.
-        if (mpvActive) mpvExec { it.setPropertyBoolean("pause", true); it.command(arrayOf("stop")) }
+        if (engineExo) {
+            exo?.setPlayWhenReady(false)
+            exo?.stop()
+        } else if (mpvActive) {
+            mpvExec { it.setPropertyBoolean("pause", true); it.command(arrayOf("stop")) }
+        }
         try { abandonAudioFocus() } catch (_: Throwable) {}
         PlayerKeepAliveService.stop(this)
         finish()
@@ -3668,7 +4076,9 @@ class PlayerActivity : AppCompatActivity() {
                 return@postDelayed
             }
             val surf = mpvSurface.holder.surface
-            if (mpvActive && surf?.isValid == true && !mpvSurfaceAttached) {
+            if (engineExo) {
+                if (!userPaused && mpvActive) engineSetPaused(false)
+            } else if (mpvActive && surf?.isValid == true && !mpvSurfaceAttached) {
                 attachMpvSurfaceAndLoad(surf, mpvSurface.width, mpvSurface.height)
             } else if (mpvActive) {
                 // Surface stayed attached; avoid redundant VO reconfigure.
@@ -3677,7 +4087,7 @@ class PlayerActivity : AppCompatActivity() {
         }, 350)
         if (wasPlayingBeforePause && !userPaused) {
             wasPlayingBeforePause = false
-            if (mpvActive) mpvExec { it.setPropertyBoolean("pause", false) }
+            if (mpvActive) engineSetPaused(false)
         }
     }
 
@@ -3719,7 +4129,7 @@ class PlayerActivity : AppCompatActivity() {
         if (!isInPictureInPictureMode) {
             wasPlayingBeforePause = !userPaused && (hasReportedStart || mpvActive)
             saveCurrentProgress()
-            if (mpvActive) mpvExec { it.setPropertyBoolean("pause", true) }
+            if (mpvActive) engineSetPaused(true)
         }
     }
 
@@ -3798,6 +4208,8 @@ class PlayerActivity : AppCompatActivity() {
         episodeFetchGen++
         tickRunnable?.let { handler.removeCallbacks(it) }
         stopPlayback()
+        exo?.release()
+        exo = null
         TorrentEngine.stopAsync(applicationContext)
         PlayerKeepAliveService.stop(this)
         // Destroy libmpv on its own thread after the
@@ -3836,10 +4248,11 @@ class PlayerActivity : AppCompatActivity() {
         .put("decoderPick", PlayerPrefs.getDecoderMode(this))
         .put(
             "decoderMode",
-            when (mpvHwdecCurrent?.lowercase()) {
-                "mediacodec" -> "HW+"
-                "mediacodec-copy" -> "HW"
-                "no" -> "SW"
+            when {
+                engineExo -> "EXO"
+                mpvHwdecCurrent?.lowercase() == "mediacodec" -> "HW+"
+                mpvHwdecCurrent?.lowercase() == "mediacodec-copy" -> "HW"
+                mpvHwdecCurrent?.lowercase() == "no" -> "SW"
                 else -> if (PlayerPrefs.getHwDecodeMpv(this)) "HW" else "SW"
             },
         )
@@ -3998,7 +4411,7 @@ class PlayerActivity : AppCompatActivity() {
                 userPaused = false
                 overlayBuffering(isBuffering || !hasReportedStart)
                 syncFreezeFrame()
-                if (mpvActive) mpvExec { it.setPropertyBoolean("pause", false) }
+                engineSetPaused(false)
                 sendState()
             }
 
@@ -4010,7 +4423,7 @@ class PlayerActivity : AppCompatActivity() {
                 saveCurrentProgress()
                 overlayBuffering(false)
                 hideFreezeFrame()
-                if (mpvActive) mpvExec { it.setPropertyBoolean("pause", true) }
+                engineSetPaused(true)
                 sendState()
             }
 
@@ -4028,7 +4441,7 @@ class PlayerActivity : AppCompatActivity() {
                 }
                 // Jump inside already-buffered media is instant in
                 // normal players: no ring, no freeze frame over it.
-                val inBuffer = mpvFileLoaded && targetMs <= mpvCacheTimeMs &&
+                val inBuffer = (mpvFileLoaded || engineExo) && targetMs <= mpvCacheTimeMs &&
                     targetMs >= lastPositionMs - 32_000L
                 plog("user seek targetMs=$targetMs inBuffer=$inBuffer")
                 seekRecoveryStreak = 0
@@ -4042,7 +4455,27 @@ class PlayerActivity : AppCompatActivity() {
                 if (!inBuffer) captureFreezeNow()
                 isBuffering = !userPaused && !inBuffer
                 overlayBuffering(isBuffering)
-                if (mpvActive && mpvFileLoaded) {
+                if (engineExo && mpvActive) {
+                    val farSeek = !inBuffer &&
+                        kotlin.math.abs(targetMs - lastPositionMs) > 60_000L
+                    val hadPendingFarSeek = pendingFarSeek != null
+                    pendingFarSeek?.let { handler.removeCallbacks(it) }
+                    pendingFarSeek = null
+                    if (farSeek || (!inBuffer && hadPendingFarSeek)) {
+                        val seekTargetMs = targetMs
+                        val runnable = Runnable {
+                            pendingFarSeek = null
+                            if (!destroyed && lastUserSeekTargetMs == seekTargetMs) {
+                                plog("exo far seek coalesced targetMs=$seekTargetMs")
+                                exo?.seekTo(seekTargetMs, inBuffer = false, farSeek = true)
+                            }
+                        }
+                        pendingFarSeek = runnable
+                        handler.postDelayed(runnable, 300L)
+                    } else {
+                        exo?.seekTo(targetMs, inBuffer, farSeek)
+                    }
+                } else if (mpvActive && mpvFileLoaded) {
                     val seekSec = (targetMs / 1000.0).toString()
                     // Far out-of-buffer seek: land on the nearest
                     // keyframe instead of exact-frame decode from
@@ -4085,7 +4518,7 @@ class PlayerActivity : AppCompatActivity() {
                     } else {
                         mpvExec { it.command(arrayOf("seek", seekSec, flags)) }
                     }
-                } else {
+                } else if (!engineExo) {
                     mpvPendingSeekMs = targetMs
                 }
                 if (isBuffering) showFreezeFrame() else hideFreezeFrame()
@@ -4168,8 +4601,15 @@ class PlayerActivity : AppCompatActivity() {
                 )
                 val choice = mpvAudioTracks.getOrNull(idx) ?: return
                 audioChoiceLabel = choice.label
-                if (mpvActive) mpvExec { it.setPropertyInt("aid", choice.id) }
-                refreshMpvTracks()
+                if (engineExo) {
+                    exoAudioRefs.getOrNull(idx)?.let { (group, trackIdx) ->
+                        exo?.selectTrack(C.TRACK_TYPE_AUDIO, group, trackIdx)
+                    }
+                    refreshExoTracks()
+                } else {
+                    if (mpvActive) mpvExec { it.setPropertyInt("aid", choice.id) }
+                    refreshMpvTracks()
+                }
                 sendState()
             }
 
@@ -4190,14 +4630,25 @@ class PlayerActivity : AppCompatActivity() {
                 } else {
                     mpvSubTracks.getOrNull(idx)?.label
                 }
-                if (mpvActive) {
-                    val subId = if (idx < 0) null else mpvSubTracks.getOrNull(idx)?.id
-                    mpvExec { m ->
-                        if (subId == null) m.setPropertyString("sid", "no")
-                        else m.setPropertyInt("sid", subId)
+                if (engineExo) {
+                    if (idx < 0) {
+                        exo?.selectTrack(C.TRACK_TYPE_TEXT, null, 0)
+                    } else {
+                        exoSubRefs.getOrNull(idx)?.let { (group, trackIdx) ->
+                            exo?.selectTrack(C.TRACK_TYPE_TEXT, group, trackIdx)
+                        }
                     }
+                    refreshExoTracks()
+                } else {
+                    if (mpvActive) {
+                        val subId = if (idx < 0) null else mpvSubTracks.getOrNull(idx)?.id
+                        mpvExec { m ->
+                            if (subId == null) m.setPropertyString("sid", "no")
+                            else m.setPropertyInt("sid", subId)
+                        }
+                    }
+                    refreshMpvTracks()
                 }
-                refreshMpvTracks()
                 sendState()
             }
 
@@ -4228,6 +4679,12 @@ class PlayerActivity : AppCompatActivity() {
                     else -> PlayerPrefs.DECODER_AUTO
                 }
                 PlayerPrefs.setDecoderMode(this, mode)
+                if (engineExo) {
+                    plog("user decoder pick=$mode engine=exo")
+                    if (mpvActive) startPlayback(captureCurrentPosition())
+                    sendState()
+                    return
+                }
                 val nextVo = PlayerPrefs.voValue(this)
                 val nextHwdec = PlayerPrefs.hwdecValue(this)
                 mpvVo = nextVo
@@ -4254,7 +4711,22 @@ class PlayerActivity : AppCompatActivity() {
                 val h = value.roundToInt()
                 plog("user quality pick height=$h")
                 val mpvHeights = mpvVideoTracks.map { it.height }.distinct()
-                if (mpvHeights.size <= 1 && hlsVariants.size >= 2) {
+                if (engineExo) {
+                    if (h <= 0) {
+                        mpvQualityAuto = true
+                        exo?.setAutoQualityCap(autoHeightCap())
+                    } else {
+                        val pickIdx = mpvVideoTracks.indexOfFirst { it.height == h }
+                        val ref = exoVideoRefs.getOrNull(pickIdx)
+                        if (ref == null) {
+                            overlayToast("Quality unavailable")
+                        } else {
+                            mpvQualityAuto = false
+                            exo?.selectTrack(C.TRACK_TYPE_VIDEO, ref.first, ref.second)
+                        }
+                    }
+                    refreshExoTracks()
+                } else if (mpvHeights.size <= 1 && hlsVariants.size >= 2) {
                     // HLS pick: load the variant playlist (or the
                     // master for Auto) at the same position, on
                     // the frame as it is -- no source change.
@@ -4279,7 +4751,7 @@ class PlayerActivity : AppCompatActivity() {
             }
 
             "discover" -> {
-                refreshMpvTracks()
+                if (engineExo) refreshExoTracks() else refreshMpvTracks()
                 sendState()
             }
 
