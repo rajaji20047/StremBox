@@ -2565,6 +2565,7 @@ class PlayerActivity : AppCompatActivity() {
                     if (!hasReportedStart) {
                         plog(
                             "exo ready seekable=${exo?.isSeekable()} " +
+                                "estimate=${exo?.estimateSeekActive} " +
                                 "durMs=$lastDurationMs posMs=$lastPositionMs",
                         )
                     }

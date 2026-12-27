@@ -23,6 +23,15 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.Extractor
+import androidx.media3.extractor.ExtractorInput
+import androidx.media3.extractor.ExtractorOutput
+import androidx.media3.extractor.ExtractorsFactory
+import androidx.media3.extractor.PositionHolder
+import androidx.media3.extractor.SeekMap
+import androidx.media3.extractor.SeekPoint
+import androidx.media3.extractor.TrackOutput
+import androidx.media3.extractor.mkv.MatroskaExtractor
 import androidx.media3.extractor.mp3.Mp3Extractor
 import androidx.media3.extractor.mp4.FragmentedMp4Extractor
 import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
@@ -62,6 +71,13 @@ class ExoEngine(
     private var pendingSeekMs = -1L
     private var prepared = false
 
+    // True when the current source got the MPV-style
+    // estimate seek map below (unseekable Matroska).
+    // Logged on ready so Player Logs prove which seek
+    // system a session used.
+    var estimateSeekActive = false
+        private set
+
     // Seek-stable extractors (KING 2026-12-27, MPV seek
     // benchmark): MPV/FFmpeg seeks almost anything because
     // it estimates byte offsets when an index is missing.
@@ -83,10 +99,10 @@ class ExoEngine(
     // Matroska needs no flag: seek-for-cues is on by
     // default (only FLAG_DISABLE_SEEK_FOR_CUES turns it
     // off), and MP4 edit lists stay honoured like MPV.
-    // A container with no index at all (e.g. MKV without
-    // cues) is still unseekable in Exo -- that is logged
-    // via isSeekable() instead of guessed around.
-    private val extractorsFactory = DefaultExtractorsFactory()
+    // A container with no index at all (MKV without cues)
+    // is unseekable in stock Exo -- EstimateSeekExtractor
+    // below gives it the MPV estimate treatment.
+    private val baseExtractorsFactory = DefaultExtractorsFactory()
         .setConstantBitrateSeekingAlwaysEnabled(true)
         .setMp3ExtractorFlags(Mp3Extractor.FLAG_ENABLE_INDEX_SEEKING)
         .setFragmentedMp4ExtractorFlags(
@@ -97,6 +113,176 @@ class ExoEngine(
             DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
                 DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS,
         )
+
+    // MPV-style estimate seek (KING 2026-12-27): FFmpeg
+    // seeks an index-less MKV by estimating the byte
+    // offset from duration + file size, then resyncing
+    // to the next cluster. Stock Media3 instead reports
+    // SeekMap.Unseekable and every seek restarts at 0.
+    // EstimateSeekExtractor reproduces the FFmpeg path:
+    // an unseekable Matroska source with known duration
+    // and content length gets an estimate SeekMap
+    // (byte = length * time / duration), and on seek the
+    // input is scanned forward to the next cluster header
+    // before the delegate extractor reads, because
+    // MatroskaExtractor.seek() only parses cleanly from a
+    // cluster boundary (the same alignment cues give).
+    // Landing time is approximate on VBR (sample
+    // timestamps then report the true position), exactly
+    // like MPV estimate seek. If no cluster sync exists
+    // within the scan limit, playback restarts from 0
+    // instead of feeding garbage to the extractor and
+    // killing the source. Other containers keep their
+    // stock seek maps: MP4/TS/audio already seek via
+    // index/CBR flags above, and a byte estimate without
+    // a resync point would break them.
+    private val extractorsFactory = ExtractorsFactory {
+        val base = baseExtractorsFactory.createExtractors()
+        Array<Extractor>(base.size) { EstimateSeekExtractor(base[it]) }
+    }
+
+    private class EstimateSeekMap(
+        private val durationUs: Long,
+        private val contentLength: Long,
+    ) : SeekMap {
+        override fun isSeekable(): Boolean = true
+        override fun isEstimated(): Boolean = true
+        override fun getDurationUs(): Long = durationUs
+        override fun getSeekPoints(timeUs: Long): SeekMap.SeekPoints {
+            val clamped = timeUs.coerceIn(0L, durationUs)
+            val byte = (contentLength.toDouble() * clamped.toDouble() /
+                durationUs.toDouble()).toLong()
+                .coerceIn(0L, maxOf(0L, contentLength - 1L))
+            return SeekMap.SeekPoints(SeekPoint(clamped, byte))
+        }
+    }
+
+    private inner class EstimateSeekExtractor(
+        private val delegate: Extractor,
+    ) : Extractor {
+        private var contentLength = -1L
+        private var estimateActive = false
+        private var resyncPending = false
+
+        override fun sniff(input: ExtractorInput): Boolean =
+            delegate.sniff(input)
+
+        override fun init(output: ExtractorOutput) {
+            delegate.init(object : ExtractorOutput {
+                override fun track(id: Int, type: Int): TrackOutput =
+                    output.track(id, type)
+
+                override fun endTracks() = output.endTracks()
+
+                override fun seekMap(seekMap: SeekMap) {
+                    val durationUs = seekMap.durationUs
+                    if (delegate is MatroskaExtractor &&
+                        seekMap is SeekMap.Unseekable &&
+                        durationUs > 0L && contentLength > 0L
+                    ) {
+                        estimateActive = true
+                        estimateSeekActive = true
+                        output.seekMap(
+                            EstimateSeekMap(durationUs, contentLength),
+                        )
+                    } else {
+                        output.seekMap(seekMap)
+                    }
+                }
+            })
+        }
+
+        override fun read(
+            input: ExtractorInput,
+            seekPosition: PositionHolder,
+        ): Int {
+            val remaining = input.length
+            if (remaining > 0L) {
+                val total = input.position + remaining
+                if (total > contentLength) contentLength = total
+            }
+            if (resyncPending) {
+                resyncPending = false
+                if (!scanForCluster(input)) {
+                    delegate.seek(0L, 0L)
+                    seekPosition.position = 0L
+                    return Extractor.RESULT_SEEK
+                }
+            }
+            return delegate.read(input, seekPosition)
+        }
+
+        override fun seek(position: Long, timeUs: Long) {
+            resyncPending = estimateActive && position > 0L
+            delegate.seek(position, timeUs)
+        }
+
+        override fun release() = delegate.release()
+
+        // Scan forward to the next Matroska cluster header
+        // (ID 1F43B675 + size varint + a plausible first
+        // child element: Timestamp/SimpleBlock/BlockGroup/
+        // PrevSize/Position). Peek-only until found, so no
+        // bytes are consumed on a miss.
+        private fun scanForCluster(input: ExtractorInput): Boolean {
+            val buf = ByteArray(64 * 1024)
+            var scanned = 0L
+            val limit = 16L * 1024L * 1024L
+            while (scanned < limit) {
+                val remaining = input.length
+                val window = if (remaining in 1L until buf.size.toLong()) {
+                    remaining.toInt()
+                } else {
+                    buf.size
+                }
+                input.resetPeekPosition()
+                if (!input.peekFully(buf, 0, window, true)) {
+                    input.resetPeekPosition()
+                    return false
+                }
+                val idx = findCluster(buf, window)
+                input.resetPeekPosition()
+                if (idx >= 0) {
+                    if (idx > 0) input.skipFully(idx, true)
+                    return true
+                }
+                if (window < buf.size) return false
+                val step = buf.size - 16
+                if (!input.skipFully(step, true)) return false
+                scanned += step
+            }
+            return false
+        }
+
+        private fun findCluster(buf: ByteArray, length: Int): Int {
+            var i = 0
+            while (i + 16 <= length) {
+                if (buf[i] == 0x1F.toByte() &&
+                    buf[i + 1] == 0x43.toByte() &&
+                    buf[i + 2] == 0xB6.toByte() &&
+                    buf[i + 3] == 0x75.toByte()
+                ) {
+                    val sizeFirst = buf[i + 4].toInt() and 0xFF
+                    if (sizeFirst != 0) {
+                        val varintLen =
+                            Integer.numberOfLeadingZeros(sizeFirst) - 23
+                        val childPos = i + 4 + varintLen
+                        if (childPos < length) {
+                            val childId = buf[childPos].toInt() and 0xFF
+                            if (childId == 0xE7 || childId == 0xA3 ||
+                                childId == 0xA0 || childId == 0xAB ||
+                                childId == 0xA7
+                            ) {
+                                return i
+                            }
+                        }
+                    }
+                }
+                i++
+            }
+            return -1
+        }
+    }
 
     // Load retry like MPV (reconnect=1,
     // reconnect_streamed=1, reconnect_delay_max=5, plus
@@ -247,6 +433,7 @@ class ExoEngine(
         swDecoder: Boolean,
         externalSubs: List<Triple<String, String, String>>,
     ) {
+        estimateSeekActive = false
         val exo = ensurePlayer(swDecoder)
         // MPV network-timeout=20 benchmark: a dead seek
         // range request must fail into the retry policy in
@@ -357,9 +544,10 @@ class ExoEngine(
     fun playbackState(): Int = player?.playbackState ?: Player.STATE_IDLE
 
     // Whether the extractor produced a seek map for this
-    // source. Logged on ready/seek so an unseekable
-    // container (no cues/index, host without range) is
-    // proven from Player Logs, not guessed.
+    // source (estimate map counts). Logged on ready/seek
+    // so an unseekable container (no cues/index, host
+    // without range) is proven from Player Logs, not
+    // guessed.
     fun isSeekable(): Boolean = player?.isCurrentWindowSeekable == true
 
     fun tracks(): Tracks? = player?.currentTracks
