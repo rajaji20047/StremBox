@@ -606,6 +606,15 @@ class MainActivity : AppCompatActivity() {
                 // (#return, no logo splash).
                 playerLaunching = false
                 homeRendererDead = true
+                // Stop in-flight art loads and blank the page
+                // before destroy: destroy alone left the
+                // compositor textures resident in this
+                // process through playback (KING log
+                // 2026-12-27: gfx 58MB first launch, 126MB
+                // second, same stream). Return recreates
+                // the WebView through #return either way.
+                try { webView.stopLoading() } catch (_: Throwable) {}
+                try { webView.loadUrl("about:blank") } catch (_: Throwable) {}
                 try { webView.destroy() } catch (_: Throwable) {}
                 AppLogs.log("APP", "home shed for playback (destroy)")
                 // In-flight CS3 catalog/search calls in this

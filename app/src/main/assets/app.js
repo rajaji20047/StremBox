@@ -1095,10 +1095,20 @@ document.addEventListener('error', (ev) => {
   img.setAttribute('src', cands[0]);
 }, true);
 
-function thumbPosterUrl(url) {
+// Decoded art is the gfx pool that carries into playback
+// (KING log 2026-12-27: second player launch gfx 126MB vs
+// 58MB first, same 1920 stream): cap TMDB art at the size
+// its slot actually paints. Wide/CW cards paint ~326 CSS
+// px, episode/New&Hot thumbs ~130 CSS px; w1280 backdrops
+// there decode to 3.7MB textures for a 1.4MB slot. Hero
+// and details covers stay w1280 (full-width paint).
+function sizedImgUrl(url, size) {
   const s = String(url || '');
   if (!s.includes('image.tmdb.org/t/p/')) return s;
-  return s.replace(/image\.tmdb\.org\/t\/p\/(?:w\d+|original)\//, 'image.tmdb.org/t/p/w342/');
+  return s.replace(/image\.tmdb\.org\/t\/p\/(?:w\d+|original)\//, `image.tmdb.org/t/p/${size}/`);
+}
+function thumbPosterUrl(url) {
+  return sizedImgUrl(url, 'w342');
 }
 function posterCard(m, rank = 0, eager = false) {
   rememberItem(m);
@@ -1117,7 +1127,7 @@ function posterCard(m, rank = 0, eager = false) {
 function wideCard(m, eager = false) {
   rememberItem(m);
   const k = itemKey(m);
-  const { src: imgSrc, imdb, fallbacks } = resolveInitialImg(m.background, m.poster, `${m.id || ''} ${m.imdb_id || ''}`, 'bg');
+  const { src: imgSrc, imdb, fallbacks } = resolveInitialImg(sizedImgUrl(m.background, 'w780'), thumbPosterUrl(m.poster), `${m.id || ''} ${m.imdb_id || ''}`, 'bg');
   const ratingBadge = m.imdbRating ? `<span class="wideMeta">★ ${html(m.imdbRating)}</span>` : '';
   const titleEl = m.logo
     ? `<img class="wideLogo" alt="${html(m.name)}" data-title="${html(m.name)}" loading="lazy" fetchpriority="low" decoding="async" data-img-kind="logo" src="${html(m.logo)}">`
@@ -1703,7 +1713,7 @@ function cwEntry(pk) {
   const baseKey = pk.includes('|') ? pk.split('|')[0] : pk;
   const item = getItem(baseKey);
   const rawName = (item && item.name && item.name !== item.id) ? item.name : '';
-  const { src: img, imdb, fallbacks } = resolveInitialImg(v.poster, [item?.background, item?.poster], baseKey, 'bg');
+  const { src: img, imdb, fallbacks } = resolveInitialImg(sizedImgUrl(v.poster, 'w780'), [sizedImgUrl(item?.background, 'w780'), thumbPosterUrl(item?.poster)], baseKey, 'bg');
   return {
     pk,
     v,
@@ -3544,7 +3554,7 @@ async function renderNewAndHot() {
     rememberItem(m);
     const k = itemKey(m);
     const saved = isSaved(k);
-    const imgSrc = m.background || m.poster || '';
+    const imgSrc = sizedImgUrl(m.background || m.poster || '', 'w342');
     const genres = Array.isArray(m.genres) && m.genres.length
       ? m.genres.slice(0, 3).map((g) => html(g)).join('<span class="nhDot">•</span>')
       : (m.type === 'series' ? 'Series' : 'Movie') + (m.releaseInfo ? `<span class="nhDot">•</span>${html(m.releaseInfo)}` : '');
@@ -3918,7 +3928,7 @@ function renderEpisodes(layer, meta, selectedSeason = null) {
   box.innerHTML = `${seasonBtns}<div${hadEpRows ? ' class="noEnter"' : ''}>${list.map((ep) => {
     const eNum = Number(ep.episode ?? ep.number ?? 0);
     const title = ep.title || ep.name || ('Episode ' + eNum);
-    const { src: thumb, imdb: epImdb, fallbacks: epFb } = resolveInitialImg(ep.thumbnail, [meta.background, meta.poster], `${meta.id || ''} ${meta.imdbId || ''}`, 'bg');
+    const { src: thumb, imdb: epImdb, fallbacks: epFb } = resolveInitialImg(sizedImgUrl(ep.thumbnail, 'w342'), [sizedImgUrl(meta.background, 'w342'), thumbPosterUrl(meta.poster)], `${meta.id || ''} ${meta.imdbId || ''}`, 'bg');
     const epKey = `${baseKey}|${ep.id}`;
     const isLast = !!(lastEpId && ep.id === lastEpId);
     const label = `${meta.name} · S${curSeason} E${eNum}`;
