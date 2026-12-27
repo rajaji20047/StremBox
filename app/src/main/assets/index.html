@@ -484,6 +484,15 @@
         padding: 12px 0 calc(var(--bt) + 20px);
         -webkit-overflow-scrolling: touch;
       }
+      /* Every box scrolls like the link box (KING
+         2026-12-27): its inner .streamScroll is compositor
+         promoted, the other boxes scrolled .sheetBody
+         unpromoted over the sheet glass and glitched.
+         Link box itself keeps its own promoted scroller. */
+      .layer.veil:not(.streamSheet) .sheetBody {
+        transform: translateZ(0);
+        will-change: scroll-position;
+      }
       .layer.veil.streamSheet .sheetBody {
         display: flex; flex-direction: column; overflow: hidden; padding: 0;
       }

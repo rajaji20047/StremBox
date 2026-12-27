@@ -761,27 +761,37 @@
 .layer.veil::before {
   content: ''; position: absolute; inset: 0;
   background: rgba(0, 0, 0, 0.42);
-  animation: fade 220ms ease-out backwards;
+  animation: fade 170ms ease-out backwards;
   transition: opacity 120ms ease;
   will-change: opacity;
 }
-/* No spring overshoot on the sheet: a backdrop-blurred
-   surface bouncing back and forth repaints its blur every
-   frame and read as flicker. One smooth rise instead. */
-.layer.veil .sheet { animation: sheet 260ms cubic-bezier(0.32, 0.72, 0, 1) backwards; }
-/* Link box only: a shorter transform-only rise, with the
-   shade finishing alongside it and no nested stagger to
-   repaint behind the moving glass. Shade colour and sheet
-   blur stay exactly as they are. */
-.layer.veil.streamSheet::before { animation-duration: 170ms; }
-.layer.veil.streamSheet .sheet {
-  animation-duration: 190ms;
-  animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+/* Every box enters exactly like the movie link box (KING
+   2026-12-27): a short transform-only rise, shade finishing
+   alongside it, no nested stagger repainting behind the
+   moving glass. The other boxes used to rise slower
+   (260ms) with staggered children over the backdrop blur,
+   which read as glitch/flicker -- worst stacked over the
+   link box, where two blurred sheets repaint together.
+   No spring overshoot either: a backdrop-blurred surface
+   bouncing back and forth repaints its blur every frame.
+   Shade colour and sheet blur stay exactly as they are. */
+.layer.veil .sheet {
+  animation: sheet 190ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
-.layer.veil.streamSheet .sheetBody > *,
-.layer.veil.streamSheet .streamItem {
+.layer.veil .sheet .sheetBody > *,
+.layer.veil .sheet .streamItem {
   animation-duration: 110ms;
   animation-delay: 0ms;
+}
+/* A box under another box (Smart Streams over the link
+   box) keeps updating live behind the glass; its rows
+   must not replay their entrance there, or the motion
+   flickers through the upper sheet. */
+#layers:has(> .layer.veil ~ .layer.veil)
+  > .layer.veil:not(:last-child) .sheetBody > *,
+#layers:has(> .layer.veil ~ .layer.veil)
+  > .layer.veil:not(:last-child) .streamItem {
+  animation: none;
 }
 @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
 
@@ -1152,18 +1162,21 @@ body.reduce-motion .banner.heroActive .heroInfo .actions { animation: none !impo
 .dtActBtn { transition: transform 180ms var(--ease-out), color 200ms ease; }
 .dtActBtn:active { transform: scale(0.9); }
 
-/* Sheets: content rises in a short stagger behind the
-   springing sheet; link rows and episodes do the same. */
+/* Link rows and episodes rise in a short stagger. Sheet
+   content does not: every box matches the link box
+   (110ms, no delay, set with the veil rules above) so
+   nothing repaints in a stagger behind the moving glass
+   (KING 2026-12-27). */
 .sheetBody > *, .streamItem, .epRow {
   animation: heroTextIn 200ms var(--ease-out) backwards;
 }
-.sheetBody > *:nth-child(2), .streamItem:nth-child(2), .epRow:nth-child(2) { animation-delay: 10ms; }
-.sheetBody > *:nth-child(3), .streamItem:nth-child(3), .epRow:nth-child(3) { animation-delay: 20ms; }
-.sheetBody > *:nth-child(4), .streamItem:nth-child(4), .epRow:nth-child(4) { animation-delay: 30ms; }
-.sheetBody > *:nth-child(5), .streamItem:nth-child(5), .epRow:nth-child(5) { animation-delay: 40ms; }
-.sheetBody > *:nth-child(6), .streamItem:nth-child(6), .epRow:nth-child(6) { animation-delay: 48ms; }
-.sheetBody > *:nth-child(7), .streamItem:nth-child(7), .epRow:nth-child(7) { animation-delay: 48ms; }
-.sheetBody > *:nth-child(8), .streamItem:nth-child(8), .epRow:nth-child(8) { animation-delay: 48ms; }
+.streamItem:nth-child(2), .epRow:nth-child(2) { animation-delay: 10ms; }
+.streamItem:nth-child(3), .epRow:nth-child(3) { animation-delay: 20ms; }
+.streamItem:nth-child(4), .epRow:nth-child(4) { animation-delay: 30ms; }
+.streamItem:nth-child(5), .epRow:nth-child(5) { animation-delay: 40ms; }
+.streamItem:nth-child(6), .epRow:nth-child(6) { animation-delay: 48ms; }
+.streamItem:nth-child(7), .epRow:nth-child(7) { animation-delay: 48ms; }
+.streamItem:nth-child(8), .epRow:nth-child(8) { animation-delay: 48ms; }
 .streamItem, .epRow { transition: transform 160ms var(--ease-out); }
 .streamItem:active, .epRow:active { transform: scale(0.985); }
 
@@ -1485,12 +1498,12 @@ img.swapLogo, .dtTitle.swapTitle {
   opacity: 0;
   transition: opacity 120ms ease;
 }
+/* Same no-stagger rule as every sheet box (KING
+   2026-12-27): content settles with the fade, not in a
+   delayed stagger behind it. */
 .cwMenuCard, .cwMenuTitle, .cwMenuType, .cwMenuList {
-  animation: heroTextIn 260ms var(--ease-out) backwards;
+  animation: heroTextIn 110ms var(--ease-out) backwards;
 }
-.cwMenuTitle { animation-delay: 35ms; }
-.cwMenuType { animation-delay: 65ms; }
-.cwMenuList { animation-delay: 95ms; }
 .playLoadingInner { animation: heroTextIn 170ms var(--ease-out) backwards; }
 /* Detail tab underline grows in instead of popping. */
 .dtTabBtn.on::before {
