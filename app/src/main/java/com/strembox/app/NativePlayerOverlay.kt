@@ -71,6 +71,12 @@ class NativePlayerOverlay(
     private val thumbCache = object : LruCache<String, Bitmap>(12) {}
     private var logoBitmap: Bitmap? = null
     private var logoUrlLoaded = ""
+    // True only while the current title logo bitmap is in
+    // hand. Until then (no logo, still loading, or load
+    // failed) the loading centre falls back to the app logo
+    // between the seek buttons; no text title is shown.
+    private var titleLogoReady = false
+    private var appLogoBitmap: Bitmap? = null
     private var released = false
 
     private val density = resources.displayMetrics.density
@@ -148,7 +154,8 @@ class NativePlayerOverlay(
     private val loadingLayer: FrameLayout
     private val loadingInner: LinearLayout
     private val loadingLogoView: ImageView
-    private val loadingTitleView: TextView
+    private val loadingFallbackRow: LinearLayout
+    private val appLogoView: ImageView
     private val controlsLayer: FrameLayout
     private val topBar: LinearLayout
     private val captionView: TextView
@@ -223,6 +230,7 @@ class NativePlayerOverlay(
     private var lastFocusX = 0f
     private var lastFocusY = 0f
     private var logoPulseAnim: ObjectAnimator? = null
+    private var logoPulseTarget: View? = null
 
     private val formatNames = arrayOf("Original", "Fill", "Stretch", "16:9", "4:3")
 
@@ -239,7 +247,10 @@ class NativePlayerOverlay(
         }
         addView(touchLayer, fullParams())
 
-        // 1. Pre-first-frame minimal loading title/logo (sits above freezeView)
+        // 1. Pre-first-frame minimal loading logo (sits above
+        // freezeView). Title logo when it is available; when
+        // it is not, the app logo sits in the middle with a
+        // seek button on both sides. No text title fallback.
         loadingLayer = FrameLayout(context).apply {
             visibility = View.VISIBLE
             isClickable = false
@@ -253,20 +264,33 @@ class NativePlayerOverlay(
             scaleType = ImageView.ScaleType.FIT_CENTER
             visibility = View.GONE
         }
-        loadingTitleView = TextView(context).apply {
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            gravity = Gravity.CENTER
-            setShadowLayer(dpF(8f), 0f, dpF(2f), Color.parseColor("#B0000000"))
-        }
-        loadingInner.addView(loadingLogoView, LinearLayout.LayoutParams(dp(240), dp(82)).apply {
-            bottomMargin = dp(8)
-        })
-        loadingInner.addView(loadingTitleView, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-        ))
+        loadingInner.addView(loadingLogoView, LinearLayout.LayoutParams(dp(240), dp(82)))
         loadingLayer.addView(loadingInner, LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER,
+        ))
+        loadingFallbackRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(dp(24), dp(16), dp(24), dp(16))
+            visibility = View.GONE
+        }
+        val loadingRewindBtn = makeTransportBtn(PlayerIcon.REWIND, 26, 52, false) { seekBy(-10.0) }
+        appLogoView = ImageView(context).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            appLogoBitmap = runCatching {
+                context.assets.open("logo.webp").use { BitmapFactory.decodeStream(it) }
+            }.getOrNull()
+            appLogoBitmap?.let { setImageBitmap(it) }
+        }
+        val loadingForwardBtn = makeTransportBtn(PlayerIcon.FORWARD, 26, 52, false) { seekBy(10.0) }
+        loadingFallbackRow.addView(loadingRewindBtn, LinearLayout.LayoutParams(dp(52), dp(52)).apply {
+            marginEnd = dp(32)
+        })
+        loadingFallbackRow.addView(appLogoView, LinearLayout.LayoutParams(dp(76), dp(84)))
+        loadingFallbackRow.addView(loadingForwardBtn, LinearLayout.LayoutParams(dp(52), dp(52)).apply {
+            marginStart = dp(32)
+        })
+        loadingLayer.addView(loadingFallbackRow, LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER,
         ))
         addView(loadingLayer, fullParams())
@@ -341,15 +365,7 @@ class NativePlayerOverlay(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
         }
-        rewindBtn = makeTransportBtn(PlayerIcon.REWIND, 26, 52, false) {
-            val target = max(0.0, currentPosSec() - 10.0)
-            posSec = target
-            posSyncedAtMs = android.os.SystemClock.elapsedRealtime()
-            syncTimeAndSeek()
-            showGestureToast("−10s", 650L)
-            onCommand("seek", target)
-            scheduleAutoHide()
-        }
+        rewindBtn = makeTransportBtn(PlayerIcon.REWIND, 26, 52, false) { seekBy(-10.0) }
         playBtn = makeTransportBtn(PlayerIcon.PAUSE, 30, 66, true) {
             if (isPaused) {
                 isPaused = false
@@ -363,16 +379,7 @@ class NativePlayerOverlay(
                 mainHandler.removeCallbacks(autoHideRun)
             }
         }
-        forwardBtn = makeTransportBtn(PlayerIcon.FORWARD, 26, 52, false) {
-            val cur = currentPosSec()
-            val target = if (durSec > 0.0) min(durSec, cur + 10.0) else cur + 10.0
-            posSec = target
-            posSyncedAtMs = android.os.SystemClock.elapsedRealtime()
-            syncTimeAndSeek()
-            showGestureToast("+10s", 650L)
-            onCommand("seek", target)
-            scheduleAutoHide()
-        }
+        forwardBtn = makeTransportBtn(PlayerIcon.FORWARD, 26, 52, false) { seekBy(10.0) }
         centerRow.addView(rewindBtn, LinearLayout.LayoutParams(dp(52), dp(52)).apply { marginEnd = dp(32) })
         centerRow.addView(playBtn, LinearLayout.LayoutParams(dp(66), dp(66)))
         centerRow.addView(forwardBtn, LinearLayout.LayoutParams(dp(52), dp(52)).apply { marginStart = dp(32) })
@@ -776,7 +783,6 @@ class NativePlayerOverlay(
         panXFrac = cfg.optDouble("panX", 0.0).toFloat()
         panYFrac = cfg.optDouble("panY", 0.0).toFloat()
         captionView.text = streamTitle
-        loadingTitleView.text = streamTitle
         loadLogoIfNeeded(streamLogo)
         syncDecoderLabel()
         syncFormatLabel()
@@ -860,6 +866,13 @@ class NativePlayerOverlay(
         val showLoadingLogo = (!hasStarted || isWaiting) && !inPip
         if (showLoadingLogo) {
             loadingLayer.visibility = View.VISIBLE
+            // Title logo in hand: it alone in the middle, as
+            // before. No title logo: app logo in the middle
+            // with a seek button on both sides, at the start
+            // and on mid-playback buffering alike.
+            val fallback = !titleLogoReady
+            loadingInner.visibility = if (fallback) View.GONE else View.VISIBLE
+            loadingFallbackRow.visibility = if (fallback) View.VISIBLE else View.GONE
             startLogoPulse()
         } else {
             stopLogoPulse()
@@ -932,6 +945,9 @@ class NativePlayerOverlay(
         loadingLogoView.setImageDrawable(null)
         logoBitmap?.let { if (!it.isRecycled) it.recycle() }
         logoBitmap = null
+        appLogoView.setImageDrawable(null)
+        appLogoBitmap?.let { if (!it.isRecycled) it.recycle() }
+        appLogoBitmap = null
     }
 
     // -----------------------------------------------------------------------
@@ -1066,6 +1082,23 @@ class NativePlayerOverlay(
         pos = pos.coerceAtLeast(0.0)
         if (durSec > 0.0) pos = min(pos, durSec)
         return pos
+    }
+
+    // One seek path for every seek button: centre row and
+    // the loading fallback row flanking the app logo.
+    private fun seekBy(deltaSec: Double) {
+        if (screenLocked) {
+            showUnlockTemporarily()
+            return
+        }
+        var target = max(0.0, currentPosSec() + deltaSec)
+        if (durSec > 0.0) target = min(durSec, target)
+        posSec = target
+        posSyncedAtMs = android.os.SystemClock.elapsedRealtime()
+        syncTimeAndSeek()
+        showGestureToast(if (deltaSec < 0.0) "−10s" else "+10s", 650L)
+        onCommand("seek", target)
+        scheduleAutoHide()
     }
 
     private fun syncTimeAndSeek() {
@@ -1963,20 +1996,25 @@ class NativePlayerOverlay(
 
     private fun loadLogoIfNeeded(url: String) {
         if (url.isBlank() || (!url.startsWith("http://") && !url.startsWith("https://"))) {
+            // No title logo: app-logo fallback row, no text.
+            titleLogoReady = false
             loadingLogoView.visibility = View.GONE
-            loadingTitleView.visibility = View.VISIBLE
+            syncCenterAndLoading()
             return
         }
         if (url == logoUrlLoaded && logoBitmap != null) {
+            titleLogoReady = true
             loadingLogoView.setImageBitmap(logoBitmap)
             loadingLogoView.visibility = View.VISIBLE
-            loadingTitleView.visibility = View.GONE
-            startLogoPulse()
+            syncCenterAndLoading()
             return
         }
         logoUrlLoaded = url
+        // Until the title logo lands (and if it never does)
+        // the app-logo fallback row shows instead of text.
+        titleLogoReady = false
         loadingLogoView.visibility = View.GONE
-        loadingTitleView.visibility = View.VISIBLE
+        syncCenterAndLoading()
         val appCtx = context.applicationContext
         thumbPool.execute {
             if (released) return@execute
@@ -1989,12 +2027,10 @@ class NativePlayerOverlay(
                 loadingLogoView.setImageDrawable(null)
                 logoBitmap?.let { if (!it.isRecycled) it.recycle() }
                 logoBitmap = bmp
-                if (!hasStarted || isWaiting) {
-                    loadingLogoView.setImageBitmap(bmp)
-                    loadingLogoView.visibility = View.VISIBLE
-                    loadingTitleView.visibility = View.GONE
-                    startLogoPulse()
-                }
+                titleLogoReady = true
+                loadingLogoView.setImageBitmap(bmp)
+                loadingLogoView.visibility = View.VISIBLE
+                syncCenterAndLoading()
             }
         }
     }
@@ -2101,8 +2137,15 @@ class NativePlayerOverlay(
     }
 
     private fun startLogoPulse() {
-        if (logoPulseAnim?.isRunning == true) return
-        logoPulseAnim = ObjectAnimator.ofFloat(loadingInner, View.ALPHA, 1f, 0.45f).apply {
+        if (loadingLayer.visibility != View.VISIBLE) return
+        // Pulse only the logo in the middle, whichever one
+        // is showing; the flanking seek buttons stay steady.
+        val target: View = if (titleLogoReady) loadingInner else appLogoView
+        if (logoPulseAnim?.isRunning == true && logoPulseTarget === target) return
+        logoPulseAnim?.cancel()
+        logoPulseTarget?.alpha = 1f
+        logoPulseTarget = target
+        logoPulseAnim = ObjectAnimator.ofFloat(target, View.ALPHA, 1f, 0.45f).apply {
             duration = 900L
             repeatMode = ObjectAnimator.REVERSE
             repeatCount = ObjectAnimator.INFINITE
@@ -2113,7 +2156,10 @@ class NativePlayerOverlay(
     private fun stopLogoPulse() {
         logoPulseAnim?.cancel()
         logoPulseAnim = null
+        logoPulseTarget?.alpha = 1f
+        logoPulseTarget = null
         loadingInner.alpha = 1f
+        appLogoView.alpha = 1f
     }
 
     private fun fadeIn(v: View, durMs: Long = 150L) {
