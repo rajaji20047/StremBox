@@ -442,11 +442,17 @@ class ExoEngine(
         // are Exo's own (seek load = Range header; a host
         // answering 200 instead of 206 is skipped forward
         // by the data source).
-        val httpFactory = OkHttpDataSource.Factory(DnsSettings.client(ctx))
+        // OkHttpDataSource.Factory has no timeout setters;
+        // timeouts live on the OkHttpClient, so derive one
+        // off the shared client (pool/dispatcher/DNS stay
+        // shared, only the timeouts differ).
+        val httpClient = DnsSettings.client(ctx).newBuilder()
+            .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+        val httpFactory = OkHttpDataSource.Factory(httpClient)
             .setUserAgent(userAgent)
             .setDefaultRequestProperties(headers)
-            .setConnectTimeoutMillis(15_000)
-            .setReadTimeoutMillis(20_000)
         val dataSourceFactory = DefaultDataSource.Factory(ctx, httpFactory)
         val item = MediaItem.Builder()
             .setUri(Uri.parse(url))
