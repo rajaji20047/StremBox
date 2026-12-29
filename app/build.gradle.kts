@@ -13,8 +13,8 @@ android {
         applicationId = "com.strembox.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 149
-        versionName = "2.5.1"
+        versionCode = 150
+        versionName = "2.5.2"
         // TMDB key from GitHub secret, XOR-obfuscated at build
         // time so it is not a plain string in the APK (KING
         // 2026-12-22); empty in local builds.
@@ -127,13 +127,13 @@ dependencies {
     // io.github.anilbeesetti:nextlib-media3ext:1.11.1-0.19.0
     // (arm64 + armeabi-v7a only, x86 dropped). Redo the
     // rename patch if this AAR is updated.
-    implementation("androidx.media3:media3-exoplayer:1.11.1")
-    implementation("androidx.media3:media3-exoplayer-hls:1.11.1")
-    implementation("androidx.media3:media3-exoplayer-dash:1.11.1")
-    implementation("androidx.media3:media3-datasource-okhttp:1.11.1")
-    implementation("androidx.media3:media3-datasource:1.11.1")
-    implementation("androidx.media3:media3-database:1.11.1")
-    implementation("androidx.media3:media3-ui:1.11.1")
+    implementation("androidx.media3:media3-exoplayer:1.11.2")
+    implementation("androidx.media3:media3-exoplayer-hls:1.11.2")
+    implementation("androidx.media3:media3-exoplayer-dash:1.11.2")
+    implementation("androidx.media3:media3-datasource-okhttp:1.11.2")
+    implementation("androidx.media3:media3-datasource:1.11.2")
+    implementation("androidx.media3:media3-database:1.11.2")
+    implementation("androidx.media3:media3-ui:1.11.2")
     implementation(files("libs/nextlib-media3ext-x.aar"))
 
     // CS3 (CloudStream) runtime: users add repos/providers
