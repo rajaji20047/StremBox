@@ -150,23 +150,20 @@ class PlayerKeepAliveService : Service() {
             runCatching { nm.deleteNotificationChannel(OLD_CHANNEL_ID) }
             runCatching { nm.deleteNotificationChannel(MIN_CHANNEL_ID) }
             runCatching { nm.deleteNotificationChannel(LOW_CHANNEL_ID) }
+            runCatching { nm.deleteNotificationChannel(NORMAL_CHANNEL_ID) }
             if (nm.getNotificationChannel(CHANNEL_ID) != null) return
-            // IMPORTANCE_DEFAULT: a normal playback
-            // notification, visible in the shade like any
-            // other player's, not a demoted MIN/LOW one
-            // (KING 2026-12-27). Silent channel (no sound/
-            // vibration below), so normal importance does
-            // not alert. Channel importance is immutable
-            // once created, hence the new id.
+            // IMPORTANCE_MIN keeps the mediaPlayback foreground service alive
+            // while hiding the status-bar icon and keeping the notification quiet.
             val ch = NotificationChannel(
                 CHANNEL_ID,
                 "Video Playback",
-                NotificationManager.IMPORTANCE_DEFAULT,
+                NotificationManager.IMPORTANCE_MIN,
             ).apply {
                 description = "Keeps active video playback running"
                 setSound(null, null)
                 enableVibration(false)
                 setShowBadge(false)
+                lockscreenVisibility = Notification.VISIBILITY_SECRET
             }
             nm.createNotificationChannel(ch)
         } catch (_: Throwable) {
@@ -177,7 +174,8 @@ class PlayerKeepAliveService : Service() {
         private const val OLD_CHANNEL_ID = "strembox_playback"
         private const val MIN_CHANNEL_ID = "strembox_playback_min"
         private const val LOW_CHANNEL_ID = "strembox_playback_low"
-        private const val CHANNEL_ID = "strembox_playback_normal"
+        private const val NORMAL_CHANNEL_ID = "strembox_playback_normal"
+        private const val CHANNEL_ID = "strembox_playback_quiet"
         private const val NOTIF_ID = 4201
         private const val EXTRA_TITLE = "title"
         private const val EXTRA_PLAYING = "playing"
@@ -394,7 +392,8 @@ class PlayerKeepAliveService : Service() {
                 .setOnlyAlertOnce(true)
                 .setShowWhen(false)
                 .setCategory(Notification.CATEGORY_TRANSPORT)
-                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setPriority(Notification.PRIORITY_MIN)
+                .setVisibility(Notification.VISIBILITY_SECRET)
                 .build()
         }
     }

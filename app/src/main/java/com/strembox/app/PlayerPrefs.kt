@@ -5,21 +5,8 @@ import org.json.JSONObject
 
 object PlayerPrefs {
 
-    // The player runs in its own process (KING
-    // 2026-12-23): progress/CW, last link, decoder mode
-    // and volume are written there and read back by the
-    // home process. Plain MODE_PRIVATE serves a stale
-    // per-process cache, so CW/resume would not see the
-    // player's saves. Multi-process mode reloads when
-    // the file changed, and writes commit() to disk
-    // before returning instead of apply()'s async flush
-    // the other process could read ahead of.
-    @Suppress("DEPRECATION")
     private fun prefs(ctx: Context, name: String) =
-        ctx.getSharedPreferences(
-            name,
-            Context.MODE_PRIVATE or Context.MODE_MULTI_PROCESS,
-        )
+        ctx.getSharedPreferences(name, Context.MODE_PRIVATE)
 
     private const val PREFS_NAME = "strembox_prefs"
     private const val PROGRESS_NAME = "strembox_progress"
@@ -59,7 +46,7 @@ object PlayerPrefs {
     // Auto (default): selects automatically based on the source.
     // HW+: zero-copy mediacodec_embed for lower 4K RAM usage.
     // Manual pick sticks. Migration from the old Settings
-    // HW switch value: off becomes SW, on becomes Auto.
+    // HW switch value: off becomes SW, on becomes HW+.
     fun getDecoderMode(ctx: Context): String {
         val prefs = prefs(ctx, PREFS_NAME)
         val mode = prefs.getString(KEY_DECODER_MODE, null)

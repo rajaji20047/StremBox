@@ -78,7 +78,16 @@ class ExoEngine(
         fun onExoSeekProcessed()
     }
 
+    companion object {
+        private val cacheSeq = java.util.concurrent.atomic.AtomicInteger(0)
+        private val activeCacheDirs = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        private val cacheCleanupExec = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "exo-cache-cleanup").apply { isDaemon = true }
+        }
+    }
+
     @Volatile private var player: ExoPlayer? = null
+    private var playerSwDecoder: Boolean? = null
     private var pendingSeekMs = -1L
     private var prepared = false
 
@@ -105,6 +114,7 @@ class ExoEngine(
     // only (MPV's disk cache covers adaptive there).
     private var diskCache: SimpleCache? = null
     private var diskCacheDir: File? = null
+    private var diskCacheDirName: String = ""
     @Volatile private var prefetchGen = 0
     @Volatile private var prefetchWriter: CacheWriter? = null
     private var prefetchThread: Thread? = null
@@ -365,7 +375,19 @@ class ExoEngine(
     val isAlive: Boolean get() = player != null
 
     private fun ensurePlayer(swDecoder: Boolean): ExoPlayer {
-        player?.let { return it }
+        player?.let { existing ->
+            if (playerSwDecoder == swDecoder) return existing
+            // Decoder mode changed (HW/Auto <-> SW): rebuild player so
+            // NextRenderersFactory applies the new decoder choice live.
+            try {
+                existing.clearVideoSurfaceView(surfaceView)
+                existing.release()
+            } catch (_: Throwable) {
+            }
+            player = null
+            playerSwDecoder = null
+            prepared = false
+        }
         val renderers = NextRenderersFactory(ctx).apply {
             // Hardware MediaCodec first, NextLib FFmpeg as
             // the fallback for codecs the phone cannot do
@@ -377,17 +399,14 @@ class ExoEngine(
                 setDecoderManager(DecoderManager(DecoderMode.FFMPEG, DecoderMode.FFMPEG))
             }
         }
-        // Seek-friendly buffer: a healthy forward bank so
-        // in-buffer seeks land instantly, plus a retained
-        // back buffer so small backward seeks do not
-        // re-download. Time thresholds win over byte size
-        // so a high-bitrate source still banks seconds,
-        // not just megabytes.
+        // Seek-friendly buffer bounded by RAM ceiling so high-bitrate
+        // 4K streams cannot ignore targetBufferBytes and trigger oom_kill.
+        // Progressive streams bank extra ahead on disk via SimpleCache.
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(15_000, 50_000, 1_500, 3_000)
-            .setBackBuffer(10_000, true)
-            .setTargetBufferBytes(48 * 1024 * 1024)
-            .setPrioritizeTimeOverSizeThresholds(true)
+            .setBufferDurationsMs(10_000, 35_000, 1_500, 3_000)
+            .setBackBuffer(8_000, true)
+            .setTargetBufferBytes(32 * 1024 * 1024)
+            .setPrioritizeTimeOverSizeThresholds(false)
             .build()
         val exo = ExoPlayer.Builder(ctx, renderers)
             .setLoadControl(loadControl)
@@ -457,6 +476,7 @@ class ExoEngine(
             }
         })
         player = exo
+        playerSwDecoder = swDecoder
         return exo
     }
 
@@ -476,6 +496,7 @@ class ExoEngine(
         externalSubs: List<Triple<String, String, String>>,
     ) {
         estimateSeekActive = false
+        cancelPrefetch()
         val exo = ensurePlayer(swDecoder)
         // MPV network-timeout=20 benchmark: a dead seek
         // range request must fail into the retry policy in
@@ -496,12 +517,13 @@ class ExoEngine(
             .setUserAgent(userAgent)
             .setDefaultRequestProperties(headers)
         val upstreamFactory = DefaultDataSource.Factory(ctx, httpFactory)
-        // Disk cache for progressive sources only (see the
-        // diskCache field note); adaptive keeps plain.
-        cancelPrefetch()
+        // Disk cache for progressive remote sources only (skip adaptive
+        // playlists and local torrent loopback proxies to avoid double caching).
         val lowerUrl = url.lowercase()
+        val host = Uri.parse(url).host?.lowercase()
+        val isLoopback = host == "127.0.0.1" || host == "localhost"
         val adaptive = ".m3u8" in lowerUrl || ".mpd" in lowerUrl
-        val cache = if (adaptive) null else ensureDiskCache()
+        val cache = if (adaptive || isLoopback) null else ensureDiskCache()
         val dataSourceFactory: DataSource.Factory = if (cache != null) {
             CacheDataSource.Factory()
                 .setCache(cache)
@@ -530,11 +552,16 @@ class ExoEngine(
             .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
             .clearOverridesOfType(C.TRACK_TYPE_TEXT)
             .build()
+        val effectiveStartMs = when {
+            startMs > 0L -> startMs
+            pendingSeekMs >= 0L -> pendingSeekMs
+            else -> 0L
+        }
         exo.setMediaSource(
             DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
                 .setLoadErrorHandlingPolicy(loadErrorPolicy)
                 .createMediaSource(item),
-            maxOf(0L, startMs),
+            effectiveStartMs,
         )
         pendingSeekMs = -1L
         prepared = true
@@ -546,15 +573,33 @@ class ExoEngine(
     private fun ensureDiskCache(): SimpleCache? {
         diskCache?.let { return it }
         return try {
-            val dir = File(ctx.cacheDir, "exo-stream-cache")
-            // Stale bank from a killed session goes first.
+            // Remove stale cache dirs left by killed sessions without
+            // touching any dir still owned by another live ExoEngine.
+            ctx.cacheDir.listFiles()?.forEach { f ->
+                if (f.isDirectory &&
+                    (f.name == "exo-stream-cache" || f.name.startsWith("exo-stream-cache-")) &&
+                    f.name !in activeCacheDirs
+                ) {
+                    runCatching { f.deleteRecursively() }
+                }
+            }
+            val dirName = "exo-stream-cache-${cacheSeq.incrementAndGet()}-${System.nanoTime()}"
+            val dir = File(ctx.cacheDir, dirName)
             dir.deleteRecursively()
             dir.mkdirs()
-            val cache = SimpleCache(
-                dir,
-                LeastRecentlyUsedCacheEvictor(512L * 1024L * 1024L),
-                StandaloneDatabaseProvider(ctx),
-            )
+            activeCacheDirs.add(dirName)
+            val cache = try {
+                SimpleCache(
+                    dir,
+                    LeastRecentlyUsedCacheEvictor(512L * 1024L * 1024L),
+                    StandaloneDatabaseProvider(ctx),
+                )
+            } catch (t: Throwable) {
+                activeCacheDirs.remove(dirName)
+                runCatching { dir.deleteRecursively() }
+                throw t
+            }
+            diskCacheDirName = dirName
             diskCacheDir = dir
             diskCache = cache
             PlayerLogs.log("EXO", "disk cache ready")
@@ -587,6 +632,8 @@ class ExoEngine(
         prefetchEndByte = 0L
         val thread = Thread {
             var loggedNoLength = false
+            var failCount = 0
+            var nextTryAtMs = 0L
             while (gen == prefetchGen && player != null) {
                 try {
                     Thread.sleep(3_000L)
@@ -595,6 +642,8 @@ class ExoEngine(
                 }
                 if (gen != prefetchGen) break
                 if (player == null) break
+                if (failCount >= 5) break
+                if (System.currentTimeMillis() < nextTryAtMs) continue
                 val durationMs = snapDurationMs
                 if (durationMs <= 0L) continue
                 val contentLength = ContentMetadata.getContentLength(
@@ -622,10 +671,6 @@ class ExoEngine(
                 )
                 if (byteEnd <= prefetchEndByte + 4L * 1024L * 1024L) continue
                 var cursor = maxOf(byteStart, prefetchEndByte)
-                // A far seek moved the window: prefetchEndByte
-                // was reset by seekTo, so cursor starts at the
-                // new position instead of the old bank tail.
-                if (cursor < byteStart) cursor = byteStart
                 while (cursor < byteEnd && gen == prefetchGen) {
                     if (player == null) break
                     if (snapBufferedMs - snapPosMs < 10_000L &&
@@ -657,11 +702,16 @@ class ExoEngine(
                     prefetchWriter = writer
                     try {
                         writer.cache()
+                        failCount = 0
+                        nextTryAtMs = 0L
                     } catch (t: Throwable) {
+                        failCount++
+                        val backoffMs = minOf(60_000L, 5_000L shl (failCount - 1).coerceAtMost(3))
+                        nextTryAtMs = System.currentTimeMillis() + backoffMs
                         if (gen == prefetchGen) {
                             PlayerLogs.log(
                                 "EXO",
-                                "disk prefetch failed: " +
+                                "disk prefetch failed ($failCount/5): " +
                                     t.javaClass.simpleName,
                             )
                         }
@@ -842,34 +892,45 @@ class ExoEngine(
     }
 
     fun release() {
-        // Player exit: stop prefetch, release the player,
-        // then delete the disk stream cache (KING
-        // 2026-12-27). Brief join so the writer is not
-        // mid-write while its files are deleted; a stuck
-        // read still times out on its own and its errors
-        // are caught in the prefetch loop.
+        // Player exit: stop prefetch and release the player immediately,
+        // then wait for the prefetch thread and remove this instance's
+        // disk cache off the main thread so exit never stalls or races.
         cancelPrefetch()
-        try {
-            prefetchThread?.join(1_000L)
-        } catch (_: Throwable) {
-        }
+        val pf = prefetchThread
         prefetchThread = null
         player?.let { exo ->
             exo.clearVideoSurfaceView(surfaceView)
             exo.release()
         }
         player = null
+        playerSwDecoder = null
         prepared = false
-        try {
-            diskCache?.release()
-        } catch (_: Throwable) {
-        }
+        val cacheToRelease = diskCache
+        val dirToDelete = diskCacheDir
+        val dirName = diskCacheDirName
         diskCache = null
-        try {
-            diskCacheDir?.deleteRecursively()
-            PlayerLogs.log("EXO", "disk cache deleted")
-        } catch (_: Throwable) {
-        }
         diskCacheDir = null
+        diskCacheDirName = ""
+        if (pf != null || cacheToRelease != null || dirToDelete != null) {
+            cacheCleanupExec.execute {
+                try {
+                    pf?.interrupt()
+                    pf?.join(22_000L)
+                } catch (_: Throwable) {
+                }
+                try {
+                    cacheToRelease?.release()
+                } catch (_: Throwable) {
+                }
+                try {
+                    if (pf?.isAlive != true) {
+                        dirToDelete?.deleteRecursively()
+                        if (dirName.isNotEmpty()) activeCacheDirs.remove(dirName)
+                        PlayerLogs.log("EXO", "disk cache deleted")
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+        }
     }
 }

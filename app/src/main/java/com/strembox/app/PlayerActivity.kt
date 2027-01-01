@@ -88,6 +88,9 @@ class PlayerActivity : AppCompatActivity() {
         private fun launchEpisodesDir(ctx: Context): java.io.File =
             java.io.File(ctx.filesDir, "launch-episodes").apply { mkdirs() }
 
+        private val mpvCacheSeq = java.util.concurrent.atomic.AtomicInteger(0)
+        private val activeMpvCacheDirs = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
         fun storeLaunchEpisodes(ctx: Context, key: String, json: String): String {
             val token = "${System.currentTimeMillis()}_${key.hashCode()}"
             try {
@@ -183,6 +186,7 @@ class PlayerActivity : AppCompatActivity() {
     // "unrecognized file format"), so the player moves to the
     // next untried source instead of reconnect-looping on it.
     private val triedSourceUrls = mutableSetOf<String>()
+    private var lastSelectedSourceIdx = -1
     private var triedZeroRestart = false
     @Volatile private var userPaused = false
     // Paused by a transient audio-focus loss (call/other app):
@@ -307,6 +311,8 @@ class PlayerActivity : AppCompatActivity() {
     // HW+ uses zero-copy vo=mediacodec_embed; Auto/HW/SW use vo=gpu
     // (OpenGL ES) for full zoom/aspect/subtitle compatibility.
     @Volatile private var mpvVo = "gpu"
+    @Volatile private var mpvDemuxCapMiB = 256
+    @Volatile private var mpvDemuxBackMiB = 16
     @Volatile private var capped4kGen = -1
     @Volatile private var mpvActive = false
     @Volatile private var mpvActiveGen = -1
@@ -1447,29 +1453,54 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun tryNextSource(resumeMs: Long, gen: Int): Boolean {
         if (destroyed || gen != playbackGeneration) return false
-        val nextRow = try {
+        val picked = try {
             val arr = JSONArray(sourcesJson)
-            (0 until arr.length())
-                .mapNotNull { arr.optJSONArray(it) }
-                .firstOrNull { row ->
-                    val url = row.optString(2).trim()
-                    url.isNotBlank() && url !in triedSourceUrls &&
-                        (url.startsWith("http://") || url.startsWith("https://") ||
-                            url.startsWith("rtsp://") ||
-                            url.startsWith("magnet:", ignoreCase = true)) &&
-                        !isLandingPageUrl(url)
+            var curIdx = -1
+            if (lastSelectedSourceIdx in 0 until arr.length()) {
+                val r = arr.optJSONArray(lastSelectedSourceIdx)
+                if (r != null && r.optString(2).trim() == streamUrl.trim()) {
+                    curIdx = lastSelectedSourceIdx
                 }
+            }
+            if (curIdx < 0) {
+                for (i in 0 until arr.length()) {
+                    val r = arr.optJSONArray(i) ?: continue
+                    if (r.optString(2).trim() == streamUrl.trim()) {
+                        curIdx = i
+                        break
+                    }
+                }
+            }
+            val startIdx = if (curIdx >= 0) curIdx + 1 else 0
+            var found: Pair<Int, JSONArray>? = null
+            for (i in startIdx until arr.length()) {
+                val row = arr.optJSONArray(i) ?: continue
+                val url = row.optString(2).trim()
+                if (url.isNotBlank() && url !in triedSourceUrls &&
+                    (url.startsWith("http://") || url.startsWith("https://") ||
+                        url.startsWith("rtsp://") ||
+                        url.startsWith("magnet:", ignoreCase = true)) &&
+                    !isLandingPageUrl(url)
+                ) {
+                    found = i to row
+                    break
+                }
+            }
+            found
         } catch (_: Throwable) {
             null
         } ?: return false
+        val nextIdx = picked.first
+        val nextRow = picked.second
         val nextUrl = nextRow.optString(2).trim()
         val label = nextRow.optString(0).take(60)
         plog(
-            "decision: source failed, next source " +
+            "decision: source failed, next source idx=$nextIdx " +
                 "label=$label source=${PlayerLogs.safeUrl(nextUrl)} resumeMs=$resumeMs",
         )
         triedSourceUrls.add(streamUrl)
         triedSourceUrls.add(nextUrl)
+        lastSelectedSourceIdx = nextIdx
         streamUrl = nextUrl
         streamHeadersJson = nextRow.optJSONObject(4)?.toString().orEmpty()
         markActiveSourceInJson(nextUrl)
@@ -1478,7 +1509,7 @@ class PlayerActivity : AppCompatActivity() {
         triedZeroRestart = false
         lastDurationMs = 0L
         overlayToast("Source failed — trying next source")
-        // Fallback is source-only: same MPV, next source.
+        // Fallback is source-only: same engine, next source below current.
         startPlayback(resumeMs)
         return true
     }
@@ -1577,10 +1608,13 @@ class PlayerActivity : AppCompatActivity() {
         }
 
 
-    // Disk stream-cache dir (MPV cache-on-disk). Deleted
-    // on player exit and cleared stale on MPV start.
+    // Per-instance disk stream-cache dir (MPV cache-on-disk) so a
+    // closing PlayerActivity can never wipe a relaunched session's cache.
+    private val mpvCacheDirName =
+        "mpv-stream-cache-${mpvCacheSeq.incrementAndGet()}-${System.nanoTime()}"
+
     private fun mpvStreamCacheDir(): java.io.File =
-        java.io.File(cacheDir, "mpv-stream-cache")
+        java.io.File(cacheDir, mpvCacheDirName)
 
     private fun ensureMpvLocked(): MPVLib {
         mpv?.let { return it }
@@ -1621,10 +1655,19 @@ class PlayerActivity : AppCompatActivity() {
         // kill-leftover is cleared here on the next start);
         // the shader cache in the same dir rebuilds cheaply
         // under the fast/bilinear profile.
+        cacheDir.listFiles()?.forEach { f ->
+            if (f.isDirectory &&
+                (f.name == "mpv-stream-cache" || f.name.startsWith("mpv-stream-cache-")) &&
+                f.name !in activeMpvCacheDirs
+            ) {
+                runCatching { f.deleteRecursively() }
+            }
+        }
         val streamCacheDir = mpvStreamCacheDir()
         try {
             streamCacheDir.deleteRecursively()
             streamCacheDir.mkdirs()
+            activeMpvCacheDirs.add(mpvCacheDirName)
         } catch (_: Throwable) {
         }
         m.setOptionString("config-dir", filesDir.path)
@@ -1638,7 +1681,8 @@ class PlayerActivity : AppCompatActivity() {
         // (KING log 2026-12-27).
         val dirRc = m.setOptionString("demuxer-cache-dir", streamCacheDir.path)
         if (dirRc != 0) plog("demuxer-cache-dir rejected rc=$dirRc")
-        val diskRc = m.setOptionString("cache-on-disk", "yes")
+        val initLocalProxy = mpvPendingUrl.startsWith("http://127.0.0.1:")
+        val diskRc = m.setOptionString("cache-on-disk", if (initLocalProxy) "no" else "yes")
         if (diskRc != 0) plog("cache-on-disk rejected rc=$diskRc")
         mpvVo = PlayerPrefs.voValue(this)
         val voRc = m.setOptionString("vo", mpvVo)
@@ -2428,6 +2472,10 @@ class PlayerActivity : AppCompatActivity() {
                             mpvPendingUrl = ""
                             val isLocalProxy = u.startsWith("http://127.0.0.1:")
                             applyMpvHeadersLocked(m, isLocalProxy)
+                            // Avoid double-caching local P2P proxy streams on disk.
+                            runCatching {
+                                m.setPropertyString("cache-on-disk", if (isLocalProxy) "no" else "yes")
+                            }
                             // Fast-start probe for local P2P proxy only (normal HTTP streams keep MPV defaults).
                             if (isLocalProxy) {
                                 m.setPropertyString("demuxer-lavf-probesize", "1048576")
@@ -2460,6 +2508,8 @@ class PlayerActivity : AppCompatActivity() {
                             // Shed may have shrunk the ceilings on
                             // the previous title; a fresh load
                             // starts from the normal bank again.
+                            mpvDemuxCapMiB = 256
+                            mpvDemuxBackMiB = 16
                             m.setPropertyString("demuxer-max-bytes", "256MiB")
                             m.setPropertyString("demuxer-max-back-bytes", "16MiB")
                             plog("loadfile source=${PlayerLogs.safeUrl(u)} startSec=$startSec subs=off")
@@ -3680,8 +3730,12 @@ class PlayerActivity : AppCompatActivity() {
                             // and saved a stale resume. Shrinking
                             // the ceilings lets the bank drain as
                             // playback consumes it, no seek.
-                            val ceil = if (pssMb >= 285) "64MiB" else "128MiB"
-                            val back = if (pssMb >= 285) "8MiB" else "16MiB"
+                            val nextCap = minOf(mpvDemuxCapMiB, if (pssMb >= 285) 64 else 128)
+                            val nextBack = minOf(mpvDemuxBackMiB, if (pssMb >= 285) 8 else 16)
+                            mpvDemuxCapMiB = nextCap
+                            mpvDemuxBackMiB = nextBack
+                            val ceil = "${nextCap}MiB"
+                            val back = "${nextBack}MiB"
                             val qSamples = if (pssMb >= 285) "2" else "4"
                             val qBytes = if (pssMb >= 285) "4MiB" else "8MiB"
                             mpvExec { m ->
@@ -4179,12 +4233,15 @@ class PlayerActivity : AppCompatActivity() {
         // LMK at all, so waiting for critical is waiting
         // too long. Re-buffer beats process death.
         if (level >= TRIM_MEMORY_RUNNING_LOW && mpvActive) {
-            // Ceiling shrink, not drop-buffers (its seek reset
-            // position/desynced audio, KING log 2026-12-23).
+            // Ceiling shrink only — never raise a lower cap already set by PSS shed.
+            val nextCap = minOf(mpvDemuxCapMiB, 128)
+            val nextBack = minOf(mpvDemuxBackMiB, 16)
+            mpvDemuxCapMiB = nextCap
+            mpvDemuxBackMiB = nextBack
             mpvExec { m ->
                 try {
-                    m.setPropertyString("demuxer-max-bytes", "128MiB")
-                    m.setPropertyString("demuxer-max-back-bytes", "16MiB")
+                    m.setPropertyString("demuxer-max-bytes", "${nextCap}MiB")
+                    m.setPropertyString("demuxer-max-back-bytes", "${nextBack}MiB")
                 } catch (_: Throwable) {}
             }
         }
@@ -4299,6 +4356,7 @@ class PlayerActivity : AppCompatActivity() {
                 // no cache file is still open.
                 try {
                     mpvStreamCacheDir().deleteRecursively()
+                    activeMpvCacheDirs.remove(mpvCacheDirName)
                     plog("mpv disk cache deleted")
                 } catch (_: Throwable) {
                 }
@@ -4870,7 +4928,7 @@ class PlayerActivity : AppCompatActivity() {
         // surface down to black for the whole fetch).
         userPaused = true
         switchingEpisode = true
-        if (mpvActive) mpvExec { it.setPropertyBoolean("pause", true) }
+        if (mpvActive) engineSetPaused(true)
         isBuffering = true
         showFreezeFrame()
         sendState()
@@ -5133,6 +5191,7 @@ class PlayerActivity : AppCompatActivity() {
                 lastDurationMs = 0L
                     triedSourceUrls.clear()
                 triedSourceUrls.add(chosenUrl)
+                lastSelectedSourceIdx = -1
                 mpvRetryCount = 0
                 mpvRetryAtPosMs = -1L
                 pendingResumeMs = PlayerPrefs.getPositionMs(this, streamKey)
@@ -5196,23 +5255,25 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun httpGetStringOnce(urlStr: String): Pair<String?, Boolean> {
-        var conn: HttpURLConnection? = null
         return try {
-            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 8000
-                readTimeout = 12000
-                requestMethod = "GET"
-                setRequestProperty("Accept", "application/json")
-                setRequestProperty("User-Agent", "StremBox/1.0")
-                instanceFollowRedirects = true
+            val client = DnsSettings.client(this).newBuilder()
+                .connectTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(12, java.util.concurrent.TimeUnit.SECONDS)
+                .build()
+            val req = okhttp3.Request.Builder()
+                .url(urlStr)
+                .header("Accept", "application/json")
+                .header("User-Agent", "StremBox/1.0")
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val code = resp.code
+                if (code !in 200..299) {
+                    return null to (code in 500..504 || code == 408)
+                }
+                resp.body?.string() to false
             }
-            val code = conn.responseCode
-            if (code !in 200..299) return null to (code in 500..504 || code == 408)
-            BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() } to false
         } catch (_: Throwable) {
             null to true
-        } finally {
-            try { conn?.disconnect() } catch (_: Throwable) {}
         }
     }
 
@@ -5225,6 +5286,7 @@ class PlayerActivity : AppCompatActivity() {
             val resume = captureCurrentPosition()
             plog("source switch label=${row.optString(0).take(60)} source=${PlayerLogs.safeUrl(nextUrl)} resumeMs=$resume")
             streamUrl = nextUrl
+            lastSelectedSourceIdx = idx
             streamHeadersJson = row.optJSONObject(4)?.toString().orEmpty()
             markActiveSourceInJson(nextUrl)
             // Last link is saved when the source actually
@@ -5250,7 +5312,7 @@ class PlayerActivity : AppCompatActivity() {
                     try {
                         if (destroyed || userPaused || switchGen != playbackGeneration || torrentWaitingMeta) return@postDelayed
                         plog("source switch force play delay=$delayMs")
-                        if (mpvActive) mpvExec { it.setPropertyBoolean("pause", false) }
+                        if (mpvActive) engineSetPaused(false)
                         sendState()
                     } catch (t: Throwable) {
                         playerErrorToast("source", t)

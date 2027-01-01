@@ -5888,7 +5888,14 @@ function openDnsPicker() {
   // times one DoH lookup per provider in parallel; poll
   // the results and re-kick a round every 3s while the
   // sheet is in the DOM, stop when it leaves.
+  let pingPoll = null;
+  let pingKick = null;
+  const stopPings = () => {
+    if (pingPoll) { clearInterval(pingPoll); pingPoll = null; }
+    if (pingKick) { clearInterval(pingKick); pingKick = null; }
+  };
   const paintPings = () => {
+    if (!document.body.contains(layer)) { stopPings(); return; }
     let pings = {};
     try { pings = JSON.parse(native?.getDnsPings?.() || '{}'); } catch (_) {}
     $$('[data-dns-ping]', layer).forEach((el) => {
@@ -5899,11 +5906,9 @@ function openDnsPicker() {
     });
   };
   try { native?.startDnsPing?.(); } catch (_) {}
-  const pingPoll = setInterval(paintPings, 500);
-  const pingKick = setInterval(() => {
-    if (!document.body.contains(layer)) {
-      clearInterval(pingPoll); clearInterval(pingKick); return;
-    }
+  pingPoll = setInterval(paintPings, 500);
+  pingKick = setInterval(() => {
+    if (!document.body.contains(layer)) { stopPings(); return; }
     try { native?.startDnsPing?.(); } catch (_) {}
   }, 3000);
   paintPings();

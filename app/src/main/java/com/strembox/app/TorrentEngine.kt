@@ -597,8 +597,28 @@ object TorrentEngine {
         }
     }
 
+    private fun isClientGone(socket: Socket): Boolean {
+        if (socket.isClosed || socket.isInputShutdown || socket.isOutputShutdown) return true
+        return try {
+            val prev = socket.soTimeout
+            socket.soTimeout = 1
+            try {
+                socket.getInputStream().read() == -1
+            } finally {
+                runCatching { socket.soTimeout = prev }
+            }
+        } catch (_: java.net.SocketTimeoutException) {
+            false
+        } catch (_: java.io.IOException) {
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     private fun waitForPiece(task: TorrentTask, socket: Socket, file: File, pieceIdx: Int): Boolean {
         var lastBump = 0L
+        var lastConnCheck = 0L
         while (task.gen == activeGen && task.active.get() && !socket.isClosed) {
             var hasPiece = false
             val now = System.currentTimeMillis()
@@ -620,6 +640,10 @@ object TorrentEngine {
                 smLock.readLock().unlock()
             }
             if (hasPiece && file.isFile) return true
+            if (now - lastConnCheck >= 500L) {
+                lastConnCheck = now
+                if (isClientGone(socket)) return false
+            }
             Thread.sleep(60L)
         }
         return false

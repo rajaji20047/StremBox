@@ -71,7 +71,11 @@ object PlayerLogs {
                         it.className.startsWith(
                             "com.strembox.app.PlayerActivity") ||
                             it.className.startsWith(
-                                "com.strembox.app.NativePlayerOverlay")
+                                "com.strembox.app.NativePlayerOverlay") ||
+                            it.className.startsWith(
+                                "com.strembox.app.ExoEngine") ||
+                            it.className.startsWith(
+                                "com.strembox.app.PlayerKeepAliveService")
                     }
                     if (fromPlayer) log("CRASH", msg)
                     else AppLogs.log("CRASH", msg)

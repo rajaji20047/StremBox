@@ -105,6 +105,8 @@ class MainActivity : AppCompatActivity() {
     // so the next diag line proves it took.
     private var batteryPrompted = false
 
+    private fun batteryPrefs() = getSharedPreferences("strembox_prefs", MODE_PRIVATE)
+
     private fun batteryExempt(): Boolean = try {
         (getSystemService(Context.POWER_SERVICE) as PowerManager)
             .isIgnoringBatteryOptimizations(packageName)
@@ -125,7 +127,12 @@ class MainActivity : AppCompatActivity() {
         val exempt = batteryExempt()
         AppLogs.log("APP", "batteryExempt=$exempt")
         batteryPrompted = true
-        if (exempt) return
+        if (exempt) {
+            batteryPrefs().edit().putBoolean("battery_prompted", true).apply()
+            return
+        }
+        if (batteryPrefs().getBoolean("battery_prompted", false)) return
+        batteryPrefs().edit().putBoolean("battery_prompted", true).apply()
         val ok = runCatching {
             startActivity(
                 Intent(
@@ -1071,7 +1078,7 @@ class MainActivity : AppCompatActivity() {
                 results.length() + " ms=" +
                 (System.currentTimeMillis() - probeStartedAt))
             runOnUiThread {
-                if (::webView.isInitialized) {
+                if (!isDestroyed && ::webView.isInitialized && !homeRendererDead) {
                     webView.evaluateJavascript(
                         "window.__probeLinksResult&&window.__probeLinksResult(" +
                             "${JSONObject.quote(requestId)}," +
@@ -1301,11 +1308,13 @@ class MainActivity : AppCompatActivity() {
             Cs3Host.attach(this@MainActivity)
             Cs3Host.call(this@MainActivity, requestId, json) { id, out ->
                 runOnUiThread {
-                    webView.evaluateJavascript(
-                        "window.__cs3Result&&window.__cs3Result(" +
-                            JSONObject.quote(id) + "," + JSONObject.quote(out) + ")",
-                        null,
-                    )
+                    if (!isDestroyed && ::webView.isInitialized && !homeRendererDead) {
+                        webView.evaluateJavascript(
+                            "window.__cs3Result&&window.__cs3Result(" +
+                                JSONObject.quote(id) + "," + JSONObject.quote(out) + ")",
+                            null,
+                        )
+                    }
                 }
             }
         }

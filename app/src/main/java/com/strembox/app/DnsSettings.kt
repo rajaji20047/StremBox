@@ -83,14 +83,9 @@ object DnsSettings {
     private const val KEY_PROVIDER = "dnsProvider"
     const val DEFAULT_ID = "cloudflare"
 
-    // Multi-process + commit like PlayerPrefs: the player
-    // process builds its own CS3 client for episode-switch
-    // fetches and must read the same pick the home process
-    // saved, not a stale per-process cache.
-    @Suppress("DEPRECATION")
     private fun prefs(ctx: Context) = ctx.getSharedPreferences(
         PREFS_NAME,
-        Context.MODE_PRIVATE or Context.MODE_MULTI_PROCESS,
+        Context.MODE_PRIVATE,
     )
 
     fun currentId(ctx: Context): String {
@@ -130,6 +125,10 @@ object DnsSettings {
             .put("current", cur)
             .put("providers", arr)
             .toString()
+    }
+
+    private val dnsPool = java.util.concurrent.Executors.newFixedThreadPool(16) { r ->
+        Thread(r, "dns-hedge").apply { isDaemon = true }
     }
 
     private var cachedDnsId: String? = null
@@ -211,8 +210,7 @@ object DnsSettings {
             object : Dns {
                 private val cache =
                     java.util.concurrent.ConcurrentHashMap<String, DnsCacheEntry>()
-                private val locks =
-                    java.util.concurrent.ConcurrentHashMap<String, Any>()
+                private val lockStripes = Array(64) { Any() }
 
                 private fun raceLookup(hostname: String): List<InetAddress>? {
                     val result =
@@ -221,7 +219,7 @@ object DnsSettings {
                     val hedgeStarted =
                         java.util.concurrent.atomic.AtomicBoolean(false)
                     fun spawn(dns: Dns, onFail: () -> Unit = {}) {
-                        Thread {
+                        dnsPool.execute {
                             val r = runCatching { dns.lookup(hostname) }
                                 .getOrNull()?.takeIf { it.isNotEmpty() }
                             if (r != null) {
@@ -231,10 +229,6 @@ object DnsSettings {
                             } else {
                                 onFail()
                             }
-                        }.apply {
-                            isDaemon = true
-                            name = "dns-hedge"
-                            start()
                         }
                     }
                     fun startHedge() {
@@ -255,7 +249,7 @@ object DnsSettings {
                     cache[hostname]?.let {
                         if (now - it.atMs < it.ttlMs) return it.addrs
                     }
-                    val lock = locks.computeIfAbsent(hostname) { Any() }
+                    val lock = lockStripes[(hostname.hashCode() and 0x7fffffff) % lockStripes.size]
                     synchronized(lock) {
                         val again = System.currentTimeMillis()
                         cache[hostname]?.let {
@@ -372,30 +366,39 @@ object DnsSettings {
         val pending = java.util.concurrent.atomic.AtomicInteger(providers.size)
         for (p in providers) {
             Thread {
-                val dns = pingClients.computeIfAbsent(p.id) {
-                    if (p.dohUrl == null) Dns.SYSTEM else DnsOverHttps.Builder()
-                        .client(
-                            OkHttpClient.Builder()
-                                .connectTimeout(3, TimeUnit.SECONDS)
-                                .readTimeout(3, TimeUnit.SECONDS)
-                                .connectionPool(
-                                    okhttp3.ConnectionPool(2, 5, TimeUnit.MINUTES),
+                try {
+                    val dns = runCatching {
+                        pingClients.computeIfAbsent(p.id) {
+                            if (p.dohUrl == null) Dns.SYSTEM else DnsOverHttps.Builder()
+                                .client(
+                                    OkHttpClient.Builder()
+                                        .connectTimeout(3, TimeUnit.SECONDS)
+                                        .readTimeout(3, TimeUnit.SECONDS)
+                                        .connectionPool(
+                                            okhttp3.ConnectionPool(2, 5, TimeUnit.MINUTES),
+                                        )
+                                        .build(),
                                 )
-                                .build(),
-                        )
-                        .url(p.dohUrl.toHttpUrl())
-                        .bootstrapDnsHosts(
-                            p.bootstrap.map { InetAddress.getByName(it) },
-                        )
-                        .includeIPv6(false)
-                        .build()
+                                .url(p.dohUrl.toHttpUrl())
+                                .bootstrapDnsHosts(
+                                    p.bootstrap.map { InetAddress.getByName(it) },
+                                )
+                                .includeIPv6(false)
+                                .build()
+                        }
+                    }.getOrNull()
+                    if (dns == null) {
+                        pingResults[p.id] = -1L
+                    } else {
+                        val t0 = System.nanoTime()
+                        val ok = runCatching { dns.lookup("example.com") }
+                            .getOrNull()?.isNotEmpty() == true
+                        pingResults[p.id] =
+                            if (ok) (System.nanoTime() - t0) / 1_000_000 else -1L
+                    }
+                } finally {
+                    if (pending.decrementAndGet() == 0) pingRunning = false
                 }
-                val t0 = System.nanoTime()
-                val ok = runCatching { dns.lookup("example.com") }
-                    .getOrNull()?.isNotEmpty() == true
-                pingResults[p.id] =
-                    if (ok) (System.nanoTime() - t0) / 1_000_000 else -1L
-                if (pending.decrementAndGet() == 0) pingRunning = false
             }.apply { isDaemon = true; name = "dns-ping"; start() }
         }
     }

@@ -121,6 +121,7 @@ object Cs3Host {
     // switch can cancel the stale ones (titles browsed
     // earlier) instead of only prefetch-flagged loads.
     private val activeDetailJobs = ConcurrentHashMap.newKeySet<ActiveLink>()
+    private val activeCatalogJobs = ConcurrentHashMap.newKeySet<ActiveLink>()
     private val loaded = linkedMapOf<String, Loaded>()
     private val loadLocks = ConcurrentHashMap<String, Any>()
     @Volatile private var hostReady = false
@@ -193,6 +194,12 @@ object Cs3Host {
             it.done.complete(Unit)
             runCatching { it.job.cancel() }
         }
+        val catJobs = activeCatalogJobs.toList()
+        activeCatalogJobs.clear()
+        catJobs.forEach {
+            it.done.complete(Unit)
+            runCatching { it.job.cancel() }
+        }
         runCatching { app.baseClient.dispatcher.cancelAll() }
         // Plugin installs too: bump the generation so a
         // queued install never starts and a running one's
@@ -252,13 +259,13 @@ object Cs3Host {
     fun adultEnabled(ctx: Context): Boolean =
         ctx.getSharedPreferences(
             "cs3_settings",
-            Context.MODE_PRIVATE or Context.MODE_MULTI_PROCESS,
+            Context.MODE_PRIVATE,
         ).getBoolean("adult_content", false)
 
     fun setAdultEnabled(ctx: Context, on: Boolean) {
         ctx.getSharedPreferences(
             "cs3_settings",
-            Context.MODE_PRIVATE or Context.MODE_MULTI_PROCESS,
+            Context.MODE_PRIVATE,
         ).edit().putBoolean("adult_content", on).commit()
         AppLogs.log("SETTINGS", "adult content=" + if (on) "on" else "off")
         applyAdultSetting(ctx)
@@ -993,6 +1000,7 @@ object Cs3Host {
             // nothing for a minute or more. The final reply
             // below still carries the complete set.
             val emitLock = Any()
+            val mainPageReturned = java.util.concurrent.atomic.AtomicBoolean(false)
             // Final rows in the provider's section order, not
             // landing order: parallel sections used to shuffle
             // the catalog rows on every load.
@@ -1003,6 +1011,7 @@ object Cs3Host {
                 resp: com.lagradost.cloudstream3.HomePageResponse?,
             ) {
                 resp ?: return
+                if (mainPageReturned.get()) return
                 val chunk = JSONArray()
                 resp.items.forEach { list ->
                     val items = JSONArray()
@@ -1015,6 +1024,7 @@ object Cs3Host {
                 }
                 if (chunk.length() == 0) return
                 synchronized(emitLock) {
+                    if (mainPageReturned.get()) return
                     val slot = landedRows[index]
                         ?: mutableListOf<JSONObject>().also { landedRows[index] = it }
                     for (i in 0 until chunk.length()) {
@@ -1028,10 +1038,11 @@ object Cs3Host {
                     }
                 }
             }
-            runBlocking {
+            val done = CompletableDeferred<Unit>()
+            val job = linkScope.launch {
                 if (api.sequentialMainPage) {
                     for ((index, data) in targets.withIndex()) {
-                        if (System.currentTimeMillis() > deadline) break
+                        if (System.currentTimeMillis() > deadline || mainPageReturned.get()) break
                         val request = if (data == null) MainPageRequest("", "", false)
                             else MainPageRequest(data.name, data.data, data.horizontalImages)
                         val resp = runCatching {
@@ -1050,9 +1061,9 @@ object Cs3Host {
                         }
                     }
                 } else {
-                    // Sections that have not landed by the deadline
-                    // are dropped; landed rows already streamed live
-                    // and still return in the final reply.
+                    // Detached on Dispatchers.IO so sections genuinely run
+                    // in parallel (capped by Semaphore(4)) and a blocking
+                    // plugin scrape cannot trap catalogIo past the deadline.
                     withTimeoutOrNull(remainingMs()) {
                         coroutineScope {
                             val gate = kotlinx.coroutines.sync.Semaphore(4)
@@ -1060,6 +1071,7 @@ object Cs3Host {
                                 async {
                                     gate.acquire()
                                     try {
+                                        if (mainPageReturned.get()) return@async
                                         val request = if (data == null) {
                                             MainPageRequest("", "", false)
                                         } else {
@@ -1083,11 +1095,30 @@ object Cs3Host {
                     }
                 }
             }
-            for (slot in landedRows) {
-                slot?.forEach { rows.put(it) }
+            job.invokeOnCompletion { done.complete(Unit) }
+            val catEntry = ActiveLink(job, done)
+            activeCatalogJobs.add(catEntry)
+            try {
+                val finished = runBlocking {
+                    withTimeoutOrNull(remainingMs() + 500L) {
+                        done.await()
+                        true
+                    } ?: false
+                }
+                if (!finished || !job.isCompleted) job.cancel()
+            } finally {
+                mainPageReturned.set(true)
+                activeCatalogJobs.remove(catEntry)
+            }
+            val totalItems: Int
+            synchronized(emitLock) {
+                totalItems = itemCount
+                for (slot in landedRows) {
+                    slot?.forEach { rows.put(it) }
+                }
             }
             AppLogs.log("CS3", "mainPage " + api.name + " page=" + page +
-                " rows=" + rows.length() + " items=" + itemCount +
+                " rows=" + rows.length() + " items=" + totalItems +
                 " ms=" + (System.currentTimeMillis() - startedAt))
             // If every section fails/is empty, return an error so JS
             // takes the retry + cache path and no empty catalog shows.
@@ -1121,29 +1152,44 @@ object Cs3Host {
         val paged = overridesSearch(api, "search", 3)
         val plain = overridesSearch(api, "search", 2)
         val quick = overridesSearch(api, "quickSearch", 2)
-        val results = runBlocking {
-            withTimeout(budget) {
-                // Paged first when the provider implements it (the
-                // current entry point); plain search next; a
-                // quick-search-only provider last. Fall through
-                // only to entry points the provider really
-                // overrides, so a genuine no-result answer does
-                // not scrape the site twice through the base
-                // class delegation.
-                var found: List<SearchResponse>? = null
-                if (paged) found = api.search(query, 1)?.items
-                if (found.isNullOrEmpty() && plain) {
-                    found = api.search(query) ?: found
-                }
-                if (found.isNullOrEmpty() && quick) {
-                    found = api.quickSearch(query) ?: found
-                }
-                if (found == null && !paged && !plain && !quick) {
-                    found = api.search(query)
-                }
-                found
+        val resultRef = java.util.concurrent.atomic.AtomicReference<Result<List<SearchResponse>>?>(null)
+        val done = CompletableDeferred<Unit>()
+        val job = linkScope.launch {
+            val res = try {
+                Result.success(
+                    withTimeout(budget) {
+                        var found: List<SearchResponse>? = null
+                        if (paged) found = api.search(query, 1)?.items
+                        if (found.isNullOrEmpty() && plain) {
+                            found = api.search(query) ?: found
+                        }
+                        if (found.isNullOrEmpty() && quick) {
+                            found = api.quickSearch(query) ?: found
+                        }
+                        if (found == null && !paged && !plain && !quick) {
+                            found = api.search(query)
+                        }
+                        found ?: emptyList()
+                    },
+                )
+            } catch (e: CancellationException) {
+                Result.failure(e)
+            } catch (t: Throwable) {
+                Result.failure(t)
             }
-        } ?: emptyList()
+            resultRef.set(res)
+            done.complete(Unit)
+        }
+        job.invokeOnCompletion { done.complete(Unit) }
+        runBlocking {
+            withTimeoutOrNull(budget + 500L) { done.await() }
+        }
+        val r = resultRef.get()
+        if (r == null) {
+            job.cancel()
+            error("Search timed out")
+        }
+        val results = r.getOrThrow()
         val items = JSONArray()
         results.forEach { items.put(itemJson(it, req.getString("id"), api.name)) }
         AppLogs.log("CS3", "search " + api.name + " items=" + items.length() +
