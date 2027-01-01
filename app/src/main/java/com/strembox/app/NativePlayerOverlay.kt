@@ -211,7 +211,7 @@ class NativePlayerOverlay(
 
     // Runnables
     private val autoHideRun = Runnable {
-        if (!released && !isPaused && !panelOpen && !draggingSeek && !screenLocked) {
+        if (!released && !isPaused && !panelOpen && !draggingSeek && !screenLocked && !holdSpeedActive) {
             setControlsVisible(false)
         }
     }
@@ -230,6 +230,8 @@ class NativePlayerOverlay(
     private var startVol = 50f
     private var isPinching = false
     private var waitPinchLift = false
+    private var holdSpeedActive = false
+    private var holdPrevRate = 1.0
     private var lastFocusX = 0f
     private var lastFocusY = 0f
     private var logoPulseAnim: ObjectAnimator? = null
@@ -826,7 +828,9 @@ class NativePlayerOverlay(
         isPaused = st.optBoolean("paused", isPaused)
         isWaiting = st.optBoolean("wait", isWaiting)
         hasStarted = st.optBoolean("started", hasStarted)
-        playbackRate = st.optDouble("rate", playbackRate).coerceIn(0.25, 3.0)
+        if (!holdSpeedActive) {
+            playbackRate = st.optDouble("rate", playbackRate).coerceIn(0.25, 3.0)
+        }
         isMuted = st.optBoolean("muted", isMuted)
         volumeGainLabel = st.optString("volumeGain", volumeGainLabel)
         volGainView.text = volumeGainLabel
@@ -966,6 +970,7 @@ class NativePlayerOverlay(
         inPip = pip
         visibility = if (pip) View.GONE else View.VISIBLE
         if (pip) {
+            endHoldSpeed()
             mainHandler.removeCallbacks(autoHideRun)
             if (panelOpen) closePanel()
         } else {
@@ -980,6 +985,7 @@ class NativePlayerOverlay(
 
     fun release() {
         if (released) return
+        endHoldSpeed()
         released = true
         mainHandler.removeCallbacksAndMessages(null)
         stopLogoPulse()
@@ -1020,9 +1026,22 @@ class NativePlayerOverlay(
         }
     }
 
+    private fun endHoldSpeed() {
+        if (!holdSpeedActive) return
+        val restore = holdPrevRate
+        holdSpeedActive = false
+        playbackRate = restore
+        syncSpeedLabel()
+        mainHandler.removeCallbacks(hideGestureRun)
+        fadeOut(gesturePill, 110L)
+        if (!released) onCommand("rate", restore)
+        scheduleAutoHide()
+    }
+
     private fun setLocked(locked: Boolean) {
         screenLocked = locked
         if (locked) {
+            endHoldSpeed()
             closePanel()
             controlsShown = false
             fadeOut(controlsLayer, 140L)
@@ -1278,12 +1297,37 @@ class NativePlayerOverlay(
                 }
                 return true
             }
+
+            override fun onLongPress(e: MotionEvent) {
+                if (released || inPip || screenLocked || panelOpen || isPinching ||
+                    dragMode != 0 || isPaused || isWaiting || !hasStarted ||
+                    playbackRate >= 1.99
+                ) return
+                holdPrevRate = playbackRate
+                holdSpeedActive = true
+                dragMode = 0
+                mainHandler.removeCallbacks(autoHideRun)
+                mainHandler.removeCallbacks(hideGestureRun)
+                runCatching {
+                    touchLayer.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                }
+                gesturePill.text = "2× »"
+                fadeIn(gesturePill, 90L)
+                onCommand("rate", 2.0)
+            }
         })
 
         touchLayer.setOnTouchListener { _, ev ->
-            if (panelOpen) return@setOnTouchListener false
+            if (panelOpen) {
+                endHoldSpeed()
+                return@setOnTouchListener false
+            }
+            if (ev.actionMasked == MotionEvent.ACTION_DOWN && holdSpeedActive) {
+                endHoldSpeed()
+            }
             scaleDetector.onTouchEvent(ev)
             if (ev.pointerCount >= 2 || isPinching) {
+                endHoldSpeed()
                 waitPinchLift = true
                 dragMode = 0
                 draggingSeek = false
@@ -1293,6 +1337,12 @@ class NativePlayerOverlay(
                 if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
                     waitPinchLift = false
                     dragMode = 0
+                }
+                return@setOnTouchListener true
+            }
+            if (holdSpeedActive) {
+                if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
+                    endHoldSpeed()
                 }
                 return@setOnTouchListener true
             }
@@ -1398,6 +1448,7 @@ class NativePlayerOverlay(
     private var delayValueView: TextView? = null
 
     private fun openPanel(id: String, from: String = "") {
+        endHoldSpeed()
         activePane = id
         prevPane = from
         panelOpen = true
