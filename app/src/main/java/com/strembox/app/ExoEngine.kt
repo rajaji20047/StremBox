@@ -130,6 +130,49 @@ class ExoEngine(
     @Volatile private var snapDurationMs = -1L
     @Volatile private var snapPlayWhenReady = false
 
+    // Live network download speed for the loading mini-indicator.
+    private val rxBytes = java.util.concurrent.atomic.AtomicLong(0L)
+    private var lastSpeedBytes = 0L
+    private var lastSpeedAtMs = 0L
+    @Volatile private var snapSpeedBps = 0L
+    private val transferListener = object : androidx.media3.datasource.TransferListener {
+        override fun onTransferInitializing(
+            source: DataSource,
+            dataSpec: DataSpec,
+            isNetwork: Boolean,
+        ) = Unit
+
+        override fun onTransferStart(
+            source: DataSource,
+            dataSpec: DataSpec,
+            isNetwork: Boolean,
+        ) = Unit
+
+        override fun onBytesTransferred(
+            source: DataSource,
+            dataSpec: DataSpec,
+            isNetwork: Boolean,
+            bytesTransferred: Int,
+        ) {
+            if (isNetwork && bytesTransferred > 0) {
+                rxBytes.addAndGet(bytesTransferred.toLong())
+            }
+        }
+
+        override fun onTransferEnd(
+            source: DataSource,
+            dataSpec: DataSpec,
+            isNetwork: Boolean,
+        ) = Unit
+    }
+
+    private fun resetSpeed() {
+        rxBytes.set(0L)
+        lastSpeedBytes = 0L
+        lastSpeedAtMs = 0L
+        snapSpeedBps = 0L
+    }
+
     // Seek-stable extractors (KING 2026-12-27, MPV seek
     // benchmark): MPV/FFmpeg seeks almost anything because
     // it estimates byte offsets when an index is missing.
@@ -496,6 +539,7 @@ class ExoEngine(
         externalSubs: List<Triple<String, String, String>>,
     ) {
         estimateSeekActive = false
+        resetSpeed()
         cancelPrefetch()
         val exo = ensurePlayer(swDecoder)
         // MPV network-timeout=20 benchmark: a dead seek
@@ -516,6 +560,7 @@ class ExoEngine(
         val httpFactory = OkHttpDataSource.Factory(httpClient)
             .setUserAgent(userAgent)
             .setDefaultRequestProperties(headers)
+            .setTransferListener(transferListener)
         val upstreamFactory = DefaultDataSource.Factory(ctx, httpFactory)
         // Disk cache for progressive remote sources only (skip adaptive
         // playlists and local torrent loopback proxies to avoid double caching).
@@ -834,6 +879,26 @@ class ExoEngine(
         return snapBufferedMs
     }
 
+    fun speedBps(): Long {
+        if (player == null) return 0L
+        val now = android.os.SystemClock.elapsedRealtime()
+        val total = rxBytes.get()
+        if (lastSpeedAtMs == 0L) {
+            lastSpeedAtMs = now
+            lastSpeedBytes = total
+            return snapSpeedBps
+        }
+        val dt = now - lastSpeedAtMs
+        if (dt >= 400L) {
+            val delta = (total - lastSpeedBytes).coerceAtLeast(0L)
+            val inst = (delta * 1000L) / dt
+            snapSpeedBps = if (snapSpeedBps <= 0L) inst else (snapSpeedBps * 3L + inst * 7L) / 10L
+            lastSpeedBytes = total
+            lastSpeedAtMs = now
+        }
+        return snapSpeedBps
+    }
+
     fun playbackState(): Int = player?.playbackState ?: Player.STATE_IDLE
 
     // Whether the extractor produced a seek map for this
@@ -884,6 +949,7 @@ class ExoEngine(
 
     fun stop() {
         cancelPrefetch()
+        resetSpeed()
         val exo = player ?: return
         exo.stop()
         exo.clearMediaItems()

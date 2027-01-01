@@ -106,6 +106,7 @@ object TorrentEngine {
     @Volatile private var activeTask: TorrentTask? = null
     @Volatile private var activeMagnet = ""
     @Volatile private var activeHttpUrl = ""
+    @Volatile private var lastDownloadRateBps = 0L
     private val proxyReady = AtomicBoolean(false)
 
     private val cleanupExec = Executors.newSingleThreadExecutor { r ->
@@ -119,6 +120,9 @@ object TorrentEngine {
 
     fun activeProxyUrlFor(magnet: String): String? =
         if (activeMagnet == magnet && activeHttpUrl.isNotBlank() && proxyReady.get()) activeHttpUrl else null
+
+    fun activeDownloadRateBps(): Long =
+        if (activeTask?.active?.get() == true) lastDownloadRateBps else 0L
 
     fun start(
         ctx: Context,
@@ -281,7 +285,9 @@ object TorrentEngine {
                                 if (st != null) {
                                     peers = st.numPeers()
                                     seeds = st.numSeeds()
-                                    rateKb = st.downloadPayloadRate() / 1024
+                                    val rateBps = st.downloadPayloadRate().toLong().coerceAtLeast(0L)
+                                    lastDownloadRateBps = rateBps
+                                    rateKb = (rateBps / 1024L).toInt()
                                     stateName = st.state()?.name.orEmpty()
                                     gotStatus = true
                                 }
@@ -712,6 +718,7 @@ object TorrentEngine {
 
     private fun detachTask(task: TorrentTask, keepSession: Boolean) {
         task.active.set(false)
+        lastDownloadRateBps = 0L
         runCatching { task.serverSocket?.close() }
         task.serverSocket = null
         runCatching { task.proxyPool?.shutdownNow() }
@@ -745,6 +752,7 @@ object TorrentEngine {
         proxyReady.set(false)
         activeMagnet = ""
         activeHttpUrl = ""
+        lastDownloadRateBps = 0L
         cleanupExec.execute {
             val task: TorrentTask?
             synchronized(lifecycleLock) {

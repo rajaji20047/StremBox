@@ -156,6 +156,9 @@ class NativePlayerOverlay(
     private val loadingLogoView: ImageView
     private val loadingFallbackRow: LinearLayout
     private val appLogoView: ImageView
+    private val netSpeedPill: TextView
+    private var speedBps = 0L
+    private var bufAheadSec = 0.0
     private val controlsLayer: FrameLayout
     private val topBar: LinearLayout
     private val captionView: TextView
@@ -293,6 +296,20 @@ class NativePlayerOverlay(
         loadingLayer.addView(loadingFallbackRow, LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER,
         ))
+        netSpeedPill = TextView(context).apply {
+            text = "0 KB/s · 0s buf"
+            setTextColor(Color.parseColor("#B8B8C0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            fontFeatureSettings = "tnum"
+            setPadding(dp(10), dp(3), dp(10), dp(3))
+            gravity = Gravity.CENTER
+            background = pillBg(Color.parseColor("#AA141418"), Color.parseColor("#26FFFFFF"), 999f)
+            visibility = View.GONE
+        }
+        loadingLayer.addView(netSpeedPill, LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER,
+        ).apply { topMargin = dp(72) })
         addView(loadingLayer, fullParams())
 
         // 2. Main controls group
@@ -782,6 +799,8 @@ class NativePlayerOverlay(
         zoomScale = cfg.optDouble("zoom", 1.0).toFloat().coerceIn(1f, 3f)
         panXFrac = cfg.optDouble("panX", 0.0).toFloat()
         panYFrac = cfg.optDouble("panY", 0.0).toFloat()
+        speedBps = 0L
+        bufAheadSec = 0.0
         captionView.text = streamTitle
         loadLogoIfNeeded(streamLogo)
         syncDecoderLabel()
@@ -832,6 +851,8 @@ class NativePlayerOverlay(
             timingStep = tm.optDouble("step", 0.5)
             subDelaySec = tm.optDouble("value", subDelaySec)
         }
+        speedBps = st.optLong("speedBps", speedBps).coerceAtLeast(0L)
+        bufAheadSec = st.optDouble("bufAheadSec", bufAheadSec).coerceAtLeast(0.0)
 
         syncCenterAndLoading()
         syncPlayIcon()
@@ -873,9 +894,30 @@ class NativePlayerOverlay(
             val fallback = !titleLogoReady
             loadingInner.visibility = if (fallback) View.GONE else View.VISIBLE
             loadingFallbackRow.visibility = if (fallback) View.VISIBLE else View.GONE
+            if (!isWaiting || reloadPill.visibility == View.VISIBLE) {
+                netSpeedPill.visibility = View.GONE
+            } else {
+                val speedTxt = when {
+                    speedBps >= 1_048_576L ->
+                        String.format(Locale.US, "%.1f MB/s", speedBps / 1_048_576.0)
+                    speedBps >= 1_024L -> "${speedBps / 1_024L} KB/s"
+                    else -> "0 KB/s"
+                }
+                netSpeedPill.text = "$speedTxt · ${bufAheadSec.roundToInt()}s buf"
+                netSpeedPill.setTextColor(
+                    when {
+                        speedBps >= 1_500_000L -> Color.parseColor("#6EE7B7")
+                        speedBps >= 300_000L -> Color.parseColor("#FCD34D")
+                        speedBps > 0L -> Color.parseColor("#FCA5A5")
+                        else -> Color.parseColor("#B8B8C0")
+                    },
+                )
+                netSpeedPill.visibility = View.VISIBLE
+            }
             startLogoPulse()
         } else {
             stopLogoPulse()
+            netSpeedPill.visibility = View.GONE
             loadingLayer.visibility = View.GONE
         }
         bufferSpinner.visibility = View.GONE
@@ -885,6 +927,7 @@ class NativePlayerOverlay(
     fun showReload() {
         if (released || inPip) return
         reloadPill.visibility = View.VISIBLE
+        netSpeedPill.visibility = View.GONE
         setControlsVisible(true)
     }
 

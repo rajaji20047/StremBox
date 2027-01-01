@@ -329,6 +329,7 @@ class PlayerActivity : AppCompatActivity() {
     @Volatile private var mpvDisplayH = 0
     @Volatile private var mpvVideoRotation = 0
     @Volatile private var mpvCacheTimeMs = 0L
+    @Volatile private var netSpeedBps = 0L
     @Volatile private var mpvPendingUrl = ""
     @Volatile private var mpvLastErrorLog: String? = null
     private var mpvAudioTracks: List<MpvTrackChoice> = emptyList()
@@ -1120,6 +1121,7 @@ class PlayerActivity : AppCompatActivity() {
                 lastPositionMs = safeSeek
                 lastDurationMs = 0L
                 mpvCacheTimeMs = 0L
+                netSpeedBps = 0L
                 isBuffering = true
                 hasReportedStart = false
                 chapters = emptyList()
@@ -1205,6 +1207,7 @@ class PlayerActivity : AppCompatActivity() {
         // 2026-12-23 17:20).
         lastDurationMs = 0L
         mpvCacheTimeMs = 0L
+        netSpeedBps = 0L
         // Preserve pause across source switches and reconnects,
         // like normal players. A fresh title/episode sets
         // userPaused=false before calling this.
@@ -1248,6 +1251,7 @@ class PlayerActivity : AppCompatActivity() {
         seekPendingTargetMs = -1L
         mpvStartTimeApplied = false
         mpvHwdecCurrent = null
+        netSpeedBps = 0L
         if (hadMpv) {
             // Stop, vo=null + force-window=no, detach once. The
             // MPV instance itself stays alive for the next load
@@ -1895,6 +1899,7 @@ class PlayerActivity : AppCompatActivity() {
             "duration" to MPVLib.MpvFormat.MPV_FORMAT_DOUBLE,
             "time-pos" to MPVLib.MpvFormat.MPV_FORMAT_DOUBLE,
             "demuxer-cache-time" to MPVLib.MpvFormat.MPV_FORMAT_DOUBLE,
+            "cache-speed" to MPVLib.MpvFormat.MPV_FORMAT_INT64,
             "hwdec-current" to MPVLib.MpvFormat.MPV_FORMAT_STRING,
             "video-codec" to MPVLib.MpvFormat.MPV_FORMAT_STRING,
             "audio-codec" to MPVLib.MpvFormat.MPV_FORMAT_STRING,
@@ -2118,6 +2123,10 @@ class PlayerActivity : AppCompatActivity() {
         override fun eventProperty(property: String, value: Long) {
             if (property == "track-list/count" && mpvActive && mpvFileLoaded) {
                 refreshMpvTracks()
+                return
+            }
+            if (property == "cache-speed") {
+                netSpeedBps = value.coerceAtLeast(0L)
                 return
             }
             if (property == "cache-buffering-state") {
@@ -3995,6 +4004,18 @@ class PlayerActivity : AppCompatActivity() {
             )
             .put("started", mpvFirstFrameRendered)
             .put("sourceIndex", activeSourceIndex())
+            .put(
+                "speedBps",
+                when {
+                    torrentWaitingMeta || activeTorrentHttpUrl != null -> TorrentEngine.activeDownloadRateBps()
+                    engineExo -> exo?.speedBps() ?: 0L
+                    else -> netSpeedBps
+                },
+            )
+            .put(
+                "bufAheadSec",
+                if (mpvCacheTimeMs > posMs) (mpvCacheTimeMs - posMs) / 1000.0 else 0.0,
+            )
         overlayUpdateState(obj)
     }
 
