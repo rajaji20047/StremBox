@@ -2268,6 +2268,9 @@ function openCs3Page() {
     }
     tgAdult.setAttribute('aria-checked', String(on));
     $('.switch', tgAdult).classList.toggle('yes', on);
+    Cs3.clearCaches();
+    if (typeof syncLiveCatalogs === 'function') syncLiveCatalogs({ reload: true, force: true });
+    else loadHomeCatalogs(true);
     notify(on ? 'Adult content on' : 'Adult content off');
   });
   const renderRepos = () => {
@@ -2307,7 +2310,9 @@ function openCs3Page() {
         const n = await Cs3.removeRepo(repo.url);
         pop(true);
         notify('Repository removed' + (n ? ' · ' + n + ' plugin' + (n === 1 ? '' : 's') + ' removed' : ''));
-        renderRepos(); renderList(); loadHomeCatalogs(false);
+        renderRepos(); renderList();
+        if (typeof syncLiveCatalogs === 'function') syncLiveCatalogs({ reload: true, force: false });
+        else loadHomeCatalogs(false);
       });
     }));
   };
@@ -2366,7 +2371,12 @@ function openCs3Page() {
       const p = Cs3.state().plugins.find((x) => Cs3.normId(x.id) === Cs3.normId(b.dataset.cs3Install));
       if (!p || b.disabled) return;
       b.textContent = 'Installing…'; b.disabled = true;
-      try { await Cs3.installPlugin(p); notify(p.name + ' installed'); loadHomeCatalogs(false); }
+      try {
+        await Cs3.installPlugin(p);
+        notify(p.name + ' installed');
+        if (typeof syncLiveCatalogs === 'function') syncLiveCatalogs({ reload: true, force: false });
+        else loadHomeCatalogs(false);
+      }
       catch (e) { notify(e.message); }
       renderList();
     }));
@@ -2390,12 +2400,16 @@ function openCs3Page() {
         Cs3.state().active = p.id;
         Cs3.state().activeProvider = firstMainProv(p);
       }
-      save(); Cs3.clearCaches(); renderList(); loadHomeCatalogs(false);
+      save(); Cs3.clearCaches(); renderList();
+      if (typeof syncLiveCatalogs === 'function') syncLiveCatalogs({ reload: true, force: !!p.enabled });
+      else loadHomeCatalogs(false);
     }));
     $$('[data-cs3-remove]', bindInst).forEach((b) => b.addEventListener('click', async () => {
       const p = Cs3.state().plugins.find((x) => Cs3.normId(x.id) === Cs3.normId(b.dataset.cs3Remove));
       if (!p) return;
-      await Cs3.removePlugin(p); notify(p.name + ' removed'); loadHomeCatalogs(false); renderList();
+      await Cs3.removePlugin(p); notify(p.name + ' removed'); renderList();
+      if (typeof syncLiveCatalogs === 'function') syncLiveCatalogs({ reload: true, force: false });
+      else loadHomeCatalogs(false);
     }));
     $$('[data-cs3-settings]', bindInst).forEach((b) => b.addEventListener('click', () => {
       const p = Cs3.state().plugins.find((x) => Cs3.normId(x.id) === Cs3.normId(b.dataset.cs3Settings));
@@ -2441,7 +2455,9 @@ function openCs3Page() {
       .map((p) => Cs3.installPlugin(p)));
     Cs3.clearCaches();
     appLog('CS3', 'check updates done');
-    notify('Updated'); renderRepos(); renderList(); loadHomeCatalogs(false);
+    notify('Updated'); renderRepos(); renderList();
+    if (typeof syncLiveCatalogs === 'function') syncLiveCatalogs({ reload: true, force: true });
+    else loadHomeCatalogs(false);
   });
 }
 
@@ -2505,7 +2521,9 @@ async function openCs3PluginSettings(p) {
       }
       appLog('CS3', 'provider ' + curP.name + '/' + prov.name + ' on=' + !wasOn);
       save(); Cs3.clearProviderCaches(curP, prov.name);
-      render(); loadHomeCatalogs(false);
+      render();
+      if (typeof syncLiveCatalogs === 'function') syncLiveCatalogs({ reload: true, force: !wasOn });
+      else loadHomeCatalogs(false);
     }));
   };
   render();
@@ -2614,6 +2632,10 @@ async function openCs3Switch() {
     }));
   };
   render();
+  window.__refreshCs3Switch = () => {
+    if (!layer.isConnected) { window.__refreshCs3Switch = null; return; }
+    render();
+  };
   const stale = Cs3.installed().filter((p) => !Cs3.providersFresh(p));
   if (stale.length) {
     Promise.all(stale.map((p) => Cs3.providersOf(p, true).catch(() => [])))

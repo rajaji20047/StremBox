@@ -1210,7 +1210,7 @@ function getAllCatalogEntries() {
   const cs3Catalogs = Array.isArray(S.cs3?.catalogs) ? S.cs3.catalogs : [];
   for (const c of cs3Catalogs) {
     const plugin = cs3Plugins.find((x) => Cs3.normId(x.id) === Cs3.normId(c.pluginId));
-    if (!plugin?.installed || plugin.enabled === false) continue;
+    if (!plugin?.installed || !Cs3.isPluginEnabled(plugin)) continue;
     if (!Cs3.providerOn(plugin, c.provider)) continue;
     if (seen.has(c.key)) continue;
     seen.add(c.key);
@@ -2788,6 +2788,53 @@ window.onTrimMemory = () => {
   try { Stremio.trimMemory && Stremio.trimMemory(); } catch (_) {}
   try { Cs3.trimMemory && Cs3.trimMemory(); } catch (_) {}
 };
+function syncLiveCatalogs({ reload = false, force = false } = {}) {
+  try {
+    const allowedAddonKeys = new Set(
+      getAllCatalogEntries().filter((e) => !e.cs3).map((e) => e.key),
+    );
+    const hasCs3 = typeof Cs3 !== 'undefined' && Cs3.installed().length > 0;
+    const actP = hasCs3 ? Cs3.activePlugin() : null;
+    const actProv = hasCs3 ? Cs3.normName(Cs3.activeProvider()) : '';
+    const nextRows = homeRows.filter((r) => {
+      if (!r) return false;
+      if (!r.cs3) return allowedAddonKeys.has(r.key);
+      if (!actP) return false;
+      if (Cs3.normId(r.cs3Plugin) !== Cs3.normId(actP.id)) return false;
+      if (!Cs3.providerOn(actP, r.cs3Provider)) return false;
+      if (actProv && Cs3.normName(r.cs3Provider) !== actProv) return false;
+      return true;
+    });
+    const changed = nextRows.length !== homeRows.length ||
+      nextRows.some((r, i) => r !== homeRows[i]);
+    if (changed) {
+      homeRows = nextRows;
+      setHeroFromRows(homeRows);
+      queueHomeCacheWrite(homeRows);
+      if (tab === 'home' && !updateHomeRowsInPlace()) renderHomeShell(false);
+    }
+  } catch (_) {}
+  try { syncHomeCs3SearchBar(); } catch (_) {}
+  try { syncAddonSummary(); } catch (_) {}
+  try {
+    const cs3Sub = document.getElementById('cs3SummarySub');
+    if (cs3Sub && typeof Cs3 !== 'undefined') {
+      const all = Cs3.allInstalled();
+      const off = all.filter((p) => !Cs3.isPluginEnabled(p)).length;
+      const rc = Cs3.dedupeRepos(Cs3.state().repos).length;
+      cs3Sub.textContent = `${all.length} installed${off ? ` (${off} off)` : ''} · ${rc} repo${rc === 1 ? '' : 's'}`;
+    }
+  } catch (_) {}
+  try {
+    const subEl = document.getElementById('catMgrSub');
+    if (subEl) subEl.textContent = catalogSummaryText();
+    const catList = document.getElementById('catMgrList');
+    if (catList) renderCatalogManagerList(catList.closest('.layer') || document);
+  } catch (_) {}
+  try { window.__refreshCs3Switch?.(); } catch (_) {}
+  if (reload) loadHomeCatalogs(!!force);
+}
+
 async function loadHomeCatalogs(force = false) {
   if (playerOpen) {
     appLog('CATALOG', 'home load deferred (player open) force=' + !!force);
@@ -5931,7 +5978,7 @@ function openDnsPicker() {
       // new DNS right away.
       try { Stremio.clearCaches(); } catch (_) {}
       try { Cs3.clearCaches(); } catch (_) {}
-      loadHomeCatalogs(true);
+      syncLiveCatalogs({ reload: true, force: true });
     });
   });
 }
@@ -6920,14 +6967,15 @@ document.addEventListener('click', async (e) => {
       const a = S.addons[Number(k)];
       if (!a) break;
       a.enabled = a.enabled === false;
-      appLog('ADDON', a.name + ' enabled=' + (a.enabled !== false));
+      const on = a.enabled !== false;
+      appLog('ADDON', a.name + ' enabled=' + on);
       save();
       Stremio.clearCaches();
       customPosterTried.clear();
       // In place: list rebuild made the switch knob jump.
-      $('.switch', b)?.classList.toggle('yes', a.enabled !== false);
-      syncAddonSummary();
-      loadHomeCatalogs(true);
+      b.setAttribute('aria-checked', String(on));
+      $('.switch', b)?.classList.toggle('yes', on);
+      syncLiveCatalogs({ reload: true, force: true });
       break;
     }
     case 'addonMoveUp':
@@ -6943,7 +6991,7 @@ document.addEventListener('click', async (e) => {
       Stremio.clearCaches();
       customPosterTried.clear();
       renderAddonsList(topLayer());
-      loadHomeCatalogs(true);
+      syncLiveCatalogs({ reload: true, force: true });
       break;
     }
     case 'addonRemove': {
@@ -6956,7 +7004,7 @@ document.addEventListener('click', async (e) => {
       customPosterTried.clear();
       renderAddonsList(topLayer());
       notify('Removed ' + a.name);
-      loadHomeCatalogs(true);
+      syncLiveCatalogs({ reload: true, force: true });
       break;
     }
     case 'addonRefresh': {
@@ -6974,7 +7022,7 @@ document.addEventListener('click', async (e) => {
         renderAddonsList(topLayer());
         appLog('ADDON', 'refreshed ' + fresh.name);
         notify('Refreshed ' + fresh.name);
-        loadHomeCatalogs(true);
+        syncLiveCatalogs({ reload: true, force: true });
       } catch (err) {
         appLog('ADDON', 'refresh fail ' + a.name + ' ' +
           ((err && err.message) || err));
