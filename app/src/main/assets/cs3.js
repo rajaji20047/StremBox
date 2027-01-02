@@ -132,18 +132,23 @@ const Cs3 = (() => {
     });
   }
 
-  function state() {
-    if (!S.cs3 || typeof S.cs3 !== 'object') S.cs3 = { repos: [], plugins: [], active: '', activeProvider: '', catalogs: [] };
-    if (typeof S.cs3.activeProvider !== 'string') S.cs3.activeProvider = '';
-    if (!Array.isArray(S.cs3.repos)) S.cs3.repos = [];
-    if (!Array.isArray(S.cs3.plugins)) S.cs3.plugins = [];
-    if (!Array.isArray(S.cs3.catalogs)) S.cs3.catalogs = [];
-    return S.cs3;
-  }
   // Same as addon enabled/disabled: a disabled plugin will not
-  // appear anywhere in home/search/sources.
+  // appear anywhere in home/search/sources/switch box.
   const normName = (n) => String(n || '').trim().toLowerCase();
   const normId = (id) => normName(String(id || '').replace(/[^A-Za-z0-9._-]/g, '_'));
+  const isPluginEnabled = (p) =>
+    !!p && p.enabled !== false && p.enabled !== 'false' && p.enabled !== 0 && p.enabled !== null;
+  const mergeDisabled = (a, b) => {
+    const out = [];
+    const seen = new Set();
+    for (const raw of [...(Array.isArray(a) ? a : []), ...(Array.isArray(b) ? b : [])]) {
+      const k = normName(raw);
+      if (!k || seen.has(k)) continue;
+      seen.add(k);
+      out.push(String(raw).trim());
+    }
+    return out;
+  };
   // Canonicalize repo URLs consistently: cloudstreamrepo://, refs/heads/,
   // trailing slashes, #fragments, and scheme/host case collapse to one entry.
   function canonicalRepoUrl(rawUrl) {
@@ -191,9 +196,11 @@ const Cs3 = (() => {
         if (p.repoUrl) p.repoUrl = canonicalRepoUrl(p.repoUrl) || p.repoUrls[0] || '';
         else if (p.repoUrls.length) p.repoUrl = p.repoUrls[0];
         p.providers = dedupeProviders(p.providers);
+        p.disabledProviders = mergeDisabled(p.disabledProviders, []);
+        if (p.enabled !== undefined) p.enabled = isPluginEnabled(p);
         byKey.set(k, p);
       } else {
-        // Prefer installed copy and merge metadata/repoUrls/providers cleanly.
+        // Prefer installed copy and preserve disabled plugin/provider state.
         const keep = (!old.installed && p.installed) ? p : old;
         const drop = keep === old ? p : old;
         const mergedRepos = new Set([...(old.repoUrls || []), ...repoSet]);
@@ -201,7 +208,14 @@ const Cs3 = (() => {
         keep.repoUrl = keep.repoUrl ? canonicalRepoUrl(keep.repoUrl) : (keep.repoUrls[0] || '');
         if (!keep.providers?.length && drop.providers?.length) keep.providers = dedupeProviders(drop.providers);
         else keep.providers = dedupeProviders(keep.providers);
-        if (keep.enabled === undefined && drop.enabled !== undefined) keep.enabled = drop.enabled;
+        keep.disabledProviders = mergeDisabled(old.disabledProviders, p.disabledProviders);
+        if (old.installed && p.installed) {
+          keep.enabled = isPluginEnabled(old) && isPluginEnabled(p);
+        } else if (keep.enabled === undefined && drop.enabled !== undefined) {
+          keep.enabled = isPluginEnabled(drop);
+        } else if (keep.enabled !== undefined) {
+          keep.enabled = isPluginEnabled(keep);
+        }
         if (Number(drop.version || 0) > Number(keep.version || 0)) {
           keep.version = drop.version;
           if (drop.url) keep.url = drop.url;
@@ -242,7 +256,7 @@ const Cs3 = (() => {
     const seen = new Set();
     return state().plugins.filter((p) => {
       const k = normId(p.id || p.name);
-      if (!p.installed || p.enabled === false || seen.has(k)) return false;
+      if (!p.installed || !isPluginEnabled(p) || seen.has(k)) return false;
       seen.add(k);
       return true;
     });
@@ -2214,7 +2228,7 @@ const Cs3 = (() => {
   }
 
   return {
-    call, state, installed, allInstalled, activePlugin, addRepo, refreshRepos, refreshReposIfStale, removeRepo, pluginRepos, canonicalRepoUrl, dedupeRepos, dedupePlugins,
+    call, state, installed, allInstalled, activePlugin, isPluginEnabled, addRepo, refreshRepos, refreshReposIfStale, removeRepo, pluginRepos, canonicalRepoUrl, dedupeRepos, dedupePlugins,
     installPlugin, removePlugin, homeRows, homeRowPage, searchAll, searchActive,
     loadDetail, flushDetailCache, linkEntries, mergedEntries, crossEntries, getCrossLaunch, toItem, cleanItems, clearCaches, clearProviderCaches, trimMemory, cancelPrefetch, providersOf, providersFresh, warmSwitch, cachedHomeRows, providerEnabled, activeProvider, normName, normId, dedupeProviders, providerOn,
   };
@@ -2309,7 +2323,7 @@ function openCs3Page() {
     const availableList = plugins.filter((p) => !p.installed);
     const cs3Sub = document.getElementById('cs3SummarySub');
     if (cs3Sub) {
-      const offCount = installedList.filter((p) => p.enabled === false).length;
+      const offCount = installedList.filter((p) => !Cs3.isPluginEnabled(p)).length;
       const repoCount = Cs3.dedupeRepos(Cs3.state().repos).length;
       cs3Sub.textContent = `${installedList.length} installed${offCount ? ` (${offCount} off)` : ''} · ${repoCount} repo${repoCount === 1 ? '' : 's'}`;
     }
@@ -2319,16 +2333,20 @@ function openCs3Page() {
       instHead.hidden = !hasInst;
       instBox.hidden = !hasInst;
       instHead.textContent = hasInst ? `Installed (${installedList.length})` : 'Installed';
-      instBox.innerHTML = hasInst ? installedList.map((p) => `
+      instBox.innerHTML = hasInst ? installedList.map((p) => {
+        const isOn = Cs3.isPluginEnabled(p);
+        const isAct = isOn && Cs3.normId(Cs3.state().active) === Cs3.normId(p.id);
+        return `
         <div class="setting">
           ${p.iconUrl ? `<img src="${html(p.iconUrl)}" alt="" loading="lazy" decoding="async" style="width:40px;height:40px;border-radius:10px;object-fit:cover;flex:none;">` : icon('link', 22)}
-          <span class="flex">${html(p.name)}<small>v${html(String(p.version))}${p.language ? ' · ' + html(p.language) : ''}${Cs3.state().active === p.id ? ' · Active' + (Cs3.activeProvider() ? ' · ' + html(Cs3.activeProvider()) : '') : ''}</small></span>
+          <span class="flex">${html(p.name)}<small>v${html(String(p.version))}${p.language ? ' · ' + html(p.language) : ''}${isAct ? ' · Active' + (Cs3.activeProvider() ? ' · ' + html(Cs3.activeProvider()) : '') : ''}</small></span>
         </div>
         <div style="display:flex;align-items:center;gap:10px;padding:0 0 15px 53px;">
-          <button type="button" class="addonToggle" data-cs3-toggle="${html(p.id)}" role="switch" aria-checked="${p.enabled !== false}" aria-label="Toggle ${html(p.name)}"><i class="switch${p.enabled !== false ? ' yes' : ''}"></i></button>
+          <button type="button" class="addonToggle" data-cs3-toggle="${html(p.id)}" role="switch" aria-checked="${isOn}" aria-label="Toggle ${html(p.name)}"><i class="switch${isOn ? ' yes' : ''}"></i></button>
           <button type="button" class="cta" style="padding:0 16px;flex:1;" data-cs3-settings="${html(p.id)}">Settings</button>
           <button type="button" class="cta" style="padding:0 16px;flex:1;" data-cs3-remove="${html(p.id)}">Remove</button>
-        </div>`).join('') : '';
+        </div>`;
+      }).join('') : '';
     }
 
     if (availHead) {
@@ -2356,11 +2374,21 @@ function openCs3Page() {
     $$('[data-cs3-toggle]', bindInst).forEach((b) => b.addEventListener('click', () => {
       const p = Cs3.state().plugins.find((x) => Cs3.normId(x.id) === Cs3.normId(b.dataset.cs3Toggle));
       if (!p) return;
-      p.enabled = p.enabled === false;
+      const wasOn = Cs3.isPluginEnabled(p);
+      p.enabled = !wasOn;
       appLog('CS3', 'plugin ' + p.name + ' enabled=' + p.enabled);
+      const firstMainProv = (pl) => {
+        const all = Cs3.dedupeProviders(pl?.providers);
+        const en = all.filter((x) => Cs3.providerOn(pl, x.name));
+        return (en.find((x) => x.hasMainPage) || en[0])?.name || '';
+      };
       if (!p.enabled && Cs3.normId(Cs3.state().active) === Cs3.normId(p.id)) {
-        Cs3.state().active = Cs3.installed()[0]?.id || '';
-        Cs3.state().activeProvider = '';
+        const next = Cs3.installed().find((pl) => firstMainProv(pl)) || Cs3.installed()[0] || null;
+        Cs3.state().active = next ? next.id : '';
+        Cs3.state().activeProvider = next ? firstMainProv(next) : '';
+      } else if (p.enabled && !Cs3.state().active) {
+        Cs3.state().active = p.id;
+        Cs3.state().activeProvider = firstMainProv(p);
       }
       save(); Cs3.clearCaches(); renderList(); loadHomeCatalogs(false);
     }));
@@ -2421,6 +2449,8 @@ function openCs3Page() {
 // One plugin can carry two providers (Vega = Rog + Vega);
 // each provider gets its own switch here (KING 2026-12-23).
 async function openCs3PluginSettings(p) {
+  const livePlugin = () =>
+    Cs3.state().plugins.find((x) => Cs3.normId(x.id) === Cs3.normId(p.id)) || p;
   const layer = openSheet(p.name + ' Settings', `
     <h2 class="sub">Providers</h2>
     <div class="group" id="cs3ProvList">
@@ -2430,13 +2460,14 @@ async function openCs3PluginSettings(p) {
       An off provider will not appear in catalog, search or sources.</p>
     <button type="button" class="cta" id="cs3OwnSettings"
       style="width:100%;padding:0 20px;margin-top:14px;">Plugin settings</button>`);
-  let providers = Cs3.dedupeProviders(p.providers || []);
+  let providers = Cs3.dedupeProviders(livePlugin().providers || []);
   const render = () => {
+    const cur = livePlugin();
     const box = $('#cs3ProvList', layer);
     if (!box) return;
     providers = Cs3.dedupeProviders(providers);
     box.innerHTML = providers.length ? providers.map((prov, i) => {
-      const on = Cs3.providerOn(p, prov.name);
+      const on = Cs3.providerOn(cur, prov.name);
       return `<div class="setting">
         <span class="flex">${html(prov.name)}<small>${on ? 'On' : 'Off'}</small></span>
         <button type="button" class="addonToggle" data-cs3-prov="${i}" role="switch"
@@ -2446,21 +2477,34 @@ async function openCs3PluginSettings(p) {
     }).join('')
       : '<div class="setting"><span class="flex">No providers found</span></div>';
     $$('[data-cs3-prov]', box).forEach((b) => b.addEventListener('click', () => {
+      const curP = livePlugin();
       const prov = providers[Number(b.dataset.cs3Prov)];
       if (!prov) return;
-      if (!Array.isArray(p.disabledProviders)) p.disabledProviders = [];
+      if (!Array.isArray(curP.disabledProviders)) curP.disabledProviders = [];
       const pNorm = Cs3.normName(prov.name);
-      const wasOn = Cs3.providerOn(p, prov.name);
-      p.disabledProviders = wasOn
-        ? [...new Set([...p.disabledProviders.filter((n) => Cs3.normName(n) !== pNorm), prov.name])]
-        : p.disabledProviders.filter((n) => Cs3.normName(n) !== pNorm);
-      if (Cs3.normId(Cs3.state().active) === Cs3.normId(p.id) &&
+      const wasOn = Cs3.providerOn(curP, prov.name);
+      curP.disabledProviders = wasOn
+        ? [...new Set([...curP.disabledProviders.filter((n) => Cs3.normName(n) !== pNorm), prov.name])]
+        : curP.disabledProviders.filter((n) => Cs3.normName(n) !== pNorm);
+      if (Cs3.normId(Cs3.state().active) === Cs3.normId(curP.id) &&
           Cs3.normName(Cs3.activeProvider()) === pNorm && wasOn) {
-        const next = providers.find((x) => x.hasMainPage && Cs3.providerOn(p, x.name));
-        Cs3.state().activeProvider = next ? next.name : '';
+        const nextOnCur = providers.find((x) => x.hasMainPage && Cs3.providerOn(curP, x.name));
+        if (nextOnCur) {
+          Cs3.state().activeProvider = nextOnCur.name;
+        } else {
+          // No enabled main-page provider left on this plugin: hand active to another enabled plugin.
+          const pickFrom = (pl) => {
+            const en = Cs3.dedupeProviders(pl?.providers).filter((x) => Cs3.providerOn(pl, x.name));
+            return en.find((x) => x.hasMainPage)?.name || '';
+          };
+          const other = Cs3.installed().find((pl) =>
+            Cs3.normId(pl.id) !== Cs3.normId(curP.id) && pickFrom(pl));
+          Cs3.state().active = other ? other.id : '';
+          Cs3.state().activeProvider = other ? pickFrom(other) : '';
+        }
       }
-      appLog('CS3', 'provider ' + p.name + '/' + prov.name + ' on=' + !wasOn);
-      save(); Cs3.clearProviderCaches(p, prov.name);
+      appLog('CS3', 'provider ' + curP.name + '/' + prov.name + ' on=' + !wasOn);
+      save(); Cs3.clearProviderCaches(curP, prov.name);
       render(); loadHomeCatalogs(false);
     }));
   };
@@ -2470,11 +2514,12 @@ async function openCs3PluginSettings(p) {
   // can take seconds), so tapping Plugin settings did
   // nothing (KING 2026-12-26).
   $('#cs3OwnSettings', layer)?.addEventListener('click', async () => {
-    const r = await Cs3.call({ op: 'settings', id: p.id, name: p.name });
-    appLog('CS3', 'plugin own settings ' + p.name + ' ok=' + !!r.ok);
+    const curP = livePlugin();
+    const r = await Cs3.call({ op: 'settings', id: curP.id, name: curP.name });
+    appLog('CS3', 'plugin own settings ' + curP.name + ' ok=' + !!r.ok);
     if (!r.ok) notify(r.error || 'No plugin settings');
   });
-  providers = await Cs3.providersOf(p, true).catch(() => providers);
+  providers = await Cs3.providersOf(livePlugin(), true).catch(() => providers);
   if (layer.isConnected) render();
 }
 
@@ -2484,24 +2529,24 @@ async function openCs3PluginSettings(p) {
 // plugin row. Picking a provider makes the home catalog
 // that provider's alone.
 async function openCs3Switch() {
-  const plugins = Cs3.installed();
-  if (!plugins.length) { notify('No CS3 plugin installed — add one from Settings'); return; }
+  if ($('#cs3SwitchList')) return;
+  const allInst = Cs3.allInstalled();
+  if (!allInst.length) { notify('No CS3 plugin installed — add one from Settings'); return; }
+  const initialEnabled = Cs3.installed();
+  if (!initialEnabled.length) { notify('No CS3 plugin enabled — turn one on in Settings'); return; }
   const layer = openSheet('CS3 Plugin',
     '<div class="group" id="cs3SwitchList"></div>');
   const box = $('#cs3SwitchList', layer);
   if (!box) return;
-  // Paint the saved provider list in the same frame the sheet
-  // opens (KING 2026-12-23 switch smoother/faster): it used to
-  // sit on "Loading providers…" until every plugin answered a
-  // native call. Stale lists still refresh behind, and the
-  // list re-renders only if the entries actually changed, so
-  // there is no flicker and a finger already on a row is safe.
-  let lastSig = '';
+  // Paint the saved provider list immediately and always refresh from live
+  // state (never a stale snapshot); lastSig starts null so emptying the list
+  // always clears stale rows instead of matching ''.
+  let lastSig = null;
   const render = () => {
+    const livePlugins = Cs3.installed();
     const entries = [];
     const seenEntry = new Set();
     const pushEntry = (p, prov) => {
-      // Deduplicate by normalized plugin id, plugin name, and provider name.
       const pn = prov ? Cs3.normName(prov.name) : '';
       const keys = [
         Cs3.normId(p.id) + '|' + pn,
@@ -2511,56 +2556,65 @@ async function openCs3Switch() {
       keys.forEach((k) => seenEntry.add(k));
       entries.push({ p, prov });
     };
-    for (const p of plugins) {
-      const enabled = Cs3.dedupeProviders(p.providers)
-        .filter((x) => Cs3.providerOn(p, x.name));
-      // Home catalog comes from main-page providers; a plugin
-      // with none still gets its providers listed so the switch
-      // never hides a provider the Settings switches show.
+    for (const p of livePlugins) {
+      if (!p.installed || !Cs3.isPluginEnabled(p)) continue;
+      const allProvs = Cs3.dedupeProviders(p.providers);
+      const enabled = allProvs.filter((x) => Cs3.providerOn(p, x.name));
+      const hasAnyMain = allProvs.some((x) => x.hasMainPage);
       const main = enabled.filter((x) => x.hasMainPage);
-      const list = main.length ? main : enabled;
-      if (list.length) for (const prov of list) pushEntry(p, prov);
-      // Providers known but every one off: no entry at all.
-      // The old fallback pushed the plugin itself, so a fully
-      // disabled plugin still showed (and picking it meant
-      // all providers). Only a plugin whose providers are not
-      // loaded yet keeps a placeholder row.
-      else if (!(p.providers || []).length) pushEntry(p, null);
+      // If the plugin has main-page providers and all of them are off, do not
+      // leak search-only providers into the home switch list.
+      const list = hasAnyMain ? main : enabled;
+      if (list.length) {
+        for (const prov of list) pushEntry(p, prov);
+      } else if (!allProvs.length && !Cs3.providersFresh(p)) {
+        // Providers not loaded yet for an enabled plugin: keep placeholder row until loaded.
+        pushEntry(p, null);
+      }
     }
+    const actId = Cs3.normId(Cs3.state().active);
+    const actProv = Cs3.normName(Cs3.activeProvider());
     const sig = entries.map(({ p, prov }) =>
       Cs3.normId(p.id) + '|' + (prov ? Cs3.normName(prov.name) : '') + '|' +
-      (Cs3.normId(Cs3.state().active) === Cs3.normId(p.id) &&
-        Cs3.normName(Cs3.activeProvider()) === (prov ? Cs3.normName(prov.name) : '') ? '1' : '0')
+      (actId === Cs3.normId(p.id) && actProv === (prov ? Cs3.normName(prov.name) : '') ? '1' : '0')
     ).join(';');
     if (sig === lastSig) return;
     lastSig = sig;
+    if (!entries.length) {
+      box.innerHTML = '<div class="setting"><span class="flex">No enabled CS3 providers<small>Turn on a plugin or provider in Settings</small></span></div>';
+      return;
+    }
     box.innerHTML = entries.map(({ p, prov }) => {
       const title = prov ? prov.name : p.name;
       const sub = prov && Cs3.normName(prov.name) !== Cs3.normName(p.name) ? p.name : '';
-      const on = Cs3.normId(Cs3.state().active) === Cs3.normId(p.id) &&
-        Cs3.normName(Cs3.activeProvider()) === (prov ? Cs3.normName(prov.name) : '');
+      const on = actId === Cs3.normId(p.id) && actProv === (prov ? Cs3.normName(prov.name) : '');
       return `<button type="button" class="setting" data-cs3-pick="${html(p.id)}" data-cs3-provider="${html(prov ? prov.name : '')}"><span class="flex">${html(title)}${sub ? `<small>${html(sub)}</small>` : ''}</span>${on ? '<strong>✓</strong>' : ''}</button>`;
     }).join('');
     $$('[data-cs3-pick]', box).forEach((b) => b.addEventListener('click', () => {
       const pickId = b.dataset.cs3Pick;
       const pickProv = b.dataset.cs3Provider || '';
+      const target = Cs3.installed().find((x) => Cs3.normId(x.id) === Cs3.normId(pickId));
+      if (!target || (pickProv && !Cs3.providerOn(target, pickProv))) {
+        notify('Plugin or provider is turned off');
+        render();
+        return;
+      }
       const same = Cs3.normId(Cs3.state().active) === Cs3.normId(pickId) &&
         Cs3.normName(Cs3.activeProvider()) === Cs3.normName(pickProv);
       pop(true);
       if (same) {
-        // Already on this provider: just go home, no reload.
         if (tab !== 'home') { tab = 'home'; renderDock(); renderHomeShell(false); }
         return;
       }
-      Cs3.state().active = pickId;
+      Cs3.state().active = target.id;
       Cs3.state().activeProvider = pickProv;
-      appLog('CS3', 'home pick ' + pickId + '/' + (pickProv || 'all'));
+      appLog('CS3', 'home pick ' + target.id + '/' + (pickProv || 'all'));
       save();
       switchCs3Home();
     }));
   };
   render();
-  const stale = plugins.filter((p) => !Cs3.providersFresh(p));
+  const stale = Cs3.installed().filter((p) => !Cs3.providersFresh(p));
   if (stale.length) {
     Promise.all(stale.map((p) => Cs3.providersOf(p, true).catch(() => [])))
       .then(() => { if (layer.isConnected) render(); });
