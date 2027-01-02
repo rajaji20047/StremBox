@@ -694,8 +694,8 @@ const Cs3 = (() => {
   // duplicate calls on the native pool, delaying the catalog
   // fetch queued behind them.
   const providersInflight = new Map();
-  async function providersOf(p, force = false) {
-    if (p.providers?.length && (!force || providersFresh(p))) return p.providers;
+  async function providersOf(p, force = false, hard = false) {
+    if (p.providers?.length && !hard && (!force || providersFresh(p))) return p.providers;
     const hit = providersInflight.get(p.id);
     if (hit) return hit;
     const task = (async () => {
@@ -703,9 +703,25 @@ const Cs3 = (() => {
       if (!r.ok) alog('CS3', 'providers fail ' + p.name + ' ' + (r.error || ''));
       // A failed fetch must not wipe the saved provider list.
       if (r.ok && r.providers?.length) {
-        p.providers = dedupeProviders(r.providers);
+        const oldSig = dedupeProviders(p.providers)
+          .map((x) => normName(x.name) + ':' + (x.hasMainPage ? '1' : '0')).sort().join('|');
+        const fresh = dedupeProviders(r.providers);
+        const newSig = fresh
+          .map((x) => normName(x.name) + ':' + (x.hasMainPage ? '1' : '0')).sort().join('|');
+        p.providers = fresh;
         providersFreshAt.set(p.id, Date.now());
+        if (normId(state().active) === normId(p.id) && state().activeProvider) {
+          const hasAct = fresh.some((x) => normName(x.name) === normName(state().activeProvider));
+          if (!hasAct) {
+            const en = fresh.filter((x) => providerOn(p, x.name));
+            state().activeProvider = (en.find((x) => x.hasMainPage) || en[0])?.name || '';
+          }
+        }
         save();
+        if (oldSig !== newSig) {
+          try { window.__refreshCs3Page?.(); } catch (_) {}
+          try { window.__refreshCs3Switch?.(); } catch (_) {}
+        }
       }
       return p.providers || [];
     })();
@@ -2554,7 +2570,7 @@ async function openCs3PluginSettings(p) {
     appLog('CS3', 'plugin own settings ' + curP.name + ' ok=' + !!r.ok);
     if (!r.ok) notify(r.error || 'No plugin settings');
   });
-  providers = await Cs3.providersOf(livePlugin(), true).catch(() => providers);
+  providers = await Cs3.providersOf(livePlugin(), true, true).catch(() => providers);
   if (layer.isConnected) render();
 }
 

@@ -124,6 +124,10 @@ object Cs3Host {
     private val activeCatalogJobs = ConcurrentHashMap.newKeySet<ActiveLink>()
     private val loaded = linkedMapOf<String, Loaded>()
     private val loadLocks = ConcurrentHashMap<String, Any>()
+    // Serializes all mutations to CloudStream's shared PluginManager /
+    // APIHolder.allProviders globals so concurrent plugin loads never
+    // capture or remove another plugin's providers.
+    private val pluginRegistryLock = Any()
     @Volatile private var hostReady = false
     @Volatile private var extractorInitDone = false
     private val prepareLock = Any()
@@ -753,14 +757,19 @@ object Cs3Host {
     }
 
     private fun unload(id: String) {
-        synchronized(loaded) { loaded.remove(id) }?.let { lp ->
-            runCatching { lp.instance.beforeUnload() }
-            lp.providers.forEach { api ->
-                runCatching { APIHolder.allProviders.remove(api) }
-                runCatching { APIHolder.removePluginMapping(api) }
+        val lp = synchronized(pluginRegistryLock) {
+            synchronized(loaded) { loaded.remove(id) }?.also { removed ->
+                val filePath = removed.file.absolutePath
+                removed.providers.forEach { api ->
+                    if (api.sourcePlugin.isNullOrBlank() || api.sourcePlugin == filePath) {
+                        runCatching { APIHolder.allProviders.remove(api) }
+                        runCatching { APIHolder.removePluginMapping(api) }
+                    }
+                }
+                PluginManager.unregister(filePath)
             }
-            PluginManager.unregister(lp.file.absolutePath)
         }
+        if (lp != null) runCatching { lp.instance.beforeUnload() }
     }
 
     private fun loadPlugin(ctx: Context, id: String, name: String, url: String?): Loaded {
@@ -817,56 +826,66 @@ object Cs3Host {
                 instance.resources = Resources(assets, ctx.resources.displayMetrics, ctx.resources.configuration)
             }
         }
-        val before = APIHolder.allProviders.toSet()
-        PluginManager.currentlyLoading = name
-        PluginManager.register(
-            PluginData(name, url, true, file.absolutePath, manifest.optInt("version", 0)),
-            instance,
-        )
-        try {
-            if (instance is Plugin) instance.load(identity) else instance.load()
-        } catch (t: Throwable) {
-            // A half-loaded plugin must not stay in the registry; otherwise
-            // retries get duplicate/broken providers.
-            PluginManager.unregister(file.absolutePath)
-            APIHolder.allProviders.filter { it !in before }.forEach { api ->
-                runCatching { APIHolder.allProviders.remove(api) }
-                runCatching { APIHolder.removePluginMapping(api) }
+        val filePath = file.absolutePath
+        val providers: List<MainAPI>
+        synchronized(pluginRegistryLock) {
+            val before = APIHolder.allProviders.toSet()
+            PluginManager.currentlyLoading = name
+            PluginManager.register(
+                PluginData(name, url, true, filePath, manifest.optInt("version", 0)),
+                instance,
+            )
+            try {
+                if (instance is Plugin) instance.load(identity) else instance.load()
+            } catch (t: Throwable) {
+                // A half-loaded plugin must not stay in the registry; only
+                // remove providers owned by this plugin.
+                PluginManager.unregister(filePath)
+                APIHolder.allProviders
+                    .filter {
+                        it.sourcePlugin == filePath ||
+                            (it !in before && it.sourcePlugin.isNullOrBlank())
+                    }
+                    .forEach { api ->
+                        runCatching { APIHolder.allProviders.remove(api) }
+                        runCatching { APIHolder.removePluginMapping(api) }
+                    }
+                runCatching { instance.beforeUnload() }
+                throw t
+            } finally {
+                PluginManager.currentlyLoading = null
             }
-            runCatching { instance.beforeUnload() }
-            throw t
-        } finally {
-            PluginManager.currentlyLoading = null
+            AppLogs.log("CS3", "plugin load " + name + " plugin load() ms=" +
+                (System.currentTimeMillis() - loadStartedAt))
+            val tagged = APIHolder.allProviders.filter { it.sourcePlugin == filePath }
+            val newlyOwned = APIHolder.allProviders
+                .filter { it !in before && it.sourcePlugin.isNullOrBlank() }
+            providers = (tagged + newlyOwned).distinct()
+            if (providers.isEmpty()) {
+                PluginManager.unregister(filePath)
+                runCatching { instance.beforeUnload() }
+                error("Plugin loaded but no provider found")
+            }
+            providers.forEach { runCatching { it.init() } }
+            // Keep the host extractor/provider map ready too, otherwise
+            // some plugins' loadExtractor calls return empty.
+            // Once only: initAll re-inits every provider on
+            // every plugin load, so each later install paid
+            // for all the plugins before it (KING log
+            // 2026-12-27: plugin load() 2032ms). This plugin's
+            // own providers are init-ed just above.
+            if (!extractorInitDone) {
+                runCatching { extractorApis.size }
+                runCatching { APIHolder.initAll() }
+                extractorInitDone = true
+            }
+            val lp = Loaded(file, instance, providers)
+            synchronized(loaded) { loaded[id] = lp }
+            AppLogs.log("CS3", "plugin load " + name + " done providers=" +
+                providers.size + " init/total ms=" +
+                (System.currentTimeMillis() - loadStartedAt))
+            return lp
         }
-        AppLogs.log("CS3", "plugin load " + name + " plugin load() ms=" +
-            (System.currentTimeMillis() - loadStartedAt))
-        val providers = APIHolder.allProviders
-            .filter { it !in before || it.sourcePlugin == file.absolutePath }
-            .distinct()
-        if (providers.isEmpty()) {
-            PluginManager.unregister(file.absolutePath)
-            runCatching { instance.beforeUnload() }
-            error("Plugin loaded but no provider found")
-        }
-        providers.forEach { runCatching { it.init() } }
-        // Keep the host extractor/provider map ready too, otherwise
-        // some plugins' loadExtractor calls return empty.
-        // Once only: initAll re-inits every provider on
-        // every plugin load, so each later install paid
-        // for all the plugins before it (KING log
-        // 2026-12-27: plugin load() 2032ms). This plugin's
-        // own providers are init-ed just above.
-        if (!extractorInitDone) {
-            runCatching { extractorApis.size }
-            runCatching { APIHolder.initAll() }
-            extractorInitDone = true
-        }
-        val lp = Loaded(file, instance, providers)
-        synchronized(loaded) { loaded[id] = lp }
-        AppLogs.log("CS3", "plugin load " + name + " done providers=" +
-            providers.size + " init/total ms=" +
-            (System.currentTimeMillis() - loadStartedAt))
-        return lp
     }
 
     private fun extractNativeLibs(ctx: Context, id: String, file: File): File? {
