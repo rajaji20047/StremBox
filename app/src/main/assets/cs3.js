@@ -291,7 +291,18 @@ const Cs3 = (() => {
   };
   const providerEnabled = (pluginId, name) =>
     providerOn(state().plugins.find((x) => x.id === pluginId), name);
-  const activePlugin = () => installed().find((p) => p.id === state().active) || installed()[0] || null;
+  const hasUsableProv = (p) => {
+    const all = dedupeProviders(p?.providers);
+    if (!all.length) return !providersFresh(p);
+    const en = all.filter((x) => providerOn(p, x.name));
+    return all.some((x) => x.hasMainPage) ? en.some((x) => x.hasMainPage) : en.length > 0;
+  };
+  const activePlugin = () => {
+    const list = installed();
+    const cur = list.find((p) => normId(p.id) === normId(state().active));
+    if (cur && hasUsableProv(cur)) return cur;
+    return list.find(hasUsableProv) || cur || list[0] || null;
+  };
   // Home switch is per provider (KING 2026-12-23): one plugin
   // can carry three providers and each one is its own switch
   // entry; picking one makes the home catalog that provider's
@@ -330,8 +341,9 @@ const Cs3 = (() => {
   function clearProviderCaches(p, provName) {
     if (!p) return;
     alog('CS3', 'provider caches cleared ' + p.name + '/' + provName);
+    homeRowsGen++;
     const prefix = p.id + '|';
-    for (const map of [homeRowsInflight, homeRowsFreshAt, homeRowsMemory]) {
+    for (const map of [homeRowsInflight, homeRowsFreshAt, homeRowsMemory, homeRowsSeq]) {
       for (const k of [...map.keys()]) {
         if (k.startsWith(prefix)) map.delete(k);
       }
@@ -2418,6 +2430,10 @@ function openCs3Page() {
   };
   renderRepos();
   renderList();
+  window.__refreshCs3Page = () => {
+    if (!layer.isConnected) { window.__refreshCs3Page = null; return; }
+    renderList();
+  };
   Cs3.refreshReposIfStale().then((changed) => {
     if (changed) { renderRepos(); renderList(); }
   }).catch(() => {});
@@ -2522,6 +2538,7 @@ async function openCs3PluginSettings(p) {
       appLog('CS3', 'provider ' + curP.name + '/' + prov.name + ' on=' + !wasOn);
       save(); Cs3.clearProviderCaches(curP, prov.name);
       render();
+      try { window.__refreshCs3Page?.(); } catch (_) {}
       if (typeof syncLiveCatalogs === 'function') syncLiveCatalogs({ reload: true, force: !wasOn });
       else loadHomeCatalogs(false);
     }));
@@ -2590,7 +2607,8 @@ async function openCs3Switch() {
         pushEntry(p, null);
       }
     }
-    const actId = Cs3.normId(Cs3.state().active);
+    const actP = Cs3.activePlugin();
+    const actId = Cs3.normId(actP ? actP.id : Cs3.state().active);
     const actProv = Cs3.normName(Cs3.activeProvider());
     const sig = entries.map(({ p, prov }) =>
       Cs3.normId(p.id) + '|' + (prov ? Cs3.normName(prov.name) : '') + '|' +

@@ -2638,6 +2638,7 @@ function renderHomeShell(loading = false) {
     if (panel) panel.scrollTop = prevResultsScroll;
   }
   wireHomeCs3Search(searchWasFocused, searchSelStart, searchSelEnd);
+  wireHomePullToRefresh($('#main .view.scroll'));
   startHeroRotation();
   enrichHeroLogos();
   enrichCustomPosters();
@@ -2788,16 +2789,127 @@ window.onTrimMemory = () => {
   try { Stremio.trimMemory && Stremio.trimMemory(); } catch (_) {}
   try { Cs3.trimMemory && Cs3.trimMemory(); } catch (_) {}
 };
+// Home-only pull-to-refresh (tab === 'home', no modal sheet, scrollTop === 0,
+// vertical downward pull only so hero swipe and horizontal rails never collide).
+let homePtrEl = null;
+let homePtrBusy = false;
+function ensureHomePtr() {
+  if (homePtrEl && homePtrEl.isConnected) return homePtrEl;
+  const el = document.createElement('div');
+  el.id = 'homePtr';
+  el.setAttribute('aria-hidden', 'true');
+  el.innerHTML = '<svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9" stroke="rgba(255,255,255,0.22)" stroke-width="2.6"/><path d="M12 3a9 9 0 0 1 9 9" stroke="#e50914" stroke-width="2.6" stroke-linecap="round"/></svg>';
+  document.body.appendChild(el);
+  homePtrEl = el;
+  return el;
+}
+function hideHomePtr() {
+  if (!homePtrEl) return;
+  homePtrEl.classList.remove('pulling', 'spinning');
+  homePtrEl.style.opacity = '';
+  homePtrEl.style.transform = '';
+}
+function wireHomePullToRefresh(scroller) {
+  if (!scroller) return;
+  let startY = 0;
+  let startX = 0;
+  let pulling = false;
+  let decided = false;
+  let pullDist = 0;
+  const THRESHOLD = 72;
+
+  const canStart = () =>
+    tab === 'home' &&
+    !homePtrBusy &&
+    !homeCs3ResultsOpen &&
+    !$('#layers .layer') &&
+    scroller.scrollTop <= 0;
+
+  scroller.addEventListener('touchstart', (e) => {
+    if (e.touches.length !== 1 || !canStart()) {
+      pulling = false; decided = false; pullDist = 0; return;
+    }
+    startX = e.touches[0].clientX;
+    startY = e.touches[0].clientY;
+    pulling = false;
+    decided = false;
+    pullDist = 0;
+  }, { passive: true });
+
+  scroller.addEventListener('touchmove', (e) => {
+    if (e.touches.length !== 1 || homePtrBusy || tab !== 'home' || $('#layers .layer') || homeCs3ResultsOpen) {
+      if (pulling) { pulling = false; hideHomePtr(); }
+      return;
+    }
+    const dx = e.touches[0].clientX - startX;
+    const dy = e.touches[0].clientY - startY;
+    if (!decided) {
+      if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+      decided = true;
+      pulling = dy > 0 && Math.abs(dy) > Math.abs(dx) * 1.4 && scroller.scrollTop <= 0;
+    }
+    if (!pulling) return;
+    if (dy <= 0) {
+      pulling = false;
+      hideHomePtr();
+      return;
+    }
+    if (e.cancelable) e.preventDefault();
+    pullDist = Math.min(130, dy);
+    const visual = Math.min(72, dy * 0.56);
+    const pct = Math.min(1, pullDist / THRESHOLD);
+    const el = ensureHomePtr();
+    el.classList.add('pulling');
+    el.classList.remove('spinning');
+    el.style.opacity = String(Math.max(0.18, pct));
+    el.style.transform = `translate3d(-50%, ${(-46 + visual).toFixed(1)}px, 0) scale(${(0.86 + 0.14 * pct).toFixed(2)})`;
+    const svg = el.firstElementChild;
+    if (svg) svg.style.transform = `rotate(${Math.round(pct * 300)}deg)`;
+  }, { passive: false });
+
+  const endPull = () => {
+    if (!pulling) return;
+    const trigger = pullDist >= THRESHOLD && canStart();
+    pulling = false;
+    decided = false;
+    pullDist = 0;
+    if (!trigger) { hideHomePtr(); return; }
+    const el = ensureHomePtr();
+    const svg = el.firstElementChild;
+    if (svg) svg.style.transform = '';
+    el.classList.remove('pulling');
+    el.classList.add('spinning');
+    el.style.opacity = '';
+    el.style.transform = '';
+    homePtrBusy = true;
+    appLog('HOME', 'pull to refresh');
+    Promise.race([
+      loadHomeCatalogs(true),
+      new Promise((r) => setTimeout(r, 15000)),
+    ]).catch(() => {}).finally(() => {
+      setTimeout(() => {
+        homePtrBusy = false;
+        hideHomePtr();
+      }, 220);
+    });
+  };
+  scroller.addEventListener('touchend', endPull, { passive: true });
+  scroller.addEventListener('touchcancel', endPull, { passive: true });
+}
+
 function syncLiveCatalogs({ reload = false, force = false } = {}) {
   try {
     const allowedAddonKeys = new Set(
       getAllCatalogEntries().filter((e) => !e.cs3).map((e) => e.key),
     );
+    const hiddenSet = new Set(
+      Array.isArray(S.catalogPrefs?.hidden) ? S.catalogPrefs.hidden : [],
+    );
     const hasCs3 = typeof Cs3 !== 'undefined' && Cs3.installed().length > 0;
     const actP = hasCs3 ? Cs3.activePlugin() : null;
     const actProv = hasCs3 ? Cs3.normName(Cs3.activeProvider()) : '';
     const nextRows = homeRows.filter((r) => {
-      if (!r) return false;
+      if (!r || hiddenSet.has(r.key)) return false;
       if (!r.cs3) return allowedAddonKeys.has(r.key);
       if (!actP) return false;
       if (Cs3.normId(r.cs3Plugin) !== Cs3.normId(actP.id)) return false;
@@ -2810,8 +2922,14 @@ function syncLiveCatalogs({ reload = false, force = false } = {}) {
     if (changed) {
       homeRows = nextRows;
       setHeroFromRows(homeRows);
-      queueHomeCacheWrite(homeRows);
+      if (homeRows.length) queueHomeCacheWrite(homeRows);
+      else {
+        homeCachePending = null;
+        try { localStorage.removeItem('strembox_home_cache'); } catch (_) {}
+      }
       if (tab === 'home' && !updateHomeRowsInPlace()) renderHomeShell(false);
+    } else if (tab === 'home') {
+      paintHomeChips();
     }
   } catch (_) {}
   try { syncHomeCs3SearchBar(); } catch (_) {}
@@ -2831,6 +2949,7 @@ function syncLiveCatalogs({ reload = false, force = false } = {}) {
     const catList = document.getElementById('catMgrList');
     if (catList) renderCatalogManagerList(catList.closest('.layer') || document);
   } catch (_) {}
+  try { window.__refreshCs3Page?.(); } catch (_) {}
   try { window.__refreshCs3Switch?.(); } catch (_) {}
   if (reload) loadHomeCatalogs(!!force);
 }
@@ -6683,7 +6802,7 @@ document.addEventListener('click', async (e) => {
   switch (act) {
     case 'tab':
       appLog('APP', 'tab ' + k);
-      if (k !== 'home') Cs3?.cancelPrefetch?.();
+      if (k !== 'home') { Cs3?.cancelPrefetch?.(); hideHomePtr(); }
       collapseHomeCs3Search();
       if (k === 'settings') {
         openSettings();
